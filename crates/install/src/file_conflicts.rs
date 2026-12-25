@@ -11,7 +11,7 @@
 //! `--yes` does not agree to overwrite a file: only the user can, when
 //! asked, or `--overwrite` (see [`zoi_core::overwrite`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -184,7 +184,73 @@ pub fn check_prepared<'a>(
     packages: impl IntoIterator<Item = (&'a InstallNode, &'a PreparedNode)>,
     yes: bool
 ) -> Result<()> {
-    let packages: Vec<(&InstallNode, &Path)> = packages
+    for package in find_agreed(packages, yes)? {
+        settle(package.archive);
+        let node = package.node;
+        stale_files::claim_real(
+            stale_files::claimant(
+                &node.registry_handle,
+                &node.pkg.repo,
+                &node.pkg.name,
+                node.sub_package.as_deref(),
+                node.pkg.scope
+            ),
+            package.files.into_iter().map(|(_, real)| real).collect()
+        );
+    }
+    Ok(())
+}
+
+/// The files the user agreed to overwrite in a [`check_ahead`].
+static AGREED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// While this is kept, the user is not asked again about the files they
+/// agreed to overwrite in [`check_ahead`].
+#[must_use]
+pub struct Agreed(());
+
+impl Drop for Agreed {
+    fn drop(&mut self) {
+        AGREED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// Only the check of [`check_prepared`], for packages that are installed by
+/// several transactions, one after the other: each still makes its own, with
+/// what the ones before it left.
+///
+/// # Errors
+///
+/// Returns an error under the same conditions as [`check_prepared`].
+pub fn check_ahead<'a>(
+    packages: impl IntoIterator<Item = (&'a InstallNode, &'a PreparedNode)>,
+    yes: bool
+) -> Result<Agreed> {
+    let mut incoming = find_agreed(packages, yes)?;
+    // What is still in the way is what the user just agreed to.
+    let agreed = find_conflicts(&mut incoming)?;
+    AGREED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(agreed.into_keys());
+    Ok(Agreed(()))
+}
+
+/// What `packages` install, once nothing is in the way or the user agreed to
+/// overwrite it.
+///
+/// # Errors
+///
+/// Returns an error if files may not be overwritten, or if an archive or the
+/// installed packages cannot be read.
+fn find_agreed<'a>(
+    packages: impl IntoIterator<Item = (&'a InstallNode, &'a PreparedNode)>,
+    yes: bool
+) -> Result<Vec<Incoming<'a>>> {
+    let packages: Vec<(&'a InstallNode, &'a Path)> = packages
         .into_iter()
         .map(|(node, prepared)| (node, prepared.archive_path.as_path()))
         // A private install only has files in its own directory, and a
@@ -213,7 +279,11 @@ pub fn check_prepared<'a>(
         .collect::<Result<Vec<_>>>()?;
     incoming.sort_by(|a, b| a.label.cmp(&b.label));
 
-    let conflicts = find_conflicts(&mut incoming)?;
+    let mut conflicts = find_conflicts(&mut incoming)?;
+    {
+        let agreed = AGREED.lock().unwrap_or_else(PoisonError::into_inner);
+        conflicts.retain(|path, _| !agreed.contains(path));
+    }
     if !conflicts.is_empty() {
         if yes {
             return Err(Code::FileConflict.mark(refusal(conflicts)));
@@ -236,21 +306,7 @@ pub fn check_prepared<'a>(
             )));
         }
     }
-    for package in incoming {
-        settle(package.archive);
-        let node = package.node;
-        stale_files::claim_real(
-            stale_files::claimant(
-                &node.registry_handle,
-                &node.pkg.repo,
-                &node.pkg.name,
-                node.sub_package.as_deref(),
-                node.pkg.scope
-            ),
-            package.files.into_iter().map(|(_, real)| real).collect()
-        );
-    }
-    Ok(())
+    Ok(incoming)
 }
 
 /// The files in the way of `incoming`, each with who has it: installed

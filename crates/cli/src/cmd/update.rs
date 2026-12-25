@@ -1096,7 +1096,7 @@ fn drop_installed_dependencies(
 /// # Errors
 ///
 /// Returns an error naming the `outdated` dependencies, if there are any.
-fn refuse_outdated(
+pub(crate) fn refuse_outdated(
     outdated: &[&install::resolver::OutdatedDependency]
 ) -> Result<()> {
     if outdated.is_empty() {
@@ -1390,6 +1390,95 @@ fn combined_plan(mut plans: Vec<serde_json::Value>) -> serde_json::Value {
     json!({ "dry_run": true, "plans": plans })
 }
 
+/// The lock (`zoi pin`) that keeps the installed `new_pkg` in `scope` from
+/// being updated to `new_version`, if there is one.
+///
+/// # Errors
+///
+/// Returns an error if the locks cannot be read.
+fn holding_lock(
+    new_pkg: &types::Package,
+    new_version: &str,
+    scope: types::Scope
+) -> Result<Option<pin::PinnedPackage>> {
+    Ok(pin::lock_for_scope(&new_pkg.name, scope)?.filter(|lock| {
+        lock.kind != pin::LockKind::Range
+            || !lock.allows(new_version, |v, req| {
+                install::pubgrub::build_in_range(v, new_pkg.epoch, Some(req))
+            })
+    }))
+}
+
+/// What the update of one package installs.
+pub(crate) struct NamedUpgrade {
+    /// The new builds, with the dependencies they newly need.
+    pub(crate) graph: install::resolver::DependencyGraph,
+    /// The dependencies other package managers provide.
+    non_zoi_deps: Vec<String>,
+    /// The installed builds that are replaced.
+    targets: Vec<types::InstallManifest>,
+    /// The installed dependencies that are too old for the new builds.
+    pub(crate) outdated: Vec<install::resolver::OutdatedDependency>
+}
+
+/// Resolves the update of `installed`, asked for as `source`, to `version`
+/// of `new_pkg`, with the package's other installed sub-packages.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be resolved, or the installed packages
+/// cannot be read.
+fn resolve_upgrade(
+    source: String,
+    installed: &types::InstallManifest,
+    new_pkg: &types::Package,
+    version: &str,
+    yes: bool
+) -> Result<NamedUpgrade> {
+    let targets = upgrade_targets(installed, new_pkg, version)?;
+    let sources: Vec<String> = std::iter::once(source)
+        .chain(targets.iter().skip(1).map(unversioned_source))
+        .collect();
+    let (mut graph, non_zoi_deps) =
+        install::resolver::resolve_dependency_graph(
+            &sources,
+            Some(installed.scope),
+            true,
+            yes,
+            false,
+            None,
+            true,
+            None
+        )?;
+    let outdated =
+        drop_installed_dependencies(&mut graph, &targets, installed.scope)?;
+    Ok(NamedUpgrade {
+        graph,
+        non_zoi_deps,
+        targets,
+        outdated
+    })
+}
+
+/// What `zoi update` would install for `installed`, to check it together with
+/// something else. `None` when a lock keeps the package as it is.
+///
+/// # Errors
+///
+/// Returns an error if the update cannot be resolved.
+pub(crate) fn upgrade_of(
+    installed: &types::InstallManifest,
+    yes: bool
+) -> Result<Option<NamedUpgrade>> {
+    let source = unversioned_source(installed);
+    let (new_pkg, version, ..) =
+        resolve::resolve_package_and_version(&source, None, true, yes)?;
+    if holding_lock(&new_pkg, &version, installed.scope)?.is_some() {
+        return Ok(None);
+    }
+    resolve_upgrade(source, installed, &new_pkg, &version, yes).map(Some)
+}
+
 /// Logic for updating a single package.
 ///
 /// Returns whether the package was upgraded or skipped (already up to date,
@@ -1466,13 +1555,8 @@ fn run_update_single_logic(
     // forbids the package leaves it alone; one that holds it to a range
     // only when the new version is outside it. Root's locks hold the
     // system's packages, so it depends on which one is updated.
-    let lock = pin::lock_for_scope(&new_pkg.name, old_manifest.scope)?;
-    if let Some(lock) = lock
-        && (lock.kind != pin::LockKind::Range
-            || !lock.allows(&new_version, |v, req| {
-                install::pubgrub::build_in_range(v, new_pkg.epoch, Some(req))
-            }))
-    {
+    let lock = holding_lock(&new_pkg, &new_version, old_manifest.scope)?;
+    if let Some(lock) = lock {
         if plan_json {
             plans.push(no_update_plan(package_name, dry_run, "pinned"));
         } else {
@@ -1511,7 +1595,6 @@ fn run_update_single_logic(
         println!("{} Looking for conflicts...", "::".bold().blue());
     }
 
-    let targets = upgrade_targets(&old_manifest, &new_pkg, &new_version)?;
     // A split package named without a sub-package: the installed one is
     // asked for, not the ones a new install would bring.
     let first_source = if request.sub_package.is_none()
@@ -1525,22 +1608,18 @@ fn run_update_single_logic(
     } else {
         package_name.to_string()
     };
-    let sources: Vec<String> = std::iter::once(first_source)
-        .chain(targets.iter().skip(1).map(unversioned_source))
-        .collect();
-    let (mut graph, non_zoi_deps) =
-        install::resolver::resolve_dependency_graph(
-            &sources,
-            Some(old_manifest.scope),
-            true,
-            yes,
-            false,
-            None,
-            true,
-            None
-        )?;
-    let outdated =
-        drop_installed_dependencies(&mut graph, &targets, old_manifest.scope)?;
+    let NamedUpgrade {
+        graph,
+        non_zoi_deps,
+        targets,
+        outdated
+    } = resolve_upgrade(
+        first_source,
+        &old_manifest,
+        &new_pkg,
+        &new_version,
+        yes
+    )?;
     refuse_outdated(&outdated.iter().collect::<Vec<_>>())?;
     let broken = install::requirements::broken_requirements(
         &graph.nodes,
@@ -3385,7 +3464,7 @@ fn check_upgrades(
 
 /// Whether `action` builds a package here, which can install others first:
 /// those it needs only to be built.
-fn is_build(action: &install::plan::InstallAction) -> bool {
+pub(crate) fn is_build(action: &install::plan::InstallAction) -> bool {
     match action {
         install::plan::InstallAction::DownloadAndInstall(_) => false,
         install::plan::InstallAction::InstallFromArchive(path) => {
@@ -3471,7 +3550,7 @@ impl BeforeBuilds {
 /// # Errors
 ///
 /// Returns an error naming the packages that could not be prepared.
-fn prepare_upgrades(
+pub(crate) fn prepare_upgrades(
     groups: &[(
         &install::resolver::DependencyGraph,
         &HashMap<String, install::plan::InstallAction>

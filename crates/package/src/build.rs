@@ -1970,6 +1970,7 @@ pub fn run(
             test,
             no_zsa: false,
             keep_zsa: false,
+            several: false,
             offline: false,
             secrets: &[]
         });

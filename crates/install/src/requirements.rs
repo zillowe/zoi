@@ -64,7 +64,19 @@ struct Build<'a> {
     version: &'a str
 }
 
-impl Build<'_> {
+impl<'a> Build<'a> {
+    /// The installed build `manifest` records.
+    fn of(manifest: &'a InstallManifest) -> Self {
+        Self {
+            scope: manifest.scope,
+            repo: &manifest.repo,
+            name: &manifest.name,
+            sub: manifest.sub_package.as_deref(),
+            epoch: manifest.epoch,
+            version: &manifest.version
+        }
+    }
+
     /// Whether `request` asks for this package, in whatever version.
     fn is_asked_for(&self, request: &PackageRequest) -> bool {
         request.name.eq_ignore_ascii_case(self.name)
@@ -188,14 +200,7 @@ pub fn broken_requirements<S: std::hash::BuildHasher>(
     let mut replaced: Vec<(&String, &InstallNode, Build<'_>)> = Vec::new();
     let mut staying = Vec::new();
     for manifest in installed {
-        let build = Build {
-            scope: manifest.scope,
-            repo: &manifest.repo,
-            name: &manifest.name,
-            sub: manifest.sub_package.as_deref(),
-            epoch: manifest.epoch,
-            version: &manifest.version
-        };
+        let build = Build::of(manifest);
         before.push(build);
         if let Some((id, node)) = nodes
             .iter()
@@ -234,41 +239,134 @@ pub fn broken_requirements<S: std::hash::BuildHasher>(
             {
                 continue;
             }
-            // The new builds it does not accept.
-            for (id, node, build) in &replaced {
-                let refused =
-                    expr.terms().into_iter().filter_map(versioned_request).any(
-                        |(request, version)| {
-                            build.is_asked_for(&request)
-                                && builds_for(&after, &request, scope)
-                                    .iter()
-                                    .any(|used| used.scope == build.scope)
-                                && !build_in_range(
-                                    build.version,
-                                    build.epoch,
-                                    Some(&version)
-                                )
-                        }
-                    );
-                if refused {
-                    broken.push(BrokenRequirement {
-                        node: (*id).clone(),
-                        package: crate::compat::display_name(node),
-                        version: zoi_core::version::display_version(
-                            node.pkg.epoch,
-                            &node.version,
-                            &node.revision
-                        ),
-                        needed_by: crate::abi_check::manifest_name(manifest),
-                        needs: entry
-                            .strip_prefix("zoi:")
-                            .unwrap_or(entry)
-                            .to_string()
-                    });
-                }
+            let needed_by = crate::abi_check::manifest_name(manifest);
+            broken.extend(refused_builds(
+                entry, &expr, scope, &needed_by, &replaced, &after
+            ));
+        }
+    }
+    sort(&mut broken);
+    broken
+}
+
+/// The requirements of the packages in `nodes` that are not met once all of
+/// them are installed over `installed`. For packages of several solutions
+/// that are installed one after the other: each solution only looked after
+/// its own.
+#[must_use]
+pub fn unmet_together<S: std::hash::BuildHasher>(
+    nodes: &HashMap<String, InstallNode, S>,
+    installed: &[InstallManifest]
+) -> Vec<BrokenRequirement> {
+    let new: Vec<(&String, &InstallNode, Build<'_>)> = nodes
+        .iter()
+        .map(|(id, node)| {
+            let build = Build {
+                scope: node.pkg.scope,
+                repo: &node.pkg.repo,
+                name: &node.pkg.name,
+                sub: node.sub_package.as_deref(),
+                epoch: node.pkg.epoch,
+                version: &node.version
+            };
+            (id, node, build)
+        })
+        .collect();
+    let mut after: Vec<Build<'_>> =
+        new.iter().map(|(_, _, build)| *build).collect();
+    after.extend(
+        installed
+            .iter()
+            .filter(|manifest| {
+                !nodes
+                    .values()
+                    .any(|node| crate::abi_check::replaces(node, manifest))
+            })
+            .map(Build::of)
+    );
+    let mut present = crate::pubgrub::installed_keys();
+    for node in nodes.values() {
+        let name = node.pkg.name.to_ascii_lowercase();
+        if let Some(sub) = &node.sub_package {
+            present.insert(format!("{name}:{}", sub.to_ascii_lowercase()));
+        }
+        present.insert(name);
+    }
+
+    let mut broken = Vec::new();
+    for node in nodes.values() {
+        let Some(dependencies) = &node.pkg.dependencies else {
+            continue;
+        };
+        // As its manifest will record them.
+        let declared = dependencies.resolve(
+            &node.chosen_options,
+            &node.chosen_optionals,
+            node.sub_package.as_deref(),
+            false,
+            None
+        );
+        let scope = node.pkg.scope;
+        let needed_by = crate::compat::display_name(node);
+        for entry in &declared.runtime {
+            let Ok(expr) = entry_expr(entry) else {
+                continue;
+            };
+            if !is_met(&expr, scope, &after, &present) {
+                broken.extend(refused_builds(
+                    entry, &expr, scope, &needed_by, &new, &after
+                ));
             }
         }
     }
+    sort(&mut broken);
+    broken
+}
+
+/// Those of the builds `new` that the dependency `entry`, read as `expr`, of
+/// the package `needed_by` in `scope` does not accept. `after` is everything
+/// that will be there.
+fn refused_builds(
+    entry: &str,
+    expr: &DepExpr,
+    scope: Scope,
+    needed_by: &str,
+    new: &[(&String, &InstallNode, Build<'_>)],
+    after: &[Build<'_>]
+) -> Vec<BrokenRequirement> {
+    let is_refused = |build: &Build<'_>| {
+        expr.terms().into_iter().filter_map(versioned_request).any(
+            |(request, version)| {
+                build.is_asked_for(&request)
+                    && builds_for(after, &request, scope)
+                        .iter()
+                        .any(|used| used.scope == build.scope)
+                    && !build_in_range(
+                        build.version,
+                        build.epoch,
+                        Some(&version)
+                    )
+            }
+        )
+    };
+    new.iter()
+        .filter(|(_, _, build)| is_refused(build))
+        .map(|(id, node, _)| BrokenRequirement {
+            node: (*id).clone(),
+            package: crate::compat::display_name(node),
+            version: zoi_core::version::display_version(
+                node.pkg.epoch,
+                &node.version,
+                &node.revision
+            ),
+            needed_by: needed_by.to_string(),
+            needs: entry.strip_prefix("zoi:").unwrap_or(entry).to_string()
+        })
+        .collect()
+}
+
+/// Sorts `broken` by the new build, then by who needs what.
+fn sort(broken: &mut [BrokenRequirement]) {
     broken.sort_by(|a, b| {
         (&a.package, &a.needed_by, &a.needs).cmp(&(
             &b.package,
@@ -276,7 +374,6 @@ pub fn broken_requirements<S: std::hash::BuildHasher>(
             &b.needs
         ))
     });
-    broken
 }
 
 #[cfg(test)]

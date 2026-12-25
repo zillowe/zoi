@@ -69,6 +69,7 @@ pub fn read_applied_state(root: &Path) -> AppliedState {
 ///
 /// Returns an error if its permissions cannot be changed: only its owner and
 /// root can.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 pub(crate) fn make_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {

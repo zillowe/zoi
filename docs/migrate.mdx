@@ -59,8 +59,8 @@ registries({
 })
 
 packages({
-    "@core/eza",
-    ["@community/fzf"] = {
+    "@main/eza",
+    ["@main/fzf"] = {
         version = "0.44.1"
     }
 })
@@ -73,8 +73,8 @@ Specification v2 adopts the `@repo/package` format for all internal identifiers 
 **Action Required:**
 Update your package lists to use the full scoped name.
 
-- `eza` -> `@core/eza`
-- `htop` -> `@community/htop`
+- `eza` -> `@main/eza`
+- `htop` -> `@main/htop`
 - `linux:headers` -> `@core/linux:headers`
 
 ### 3. Regenerating Lockfiles

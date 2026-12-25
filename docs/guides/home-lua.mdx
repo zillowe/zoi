@@ -14,7 +14,7 @@ Defines the set of packages installed in the user scope (the user data directory
 ```lua
 packages({
     -- Simple list
-    "@community/bat",
+    "@main/bat",
     "cargo:ripgrep",
 
     -- Version pinning (exact)
@@ -27,7 +27,7 @@ packages({
     ["@community/ghostty"] = { version = "@nightly" },
 
     -- Advanced pinning and options
-    ["@community/fzf"] = {
+    ["@main/fzf"] = {
         version = "0.44.1",
         options = {"zoi:@main/fzf-shell-integration"},
         optionals = {"zoi:@main/fzf-tmux"}
@@ -94,8 +94,8 @@ Zoi will:
 Since Zoi 1.39.0, commands can edit the file for you and apply the change at once. They touch only the lines concerned, so your comments and layout stay:
 
 ```sh
-zoi home add @community/bat           # list it in packages(), and install it
-zoi home remove @community/bat        # take it out, and uninstall it
+zoi home add @main/bat                # list it in packages(), and install it
+zoi home remove @main/bat             # take it out, and uninstall it
 zoi home set env.EDITOR nvim          # a block, and the key in it
 zoi home set 'dotfiles.".zshrc"' '~/code/dotfiles/zshrc'
 zoi home unset env.EDITOR

@@ -375,6 +375,7 @@ fn run_pure_requires_a_prepared_sysroot() {
             test: false,
             no_zsa: false,
             keep_zsa: true,
+            several: false,
             offline: false,
             secrets: &[]
         }

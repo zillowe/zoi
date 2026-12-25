@@ -53,13 +53,13 @@ registries({
 -- Define package dependencies
 packages({
     -- Simple list
-    "@core/eza",
-    "@community/bat",
+    "@main/eza",
+    "@main/bat",
     "@core/llvm:clang", -- A sub-package
     "base:shared", -- A package export from an imports() entry
 
     -- Advanced pinning and options
-    ["@community/fzf"] = {
+    ["@main/fzf"] = {
         version = "0.44.1",
         sub_packages = {"cli"},
         -- Build this package from source instead of using a published archive
@@ -129,7 +129,7 @@ checks({
   - Refer to exports as `alias:selector`. Imports are cloned under `.zoi/imports/alias`, with only the commit that is needed when the server allows it, else with the whole history (as for a shortened commit hash); `.zoi` and `.zoi/imports` must be real directories, not links. An alias cannot contain `/`, `\` or `:`.
 - **`package`**: Optional repository export declaration. `main` is selected by default; `packages` maps selectors to `.pkg.lua` files or repository-relative folders. `package("path")` remains shorthand for `package({ main = "path" })`. This is separate from the `.pkg.lua` lifecycle function named `package`.
 - **`registries`**: A map of handles to registry definitions (`url`, `revision`, `type`). `zoi sync --local` fetches them into `./.zoi/pkgs/db`. Zoi uses them in the project's directory once you have [approved the project](#approving-a-project) with `zoi env allow`; until then `zoi install` and `zoi dev` ignore them and say so. Nothing is written to a configuration file. A project's registries come without trusted keys, follow the system's policy and never replace yours: one with the handle of a registry you have configured is left out, and `zoi sync --local` refuses it, unless it is the same registry, whose revision the project then pins.
-  - `type`: (string) `"added"` (default): the registry is reached with an explicit `#handle@repo/name`. `"set"` does the same, with a warning: since Zoi 1.40.0 a project cannot replace your default registry, so bare names such as `@core/eza` always resolve from it.
+  - `type`: (string) `"added"` (default): the registry is reached with an explicit `#handle@repo/name`. `"set"` does the same, with a warning: since Zoi 1.40.0 a project cannot replace your default registry, so bare names such as `@main/eza` always resolve from it.
 - **`packages`**: A map or list of `@repo/package` identifiers. An entry may name a sub-package (`@core/llvm:clang`) or another package manager (`npm:lodash`); `alias:selector` is read as an import reference only when `alias` is declared in `imports`.
   - `version`: (string) Version requirement, supports ranges (`^1.0`, `>=2.0`, `~1.2.3`) and channels (`@nightly`). The syntax is described in [Dependencies](/docs/zds/zoi/dependencies).
   - `sub_packages`: (list of string) Install these sub-packages (each as `name:sub`) instead of the package's default ones. The entry's other settings apply to each of them.
@@ -165,7 +165,7 @@ checks({
 local ci = ENV.CI ~= nil
 
 packages({
-    "@core/eza",
+    "@main/eza",
     ci and "@core/junit-reporter" or nil,
 })
 ```

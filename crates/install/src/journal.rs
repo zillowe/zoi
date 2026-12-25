@@ -793,6 +793,10 @@ impl Place {
         let project = std::env::current_dir()?.canonicalize()?;
         let hash =
             project_trust::content_hash(project.as_os_str().as_encoded_bytes());
+        // 128 bits of it: the whole hash made the path longer than the 260
+        // characters Windows allows.
+        let hash = hash.trim_start_matches("sha512-");
+        let hash = hash.get(..32).unwrap_or(hash);
         Ok(Self {
             dir: utils::get_user_state_dir()?.join(PROJECTS_DIR),
             prefix: format!("{hash}-")

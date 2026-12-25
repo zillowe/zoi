@@ -2135,7 +2135,8 @@ fn save_changed_backups(
 /// of the package's `backup_files` have that name, its directories are part
 /// of it (`etc-a-config.toml.zoisave`). When that is the name of another one
 /// too (`etc/a-b/x` and `etc/a/b/x`), a `-` that was in the path before is
-/// `%2D` (`etc-a%2Db-x.zoisave`).
+/// `%2D` (`etc-a%2Db-x.zoisave`). So is one in a name with a `%`, which could
+/// otherwise be the same as such a one.
 #[must_use]
 pub fn saved_config_path(
     backup_files: &[String],
@@ -2171,7 +2172,7 @@ pub fn saved_config_path(
                     && other != relative
                     && short_name(&other) == short
             });
-            if is_taken {
+            if is_taken || short.contains('%') {
                 joined_name(relative, |part| {
                     part.replace('%', "%25").replace('-', "%2D")
                 })

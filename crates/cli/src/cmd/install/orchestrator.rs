@@ -356,6 +356,20 @@ impl FirstUpdate {
         self.scope == manifest.scope && same_package(&self.installed, manifest)
     }
 
+    /// The error for an update that failed with `e`.
+    fn failed(&self, e: &anyhow::Error) -> anyhow::Error {
+        let label = installed_label(&self.installed);
+        let message = if self.needed.is_some() {
+            anyhow!("could not update @{}/{label}: {e}", self.installed.repo)
+        } else {
+            anyhow!(
+                "could not update '{label}' to the build being installed: \
+                 {e}. To install without updating it, use --keep-siblings."
+            )
+        };
+        Code::keep(e, message)
+    }
+
     /// Updates it with `zoi update`, which also carries its configuration
     /// over.
     ///
@@ -375,18 +389,10 @@ impl FirstUpdate {
             options.verbose,
             false
         );
-        let label = installed_label(&self.installed);
+        updated.map_err(|e| self.failed(&e))?;
         let Some((reason, version)) = &self.needed else {
-            return updated.map_err(|e| {
-                anyhow!(
-                    "could not update '{label}' to the build being installed: \
-                     {e}. To install without updating it, use --keep-siblings."
-                )
-            });
+            return Ok(());
         };
-        updated.map_err(|e| {
-            anyhow!("could not update @{}/{label}: {e}", self.installed.repo)
-        })?;
         // An update the user declines is not an error to `zoi update`.
         let still_old = !options.dry_run
             && local::is_package_installed(
@@ -404,6 +410,130 @@ impl FirstUpdate {
         }
         Ok(())
     }
+}
+
+/// Whether two nodes are builds of the same package, in the same scope.
+fn is_same_node(a: &resolver::InstallNode, b: &resolver::InstallNode) -> bool {
+    a.pkg.scope == b.pkg.scope
+        && a.registry_handle == b.registry_handle
+        && a.pkg.repo == b.pkg.repo
+        && a.pkg.name == b.pkg.name
+        && a.sub_package == b.sub_package
+}
+
+/// What `updates` install before the packages of `graph`, for the checks of
+/// both. Puts them in an order in which each finds what it needs.
+///
+/// Only looked at, never installed from: it has no edges, and leaves out what
+/// `graph` installs too.
+///
+/// # Errors
+///
+/// Returns an error if one cannot be resolved, or needs a newer build of an
+/// installed package that is not updated either.
+fn resolve_first_updates(
+    updates: &mut Vec<FirstUpdate>,
+    graph: &resolver::DependencyGraph,
+    yes: bool
+) -> Result<resolver::DependencyGraph> {
+    let mut all = resolver::DependencyGraph::new();
+    let mut waiting = Vec::new();
+    for update in updates.drain(..) {
+        let upgrade = crate::cmd::update::upgrade_of(&update.installed, yes)
+            .map_err(|e| update.failed(&e))?;
+        // A lock keeps it as it is, which `zoi update` says.
+        let mut outdated = Vec::new();
+        if let Some(upgrade) = upgrade {
+            for node in upgrade.graph.nodes.into_values() {
+                let is_known = |other| is_same_node(&node, other);
+                if !graph.nodes.values().any(is_known)
+                    && !all.nodes.values().any(is_known)
+                {
+                    all.nodes
+                        .insert(format!("update/{}", all.nodes.len()), node);
+                }
+            }
+            outdated = upgrade.outdated;
+        }
+        waiting.push((update, outdated));
+    }
+    // An older dependency has to be one of the others, and goes first.
+    for (update, outdated) in &waiting {
+        let left: Vec<_> = outdated
+            .iter()
+            .filter(|dep| {
+                !waiting.iter().any(|(other, _)| other.is_of(&dep.installed))
+            })
+            .collect();
+        crate::cmd::update::refuse_outdated(&left)
+            .map_err(|e| update.failed(&e))?;
+    }
+    while !waiting.is_empty() {
+        let next = waiting
+            .iter()
+            .position(|(_, outdated)| {
+                !outdated.iter().any(|dep| {
+                    waiting.iter().any(|(other, _)| other.is_of(&dep.installed))
+                })
+            })
+            // They need each other: `zoi update` refuses the first one.
+            .unwrap_or(0);
+        updates.push(waiting.remove(next).0);
+    }
+    Ok(all)
+}
+
+/// Downloads and verifies the archives of an install and of the updates made
+/// before it (`groups`), and checks the files of all of them together, so a
+/// problem with one is found before the first update. Packages that are built
+/// here are left out: their build may need what the updates install, and
+/// installs things itself.
+///
+/// The user is not asked again about what they agree to overwrite here, for
+/// as long as what this returns is kept.
+///
+/// # Errors
+///
+/// Returns an error if an archive cannot be fetched or verified, or files may
+/// not be overwritten.
+fn check_archives_ahead(
+    groups: &[(
+        &resolver::DependencyGraph,
+        &HashMap<String, plan::InstallAction>
+    )],
+    options: &InstallOptions<'_>
+) -> Result<zoi_install::file_conflicts::Agreed> {
+    let downloads: Vec<HashMap<String, plan::InstallAction>> = groups
+        .iter()
+        .map(|(_, actions)| {
+            actions
+                .iter()
+                .filter(|(_, action)| !crate::cmd::update::is_build(action))
+                .map(|(id, action)| (id.clone(), action.clone()))
+                .collect()
+        })
+        .collect();
+    let groups: Vec<_> = groups
+        .iter()
+        .zip(&downloads)
+        .map(|((graph, _), actions)| (*graph, actions))
+        .collect();
+    let prepared = crate::cmd::update::prepare_upgrades(
+        &groups,
+        options.verbose,
+        &MultiProgress::new()
+    )?;
+    zoi_install::file_conflicts::check_ahead(
+        groups
+            .iter()
+            .zip(&prepared)
+            .flat_map(|((graph, _), prepared)| {
+                prepared.iter().filter_map(|(id, prepared)| {
+                    Some((graph.nodes.get(id)?, prepared))
+                })
+            }),
+        options.yes
+    )
 }
 
 /// The updates that were made before an install. Dropped without
@@ -1726,6 +1856,8 @@ impl<'a> Orchestrator<'a> {
                 }
             }
         }
+        // The checks below are about what will be there after them.
+        let updates = resolve_first_updates(&mut first, &graph, options.yes)?;
         // They change the system, so they wait for the checks and the
         // question below. A dry run only shows them.
         if options.dry_run {
@@ -1752,11 +1884,20 @@ impl<'a> Orchestrator<'a> {
                 }
             }
         }
+        // Everything that is installed or updated.
+        let with_updates = (!updates.nodes.is_empty()).then(|| {
+            let mut all = resolver::DependencyGraph::new();
+            for (id, node) in graph.nodes.iter().chain(&updates.nodes) {
+                all.nodes.insert(id.clone(), node.clone());
+            }
+            all
+        });
+        let checked = with_updates.as_ref().unwrap_or(&graph);
         // The checks from here to the download each list what is installed.
         let kept_manifests = local::keep_manifests();
         // New builds that drop a library installed packages were linked
         // against would leave those unable to start: say so now.
-        let breaks = zoi_install::abi_check::planned_breaks(&graph);
+        let breaks = zoi_install::abi_check::planned_breaks(checked);
         if !breaks.is_empty() {
             eprintln!(
                 "{} These changes break installed packages:\n{}",
@@ -1766,13 +1907,18 @@ impl<'a> Orchestrator<'a> {
         }
         // Neither may a new build be one that an installed package does not
         // accept. `--force` and a lockfile ask for exactly these builds.
-        // What is updated first is not what will be there.
-        let mut staying = local::get_installed_packages()?;
-        staying.retain(|manifest| !first.iter().any(|f| f.is_of(manifest)));
-        let broken = zoi_install::requirements::broken_requirements(
-            &graph.nodes,
-            &staying
+        let installed = local::get_installed_packages()?;
+        let mut broken = zoi_install::requirements::broken_requirements(
+            &checked.nodes,
+            &installed
         );
+        // The updates and the install were resolved apart from each other.
+        if with_updates.is_some() {
+            broken.extend(zoi_install::requirements::unmet_together(
+                &checked.nodes,
+                &installed
+            ));
+        }
         if !broken.is_empty() {
             let reasons = zoi_install::requirements::describe(&broken);
             if !options.force && !options.frozen {
@@ -1875,7 +2021,7 @@ impl<'a> Orchestrator<'a> {
 
         if options.dry_run {
             // A dry run must not report a plan the install would refuse.
-            preflight::check_refusals(&graph)?;
+            preflight::check_refusals(checked)?;
         } else {
             for (pkg, _) in &packages_to_install {
                 if !util::display_updates(pkg, options.yes)? {
@@ -1887,7 +2033,12 @@ impl<'a> Orchestrator<'a> {
                 m_for_conflict_check
                     .set_draw_target(indicatif::ProgressDrawTarget::hidden());
             }
-            preflight::check_graph(&graph, options.yes, &m_for_conflict_check)?;
+            let check = if with_updates.is_some() {
+                preflight::check_graph_with_updates
+            } else {
+                preflight::check_graph
+            };
+            check(checked, options.yes, &m_for_conflict_check)?;
             let _ = m_for_conflict_check.clear();
         }
         drop(kept_manifests);
@@ -1901,13 +2052,23 @@ impl<'a> Orchestrator<'a> {
             options.build_type,
             options.build
         )?;
+        let update_plan =
+            plan::create_install_plan(&updates.nodes, None, false)?;
+        // What is downloaded or built for the updates and the install.
+        let checked_plan: HashMap<String, plan::InstallAction> = install_plan
+            .iter()
+            .chain(&update_plan)
+            .map(|(id, action)| (id.clone(), action.clone()))
+            .collect();
 
         // Offline, everything has to be here already (an offline package
         // set's archives, or the cache): say what is not, all at once,
         // before anything is installed.
         if zoi_core::offline::is_offline() {
-            let missing =
-                zoi_install::plan::missing_offline(&graph.nodes, &install_plan);
+            let missing = zoi_install::plan::missing_offline(
+                &checked.nodes,
+                &checked_plan
+            );
             if !missing.is_empty() {
                 return Err(Code::Offline.mark(anyhow!(
                     "Zoi is offline, and these packages are not available \
@@ -1923,13 +2084,13 @@ impl<'a> Orchestrator<'a> {
         // yet; say so now instead of failing at the download after the
         // user confirmed.
         let unpublished = zoi_install::published::unpublished_downloads(
-            &graph.nodes,
-            &install_plan
+            &checked.nodes,
+            &checked_plan
         );
         if !unpublished.is_empty() {
             let unoffered = zoi_install::published::unoffered_versions(
-                &graph.nodes,
-                &install_plan
+                &checked.nodes,
+                &checked_plan
             );
             if !unoffered.is_empty() {
                 return Err(Code::NotFound.mark(anyhow!(
@@ -1983,10 +2144,16 @@ impl<'a> Orchestrator<'a> {
             .map(|(id, action)| (id.clone(), action.clone()))
             .collect();
         let space = zoi_install::space::file_system_needs(
-            &[zoi_install::space::SpacePlan {
-                nodes: &graph.nodes,
-                actions: &done
-            }],
+            &[
+                zoi_install::space::SpacePlan {
+                    nodes: &graph.nodes,
+                    actions: &done
+                },
+                zoi_install::space::SpacePlan {
+                    nodes: &updates.nodes,
+                    actions: &update_plan
+                }
+            ],
             &local::get_installed_packages()?
         )?;
 
@@ -2313,6 +2480,15 @@ impl<'a> Orchestrator<'a> {
             return Ok(Outcome::Declined);
         }
 
+        // Everything that can be known before the first change is.
+        let _agreed = if first.is_empty() {
+            None
+        } else {
+            Some(check_archives_ahead(
+                &[(&updates, &update_plan), (&graph, &done)],
+                options
+            )?)
+        };
         // Undone if the install fails.
         let first = FirstUpdates::make(&first, options)?;
 

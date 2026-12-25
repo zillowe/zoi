@@ -731,6 +731,7 @@ fn saved_configuration_files_never_share_a_name() {
     let files = [
         "etc/a-b/c.toml",
         "etc/a/b/c.toml",
+        "etc/a%2Db/c.toml",
         "etc/a/b-c.toml",
         "etc-a-b-c.toml",
         "etc/d/c.toml"

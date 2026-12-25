@@ -786,6 +786,38 @@ pub fn check_graph(
     check_file_conflicts(graph, yes, m).map_err(|e| Code::FileConflict.mark(e))
 }
 
+/// [`check_graph`] for an install that updates installed packages first:
+/// `graph` has the packages of both. They are checked against each other and
+/// against the installed packages that stay as they are, so neither what a
+/// replaced build declared or owned counts, nor is anything of its new build
+/// missed.
+///
+/// # Errors
+///
+/// Returns an error naming the first check that refused the graph, or when
+/// the user declines a conflict or advisory prompt.
+pub fn check_graph_with_updates(
+    graph: &crate::resolver::DependencyGraph,
+    yes: bool,
+    m: &MultiProgress
+) -> Result<()> {
+    let installed = zoi_resolver::local::get_installed_packages()?;
+    let packages = packages_of(&[graph]);
+    if yes {
+        refuse_declared_conflicts(&packages, &installed)
+            .map_err(|e| Code::Conflict.mark(e))?;
+    }
+    let untouched = untouched_packages(&[graph], installed.clone());
+    confirm_conflicts(&packages, &untouched, yes)
+        .map_err(|e| Code::Conflict.mark(e))?;
+    check_refusals(graph)?;
+    check_for_vulnerabilities(graph, yes)?;
+    let nodes: Vec<&InstallNode> = graph.nodes.values().collect();
+    let moving = replaced_files(&nodes, &installed);
+    confirm_file_conflicts(&nodes, &installed, &moving, yes, m)
+        .map_err(|e| Code::FileConflict.mark(e))
+}
+
 /// The checks of [`check_graph`] that refuse a graph outright, without a
 /// prompt or any download: the policy, `ZoiOS`-only packages on another
 /// system and allowed scopes. A dry run makes these, so it never reports a

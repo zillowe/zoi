@@ -173,6 +173,9 @@ pub trait BootloaderManager {
 /// Prefix of the `systemd-boot` entry files of snapshots.
 const SNAPSHOT_ENTRY_PREFIX: &str = "zoios-snapshot-";
 
+/// The id of the submenu with the snapshots in GRUB's menu.
+const GRUB_SNAPSHOT_MENU: &str = "zoios-snapshots";
+
 /// `sort-key` of the kernel entries: sorted before the snapshot entries
 /// ([`SNAPSHOT_SORT_KEY`]), so a kernel stays the default.
 const KERNEL_SORT_KEY: &str = "zoios";
@@ -995,14 +998,15 @@ done
 # Snapshots of / (zoi system snapshot), newest first, in a submenu.
 snapshots=$(ls -1 @SNAPSHOTS@ 2>/dev/null | sort -rV)
 if [ -n "$snapshots" ]; then
-    echo "submenu '$name snapshots' --class zoios {"
+    echo "submenu '$name snapshots' --class zoios \$menuentry_id_option '@SNAPSHOT_MENU@' {"
     for entry in $snapshots; do
         title=$(sed -n 's/^title //p' "$entry" | head -n 1 | tr '_' ' ')
+        id=$(basename "$entry" .conf)
         kernel=$(sed -n 's/^linux //p' "$entry" | head -n 1)
         initrd=$(sed -n 's/^initrd //p' "$entry" | head -n 1)
         options=$(sed -n 's/^options //p' "$entry" | head -n 1)
         [ -n "$kernel" ] || continue
-        echo "    menuentry '$title' --class gnu-linux --class zoios {"
+        echo "    menuentry '$title' --class gnu-linux --class zoios \$menuentry_id_option '$id' {"
         zoi_linux "$kernel" "$initrd" "$(zoi_join "$options" "${GRUB_CMDLINE_LINUX:-}")" "        "
         echo "    }"
     done
@@ -1118,6 +1122,7 @@ pub fn grub_script() -> String {
             &format!("{SYSTEMD_BOOT_ENTRIES}/{SNAPSHOT_ENTRY_PREFIX}*.conf")
         )
         .replace("@SNAPSHOT_PREFIX@", SNAPSHOT_ENTRY_PREFIX)
+        .replace("@SNAPSHOT_MENU@", GRUB_SNAPSHOT_MENU)
         .replace("@ENTRY_PREFIX@", ENTRY_PREFIX)
 }
 
@@ -2841,15 +2846,47 @@ fn is_entry_file(name: &str) -> bool {
 
 /// The systemd-boot entry file of `id`: a unified kernel image when they are
 /// turned on (`uki`), or when there is one in `images`, as signing for Secure
-/// Boot makes them without the setting.
+/// Boot makes them without the setting. A snapshot always has a `.conf`, which
+/// names its image.
 fn systemd_boot_entry(id: &str, uki: bool, images: Option<&Path>) -> String {
     if is_entry_file(id) {
         return id.to_string();
     }
     let version = id.strip_prefix(ENTRY_PREFIX).unwrap_or(id);
     let image = images.is_some_and(|dir| crate::uki::has_image(dir, version));
-    let extension = if uki || image { "efi" } else { "conf" };
+    let snapshot = id.starts_with(SNAPSHOT_ENTRY_PREFIX);
+    let extension = if !snapshot && (uki || image) {
+        "efi"
+    } else {
+        "conf"
+    };
     format!("{id}.{extension}")
+}
+
+/// What GRUB calls the entry `id` in its menu: a snapshot's is in a submenu.
+///
+/// # Errors
+///
+/// Returns an error if the menu does not have it: GRUB would start its
+/// default without a word.
+fn grub_menu_id(root: &Path, id: &str) -> Result<String> {
+    let id = id.strip_suffix(".conf").unwrap_or(id);
+    let menu = ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"]
+        .iter()
+        .find_map(|file| fs::read(root.join(file)).ok());
+    if let Some(menu) = menu
+        && !String::from_utf8_lossy(&menu).contains(&format!("'{id}'"))
+    {
+        bail!(
+            "the boot menu has no entry '{id}'; 'sudo zoi system boot \
+             regenerate' writes it again"
+        );
+    }
+    Ok(if id.starts_with(SNAPSHOT_ENTRY_PREFIX) {
+        format!("{GRUB_SNAPSHOT_MENU}>{id}")
+    } else {
+        id.to_string()
+    })
 }
 
 /// Makes the next boot of the system under `root` (only) start `entry`: a
@@ -2882,6 +2919,7 @@ pub fn boot_once(
     let bootloader = detect_bootloader_in(root, config)?;
     match bootloader.name() {
         "grub2" => {
+            let id = grub_menu_id(root, &id)?;
             let env = grub_oneshot_env(root);
             let existing = fs::read_to_string(&env).unwrap_or_default();
             let block = grubenv_with(&existing, &[("next_entry", Some(&id))])
@@ -4284,6 +4322,10 @@ make_system_path_relative_to_its_root() { echo "/@$1"; }
         let entry = |uki| systemd_boot_entry("zoios-6.12.1-1", uki, images);
         assert_eq!(entry(false), "zoios-6.12.1-1.conf");
         assert_eq!(entry(true), "zoios-6.12.1-1.efi");
+        assert_eq!(
+            systemd_boot_entry("zoios-snapshot-7", true, images),
+            "zoios-snapshot-7.conf"
+        );
         fs::write(dir.path().join("zoios-6.12.1-1+3.efi"), "image")
             .expect("image");
         assert_eq!(entry(false), "zoios-6.12.1-1.efi");
@@ -4298,7 +4340,8 @@ make_system_path_relative_to_its_root() { echo "/@$1"; }
         let dir = temp_dir();
         let root = dir.path();
         fs::create_dir_all(root.join("boot/grub")).expect("grub dir");
-        fs::write(root.join("boot/grub/grub.cfg"), "").expect("grub.cfg");
+        let menu = "'zoios-6.12.1-1' 'zoios-6.11.0' 'zoios-snapshot-3'";
+        fs::write(root.join("boot/grub/grub.cfg"), menu).expect("grub.cfg");
         // Without Zoi's boot state: GRUB's own grubenv.
         assert_eq!(grub_oneshot_env(root), root.join("boot/grub/grubenv"));
 
@@ -4335,6 +4378,14 @@ make_system_path_relative_to_its_root() { echo "/@$1"; }
         let block = fs::read_to_string(&env).expect("env");
         assert!(block.contains("\nnext_entry=zoios-6.11.0\n"), "{block}");
         assert!(boot_once(root, Some(&config), "").is_err());
+
+        // A snapshot is in its submenu, and one that is not there is an
+        // error: GRUB would start the default.
+        boot_once(root, Some(&config), "zoios-snapshot-3").expect("snapshot");
+        let block = fs::read_to_string(&env).expect("env");
+        let entry = "\nnext_entry=zoios-snapshots>zoios-snapshot-3\n";
+        assert!(block.contains(entry), "{block}");
+        assert!(boot_once(root, Some(&config), "6.13.0").is_err());
     }
 
     #[test]

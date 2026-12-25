@@ -38,6 +38,7 @@ fn test_bwrap_build_checks_command_existence() {
             test: false,
             no_zsa: false,
             keep_zsa: false,
+            several: false,
             offline: false,
             secrets: &[]
         });

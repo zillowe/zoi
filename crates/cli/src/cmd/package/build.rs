@@ -170,7 +170,17 @@ pub fn parse_secrets(secrets: &[String]) -> Result<Vec<(String, PathBuf)>> {
 ///
 /// Returns an error if the build fails, dependencies cannot be installed, or
 /// the pure environment cannot be initialized.
-pub fn run(mut args: BuildCommand) -> Result<()> {
+pub fn run(args: BuildCommand) -> Result<()> {
+    run_for(args, false)
+}
+
+/// Runs the build of `args`, which is one of `several` for different
+/// platforms or the only one.
+///
+/// # Errors
+///
+/// See [`run`].
+fn run_for(mut args: BuildCommand, several: bool) -> Result<()> {
     // A key that cannot sign (no passphrase, a wrong one) fails now, not
     // after the whole build.
     if let Some(keys) = &args.sign {
@@ -184,15 +194,21 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
             args.offline_build = false;
         } else if !online.is_empty() {
             // The recipe says something else for some of the platforms.
-            let without = run(BuildCommand {
-                platform: offline,
-                ..args.clone()
-            });
-            let with = run(BuildCommand {
-                platform: online,
-                offline_build: false,
-                ..args
-            });
+            let without = run_for(
+                BuildCommand {
+                    platform: offline,
+                    ..args.clone()
+                },
+                true
+            );
+            let with = run_for(
+                BuildCommand {
+                    platform: online,
+                    offline_build: false,
+                    ..args
+                },
+                true
+            );
             return without.and(with);
         }
     }
@@ -316,6 +332,7 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
                 test: args.test,
                 no_zsa: args.no_zsa,
                 keep_zsa: args.keep_zsa,
+                several,
                 offline: args.offline_build,
                 secrets: &secrets
             }
@@ -360,7 +377,7 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     if args.offline_build
         || is_pkg_lua && (args.method == "docker" || args.method == "bwrap")
     {
-        return run_isolated(&args);
+        return run_isolated(&args, several);
     }
 
     // Two-stage build: bundle the package into a .zsa source archive first,
@@ -558,13 +575,14 @@ fn build_from_bundle(
 ///
 /// Nothing of the package runs on the host: the inner `zoi package build`
 /// bundles the `.zsa` (running `prepare()`) inside the container, and
-/// `--no-zsa` and `--keep-zsa` are passed on to it.
+/// `--no-zsa` and `--keep-zsa` are passed on to it. `several` is whether this
+/// is one of several builds for different platforms (Bubblewrap only).
 ///
 /// # Errors
 ///
 /// Returns an error if no image is given for Docker, or the isolated build
 /// fails.
-fn run_isolated(args: &BuildCommand) -> Result<()> {
+fn run_isolated(args: &BuildCommand, several: bool) -> Result<()> {
     if args.method != "docker" {
         return crate::pkg::package::bwrap::run(
             &crate::pkg::package::bwrap::SandboxedBuild {
@@ -581,6 +599,7 @@ fn run_isolated(args: &BuildCommand) -> Result<()> {
                 test: args.test,
                 no_zsa: args.no_zsa,
                 keep_zsa: args.keep_zsa,
+                several,
                 offline: args.offline_build,
                 secrets: &[]
             }

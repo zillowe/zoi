@@ -121,6 +121,9 @@ pub struct SandboxedBuild<'a> {
     pub no_zsa: bool,
     /// Keep the `.zsa` bundle in the output directory.
     pub keep_zsa: bool,
+    /// Whether this is one of several builds of the package for different
+    /// platforms: a kept bundle then has its platform in its name.
+    pub several: bool,
     /// Fetch the sources and run `prepare()` first, then build from the
     /// bundle of them in a second sandbox that has no network.
     pub offline: bool,
@@ -272,7 +275,7 @@ fn build(opts: &SandboxedBuild<'_>, root: Option<PathBuf>) -> Result<()> {
                 &sandbox,
                 opts,
                 platform,
-                platforms.len() > 1,
+                platforms.len() > 1 || opts.several,
                 fetch,
                 &output
             )?;
@@ -296,6 +299,12 @@ fn build(opts: &SandboxedBuild<'_>, root: Option<PathBuf>) -> Result<()> {
             ro,
             network: !opts.offline
         })?;
+        // The build inside knows of its own platform only.
+        if opts.several
+            && let [platform] = opts.platforms
+        {
+            name_bundles_after(output.path(), platform)?;
+        }
     }
 
     println!("{}", "Bubblewrap build successful!".green());
@@ -365,6 +374,26 @@ fn build_offline(
             _ => name.clone()
         };
         std::fs::copy(bundles.path().join(&name), output.path().join(kept))?;
+    }
+    Ok(())
+}
+
+/// Puts `platform` in the names of the source bundles in `dir`.
+///
+/// # Errors
+///
+/// Returns an error if one cannot be renamed.
+#[cfg(any(target_os = "linux", test))]
+fn name_bundles_after(dir: &Path, platform: &str) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ending| ending == "zsa")
+            && let Some(stem) = path.file_stem()
+        {
+            let mut name = stem.to_os_string();
+            name.push(format!("-{platform}.zsa"));
+            std::fs::rename(&path, path.with_file_name(name))?;
+        }
     }
     Ok(())
 }
@@ -743,6 +772,24 @@ mod tests {
     }
 
     #[test]
+    fn kept_bundles_are_named_after_their_platform() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["demo-1.0-1.zsa", "demo-1.0-1-linux-amd64.zpa"] {
+            std::fs::write(dir.path().join(name), "").expect("file");
+        }
+        super::name_bundles_after(dir.path(), "linux-amd64").expect("named");
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["demo-1.0-1-linux-amd64.zpa", "demo-1.0-1-linux-amd64.zsa"]
+        );
+    }
+
+    #[test]
     fn recipes_loading_modules_see_their_registry() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
@@ -850,6 +897,7 @@ mod tests {
             test: false,
             no_zsa: false,
             keep_zsa: false,
+            several: false,
             offline: false,
             secrets: &[]
         }

@@ -1047,6 +1047,8 @@ Start, stop, enable and look at services through the system's service manager: s
 | `journalctl -fu NAME`          | `zoi service logs -f NAME`           |
 | `journalctl -b -u NAME`        | `zoi service logs -b NAME`           |
 
+`zoi service list` shows services, sockets, timers and paths. `systemctl --failed` also shows failed mounts and other units.
+
 **What differs between the managers:**
 
 - **OpenRC** keeps no log of its own: `logs` shows the files a service names (`output_log`, `error_log`) or its lines in the system log. Zoi manages no services of a user there, so `--user` is refused.

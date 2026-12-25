@@ -1377,7 +1377,7 @@ fn an_update_an_installed_package_does_not_accept_is_held_back() {
     fixture.publish_with_deps("fresh", &["zoi:@core/lib@>=2"]);
     let error = install(&["@core/fresh"]).expect_err("lib cannot be updated");
     assert!(
-        format!("{error:#}").contains("could not update @core/lib"),
+        format!("{error:#}").contains("@core/app needs @core/lib@<2"),
         "{error:#}"
     );
     assert_eq!(version_of("lib").as_deref(), Some("1.0.0"));
@@ -1688,6 +1688,137 @@ fn a_dependency_is_not_updated_for_an_install_that_does_not_happen() {
     install(&["@core/app"]).expect("install");
     assert_eq!(version_of("app").as_deref(), Some("2.0.0"));
     assert_eq!(version_of("lib").as_deref(), Some("2.0.0"));
+}
+
+/// What `app` conflicts with is the build of its dependency that will be
+/// there: not the old one, but the new one, before anything is changed.
+#[test]
+fn an_install_is_checked_against_the_updates_it_needs() {
+    let fixture = Fixture::new(true);
+    let conflicts = |name: &str| format!("conflicts = {{ \"{name}\" }}");
+
+    // The installed build conflicts with it, the new one does not.
+    let mut old = fixture.installed("freed", "1.0.0", Scope::User);
+    old.conflicts = Some(vec!["app-one".to_string()]);
+    local::write_manifest(&old).expect("write manifest");
+    fixture.publish_update("freed");
+    fixture.publish_with_deps("app-one", &["zoi:@core/freed@>=2"]);
+    install(&["@core/app-one"]).expect("nothing conflicts afterwards");
+    assert_eq!(version_of("app-one").as_deref(), Some("2.0.0"));
+    assert_eq!(version_of("freed").as_deref(), Some("2.0.0"));
+
+    // The new build conflicts with it, the installed one does not.
+    let before = transaction::list_transactions().expect("logs").len();
+    fixture.installed("hostile", "1.0.0", Scope::User);
+    fixture.publish_files("hostile", &conflicts("app-two"), &[]);
+    fixture.publish_with_deps("app-two", &["zoi:@core/hostile@>=2"]);
+    let error = install(&["@core/app-two"]).expect_err("they conflict");
+    let error = format!("{error:#}");
+    assert!(error.contains("Package conflict"), "{error}");
+    assert!(error.contains("app-two"), "{error}");
+    assert_eq!(version_of("app-two"), None);
+    assert_eq!(version_of("hostile").as_deref(), Some("1.0.0"));
+    let after = transaction::list_transactions().expect("logs").len();
+    assert_eq!(after, before, "nothing was started");
+}
+
+/// The files in the way are those of the updated dependency, not of the
+/// build it replaces.
+#[test]
+fn files_are_checked_against_the_updates_an_install_needs() {
+    let fixture = Fixture::new(true);
+    let path = "${usrhome}/shared.conf";
+
+    // The installed build has a file that the new one leaves to the app.
+    fixture.installed_with("gives", &[(path, "gives 1")]);
+    fixture.publish_update("gives");
+    fixture.publish("taker", "2.0.0", "", &["zoi:@core/gives@>=2"]);
+    let archive = Fixture::cache_archive("taker", "2.0.0");
+    write_archive_of(&archive, "taker", "2.0.0", "", &[(path, "taker 2")]);
+    Fixture::publish_hash("taker", &checksum(&archive));
+    install(&["@core/taker"]).expect("the file is free by then");
+    assert_eq!(version_of("gives").as_deref(), Some("2.0.0"));
+    assert_eq!(read_at(path), "taker 2");
+
+    // Only the new build has the file the app installs.
+    let before = transaction::list_transactions().expect("logs").len();
+    let path = "${usrhome}/other.conf";
+    fixture.installed("grows", "1.0.0", Scope::User);
+    fixture.publish_files("grows", "", &[(path, "grows 2")]);
+    fixture.publish("late", "2.0.0", "", &["zoi:@core/grows@>=2"]);
+    let archive = Fixture::cache_archive("late", "2.0.0");
+    write_archive_of(&archive, "late", "2.0.0", "", &[(path, "late 2")]);
+    Fixture::publish_hash("late", &checksum(&archive));
+    let error = install(&["@core/late"]).expect_err("both have it");
+    let error = format!("{error:#}");
+    assert!(error.contains("other.conf"), "{error}");
+    // Not by the install itself, for which `grows` would have been updated.
+    assert!(!error.contains("Installation failed"), "{error}");
+    assert_eq!(version_of("late"), None);
+    assert_eq!(version_of("grows").as_deref(), Some("1.0.0"));
+    assert!(!place_of(path).exists());
+    let after = transaction::list_transactions().expect("logs").len();
+    assert_eq!(after, before, "nothing was started");
+}
+
+/// The updates an install needs take space too, which has to be there before
+/// the first of them.
+#[test]
+fn space_is_checked_for_the_updates_an_install_needs() {
+    let fixture = Fixture::new(true);
+    let huge = format!("installed_size = {}", 1_u64 << 60);
+    fixture.installed("heavy", "1.0.0", Scope::User);
+    let files = [("${pkgstore}/share/data.txt", "heavy 2")];
+    fixture.publish_files("heavy", &huge, &files);
+    fixture.publish_with_deps("light", &["zoi:@core/heavy@>=2"]);
+    let error = install(&["@core/light"]).expect_err("no such disk");
+    let error = format!("{error:#}");
+    assert!(error.contains("disk space"), "{error}");
+    assert!(!error.contains("could not update"), "{error}");
+    assert_eq!(version_of("heavy").as_deref(), Some("1.0.0"));
+    assert_eq!(version_of("light"), None);
+    assert_eq!(transaction::list_transactions().expect("logs").len(), 0);
+}
+
+/// Nothing is updated for an install when a package would then have a
+/// dependency it does not accept: neither one that is installed, nor one of
+/// the new builds, which are resolved apart from each other.
+#[test]
+fn requirements_are_checked_against_the_updates_an_install_needs() {
+    let fixture = Fixture::new(true);
+    fixture.publish_update("base");
+    fixture.installed("base", "1.0.0", Scope::User);
+    let mut user = fixture.installed("user", "1.0.0", Scope::User);
+    user.dependencies_v2 = Some(types::DependenciesV2 {
+        runtime: vec!["zoi:@core/base@<2".to_string()],
+        ..Default::default()
+    });
+    local::write_manifest(&user).expect("write manifest");
+
+    fixture.publish_with_deps("wants", &["zoi:@core/base@>=2"]);
+    let error = install(&["@core/wants"]).expect_err("user needs base 1");
+    let error = format!("{error:#}");
+    assert!(error.contains("@core/user needs @core/base@<2"), "{error}");
+    assert_eq!(version_of("base").as_deref(), Some("1.0.0"));
+
+    // The new build of `engine` does not accept the `part` that is installed
+    // with `machine`, which needs that build.
+    fixture.publish_update("part");
+    fixture.publish_with_deps("engine", &["zoi:@core/part@<2"]);
+    fixture.installed("part", "1.0.0", Scope::User);
+    fixture.installed("engine", "1.0.0", Scope::User);
+    fixture.publish_with_deps(
+        "machine",
+        &["zoi:@core/engine@>=2", "zoi:@core/part@>=2"]
+    );
+    let error = install(&["@core/machine"]).expect_err("engine needs part 1");
+    let error = format!("{error:#}");
+    assert!(error.contains("@core/part"), "{error}");
+    for name in ["part", "engine"] {
+        assert_eq!(version_of(name).as_deref(), Some("1.0.0"), "{name}");
+    }
+    assert_eq!(version_of("machine"), None);
+    assert_eq!(transaction::list_transactions().expect("logs").len(), 0);
 }
 
 /// An optional dependency that was chosen comes back with the package, or

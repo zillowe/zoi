@@ -404,6 +404,15 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
             }
             _ => {}
         }
+    } else if machine.secure_boot
+        == zoi_system::secure_boot::SecureBootState::Enabled
+    {
+        found.push(Finding::warning(
+            "Secure Boot is on in this machine's firmware, and the new system \
+             is not signed, so it will not start: turn Secure Boot off in the \
+             firmware settings before you restart"
+                .to_string()
+        ));
     }
     if crate::netdisk::holds_system(config) {
         found.push(Finding::warning(
@@ -1900,6 +1909,16 @@ mod tests {
     fn a_free_disk_passes() {
         let (_, config, machine) = setup();
         assert_eq!(preflight(&config, &machine), []);
+    }
+
+    #[test]
+    fn an_unsigned_system_is_warned_about_with_secure_boot_on() {
+        let (_, config, mut machine) = setup();
+        assert!(config.secure_boot.is_none());
+        machine.secure_boot = zoi_system::secure_boot::SecureBootState::Enabled;
+        let found = preflight(&config, &machine);
+        assert!(!has_errors(&found));
+        assert!(found.iter().any(|f| f.text.contains("will not start")));
     }
 
     #[test]
