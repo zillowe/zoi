@@ -197,6 +197,23 @@ app_groups:
     title: Containers
     description: Podman, Distrobox, Toolbx and Skopeo
     packages: ["@main/parlex/apps:containers"]
+  - name: virtualization
+    title: Virtual machines
+    description: Run other systems in a window, with Virtual Machine Manager
+    packages: ["@main/parlex/apps:virtualization"]
+    # What `zoi service enable libvirt` enables: the services start the
+    # machines and networks set to, then stop again until their sockets,
+    # which come along (Also=), are used. Members of wheel may use them.
+    services:
+      - virtqemud.service
+      - virtnetworkd.service
+      - virtnodedevd.service
+      - virtnwfilterd.service
+      - virtinterfaced.service
+      - virtsecretd.service
+      - virtstoraged.service
+      - virtproxyd.socket
+    profiles: [plasma, gnome]
 
 # Privacy and security options, all off unless chosen. The settings that cost
 # nothing are on in every installation (@core/filesystem's sysctl file,
@@ -297,6 +314,16 @@ hardening:
       system's log.
     packages: ["@main/parlex/hardening:checkup"]
     services: [parlex-checkup.timer]
+  - name: virus-scan
+    title: Scan for viruses every day
+    description: >-
+      Checks your files once a day and only reports what it finds. Needs
+      about 5 GB of disk space, and up to 2.5 GB of memory while it scans.
+      Most useful when you share files with Windows PCs.
+    packages: ["@main/clamav:desktop-scan"]
+    services: [clamav-desktop-scan.timer]
+    min_memory_gib: 4
+    profiles: [plasma, gnome]
 
 # What passwords should be: the installers warn about one that is not, and
 # take it all the same.

@@ -832,6 +832,45 @@ pub(crate) fn defaulted_access_control_checked(
     None
 }
 
+/// Leaves out the application groups and the privacy and security options
+/// chosen in `config` whose packages are not `available`: the registries, or
+/// an offline package set, may not carry them (yet). Returns the
+/// configuration without them, and what to tell about each; `None` when
+/// there are none, or when not even the distribution's own packages are
+/// found, as nothing is known about the others then.
+pub(crate) fn without_unpublished(
+    distro: &Distro,
+    config: &InstallConfig,
+    available: impl Fn(&str) -> bool
+) -> Option<(InstallConfig, Vec<String>)> {
+    let missing =
+        |packages: &[String]| packages.iter().find(|p| !available(p)).cloned();
+    let mut fewer = config.clone();
+    let mut left_out = Vec::new();
+    let mut tell = |title: &str, package: &str| {
+        left_out.push(format!(
+            "{title} is left out: {package} is not among the packages to \
+             install from. It can be installed later, once it is"
+        ));
+    };
+    for group in &distro.app_groups {
+        if config.app_groups.contains(&group.name)
+            && let Some(package) = missing(&group.packages)
+        {
+            fewer.app_groups.retain(|name| *name != group.name);
+            tell(group.title(), &package);
+        }
+    }
+    for option in config.hardening_chosen(distro) {
+        if let Some(package) = missing(&option.packages) {
+            fewer.hardening.retain(|name| *name != option.name);
+            tell(option.title(), &package);
+        }
+    }
+    (!left_out.is_empty() && missing(&distro.base_packages).is_none())
+        .then_some((fewer, left_out))
+}
+
 /// Warns of the services in `added` that are not `enabled` in the new
 /// system.
 fn warn_of_services(
@@ -939,7 +978,11 @@ fn take_first_snapshot(
 /// Whether `package` (`@repo/name`, or `@repo/name:sub`) can be installed:
 /// `zoi show` finds it in the synced registries, or, with `offline` (a
 /// package set's directory), the set has an archive of it.
-fn package_available(zoi: &str, package: &str, offline: Option<&str>) -> bool {
+pub(crate) fn package_available(
+    zoi: &str,
+    package: &str,
+    offline: Option<&str>
+) -> bool {
     let Some(dir) = offline else {
         return Runner::query(zoi, &["show", package]).is_ok();
     };
@@ -1076,6 +1119,20 @@ fn install_steps(
         offline.as_deref()
     );
     let config = checked.as_ref().unwrap_or(config);
+    // Nothing was synced in a dry run.
+    let fewer = if runner.dry_run() {
+        None
+    } else {
+        without_unpublished(distro, config, |package| {
+            package_available(zoi, package, offline.as_deref())
+        })
+    };
+    let config = fewer.as_ref().map_or(config, |(fewer, left_out)| {
+        for what in left_out {
+            runner.warn(what);
+        }
+        fewer
+    });
     match config
         .disk
         .as_ref()
@@ -1286,6 +1343,42 @@ mod tests {
             Some(&dir)
         ));
         assert!(!package_available("zoi", "@core/sbctl", Some(&dir)));
+    }
+
+    #[test]
+    fn what_is_not_published_yet_is_left_out() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "plasma");
+        config.toggle_app_group("graphics");
+        config.toggle_app_group("virtualization");
+        config.toggle_hardening("devices");
+        config.toggle_hardening("virus-scan");
+        let new = [
+            "@main/parlex/apps:virtualization",
+            "@main/clamav:desktop-scan"
+        ];
+        let (fewer, left_out) =
+            without_unpublished(&distro, &config, |p| !new.contains(&p))
+                .expect("two are missing");
+        assert_eq!(fewer.app_groups, ["graphics"]);
+        // An option without packages needs none.
+        assert_eq!(fewer.hardening, ["devices"]);
+        assert_eq!(left_out.len(), 2);
+        let told = left_out.join("\n");
+        assert!(told.contains("Virtual machines is left out"), "{told}");
+        assert!(told.contains("@main/clamav:desktop-scan"), "{told}");
+        let units = system_lua::services(
+            &fewer,
+            &distro,
+            &Layout::default(),
+            &Extras::default()
+        );
+        assert!(!units.iter().any(|u| u.starts_with("virt")), "{units:?}");
+
+        assert!(without_unpublished(&distro, &config, |_| true).is_none());
+        // Without package lists, nothing is known about these either.
+        assert!(without_unpublished(&distro, &config, |_| false).is_none());
     }
 
     #[test]

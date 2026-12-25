@@ -1922,6 +1922,7 @@ impl Guided<'_> {
                 }
             }
             Item::Hardening => {
+                let memory = crate::hardware::memory_kib();
                 let mut current = 0;
                 loop {
                     let offered = self.config.hardening_offered(self.distro);
@@ -1938,7 +1939,7 @@ impl Guided<'_> {
                         .collect();
                     options.push("Done".to_string());
                     let details: Vec<String> =
-                        offered.iter().map(|h| h.description.clone()).collect();
+                        offered.iter().map(|h| h.description_for(memory)).collect();
                     let Some(i) = select_explained(
                         screen,
                         "Privacy and security",
@@ -2485,6 +2486,7 @@ impl Guided<'_> {
             },
             self.place
         ));
+        findings.extend(review::left_out_findings(&machine));
         let warnings: Vec<String> =
             findings.into_iter().map(|f| f.text).collect();
         let review = review::review(

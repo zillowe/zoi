@@ -574,22 +574,27 @@ definition. Its keys:
   The profile chosen unless another is picked (else the first).
 *app_groups*::
   Applications to add to a profile, a list of `{name, title, description,
-  packages, profiles}`: the installers show *title* (else the name) and
-  *description*, and offer a group only with the *profiles* listed (all of
-  them when none is). Best a single collection package each, which can be
+  packages, services, profiles}`: the installers show *title* (else the name)
+  and *description*, and offer a group only with the *profiles* listed (all of
+  them when none is). One chosen adds its *packages* and enables its
+  *services*; it is left out, with a warning, when the registries do not have
+  its packages. Best a single collection package each, which can be
   installed later as well. An offline package set has a group's packages
   only when they were added to it.
 *hardening*::
   Privacy and security options, all off unless chosen: a list of `{name,
-  title, description, packages, services, groups, kernel_params, profiles,
-  needs}`.
+  title, description, packages, services, groups, kernel_params,
+  min_memory_gib, profiles, needs}`.
   The installers show *title* (else the name) and *description*, which should
   say what the option costs. One turned on adds its *packages*, enables its
   *services*, adds the users to its *groups* and puts its *kernel_params* on
   the kernel command line. It is
   only offered with the *profiles* listed (all of them when none is) and when
   what it *needs* is chosen: *firewalld*, *networkmanager* or
-  *no-ssh-server*. An offline package set has the packages of all of them.
+  *no-ssh-server*. On a computer with less memory than *min_memory_gib*, the
+  installers advise against it. It is left out, with a warning, when the
+  registries do not have its packages. An offline package set has the packages
+  of all of them that the registries have.
 *kernels*::
   A list of `{name, description, packages}`: the kernels to choose from.
   With more than one, the menu has a *Kernel* choice. The first package is

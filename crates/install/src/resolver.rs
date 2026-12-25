@@ -744,7 +744,7 @@ fn pin_names_version(spec: &str, version: &SemVersion) -> bool {
 ///
 /// Returns an error naming the package's sub-packages when it has no `sub`,
 /// or saying it is not a split package.
-fn check_sub_package(pkg: &Package, sub: &str) -> Result<()> {
+pub fn check_sub_package(pkg: &Package, sub: &str) -> Result<()> {
     match pkg.sub_packages.as_ref().filter(|subs| !subs.is_empty()) {
         Some(subs) if subs.iter().any(|s| s == sub) => Ok(()),
         Some(subs) => Err(anyhow!(
@@ -756,6 +756,22 @@ fn check_sub_package(pkg: &Package, sub: &str) -> Result<()> {
             "'{}' is not a split package, so it has no sub-package '{sub}'.",
             pkg.name
         ))
+    }
+}
+
+/// Fails unless the synced registries have the package `source`, with the
+/// sub-package it names, if any.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be resolved, or has no such
+/// sub-package.
+pub fn check_published(source: &str) -> Result<()> {
+    let (pkg, ..) =
+        resolve::resolve_package_and_version(source, None, true, true)?;
+    match resolve::parse_source_string(source)?.sub_package {
+        Some(sub) => check_sub_package(&pkg, &sub),
+        None => Ok(())
     }
 }
 

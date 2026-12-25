@@ -151,6 +151,7 @@ fn check(
         review::credential_findings(config, credentials)
             .into_iter()
             .chain(review::service_findings(&machine))
+            .chain(review::left_out_findings(&machine))
             .map(|finding| finding.text)
     );
     for warning in warnings {

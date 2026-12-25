@@ -379,6 +379,18 @@ pub fn service_findings(machine: &Machine) -> Vec<Finding> {
         .collect()
 }
 
+/// Warnings for what was chosen and `machine` has no packages of, once they
+/// were looked for.
+#[must_use]
+pub fn left_out_findings(machine: &Machine) -> Vec<Finding> {
+    machine
+        .security
+        .iter()
+        .flat_map(|found| found.left_out.iter().cloned())
+        .map(Finding::warning)
+        .collect()
+}
+
 /// Checks `machine` for installing `config`.
 #[must_use]
 pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
@@ -389,6 +401,7 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
         .map(Finding::error)
         .collect();
     found.extend(service_findings(machine));
+    found.extend(left_out_findings(machine));
     let bootloader = config.bootloader.as_ref();
     let swap = config.swap_file_gib(machine.memory_kib).unwrap_or(0);
     if let Some(setup) = &config.secure_boot {
@@ -2504,8 +2517,9 @@ mod tests {
             "No known security problems in the packages to install"
         ));
         let unknown = SecurityCheck {
-            problems: Vec::new(),
-            unchecked: vec!["the packages: not synced".to_string()]
+            unchecked: vec!["the packages: not synced".to_string()],
+            left_out: vec!["Virtual machines is left out".to_string()],
+            ..SecurityCheck::default()
         };
         let text = text(Some(unknown));
         assert!(!text.contains("No known"), "{text}");

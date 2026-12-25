@@ -26,7 +26,10 @@ pub struct SecurityCheck {
     /// The problems, the most severe first.
     pub problems: Vec<KnownProblem>,
     /// What could not be checked, for people: `problems` may lack some then.
-    pub unchecked: Vec<String>
+    pub unchecked: Vec<String>,
+    /// What was chosen and is left out of the installation, as there is no
+    /// package of it to install, for people.
+    pub left_out: Vec<String>
 }
 
 /// What an installation is looked at from.
@@ -96,8 +99,8 @@ impl SecurityCheck {
     /// A check that found nothing out, for `reason`.
     fn unknown(reason: &str) -> Self {
         Self {
-            problems: Vec::new(),
-            unchecked: vec![reason.to_string()]
+            unchecked: vec![reason.to_string()],
+            ..Self::default()
         }
     }
 
@@ -127,7 +130,8 @@ impl SecurityCheck {
         }));
         Self {
             problems,
-            unchecked
+            unchecked,
+            left_out: Vec::new()
         }
     }
 
@@ -285,6 +289,12 @@ pub fn check(
         offline.as_deref()
     );
     let config = checked.as_ref().unwrap_or(config);
+    let (fewer, left_out) =
+        install::without_unpublished(distro, config, |package| {
+            install::package_available(zoi, package, offline.as_deref())
+        })
+        .unzip();
+    let config = fewer.as_ref().unwrap_or(config);
 
     let elsewhere = place == Vantage::Elsewhere;
     let own_disk = matches!(config.disk, Some(DiskConfig::WholeDisk(_)));
@@ -325,10 +335,12 @@ pub fn check(
         Ok(report) => SecurityCheck::of(report),
         // Nothing else matters then.
         Err(e) => {
-            return SecurityCheck::unknown(&format!("the packages: {e:#}"));
+            unchecked.clear();
+            SecurityCheck::unknown(&format!("the packages: {e:#}"))
         }
     };
     found.unchecked.extend(unchecked);
+    found.left_out = left_out.unwrap_or_default();
     found
 }
 

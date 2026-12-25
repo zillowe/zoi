@@ -332,7 +332,7 @@ impl Installer {
                 check_row(
                     SharedString::from(format!("hardening-{name}")),
                     option.title().to_string(),
-                    option.description.clone(),
+                    option.description_for(self.facts.memory_kib),
                     draft.config.hardening.contains(&name)
                 )
                 .on_change(cx.listener(move |this, _, _, cx| {

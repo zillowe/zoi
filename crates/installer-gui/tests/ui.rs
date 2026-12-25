@@ -424,8 +424,8 @@ fn the_review_shows_the_known_security_problems(cx: &mut TestAppContext) {
     opened.update(cx, |i, window, cx| {
         let mut machine = testing::machine();
         machine.security = Some(zoios_installer::security::SecurityCheck {
-            problems: Vec::new(),
-            unchecked: vec!["the packages: not synced".to_string()]
+            unchecked: vec!["the packages: not synced".to_string()],
+            ..Default::default()
         });
         i.show_review(&machine, window, cx);
     });

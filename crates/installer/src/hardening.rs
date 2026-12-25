@@ -33,6 +33,10 @@ pub struct Hardening {
     /// The profiles it is offered with (none listed: all of them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>,
+    /// The memory a computer should have for it, in GiB. The installers
+    /// advise against it on one with less.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_memory_gib: Option<u64>,
     /// What else has to be chosen for it to do something.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<Need>
@@ -75,6 +79,26 @@ impl Hardening {
     #[must_use]
     pub fn title(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.name)
+    }
+
+    /// What it does and costs, for a computer with `memory_kib` of memory
+    /// (0: not known).
+    #[must_use]
+    pub fn description_for(&self, memory_kib: u64) -> String {
+        match self.min_memory_gib {
+            // Firmware and the kernel keep some of the memory.
+            Some(gib)
+                if memory_kib > 0
+                    && memory_kib < gib * (1 << 20) * 85 / 100 =>
+            {
+                format!(
+                    "{} Not recommended on this computer: it has less than \
+                     {gib} GB of memory.",
+                    self.description
+                )
+            }
+            _ => self.description.clone()
+        }
     }
 
     /// Why it cannot be used with `config`, after its name; `None` when it
@@ -202,8 +226,16 @@ mod tests {
         config.choose_profile(&distro, "plasma");
         let desktop = offered(&config, &distro);
         for name in [
-            "kernel", "network", "firewall", "usbguard", "sandbox", "outgoing",
-            "audit", "notify", "checkup"
+            "kernel",
+            "network",
+            "firewall",
+            "usbguard",
+            "sandbox",
+            "outgoing",
+            "audit",
+            "notify",
+            "checkup",
+            "virus-scan"
         ] {
             assert!(desktop.contains(&name.to_string()), "{name}");
         }
@@ -211,11 +243,39 @@ mod tests {
         config.choose_profile(&distro, "server");
         let server = offered(&config, &distro);
         for name in [
-            "network", "firewall", "sandbox", "outgoing", "audit", "notify"
+            "network",
+            "firewall",
+            "sandbox",
+            "outgoing",
+            "audit",
+            "notify",
+            "virus-scan"
         ] {
             assert!(!server.contains(&name.to_string()), "{name}");
         }
         assert!(server.contains(&"kernel".to_string()));
+    }
+
+    #[test]
+    fn the_virus_scan_is_advised_against_with_little_memory() {
+        let distro = Distro::builtin().expect("distro");
+        let scan = distro
+            .hardening
+            .iter()
+            .find(|h| h.name == "virus-scan")
+            .expect("the option");
+        let advised = |kib| {
+            !scan
+                .description_for(kib)
+                .contains("Not recommended on this")
+        };
+        assert!(!advised(2 << 20));
+        assert!(advised(8 << 20));
+        // 4 GB, without what the firmware keeps, and not known.
+        assert!(advised(3_900_000));
+        assert!(advised(0));
+        let config = InstallConfig::defaults(&distro);
+        assert_eq!(config.hardening, [] as [String; 0], "off by default");
     }
 
     #[test]

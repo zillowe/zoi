@@ -179,6 +179,9 @@ pub struct AppGroup {
     /// The packages installing it, best a single collection.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// The systemd units it enables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
     /// The profiles it is offered with (none listed: all of them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>
@@ -617,6 +620,8 @@ mod tests {
         assert!(names("plasma").contains(&"graphics".to_string()));
         assert!(!names("server").contains(&"graphics".to_string()));
         assert!(names("server").contains(&"containers".to_string()));
+        assert!(names("gnome").contains(&"virtualization".to_string()));
+        assert!(!names("server").contains(&"virtualization".to_string()));
     }
 
     #[test]

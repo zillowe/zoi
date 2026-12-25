@@ -262,6 +262,11 @@ pub fn services(
         ),
         _ => {}
     }
+    for group in &distro.app_groups {
+        if config.app_groups.contains(&group.name) {
+            add_all(&mut list, group.services.iter().cloned());
+        }
+    }
     for option in config.hardening_chosen(distro) {
         add_all(&mut list, option.services.iter().cloned());
     }
@@ -761,6 +766,13 @@ mod tests {
         }
         let units = services(&config, &distro, &layout(), &extras);
         assert!(units.contains(&"usbguard.service".to_string()));
+        assert!(!units.contains(&"virtqemud.service".to_string()));
+        config.toggle_app_group("virtualization");
+        config.toggle_hardening("virus-scan");
+        let units = services(&config, &distro, &layout(), &extras);
+        for unit in ["virtqemud.service", "clamav-desktop-scan.timer"] {
+            assert!(units.contains(&unit.to_string()), "{unit}: {units:?}");
+        }
     }
 
     #[test]

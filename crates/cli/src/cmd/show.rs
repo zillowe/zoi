@@ -116,6 +116,9 @@ pub fn run(
         None,
         false
     )?;
+    if let Some(sub) = request.sub_package.as_deref() {
+        zoi_install::resolver::check_sub_package(&pkg, sub)?;
+    }
     if let Some(repo_name) = repo_name {
         pkg.repo = repo_name;
     }

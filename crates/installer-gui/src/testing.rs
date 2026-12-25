@@ -151,7 +151,7 @@ pub fn security() -> SecurityCheck {
                 None
             ),
         ],
-        unchecked: Vec::new()
+        ..SecurityCheck::default()
     }
 }
 

@@ -298,7 +298,8 @@ pub fn is_zoios_distro(name: &str) -> bool {
 }
 
 /// The packages `request.distro` adds: its offline set (see
-/// [`zoios_installer::distro::Distro::offline_packages`]).
+/// [`zoios_installer::distro::Distro::offline_packages`]), without those of
+/// privacy and security options the registries do not have (yet).
 fn distro_packages(request: &DepsRequest) -> Result<Vec<String>> {
     let Some(name) = &request.distro else {
         return Ok(Vec::new());
@@ -309,7 +310,24 @@ fn distro_packages(request: &DepsRequest) -> Result<Vec<String>> {
         zoios_installer::distro::Distro::load(Some(std::path::Path::new(name)))?
             .0
     };
-    distro.offline_packages(&request.profiles)
+    let mut packages = distro.offline_packages(&request.profiles)?;
+    packages.retain(|package| {
+        let optional = distro
+            .hardening
+            .iter()
+            .any(|h| h.packages.contains(package));
+        if optional
+            && let Err(e) = zoi_install::resolver::check_published(package)
+        {
+            eprintln!(
+                "{} {package} is left out of the set: {e:#}",
+                "Warning:".yellow().bold()
+            );
+            return false;
+        }
+        true
+    });
+    Ok(packages)
 }
 
 /// Adds `files` and `packages` to the manifest of the set at `set`.
