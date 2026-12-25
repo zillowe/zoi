@@ -823,6 +823,61 @@ fn test_flush_skips_while_opted_out() {
     );
 }
 
+/// The administrator turned it off for everyone: each user's events go when
+/// they run Zoi, but not for a project that wants none.
+#[test]
+fn test_events_are_forgotten_once_it_is_off() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    ctx.set_env_var("SENTRY_DSN", "");
+    ctx.set_env_var("POSTHOG_API_KEY", "fake-key-for-queue-test");
+    ctx.set_env_var("ZOI_TELEMETRY_NO_SPAWN", "1");
+    common::TestContextGuard::set_sysroot(root.join("sysroot"));
+
+    let setting = zoi_core::config_settings::Setting::find("telemetry_enabled")
+        .expect("the setting");
+    let set = |system: bool, on: Option<bool>| {
+        let path = zoi_core::config_settings::path(system).expect("a path");
+        zoi_core::config_settings::change(
+            &path,
+            &[(setting, on.map(Into::into))]
+        )
+        .expect("written");
+    };
+    let queue = zoi_core::utils::get_user_state_dir()
+        .expect("state")
+        .join("telemetry/queue");
+    std::fs::create_dir_all(&queue).expect("queue");
+    let queued = || {
+        std::fs::write(queue.join("1.json"), "{}").expect("an event");
+        telemetry::init_telemetry(false);
+        telemetry::queue::list_queued().len()
+    };
+
+    set(true, Some(true));
+    assert_eq!(queued(), 1, "it is on for everyone");
+
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join(".zoi")).expect("a project");
+    std::fs::write(
+        project.join(".zoi/config.yaml"),
+        "telemetry_enabled: false\n"
+    )
+    .expect("a project");
+    ctx.set_current_dir(&project);
+    zoi_core::utils::invalidate_run_caches();
+    assert_eq!(queued(), 1, "it is only off in here");
+
+    set(true, Some(false));
+    assert_eq!(queued(), 0, "it is off for everyone");
+    set(false, Some(true));
+    assert_eq!(queued(), 1, "but this user has it on");
+    set(false, Some(false));
+    assert_eq!(queued(), 0, "and now off");
+}
+
 #[test]
 fn test_corrupt_queue_file_is_dropped_on_flush() {
     let mut ctx = common::TestContextGuard::acquire();

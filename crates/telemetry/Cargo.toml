@@ -27,6 +27,7 @@ workspace = true
 nix.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
 serde.workspace = true

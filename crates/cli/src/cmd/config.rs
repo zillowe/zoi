@@ -159,6 +159,12 @@ fn change(
     let path = settings::path(system)?;
     settings::change(&path, changes)?;
     println!("Changed {}.", path.display().to_string().cyan());
+    if changes.iter().any(|(s, _)| s.key == "telemetry_enabled") {
+        zoi_telemetry::forget_events_if_off().context(
+            "telemetry was changed, but the events that were not sent yet \
+             could not be deleted"
+        )?;
+    }
     Ok(())
 }
 

@@ -11558,6 +11558,7 @@ dependencies = [
 name = "zoi-telemetry"
 version = "1.40.0"
 dependencies = [
+ "anyhow",
  "dotenvy",
  "jiff 1.1.1",
  "nix",

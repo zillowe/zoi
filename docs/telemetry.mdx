@@ -101,6 +101,8 @@ zoi telemetry disable
 
 The choice is the `telemetry_enabled` key of your user configuration (`config.yaml` in Zoi's user config directory), which `zoi telemetry enable` and `disable` write. Without it, the system configuration (`/etc/zoi/config.yaml`) decides, and a system policy with `telemetry_enabled_unoverridable` fixes it for every user.
 
+However it is turned off (also with `zoi config set telemetry_enabled false`, or for every user with `--system`), events that were not sent yet are deleted. Nobody but you can delete yours, so when an administrator turns telemetry off for every user, yours are deleted the next time you run Zoi (since Zoi 1.40.0). Until then they are not sent.
+
 A project's `.zoi/pkgs/config.yaml` can only turn telemetry **off** for commands run in that project (`telemetry_enabled: false`). It comes with the project's checkout, so a `telemetry_enabled: true` there is ignored: a project can never opt you in.
 
 ## Crash Reports

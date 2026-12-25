@@ -202,6 +202,45 @@ pub fn telemetry_enabled() -> bool {
     zoi_core::config::read_config().is_ok_and(|c| c.telemetry_enabled)
 }
 
+/// Whether telemetry is off for this user: in their own configuration, or in
+/// the system's when theirs says nothing or may not say it.
+///
+/// Not what [`telemetry_enabled`] says: that is also `false` in the directory
+/// of a project that turns it off.
+fn is_turned_off() -> anyhow::Result<bool> {
+    use zoi_core::config_settings::{Setting, own_value, path};
+    let Some(setting) = Setting::find("telemetry_enabled") else {
+        return Ok(false);
+    };
+    let own = if setting.is_locked(&zoi_core::config::read_config()?) {
+        None
+    } else {
+        own_value(&path(false)?, setting)?
+    };
+    let value = match own.filter(|value| !value.is_null()) {
+        Some(value) => Some(value),
+        None => own_value(&path(true)?, setting)?
+    };
+    Ok(value.and_then(|value| value.as_bool()) != Some(true))
+}
+
+/// Deletes this user's events that were not sent yet if telemetry is off for
+/// them.
+///
+/// Whoever turns it off for everyone cannot do that for the others, so it is
+/// done when each of them runs Zoi (see [`init_telemetry`]).
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read (nothing is deleted
+/// then) or an event cannot be deleted.
+pub fn forget_events_if_off() -> anyhow::Result<()> {
+    if !queue::list_queued().is_empty() && is_turned_off()? {
+        queue::clear()?;
+    }
+    Ok(())
+}
+
 /// Resolves the `PostHog` project API key.
 ///
 /// Precedence: runtime `POSTHOG_API_KEY` env, then build-time
@@ -357,6 +396,8 @@ pub struct TelemetryGuards {
 /// Behavior:
 /// - Always installs the local panic hook so crashes are saved to
 ///   `$XDG_STATE_HOME/zoi/crash/*.zoicrash` (no network, no opt-in needed).
+/// - Deletes the events that wait to be sent when telemetry was turned off,
+///   also by the administrator (see [`forget_events_if_off`]).
 /// - Initializes Sentry only when opted-in.
 /// - When `prompt_pending` is set, the user is opted-in, and the process runs
 ///   interactively with pending crash files, asks the user whether to upload
@@ -368,6 +409,8 @@ pub struct TelemetryGuards {
 /// For a command nobody typed, use [`init_crash_reports`].
 pub fn init_telemetry(prompt_pending: bool) -> TelemetryGuards {
     crash::install_panic_hook();
+    // They are never sent while it is off, so this can wait for a next time.
+    let _ = forget_events_if_off();
     let sentry_guard = init_sentry();
     if prompt_pending && telemetry_enabled() && sentry_guard.is_some() {
         prompt_pending_crashes();
