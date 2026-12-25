@@ -42,7 +42,9 @@ pub struct Options {
     pub uefi: bool,
     /// The firmware's Secure Boot state
     /// ([`zoi_system::secure_boot::firmware_state`]).
-    pub secure_boot: zoi_system::secure_boot::SecureBootState
+    pub secure_boot: zoi_system::secure_boot::SecureBootState,
+    /// The known security problems the user was shown, for the log.
+    pub security: Option<crate::security::SecurityCheck>
 }
 
 /// The dracut modules unlocking LUKS with `unlock`, as a dracut.conf.d
@@ -652,8 +654,60 @@ fn seal_tpm2(
     )
 }
 
+/// Adds the registries the packages come from, and updates the package lists
+/// of the live system.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be updated.
+pub(crate) fn sync_registries(
+    runner: &mut Runner,
+    distro: &Distro,
+    config: &InstallConfig,
+    zoi: &str
+) -> Result<()> {
+    for url in distro.registries.iter().chain(config.registries.iter()) {
+        // Already added is fine.
+        if let Err(e) = runner.run(zoi, &["sync", "add", url]) {
+            runner.note(&format!("{e}"));
+        }
+    }
+    runner.run(zoi, &["sync"])
+}
+
+/// What is done about Secure Boot on the machine `options` tells of.
+fn secure_boot_plan(
+    config: &InstallConfig,
+    options: &Options
+) -> crate::secureboot::Plan {
+    crate::secureboot::Plan::new(
+        config.secure_boot.as_ref(),
+        if options.uefi {
+            options.secure_boot
+        } else {
+            zoi_system::secure_boot::SecureBootState::Unsupported
+        }
+    )
+}
+
+/// What the packages of the new system depend on besides the configuration
+/// and the disks, without the kernel command line.
+pub(crate) fn extras(
+    distro: &Distro,
+    config: &InstallConfig,
+    options: &Options
+) -> Extras {
+    Extras {
+        detected_firmware: hardware::detect_firmware(distro),
+        detected_drivers: hardware::detect_drivers(distro),
+        wifi: hardware::has_wifi(),
+        kernel_params: String::new(),
+        secure_boot: secure_boot_plan(config, options)
+    }
+}
+
 /// Sets up the disks as the configuration says.
-fn set_up_disks(
+pub(crate) fn set_up_disks(
     runner: &mut Runner,
     distro: &Distro,
     config: &InstallConfig,
@@ -743,7 +797,7 @@ fn set_up_disks(
 /// does not carry it yet), returns a copy of `config` with the next choice
 /// that can, after a note; `None` otherwise. An installation never fails
 /// over a default.
-fn defaulted_access_control_checked(
+pub(crate) fn defaulted_access_control_checked(
     runner: &mut Runner,
     distro: &Distro,
     config: &InstallConfig,
@@ -956,14 +1010,7 @@ fn install_steps(
         .bootloader
         .clone()
         .ok_or_else(|| anyhow!("no bootloader chosen"))?;
-    let secure_boot = crate::secureboot::Plan::new(
-        config.secure_boot.as_ref(),
-        if options.uefi {
-            options.secure_boot
-        } else {
-            zoi_system::secure_boot::SecureBootState::Unsupported
-        }
-    );
+    let secure_boot = secure_boot_plan(config, options);
     // Under Secure Boot systemd-boot boots signed unified kernel images
     // only: an entry with a separate initramfs would boot unverified.
     if secure_boot.signs()
@@ -979,6 +1026,12 @@ fn install_steps(
         env!("CARGO_PKG_VERSION"),
         distro.name
     ));
+
+    if let Some(found) = &options.security {
+        for line in found.lines() {
+            runner.log(&format!("   {line}"));
+        }
+    }
 
     run_pre_commands(runner, config)?;
     // Read before anything is erased.
@@ -1012,13 +1065,7 @@ fn install_steps(
         Some(dir.to_string_lossy().into_owned())
     } else {
         runner.stage("Syncing the package registries");
-        for url in distro.registries.iter().chain(config.registries.iter()) {
-            // Already added is fine.
-            if let Err(e) = runner.run(zoi, &["sync", "add", url]) {
-                runner.note(&format!("{e}"));
-            }
-        }
-        runner.run(zoi, &["sync"])?;
+        sync_registries(runner, distro, config, zoi)?;
         None
     };
     let checked = defaulted_access_control_checked(
@@ -1058,11 +1105,7 @@ fn install_steps(
         String::new()
     };
 
-    let wifi = hardware::has_wifi();
     let extras = Extras {
-        detected_firmware: hardware::detect_firmware(distro),
-        detected_drivers: hardware::detect_drivers(distro),
-        wifi,
         // The profile's parameters (a desktop's quiet boot with a splash)
         // after the ones the disks need, then the swap's.
         kernel_params: boot::with_swap_params(
@@ -1073,7 +1116,7 @@ fn install_steps(
             ),
             config.swap
         ),
-        secure_boot
+        ..extras(distro, config, options)
     };
     runner.stage("Writing the system configuration");
     let lua = system_lua::render(config, credentials, distro, &layout, &extras);
@@ -1084,7 +1127,7 @@ fn install_steps(
     // Its commands may hold a token.
     let kept = crate::diskname::stable(config);
     runner.write(&saved, &serde_json::to_string_pretty(&kept)?, 0o600)?;
-    seed_files(runner, config, &target, wifi)?;
+    seed_files(runner, config, &target, extras.wifi)?;
     if layout.root_fstype == "zfs" {
         crate::zfs::copy_host_id(runner, &target)?;
     }
@@ -1418,7 +1461,8 @@ mod tests {
                 zoi: "zoi".to_string(),
                 uefi: false,
                 secure_boot:
-                    zoi_system::secure_boot::SecureBootState::Unsupported
+                    zoi_system::secure_boot::SecureBootState::Unsupported,
+                security: None
             }
         )
         .expect("dry run");
@@ -1485,7 +1529,8 @@ mod tests {
                 zoi: "zoi".to_string(),
                 uefi: false,
                 secure_boot:
-                    zoi_system::secure_boot::SecureBootState::Unsupported
+                    zoi_system::secure_boot::SecureBootState::Unsupported,
+                security: None
             }
         )
         .expect("dry run");
@@ -1548,7 +1593,8 @@ mod tests {
                 zoi: "zoi".to_string(),
                 uefi: true,
                 secure_boot:
-                    zoi_system::secure_boot::SecureBootState::Unsupported
+                    zoi_system::secure_boot::SecureBootState::Unsupported,
+                security: None
             }
         )
         .expect("dry run");
@@ -1628,7 +1674,8 @@ mod tests {
                 zoi: "zoi".to_string(),
                 uefi: true,
                 secure_boot:
-                    zoi_system::secure_boot::SecureBootState::SetupMode
+                    zoi_system::secure_boot::SecureBootState::SetupMode,
+                security: None
             }
         )
         .expect("dry run");
@@ -1705,7 +1752,8 @@ mod tests {
                 target: dir.path().join("mnt"),
                 zoi: "zoi".to_string(),
                 uefi: true,
-                secure_boot: zoi_system::secure_boot::SecureBootState::Disabled
+                secure_boot: zoi_system::secure_boot::SecureBootState::Disabled,
+                security: None
             }
         )
         .expect("dry run");
@@ -1760,7 +1808,8 @@ mod tests {
                 zoi: "zoi".to_string(),
                 uefi,
                 secure_boot:
-                    zoi_system::secure_boot::SecureBootState::Unsupported
+                    zoi_system::secure_boot::SecureBootState::Unsupported,
+                security: None
             }
         )
         .expect("dry run");
@@ -1988,7 +2037,8 @@ mod tests {
                 zoi: "zoi".to_string(),
                 uefi: false,
                 secure_boot:
-                    zoi_system::secure_boot::SecureBootState::Unsupported
+                    zoi_system::secure_boot::SecureBootState::Unsupported,
+                security: None
             }
         )
         .expect("dry run");
@@ -2043,7 +2093,8 @@ mod tests {
                 zoi: "zoi".to_string(),
                 uefi: false,
                 secure_boot:
-                    zoi_system::secure_boot::SecureBootState::Unsupported
+                    zoi_system::secure_boot::SecureBootState::Unsupported,
+                security: None
             }
         )
         .expect_err("incomplete");

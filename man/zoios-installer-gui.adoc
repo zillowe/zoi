@@ -60,7 +60,8 @@ When the machine has less than 2 GiB of memory, no disk of 9 GiB, no network
 so. It never stops the installation.
 
 Nothing is written to a disk before the review: it lists everything the
-installation does, with a *Change* link per section, the checks of the
+installation does, with a *Change* link per section, the known security
+problems of the packages (they do not stop the installation), the checks of the
 machine (errors stop the installation, warnings do not), and for a disk
 that is erased, a box where its name (_sda_, _nvme0n1_) must be typed.
 Only the button starts the installation, not *Enter* in that box: *Install*

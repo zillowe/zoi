@@ -92,7 +92,9 @@ struct Shots {
     /// The app.
     cx: HeadlessAppContext,
     /// Where the PNG files go.
-    dir: PathBuf
+    dir: PathBuf,
+    /// How high the window is.
+    height: f32
 }
 
 impl Shots {
@@ -111,13 +113,14 @@ impl Shots {
         ) + 'static
     ) {
         let simple = name.starts_with("01-") || name.starts_with("40");
+        let height = self.height;
         let opening = self.cx.update(|cx| {
             gpui_kit::open_window(
                 gpui_kit::WindowOptions {
                     window_bounds: Some(gpui_kit::WindowBounds::Windowed(
                         gpui_kit::Bounds {
                             origin: gpui_kit::Point::default(),
-                            size: size(px(1280.), px(762.))
+                            size: size(px(1280.), px(height))
                         }
                     )),
                     focus: true,
@@ -184,7 +187,11 @@ fn run(dir: PathBuf) {
     cx.update(|cx| {
         theme::install(cx);
     });
-    let mut shots = Shots { cx, dir };
+    let mut shots = Shots {
+        cx,
+        dir,
+        height: 762.
+    };
     let distro = distro();
     let fresh = InstallConfig::defaults(&distro);
     let (config, credentials) = testing::complete(&distro);
@@ -236,6 +243,23 @@ fn run(dir: PathBuf) {
             credentials.clone(),
             Installer::open_review
         );
+        // The whole review, with the known security problems.
+        shots.height = 1240.;
+        shots.shot(
+            &format!("05b-review-whole-{theme}"),
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            |i, window, cx| i.show_review(&testing::machine(), window, cx)
+        );
+        shots.height = 762.;
+        shots.shot(
+            &format!("08-finish-{theme}"),
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            |i, _, _| i.screen = Screen::Finish
+        );
         shots.shot(
             &format!("10-quit-{theme}"),
             options(distro.clone()),
@@ -248,6 +272,15 @@ fn run(dir: PathBuf) {
         );
     }
     shots.cx.update(|cx| theme::set_mode(ThemeMode::Dark, cx));
+    shots.height = 1240.;
+    shots.shot(
+        "05b-review-whole",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| i.show_review(&testing::machine(), window, cx)
+    );
+    shots.height = 762.;
     shots.shot(
         "02-hub",
         options(distro.clone()),

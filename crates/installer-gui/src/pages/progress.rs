@@ -232,6 +232,17 @@ impl Installer {
         self.open_review(window, cx);
     }
 
+    /// What the installation needs besides the answers.
+    pub fn install_options(&self) -> zoios_installer::install::Options {
+        zoios_installer::install::Options {
+            target: self.options.target.clone(),
+            zoi: self.options.zoi.clone(),
+            uefi: self.facts.uefi,
+            secure_boot: self.facts.secure_boot,
+            security: None
+        }
+    }
+
     /// Starts the installation.
     pub fn start_install(&mut self, cx: &mut Context<Self>) {
         let job = Job {
@@ -240,10 +251,11 @@ impl Installer {
             config: self.config.clone(),
             credentials: self.credentials.clone(),
             options: zoios_installer::install::Options {
-                target: self.options.target.clone(),
-                zoi: self.options.zoi.clone(),
-                uefi: self.facts.uefi,
-                secure_boot: self.facts.secure_boot
+                security: self
+                    .review
+                    .as_ref()
+                    .and_then(|state| state.review.security.clone()),
+                ..self.install_options()
             },
             dry_run: self.options.dry_run
         };

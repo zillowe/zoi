@@ -183,6 +183,16 @@ impl Runner {
         Self::new(false, None).with_progress(Box::new(Silent))
     }
 
+    /// A runner that does nothing and does not show it, for what the steps
+    /// return.
+    #[must_use]
+    pub fn silent_dry_run() -> Self {
+        Self {
+            dry_run: true,
+            ..Self::silent()
+        }
+    }
+
     /// Whether this is a dry run.
     #[must_use]
     pub fn dry_run(&self) -> bool {

@@ -401,6 +401,44 @@ fn the_wrong_disk_name_does_not_start_the_countdown(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_review_shows_the_known_security_problems(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, zoios_installer_gui::app::Installer::open_review);
+    let shown = |cx: &mut TestAppContext| {
+        opened.window(cx, |window, _| {
+            window.find("review-security").label().map(str::to_string)
+        })
+    };
+    assert_eq!(
+        shown(cx).as_deref(),
+        Some("3 known security problems, the highest severity is critical")
+    );
+    // They keep nobody from installing, and there is nothing to click.
+    assert!(opened.read(cx, |i| {
+        i.review
+            .as_ref()
+            .is_some_and(|state| state.errors.is_empty())
+    }));
+
+    // Not knowing is not "none".
+    opened.update(cx, |i, window, cx| {
+        let mut machine = testing::machine();
+        machine.security = Some(zoios_installer::security::SecurityCheck {
+            problems: Vec::new(),
+            unchecked: vec!["the packages: not synced".to_string()]
+        });
+        i.show_review(&machine, window, cx);
+    });
+    assert_eq!(
+        shown(cx).as_deref(),
+        Some(
+            "Could not check the packages to install for known security \
+             problems"
+        )
+    );
+}
+
+#[gpui_kit::test]
 fn the_right_disk_name_counts_down_and_cancel_changes_nothing(
     cx: &mut TestAppContext
 ) {

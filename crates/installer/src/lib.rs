@@ -77,6 +77,8 @@ pub mod run;
 pub mod seal;
 /// UEFI Secure Boot: the owner's keys, enrolled and signing the boot chain.
 pub mod secureboot;
+/// The known security problems of the packages to install.
+pub mod security;
 /// Shrinking a partition to make room.
 pub mod shrink;
 /// `/` on Stratis.

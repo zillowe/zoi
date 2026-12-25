@@ -40,6 +40,7 @@ use crate::config::{
 use crate::distro::Distro;
 use crate::report::Place;
 use crate::review::{self, Machine, Review, Severity};
+use crate::security::{SecurityCheck, Vantage};
 use crate::strength::{Rules, strength};
 use crate::{disk, hardware};
 
@@ -490,6 +491,12 @@ fn review_screen(
             text.push('\n');
         }
     }
+    // The list is at the end of the text: this is always in sight.
+    let security = review
+        .security
+        .as_ref()
+        .map(|found| format!("{}.\n", found.headline()))
+        .unwrap_or_default();
     let mut scroll: u16 = 0;
     let mut typed = String::new();
     let mut wrong = false;
@@ -497,7 +504,7 @@ fn review_screen(
         let prompt = match review.confirm_device() {
             Some((device, destruction)) => format!(
                 "{}Type {} and Enter to {} and install; Esc to go back; \
-                 Up/Down to scroll.\n> {typed}_",
+                 Up/Down to scroll.\n{security}> {typed}_",
                 if wrong {
                     "That is not the disk's name. "
                 } else {
@@ -506,12 +513,16 @@ fn review_screen(
                 review::confirmation_word(device),
                 destruction.verb()
             ),
-            None => "Enter to install, Esc to go back, Up/Down to scroll."
-                .to_string()
+            None => format!(
+                "{security}Enter to install, Esc to go back, Up/Down to \
+                 scroll."
+            )
         };
         let width = usize::from(screen.terminal.size()?.width);
         let wrapped = wrap_indented(&text, width.saturating_sub(2));
         let lines = u16::try_from(wrapped.lines().count()).unwrap_or(u16::MAX);
+        // How far it scrolls: until the last line is at the bottom.
+        let mut end = 0;
         screen.terminal.draw(|f| {
             let rows = Layout::default()
                 .direction(Direction::Vertical)
@@ -521,6 +532,8 @@ fn review_screen(
                 ])
                 .split(f.area());
             if let Some(area) = rows.first() {
+                end = lines.saturating_sub(area.height.saturating_sub(2));
+                scroll = scroll.min(end);
                 f.render_widget(
                     Paragraph::new(wrapped.as_str()).scroll((scroll, 0)).block(
                         Block::default()
@@ -552,9 +565,9 @@ fn review_screen(
         match key.code {
             KeyCode::Esc => return Ok(false),
             KeyCode::Up => scroll = scroll.saturating_sub(1),
-            KeyCode::Down => scroll = (scroll + 1).min(lines),
+            KeyCode::Down => scroll = (scroll + 1).min(end),
             KeyCode::PageUp => scroll = scroll.saturating_sub(10),
-            KeyCode::PageDown => scroll = (scroll + 10).min(lines),
+            KeyCode::PageDown => scroll = (scroll + 10).min(end),
             KeyCode::Enter => match review.confirm_device() {
                 Some((device, _)) if review::confirms(&typed, device) => {
                     return Ok(true);
@@ -1161,10 +1174,11 @@ enum DiskMode {
 }
 
 /// What the guided installer ended with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Install the configuration.
-    Install,
+    /// Install the configuration, with the known security problems the user
+    /// was shown.
+    Install(Option<SecurityCheck>),
     /// Leave without installing.
     Abort
 }
@@ -1187,6 +1201,8 @@ struct Guided<'a> {
     target: PathBuf,
     /// The `zoi` to run.
     zoi: String,
+    /// What the packages to install are looked at from.
+    place: Vantage,
     /// The user chose the bootloader (or the configuration loaded had
     /// one): a change of profile or disk no longer replaces it.
     bootloader_chosen: bool,
@@ -2431,7 +2447,13 @@ impl Guided<'_> {
         &mut self,
         screen: &mut Screen
     ) -> Result<Option<Outcome>> {
-        let machine = Machine::detect(self.uefi, &self.target)
+        working(
+            screen,
+            "Review",
+            "Checking this computer, and the packages to install for known \
+             security problems..."
+        )?;
+        let mut machine = Machine::detect(self.uefi, &self.target)
             .with_disk_details(self.config)
             .with_unknown_services(self.config, self.distro, &self.zoi);
         let mut findings = review::preflight(self.config, &machine);
@@ -2450,6 +2472,19 @@ impl Guided<'_> {
             )?;
             return Ok(None);
         }
+        machine.security = Some(crate::security::check(
+            self.distro,
+            self.config,
+            self.credentials,
+            &crate::install::Options {
+                target: self.target.clone(),
+                zoi: self.zoi.clone(),
+                uefi: self.uefi,
+                secure_boot: machine.secure_boot,
+                security: None
+            },
+            self.place
+        ));
         let warnings: Vec<String> =
             findings.into_iter().map(|f| f.text).collect();
         let review = review::review(
@@ -2481,7 +2516,7 @@ impl Guided<'_> {
             None => format!("Installing {}", self.distro.name)
         };
         if countdown(screen, &what, review::COUNTDOWN_SECS)? {
-            Ok(Some(Outcome::Install))
+            Ok(Some(Outcome::Install(machine.security)))
         } else {
             message(screen, "Cancelled", "Nothing was changed.")?;
             Ok(None)
@@ -4256,7 +4291,8 @@ impl Guided<'_> {
 }
 
 /// Runs the guided installer, filling in `config` and `credentials` for an
-/// installation into `target` with the program `zoi`.
+/// installation into `target` with the program `zoi`. `place` is what the
+/// packages to install are looked at from.
 ///
 /// # Errors
 ///
@@ -4269,7 +4305,8 @@ pub fn guided(
     advanced: bool,
     save_dir: PathBuf,
     target: PathBuf,
-    zoi: String
+    zoi: String,
+    place: Vantage
 ) -> Result<Outcome> {
     // Drivers loaded from a stick are not a configuration.
     let loaded = *config
@@ -4313,6 +4350,7 @@ pub fn guided(
         save_dir,
         target,
         zoi,
+        place,
         bootloader_chosen,
         keymap_chosen: loaded,
         timezone_chosen: loaded || distro.defaults.timezone != "UTC",
@@ -4698,6 +4736,7 @@ mod tests {
             save_dir: PathBuf::new(),
             target: PathBuf::new(),
             zoi: "zoi".to_string(),
+            place: Vantage::DryRun,
             bootloader_chosen: chosen,
             keymap_chosen: false,
             timezone_chosen: false,

@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use zoi_core::progress::KnownProblem;
 use zoi_core::types::SnapshotPolicy;
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::beside::{DiskDetails, parse_filesystems, parse_sfdisk};
@@ -17,6 +18,7 @@ use zoios_installer::disk::{Disk, DiskUse};
 use zoios_installer::distro::Distro;
 use zoios_installer::report::Drive;
 use zoios_installer::review::Machine;
+use zoios_installer::security::SecurityCheck;
 use zoios_installer::shrink::Candidate;
 
 use crate::facts::{DiskInfo, Facts, LiveStatus};
@@ -106,6 +108,53 @@ pub fn inspect(device: &str) -> Result<DiskDetails, String> {
     })
 }
 
+/// The known security problems of what is installed, made up.
+#[must_use]
+pub fn security() -> SecurityCheck {
+    let problem = |id: &str,
+                   package: &str,
+                   version: &str,
+                   severity: &str,
+                   summary: &str,
+                   fixed_in: Option<&str>| KnownProblem {
+        id: id.to_string(),
+        package: format!("#zoidberg@{package}"),
+        version: version.to_string(),
+        severity: severity.to_string(),
+        summary: summary.to_string(),
+        fixed_in: fixed_in.map(str::to_string)
+    };
+    SecurityCheck {
+        problems: vec![
+            problem(
+                "ZSA-2026-D0042",
+                "core/openssl:libs",
+                "3.5.1-1",
+                "critical",
+                "A certificate with a long name overwrites memory",
+                Some("3.5.2")
+            ),
+            problem(
+                "ZSA-2026-C0117",
+                "core/linux",
+                "7.3.11.parlex.1-1",
+                "high",
+                "A local user can become root through io_uring",
+                Some("7.3.12.parlex.1")
+            ),
+            problem(
+                "ZSA-2026-B0008",
+                "main/libarchive",
+                "3.8.1-2",
+                "medium",
+                "Unpacking a damaged RAR archive stops the program",
+                None
+            ),
+        ],
+        unchecked: Vec::new()
+    }
+}
+
 /// The made-up machine, for the checks before installing.
 #[must_use]
 pub fn machine() -> Machine {
@@ -132,7 +181,8 @@ pub fn machine() -> Machine {
         secure_boot: SecureBootState::SetupMode,
         details: None,
         unknown_settings: Vec::new(),
-        unknown_services: Vec::new()
+        unknown_services: Vec::new(),
+        security: Some(security())
     }
 }
 
@@ -224,6 +274,7 @@ pub fn facts() -> Facts {
             }
             _ => Ok(())
         }),
+        security: Arc::new(|_, _, _| security()),
         machine: Arc::new(|config| {
             let mut machine = machine();
             if let Some(device) = match &config.disk {

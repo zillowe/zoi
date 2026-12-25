@@ -86,6 +86,7 @@ mod icons {
             Search,
             Settings,
             Shield,
+            ShieldAlert,
             ShieldCheck,
             SquareTerminal,
             Terminal,
@@ -288,7 +289,8 @@ pub fn load(args: &Args, answers: bool) -> Result<Loaded> {
         options.warning = Some(joined(options.warning.take(), problem));
         config.drivers = None;
     }
-    let facts = Facts::detect(&options.distro, &options.target);
+    let facts =
+        Facts::detect(&options.distro, &options.target, options.dry_run);
     // Firmware in setup mode is an offer to enroll this machine's keys.
     if config.secure_boot.is_none()
         && facts.uefi

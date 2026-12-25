@@ -15,14 +15,16 @@ use std::sync::mpsc::Receiver;
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::beside::DiskDetails;
 use zoios_installer::cleanup::Opened;
-use zoios_installer::config::{InstallConfig, ManualLayout};
+use zoios_installer::config::{Credentials, InstallConfig, ManualLayout};
 use zoios_installer::disk::Disk;
 use zoios_installer::distro::Distro;
 pub use zoios_installer::hardware::{LiveStatus, live_status};
+use zoios_installer::install::Options;
 use zoios_installer::netdisk::NetworkDisk;
 use zoios_installer::offline::Candidate;
 use zoios_installer::report::Drive;
 use zoios_installer::review::Machine;
+use zoios_installer::security::{SecurityCheck, Vantage};
 
 use crate::worker::Message;
 
@@ -31,6 +33,11 @@ pub type InspectFn = dyn Fn(&str) -> Result<DiskDetails, String> + Send + Sync;
 
 /// Looks at the machine for the checks before installing a configuration.
 pub type MachineFn = dyn Fn(&InstallConfig) -> Machine + Send + Sync;
+
+/// Looks for the known security problems of what a configuration installs.
+pub type SecurityFn = dyn Fn(&InstallConfig, &Credentials, &Options) -> SecurityCheck
+    + Send
+    + Sync;
 
 /// Checks that a layout keeping `/home` can replace the system on the disk
 /// described, which the passphrase opens.
@@ -127,6 +134,8 @@ pub struct Facts {
     pub replaceable: Arc<ReplaceableFn>,
     /// Looks at the machine for the checks before installing.
     pub machine: Arc<MachineFn>,
+    /// Looks for the known security problems of what is installed.
+    pub security: Arc<SecurityFn>,
     /// Finds offline package sets.
     pub offline: Arc<OfflineFn>,
     /// Finds the removable drives the log can be saved to.
@@ -225,14 +234,21 @@ fn os_release_version(text: &str) -> String {
 
 impl Facts {
     /// Looks at this machine, for an installation of `distro` into
-    /// `target`.
+    /// `target` (which `dry_run` only shows).
     #[must_use]
-    pub fn detect(distro: &Distro, target: &Path) -> Self {
+    pub fn detect(distro: &Distro, target: &Path, dry_run: bool) -> Self {
         let uefi = zoios_installer::hardware::uefi();
         let target: PathBuf = target.to_path_buf();
         let offline_target = target.clone();
         let drives_target = target.clone();
         let own = distro.id.clone();
+        let installed = distro.clone();
+        // Without root nothing can be synced for the system.
+        let vantage = if dry_run || !zoi_core::utils::is_effective_root() {
+            Vantage::DryRun
+        } else {
+            Vantage::Target
+        };
         Self {
             uefi,
             root: zoi_core::utils::is_effective_root(),
@@ -263,6 +279,15 @@ impl Facts {
             }),
             machine: Arc::new(move |config| {
                 Machine::detect(uefi, &target).with_disk_details(config)
+            }),
+            security: Arc::new(move |config, credentials, options| {
+                zoios_installer::security::check(
+                    &installed,
+                    config,
+                    credentials,
+                    options,
+                    vantage
+                )
             }),
             offline: Arc::new(move || {
                 zoios_installer::offline::detect(&offline_target)

@@ -23,6 +23,7 @@ use crate::config::{
 use crate::disk::{self, DiskUse, PartitionRole};
 use crate::distro::Distro;
 use crate::run::Runner;
+use crate::security::SecurityCheck;
 
 /// Seconds to wait, and allow cancelling, before the disks are written.
 pub const COUNTDOWN_SECS: u64 = 5;
@@ -68,7 +69,10 @@ pub struct Machine {
     pub unknown_settings: Vec<String>,
     /// The services the user added that no package is known to have (see
     /// [`Machine::with_unknown_services`]).
-    pub unknown_services: Vec<String>
+    pub unknown_services: Vec<String>,
+    /// The known security problems of what is installed, once they were
+    /// looked for ([`crate::security::check`]).
+    pub security: Option<SecurityCheck>
 }
 
 impl Machine {
@@ -111,7 +115,8 @@ impl Machine {
             secure_boot: zoi_system::secure_boot::firmware_state(),
             details: None,
             unknown_settings: Vec::new(),
-            unknown_services: Vec::new()
+            unknown_services: Vec::new(),
+            security: None
         }
     }
 
@@ -768,7 +773,10 @@ pub struct Review {
     /// if it does.
     pub formats: Option<String>,
     /// The disk whose system it replaces, keeping `/home`, if it does.
-    pub replaces: Option<String>
+    pub replaces: Option<String>,
+    /// The known security problems of what it installs, if they were looked
+    /// for.
+    pub security: Option<SecurityCheck>
 }
 
 /// What typing a disk's name confirms.
@@ -836,6 +844,12 @@ impl Review {
                 let _ = writeln!(text, "  {line}");
             }
             text.push('\n');
+        }
+        if let Some(security) = &self.security {
+            let _ = writeln!(text, "Security");
+            for line in security.lines() {
+                let _ = writeln!(text, "  {line}");
+            }
         }
         text.trim_end().to_string()
     }
@@ -1795,6 +1809,7 @@ pub fn review(
     };
     Review {
         sections,
+        security: machine.security.clone(),
         erases: match &config.disk {
             Some(DiskConfig::WholeDisk(whole)) => Some(whole.device.clone()),
             _ => None
@@ -1900,7 +1915,8 @@ mod tests {
             secure_boot: zoi_system::secure_boot::SecureBootState::Disabled,
             details: None,
             unknown_settings: Vec::new(),
-            unknown_services: Vec::new()
+            unknown_services: Vec::new(),
+            security: None
         };
         (distro, config, machine)
     }
@@ -2470,5 +2486,29 @@ mod tests {
         assert!(!confirms("yes", "/dev/nvme0n1"));
         assert!(!confirms("", "/dev/nvme0n1"));
         assert!(!confirms("nvme0n", "/dev/nvme0n1"));
+    }
+
+    #[test]
+    fn the_review_tells_the_known_security_problems() {
+        let distro = Distro::builtin().expect("distro");
+        let config = InstallConfig::defaults(&distro);
+        let text = |security: Option<SecurityCheck>| {
+            let machine = Machine {
+                security,
+                ..Machine::default()
+            };
+            review(&config, &Credentials::default(), &distro, &machine).text()
+        };
+        assert!(!text(None).contains("security problems"));
+        assert!(text(Some(SecurityCheck::default())).ends_with(
+            "No known security problems in the packages to install"
+        ));
+        let unknown = SecurityCheck {
+            problems: Vec::new(),
+            unchecked: vec!["the packages: not synced".to_string()]
+        };
+        let text = text(Some(unknown));
+        assert!(!text.contains("No known"), "{text}");
+        assert!(text.contains("Could not check the packages: not"), "{text}");
     }
 }

@@ -14,6 +14,7 @@ use napled::prelude::{ButtonVariant, IconWell};
 use zoios_installer::review::{
     self, Destruction, Machine, Review, Section, Severity
 };
+use zoios_installer::security::{self, SecurityCheck};
 
 use crate::app::{Dialog, Installer, Screen};
 use crate::summary::Page;
@@ -157,9 +158,18 @@ impl Installer {
         let look = self.facts.machine.clone();
         let config = self.config.clone();
         let distro = self.options.distro.clone();
-        let zoi = self.options.zoi.clone();
+        let audit = self.facts.security.clone();
+        let credentials = self.credentials.clone();
+        let options = self.install_options();
         let work = cx.background_executor().spawn(async move {
-            look(&config).with_unknown_services(&config, &distro, &zoi)
+            Machine {
+                security: Some(audit(&config, &credentials, &options)),
+                ..look(&config).with_unknown_services(
+                    &config,
+                    &distro,
+                    &options.zoi
+                )
+            }
         });
         self.reviewing = Some(cx.spawn_in(window, async move |this, cx| {
             let machine = work.await;
@@ -270,11 +280,112 @@ impl Installer {
                     .map(|l| review_line(l));
                 // A long section of short lines goes in two columns.
                 if title == "Software" {
-                    card.child(crate::pages::grid(2, 0., lines.collect()))
+                    card.child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_x(px(20.))
+                            .children(lines)
+                    )
                 } else {
                     card.children(lines)
                 }
             })
+            .into_any_element()
+    }
+
+    /// The known security problems of the packages: a short line, then each.
+    fn security_card(security: &SecurityCheck) -> AnyElement {
+        let clean =
+            security.problems.is_empty() && security.unchecked.is_empty();
+        let (name, color) = if clean {
+            (IconName::ShieldCheck, theme::muted_foreground())
+        } else {
+            (IconName::ShieldAlert, theme::warning_text())
+        };
+        let problems = security.problems.iter().map(|problem| {
+            let tone = match problem.severity.as_str() {
+                "low" => Tone::Neutral,
+                "medium" => Tone::Warning,
+                _ => Tone::Danger
+            };
+            row()
+                .items_start()
+                .gap(px(10.))
+                .py(px(5.))
+                .child(
+                    div()
+                        .w(px(70.))
+                        .flex_shrink_0()
+                        .child(tag(problem.severity.clone(), tone))
+                )
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(13.)).child(format!(
+                            "{} {}",
+                            security::package(problem),
+                            problem.version
+                        )))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme::muted_foreground())
+                                .child(problem.summary.clone())
+                        )
+                )
+                .child(
+                    column()
+                        .flex_shrink_0()
+                        .items_end()
+                        .text_size(px(12.5))
+                        .child(security::fixed(problem))
+                        .child(
+                            div()
+                                .font_family(theme::mono())
+                                .text_size(px(12.))
+                                .text_color(theme::muted_foreground())
+                                .child(problem.id.clone())
+                        )
+                )
+        });
+        panel()
+            .id("review-security")
+            .aria_label(SharedString::from(security.headline()))
+            .aria_description(SharedString::from(security.lines().join("\n")))
+            .px(px(14.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(14.))
+                    .font_weight(theme::heading())
+                    .child(icon(name, 16., color))
+                    .child(security.headline())
+            )
+            .when(!security.problems.is_empty(), |card| {
+                card.child(
+                    div()
+                        .mt(px(4.))
+                        .mb(px(6.))
+                        .text_size(px(12.5))
+                        .text_color(theme::muted_foreground())
+                        .child(security.advice())
+                )
+            })
+            .children(problems)
+            .children(security.unchecked.iter().map(|what| {
+                div()
+                    .mt(px(4.))
+                    .text_size(px(12.5))
+                    .text_color(theme::muted_foreground())
+                    .child(format!("Could not check {what}"))
+            }))
+            .test_support()
             .into_any_element()
     }
 
@@ -305,11 +416,10 @@ impl Installer {
         let Some(state) = self.review.clone() else {
             let content = column()
                 .child(Self::heading("Review the installation", changed))
-                .child(
-                    div()
-                        .mt(px(16.))
-                        .child(info_box("Checking this computer…"))
-                )
+                .child(div().mt(px(16.)).child(info_box(
+                    "Checking this computer, and the packages to install for \
+                     known security problems…"
+                )))
                 .into_any_element();
             let footer = Self::footer(
                 div().into_any_element(),
@@ -371,6 +481,10 @@ impl Installer {
             content = content.child(div().mt(px(10.)).child(
                 Self::review_card(&section.title, &[section], simple, cx)
             ));
+        }
+        if let Some(security) = &state.review.security {
+            content = content
+                .child(div().mt(px(10.)).child(Self::security_card(security)));
         }
         if blocked {
             content = content.child(div().mt(px(12.)).child(findings_box(
@@ -438,8 +552,8 @@ impl Installer {
                                     .text_color(theme::muted_foreground())
                                     .child(match destruction {
                                         Destruction::Erase => {
-                                            "Everything listed above is \
-                                             erased; this cannot be undone."
+                                            "Everything on the disk is erased; \
+                                             this cannot be undone."
                                         }
                                         Destruction::AddPartitions => {
                                             "The new partitions are added; the \

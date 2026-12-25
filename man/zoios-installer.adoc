@@ -53,6 +53,14 @@ _nvme0n1_); then a 5 second countdown starts, and any key cancels it.
 With *--silent*, the review and the checks are printed, a failed check
 stops the installation, and the countdown can be stopped with Ctrl-C.
 
+The review also lists the known security problems of the packages the new
+system gets: how many and the highest severity, then the package, severity,
+summary, ID and fixed version of each. They never stop the installation;
+updating the new system fixes those with a fixed version. The live system's
+package lists are updated first (not with *--dry-run*). What cannot be
+checked is named instead of being passed over in silence. The log has the
+list too.
+
 Passwords show their strength (very weak, weak, moderate, strong) as they
 are typed; one that falls short of the distribution's *passwords* rules is
 only taken after asking.
@@ -166,7 +174,8 @@ erased does not come back. Commands of the configuration run again.
   at, so an answer file can be checked anywhere. What depends on the machine
   (whether the disk is there and large enough) is only checked when
   installing; a time zone, locale or keyboard layout this system does not know
-  is a warning.
+  is a warning. The known security problems are those in the package lists of
+  this system, without the firmware and drivers of the other.
 
 *--bios*::
   With *--check*: check for a computer that starts with BIOS instead of UEFI.

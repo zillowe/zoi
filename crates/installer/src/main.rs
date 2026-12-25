@@ -16,6 +16,7 @@ use zoios_installer::distro::Distro;
 use zoios_installer::install::{self, Options};
 use zoios_installer::review::{self, Machine, Severity};
 use zoios_installer::run::{LOG_DIR, Runner};
+use zoios_installer::security::{self, SecurityCheck, Vantage};
 use zoios_installer::tui::{self, AfterInstall, Outcome};
 use zoios_installer::{answers, disk, hardware};
 
@@ -120,9 +121,23 @@ fn check(
             .map(|finding| finding.text)
         );
     }
+    let security = security::check(
+        distro,
+        config,
+        credentials,
+        &Options {
+            target: PathBuf::from("/mnt"),
+            zoi: zoi.to_string(),
+            uefi,
+            secure_boot: Machine::default().secure_boot,
+            security: None
+        },
+        Vantage::Elsewhere
+    );
     let machine = Machine {
         uefi,
         memory_kib: hardware::memory_kib(),
+        security: Some(security),
         ..Machine::default()
     }
     .with_unknown_settings(config)
@@ -166,6 +181,7 @@ fn unseen_recovery_key(config: &InstallConfig) -> Option<String> {
 
 /// Before a silent installation: checks the machine, prints what will be
 /// done, and counts down so it can still be stopped (not in a dry run).
+/// Returns the known security problems of what is installed.
 fn silent_checks(
     args: &Args,
     distro: &Distro,
@@ -173,13 +189,28 @@ fn silent_checks(
     credentials: &Credentials,
     uefi: bool,
     zoi: &str
-) -> Result<()> {
+) -> Result<SecurityCheck> {
     if let Some(problem) = unseen_recovery_key(config) {
         return Err(anyhow!(problem));
     }
-    let machine = Machine::detect(uefi, &args.target)
+    let mut machine = Machine::detect(uefi, &args.target)
         .with_disk_details(config)
         .with_unknown_services(config, distro, zoi);
+    println!("Checking the packages for known security problems...");
+    let security = security::check(
+        distro,
+        config,
+        credentials,
+        &Options {
+            target: args.target.clone(),
+            zoi: zoi.to_string(),
+            uefi,
+            secure_boot: machine.secure_boot,
+            security: None
+        },
+        place(args)
+    );
+    machine.security = Some(security.clone());
     let mut findings = review::preflight(config, &machine);
     findings.extend(review::credential_findings(config, credentials));
     println!(
@@ -194,7 +225,7 @@ fn silent_checks(
         eprintln!("{label} {}", finding.text);
     }
     if args.dry_run {
-        return Ok(());
+        return Ok(security);
     }
     if review::has_errors(&findings) {
         return Err(anyhow!(
@@ -223,7 +254,17 @@ fn silent_checks(
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     println!();
-    Ok(())
+    Ok(security)
+}
+
+/// What the packages to install are looked at from: without root nothing
+/// can be installed, or synced for the system.
+fn place(args: &Args) -> Vantage {
+    if args.dry_run || !zoi_core::utils::is_effective_root() {
+        Vantage::DryRun
+    } else {
+        Vantage::Target
+    }
 }
 
 /// How to finish by hand, after a silent installation or "Exit".
@@ -500,8 +541,8 @@ fn attempt(
     uefi: bool,
     zoi: &str
 ) -> Result<bool> {
-    if args.silent {
-        silent_checks(args, distro, config, credentials, uefi, zoi)?;
+    let security = if args.silent {
+        Some(silent_checks(args, distro, config, credentials, uefi, zoi)?)
     } else {
         let save_dir = args
             .save_dir
@@ -516,15 +557,16 @@ fn attempt(
             args.advanced,
             save_dir,
             args.target.clone(),
-            zoi.to_string()
+            zoi.to_string(),
+            place(args)
         )? {
-            Outcome::Install => {}
+            Outcome::Install(security) => security,
             Outcome::Abort => {
                 println!("Nothing was installed.");
                 return Ok(false);
             }
         }
-    }
+    };
 
     let log_dir = if zoi_core::utils::is_effective_root() && !args.dry_run {
         PathBuf::from(LOG_DIR)
@@ -544,7 +586,8 @@ fn attempt(
             target: args.target.clone(),
             zoi: zoi.to_string(),
             uefi,
-            secure_boot: zoi_system::secure_boot::firmware_state()
+            secure_boot: zoi_system::secure_boot::firmware_state(),
+            security
         }
     );
     let log = runner
@@ -616,6 +659,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// No program: the packages cannot be asked about.
+    const NO_ZOI: &str = "/nonexistent/zoi";
+
     /// An answer file for a UEFI machine.
     fn answers(distro: &Distro) -> (InstallConfig, Credentials) {
         let mut config = InstallConfig::defaults(distro);
@@ -651,7 +697,7 @@ mod tests {
     fn checking_an_answer_file_tells_what_is_wrong() {
         let distro = Distro::builtin().expect("distro");
         let (mut config, credentials) = answers(&distro);
-        check(&distro, &config, &credentials, true, "zoi")
+        check(&distro, &config, &credentials, true, NO_ZOI)
             .expect("nothing wrong");
         // systemd-boot needs UEFI.
         config.bootloader = Some(zoios_installer::config::BootloaderConfig {
@@ -660,9 +706,9 @@ mod tests {
             timeout: None,
             uki: false
         });
-        assert!(check(&distro, &config, &credentials, false, "zoi").is_err());
+        assert!(check(&distro, &config, &credentials, false, NO_ZOI).is_err());
         let error =
-            check(&distro, &config, &Credentials::default(), true, "zoi")
+            check(&distro, &config, &Credentials::default(), true, NO_ZOI)
                 .expect_err("no administrator");
         assert!(error.to_string().contains("root password"), "{error}");
     }
@@ -679,7 +725,7 @@ mod tests {
         assert_eq!(unseen_recovery_key(&config), None);
         config.after = Some(After::Reboot);
         assert!(unseen_recovery_key(&config).is_some());
-        assert!(check(&distro, &config, &credentials, true, "zoi").is_err());
+        assert!(check(&distro, &config, &credentials, true, NO_ZOI).is_err());
         config.recovery_key = false;
         assert_eq!(unseen_recovery_key(&config), None);
     }

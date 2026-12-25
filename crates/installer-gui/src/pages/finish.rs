@@ -90,15 +90,23 @@ impl Installer {
                     .child(if dry_run {
                         format!("Nothing was changed. The log is {log}.")
                     } else {
-                        format!(
-                            "Remove the installation media, then restart into \
-                             your new system. The log is at {} in the new \
-                             system.",
-                            zoios_installer::run::LOG_DIR.to_string()
-                                + "/install.log"
-                        )
+                        "Remove the installation media, then restart into your \
+                         new system."
+                            .to_string()
                     })
-            );
+            )
+            // On a line of its own, where the path is not broken.
+            .when(!dry_run, |content| {
+                content.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::muted_foreground())
+                        .child(format!(
+                            "The new system has the log: {}/install.log",
+                            zoios_installer::run::LOG_DIR
+                        ))
+                )
+            });
         if enrolled && !dry_run {
             content = content.child(
                 div()
