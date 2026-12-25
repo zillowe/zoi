@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use zoi_core::alternatives::{Alternative, AlternativeStatus};
+use zoi_core::service::{AtBoot, State};
 use zoi_core::types::Scope;
 
 use crate::app::{Load, Options, SoftwareCenter};
@@ -14,6 +16,7 @@ use crate::machine::Personal;
 use crate::model::{
     Category, Change, Installed, Kind, Launch, Picture, Shot, Software, Update
 };
+use crate::upkeep::{Kept, Left, Service, Space, Unused, Upkeep};
 use crate::zoi::{Knowledge, Source};
 
 /// The registry the software comes from.
@@ -287,6 +290,88 @@ pub fn inside(scopes: &[Scope]) -> Inside {
     }
 }
 
+/// What takes up the disk, and what runs in the background.
+#[must_use]
+pub fn upkeep() -> Upkeep {
+    let unused = |name: &str, scope| Unused {
+        package: Linked {
+            name: name.to_string(),
+            source: Some(format!("#{REGISTRY}@core/{name}"))
+        },
+        scope
+    };
+    let service = |unit: &str, about: &str, package: &str| Service {
+        unit: unit.to_string(),
+        about: about.to_string(),
+        package: package.to_string(),
+        scope: Scope::System,
+        state: State::Running,
+        at_boot: AtBoot::Enabled
+    };
+    Upkeep {
+        space: Some(Space {
+            mine: Kept {
+                packages: 18,
+                bytes: 214_000_000,
+                other: 31_000_000
+            },
+            everyones: Kept {
+                packages: 96,
+                bytes: 1_900_000_000,
+                other: 0
+            },
+            unused: Ok(vec![
+                unused("libsass", Scope::User),
+                unused("tree-sitter", Scope::User),
+                unused("aspell", Scope::System),
+            ]),
+            left: Ok(Some(Left {
+                count: 2,
+                size: "38.20 MiB".to_string()
+            }))
+        }),
+        services: Some(Load::Ready(vec![
+            Service {
+                state: State::Failed,
+                ..service("cups.service", "Printing", "cups")
+            },
+            Service {
+                scope: Scope::User,
+                state: State::Stopped,
+                at_boot: AtBoot::Disabled,
+                ..service("btop-log.service", "Keeps the load", "btop")
+            },
+            Service {
+                at_boot: AtBoot::Blocked,
+                state: State::Stopped,
+                ..service("avahi-daemon.service", "Finds devices", "avahi")
+            },
+            service("sshd.service", "Signing in from elsewhere", "openssh"),
+        ]))
+    }
+}
+
+/// A command that two packages have.
+#[must_use]
+pub fn alternatives() -> Vec<AlternativeStatus> {
+    let one = |path: &str, package: &str, priority| Alternative {
+        path: path.to_string(),
+        priority,
+        package: format!("#{REGISTRY}@main/{package}"),
+        sequence: 0
+    };
+    vec![AlternativeStatus {
+        name: "vi".to_string(),
+        link: "/usr/bin/vi".to_string(),
+        current: Some("/usr/bin/nvim".to_string()),
+        manual: true,
+        alternatives: vec![
+            one("/usr/bin/nvim", "neovim", 40),
+            one("/usr/bin/vim", "vim", 50),
+        ]
+    }]
+}
+
 /// How a window for tests is started: it reads and changes nothing.
 #[must_use]
 pub fn options(config: Config) -> Options {
@@ -319,6 +404,8 @@ pub fn fill(center: &mut SoftwareCenter, pictures: Option<&Path>) {
     center.updates = Load::Ready(updates());
     center.history = Load::Ready(history());
     center.notifies = Some(true);
+    center.upkeep = upkeep();
+    center.reads.alternatives = alternatives();
     center.inside = Some((
         format!("#{REGISTRY}@main/btop"),
         Load::Ready(inside(&[Scope::User]))

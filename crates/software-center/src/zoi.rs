@@ -660,17 +660,34 @@ fn together(parts: [(Scope, Result<Outdated>); 2]) -> Result<Outdated> {
 
 /// What is outdated in `scope`.
 fn updates_in(scope: Scope, software: &[Software]) -> Result<Outdated> {
+    let printed = ask(&[
+        "update",
+        "--all",
+        "--dry-run",
+        "--plan-json",
+        "--scope",
+        crate::model::scope_name(scope)
+    ])?;
+    parse_updates(&printed, scope, software)
+}
+
+/// What Zoi prints for `args`, a command that only reads, as the user.
+///
+/// # Errors
+///
+/// Returns why it could not be told, in Zoi's words when it has any.
+pub fn ask(args: &[&str]) -> Result<String> {
     let mut zoi = Command::new(command());
     let output = without_console(&mut zoi)
-        .args(["update", "--all", "--dry-run", "--plan-json", "--scope"])
-        .arg(crate::model::scope_name(scope))
+        .args(args)
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .output()
         .context("Zoi could not be started")?;
     if !output.status.success() {
         bail!("{}", last_error(&String::from_utf8_lossy(&output.stderr)));
     }
-    parse_updates(&String::from_utf8_lossy(&output.stdout), scope, software)
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// `source` without the sub-package it names (`#r@main/gcc:libs`).

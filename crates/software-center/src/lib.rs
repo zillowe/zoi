@@ -29,6 +29,7 @@ pub mod settings;
 pub mod testing;
 pub mod theme;
 pub mod timer;
+pub mod upkeep;
 pub mod widgets;
 pub mod zoi;
 

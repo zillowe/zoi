@@ -32,6 +32,7 @@ use crate::pictures::Pictures;
 use crate::questions::Question;
 use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
+use crate::upkeep::{self, Upkeep};
 use crate::zoi::{self, Knowledge, Said, Source, Stopper};
 use crate::{theme, timer};
 
@@ -338,6 +339,10 @@ pub struct SoftwareCenter {
     pub inside: Option<(String, Load<Inside>)>,
     /// How often that was read: only the last counts.
     opened: usize,
+    /// What the tabs of Maintenance show.
+    pub upkeep: Upkeep,
+    /// How often that was read: only the last counts.
+    looks: usize,
     /// What `system.lua` declares, once the administrator let it be read.
     pub machine: Option<Value>,
     /// Changes to the files not carried out yet.
@@ -419,6 +424,8 @@ impl SoftwareCenter {
             reads: Reads::default(),
             inside: None,
             opened: 0,
+            upkeep: Upkeep::default(),
+            looks: 0,
             machine: None,
             drafts: Drafts::default(),
             for_everyone: false,
@@ -563,6 +570,7 @@ impl SoftwareCenter {
         self.checking = true;
         let round = self.round;
         self.pictures.update(cx, |pictures, _| pictures.retry());
+        self.look_after(cx);
         let cache = self.options.cache.clone();
         cx.spawn(async move |this, cx| {
             let (read, personal, reads) = cx
@@ -732,7 +740,34 @@ impl SoftwareCenter {
             self.look_at_timer(cx);
         }
         self.look_inside(cx);
+        self.look_after(cx);
         cx.notify();
+    }
+
+    /// Reads what the open tab of Maintenance shows, keeping what is there
+    /// until that is here.
+    pub fn look_after(&mut self, cx: &mut Context<Self>) {
+        let View::Maintenance(tab) = self.view else {
+            return;
+        };
+        if !self.options.live {
+            return;
+        }
+        self.looks += 1;
+        let looks = self.looks;
+        cx.spawn(async move |this, cx| {
+            let found =
+                cx.background_spawn(async move { upkeep::read(tab) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.looks == looks
+                    && let Some(found) = found
+                {
+                    this.upkeep.take(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reads what the package is made of whose page is open, keeping what is

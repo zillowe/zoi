@@ -22,7 +22,7 @@ use zoi_software_center::model::{
 use zoi_software_center::pages::{maintenance, sources};
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::Said;
-use zoi_software_center::{testing, theme};
+use zoi_software_center::{testing, theme, upkeep};
 
 /// An open window.
 struct Opened {
@@ -1065,7 +1065,7 @@ fn maintenance_has_only_tabs_with_something_on_them(cx: &mut TestAppContext) {
     opened.click(cx, "place-maintenance");
     for (at, view, button) in [
         ("1", maintenance::Tab::Space, "cache"),
-        ("2", maintenance::Tab::Services, "services"),
+        ("2", maintenance::Tab::Services, "services-all"),
         ("3", maintenance::Tab::Snapshots, "snapshot"),
         ("0", maintenance::Tab::Health, "doctor")
     ] {
@@ -1090,6 +1090,173 @@ fn maintenance_has_only_tabs_with_something_on_them(cx: &mut TestAppContext) {
     });
     assert!(shows(&opened, cx, "doctor".into()));
     assert!(!shows(&opened, cx, "snapshot".into()));
+}
+
+/// Opens `tab` of Maintenance.
+fn maintain(cx: &mut TestAppContext, tab: maintenance::Tab) -> Opened {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| c.go(View::Maintenance(tab), cx));
+    opened
+}
+
+/// Clicks `id`, says yes if `asks`, and gives what Zoi is told and where.
+fn told(
+    opened: &Opened,
+    cx: &mut TestAppContext,
+    id: &'static str,
+    asks: bool
+) -> (Vec<String>, Scope) {
+    opened.click(cx, id);
+    if asks {
+        assert_eq!(opened.actions(cx), [] as [Action; 0], "{id} asks first");
+        opened.click(cx, "confirm");
+    }
+    let task = task(opened, cx).expect("something to do");
+    opened.update(cx, |c, _, cx| {
+        c.finish(Ok(vec!["Done".to_string()]), cx);
+        c.close_dialog(cx);
+    });
+    (task.args, task.scope)
+}
+
+#[gpui_kit::test]
+fn space_is_made(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Space);
+    let store = ["cache", "clear", "--store"];
+    for (id, asks, args, scope) in [
+        (
+            "autoremove",
+            true,
+            &["autoremove", "--scope", "user"][..],
+            Scope::User
+        ),
+        (
+            "autoremove-system",
+            true,
+            &["autoremove", "--scope", "system"],
+            Scope::System
+        ),
+        ("cache", false, &["cache", "list"], Scope::User),
+        ("cache-clear", true, &["cache", "clear"], Scope::User),
+        (
+            "cache-clear-system",
+            true,
+            &["cache", "clear"],
+            Scope::System
+        ),
+        ("store-clear", true, &store, Scope::User),
+        ("store-clear-system", true, &store, Scope::System),
+        (
+            "store-system",
+            false,
+            &["cache", "clear", "--store", "--dry-run"],
+            Scope::System
+        )
+    ] {
+        let (told, where_to) = told(&opened, cx, id, asks);
+        assert_eq!(told, args);
+        assert_eq!(where_to, scope, "{id}");
+    }
+    // What is not there has no button.
+    opened.update(cx, |c, _, cx| {
+        let space = c.upkeep.space.as_mut().expect("it was read");
+        space.unused = Ok(Vec::new());
+        space.left = Ok(None);
+        space.mine = upkeep::Kept::default();
+        cx.notify();
+    });
+    for id in ["autoremove", "cache", "cache-clear", "store-clear"] {
+        assert!(!shows(&opened, cx, id.into()), "{id}");
+    }
+}
+
+#[gpui_kit::test]
+fn services_are_started_and_stopped(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Services);
+    opened.click(cx, tab("services-user", "0"));
+    let unit = "btop-log.service";
+    let own = |args: &[&str]| {
+        let args: Vec<String> = ["service"]
+            .iter()
+            .chain(args)
+            .chain(&["--user", unit])
+            .map(ToString::to_string)
+            .collect();
+        (args, Scope::User)
+    };
+    for (id, asks, args) in [
+        ("start-user-btop-log.service", false, &["start"][..]),
+        (
+            "at-boot-user-btop-log.service",
+            false,
+            &["enable", "--no-start"]
+        ),
+        (
+            "log-user-btop-log.service",
+            false,
+            &["logs", "--lines", "200"]
+        ),
+        ("block-user-btop-log.service", true, &["block"])
+    ] {
+        assert_eq!(told(&opened, cx, id, asks), own(args));
+    }
+    assert!(!shows(&opened, cx, "stop-user-btop-log.service".into()));
+
+    // The blocked one, and the one that runs.
+    opened.click(cx, tab("services-user", "0"));
+    opened.click(cx, tab("services-system", "1"));
+    assert!(!shows(
+        &opened,
+        cx,
+        "start-system-avahi-daemon.service".into()
+    ));
+    let id = "unblock-system-avahi-daemon.service";
+    assert_eq!(
+        told(&opened, cx, id, false).0,
+        ["service", "unblock", "avahi-daemon.service"]
+    );
+    opened.click(cx, tab("services-system", "2"));
+    opened.click(cx, "stop-system-sshd.service");
+    // Nothing else is done with it meanwhile.
+    opened.click(cx, "restart-system-sshd.service");
+    assert_eq!(opened.actions(cx).len(), 1);
+    assert_eq!(
+        task(&opened, cx).map(|task| (task.args, task.scope)),
+        Some((
+            ["service", "stop", "sshd.service"]
+                .map(String::from)
+                .to_vec(),
+            Scope::System
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn a_default_command_is_chosen(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Services);
+    opened.click(cx, tab("alternatives", "0"));
+    assert_eq!(
+        told(&opened, cx, "use-vi-0", false),
+        (
+            ["alt", "set", "vi", "/usr/bin/vim"]
+                .map(String::from)
+                .to_vec(),
+            Scope::System
+        )
+    );
+    assert!(!shows(&opened, cx, "use-vi-1".into()), "it is in use");
+    assert_eq!(told(&opened, cx, "auto-vi", false).0, ["alt", "auto", "vi"]);
+}
+
+#[gpui_kit::test]
+fn security_updates_are_told_of(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Health);
+    assert_eq!(
+        told(&opened, cx, "rebuild", true).0,
+        ["doctor", "--rebuild-db"]
+    );
+    opened.click(cx, "security-updates");
+    assert_eq!(opened.view(cx), View::Updates);
 }
 
 #[gpui_kit::test]

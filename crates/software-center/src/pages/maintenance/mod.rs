@@ -83,9 +83,9 @@ impl SoftwareCenter {
             .map(|tab| (tab, tab.title()))
             .collect();
         let content = match tab {
-            Tab::Health => Self::render_health(cx),
-            Tab::Space => Self::render_space(cx),
-            Tab::Services => Self::render_services(cx),
+            Tab::Health => self.render_health(cx),
+            Tab::Space => self.render_space(cx),
+            Tab::Services => self.render_services(cx),
             Tab::Snapshots => Self::render_snapshots(cx),
             Tab::Startup => Self::render_startup(cx)
         };

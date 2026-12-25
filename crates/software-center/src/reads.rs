@@ -6,6 +6,7 @@
 //! its page is opened instead, and is a [`Load`](crate::app::Load) here
 //! until then.
 
+use zoi_core::alternatives::{self, AlternativeStatus};
 use zoi_core::pin::{self, PinnedPackage};
 use zoi_core::types::Scope;
 
@@ -13,7 +14,9 @@ use zoi_core::types::Scope;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Reads {
     /// The versions held.
-    pub held: Held
+    pub held: Held,
+    /// The commands that several packages have.
+    pub alternatives: Vec<AlternativeStatus>
 }
 
 /// Reads all of it. What cannot be read is taken for empty.
@@ -23,7 +26,8 @@ pub fn read() -> Reads {
         held: Held {
             mine: pin::get_pinned_packages().unwrap_or_default(),
             everyones: pin::get_system_pinned_packages().unwrap_or_default()
-        }
+        },
+        alternatives: alternatives::status().unwrap_or_default()
     }
 }
 

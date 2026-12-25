@@ -30,9 +30,13 @@ installed, its services and its commands. A package installed both for the user
 and for everyone has all of that twice; Zoi goes back to an older version only
 where a package is installed once.
 
-Maintenance has a tab for each thing to look after: Health checks Zoi and what
-is installed, Space deletes what is not needed, and Services shows what runs in
-the background and which of several commands is used. Snapshots is there where
+Maintenance has a tab for each thing to look after. Health checks Zoi and what
+is installed, and repairs the list of installed packages. Space shows how much
+Zoi keeps on the disk, and deletes packages nothing needs, downloads, and what
+stopped installs left. Services starts, stops and blocks the services of
+installed packages, says whether they start with the computer, shows their
+logs, and chooses which program is used for a command that several packages
+have. Snapshots is there where
 snapshots of the system are taken, and Startup on ZoiOS. Sources has the
 registries, the keys that are trusted and the extensions of Zoi.
 

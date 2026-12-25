@@ -621,6 +621,13 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             c.go_top(View::Maintenance(tab), window, cx);
         });
     }
+    let services = |c: &mut SoftwareCenter,
+                    _: &mut Window,
+                    cx: &mut Context<SoftwareCenter>| {
+        c.go(View::Maintenance(maintenance::Tab::Services), cx);
+    };
+    let open = [("alternatives", "0"), ("services-system", "2")];
+    shots.shot_after("19b-maintenance-services", wide, services, &open, true);
     shots.shot("22-terminal", wide, |c, _, cx| {
         c.go(View::Terminal, cx);
     });

@@ -181,7 +181,8 @@ fn source_of(manifest: &InstallManifest) -> String {
 
 /// The package a record names (`zoi:#zoidberg@core/gcc:libs@15.2.0`, or
 /// `apt:libfoo` for one of another package manager).
-fn linked(record: &str) -> Linked {
+#[must_use]
+pub fn linked(record: &str) -> Linked {
     let id = record.strip_prefix("zoi:").unwrap_or(record).trim();
     let Some(slash) = id.starts_with('#').then(|| id.rfind('/')).flatten()
     else {
