@@ -780,7 +780,8 @@ fn a_downgraded_dependency_stays_a_dependency() {
     };
     local::update_manifest_reason(&installed, reason.clone()).expect("reason");
 
-    cmd::downgrade::run("dep", Some("1.0.0"), true, None).expect("downgrade");
+    cmd::downgrade::run("dep", Some("1.0.0"), None, true, None)
+        .expect("downgrade");
 
     let build = build_of("dep", Scope::User).expect("installed");
     assert_eq!(build.version, "1.0.0");
@@ -1066,7 +1067,8 @@ fn an_offline_downgrade_needs_the_checksum_of_that_version() {
     fixture.publish_update("dep");
     let archive = Fixture::cache_archive("dep", "1.0.0");
     fixture.installed("dep", "2.0.0", Scope::User);
-    let downgrade = || cmd::downgrade::run("dep", Some("1.0.0"), true, None);
+    let downgrade =
+        || cmd::downgrade::run("dep", Some("1.0.0"), None, true, None);
     let mut note = archive.clone().into_os_string();
     note.push(".hash");
 
@@ -1173,7 +1175,8 @@ fn a_downgrade_activates_the_version_in_the_store() {
     };
     local::update_manifest_reason(&current, reason.clone()).expect("reason");
 
-    cmd::downgrade::run("dep", Some("1.0.0"), true, None).expect("downgrade");
+    cmd::downgrade::run("dep", Some("1.0.0"), None, true, None)
+        .expect("downgrade");
 
     let build = build_of("dep", Scope::User).expect("installed");
     assert_eq!(build.version, "1.0.0");
@@ -1190,7 +1193,8 @@ fn a_downgrade_needs_the_archive_for_files_outside_the_store() {
     fixture.installed_with("dep", &[(SHARED, "dep")]);
     fixture.installed("dep", "2.0.0", Scope::User);
     fs::remove_file(place_of(SHARED)).expect("2.0.0 does not have it");
-    let downgrade = || cmd::downgrade::run("dep", Some("1.0.0"), true, None);
+    let downgrade =
+        || cmd::downgrade::run("dep", Some("1.0.0"), None, true, None);
 
     let error = format!("{:#}", downgrade().expect_err("no archive"));
     assert!(error.contains("outside the package store"), "{error}");
@@ -1223,7 +1227,7 @@ fn a_rollback_takes_files_outside_the_store_from_the_archive() {
     local::write_manifest(&current).expect("write manifest");
     write_at(SHARED, "new");
 
-    cmd::rollback::run("dep", true, None).expect_err("no archive");
+    cmd::rollback::run("dep", None, true, None).expect_err("no archive");
     assert_eq!(version_of("dep").as_deref(), Some("2.0.0"));
     assert_eq!(read_at(SHARED), "new");
 
@@ -1232,7 +1236,7 @@ fn a_rollback_takes_files_outside_the_store_from_the_archive() {
     let mut note = archive.clone().into_os_string();
     note.push(".hash");
     fs::write(&note, checksum(&archive)).expect("note");
-    cmd::rollback::run("dep", true, None).expect("from the archive");
+    cmd::rollback::run("dep", None, true, None).expect("from the archive");
     let build = build_of("dep", Scope::User).expect("installed");
     assert_eq!(build.version, "1.0.0");
     assert_eq!(build.reason, reason);
@@ -1249,7 +1253,8 @@ fn a_cached_version_from_before_the_epoch_can_be_downgraded_to() {
     current.epoch = 1;
     local::write_manifest(&current).expect("write manifest");
 
-    cmd::downgrade::run("dep", Some("9.0.0"), true, None).expect("downgrade");
+    cmd::downgrade::run("dep", Some("9.0.0"), None, true, None)
+        .expect("downgrade");
 
     let build = build_of("dep", Scope::User).expect("installed");
     assert_eq!(build.store_version(), "9.0.0-1");

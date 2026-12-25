@@ -268,7 +268,7 @@ distribution (os-release's *VERSION_ID*, last seen in
 /var/lib/zoi/os-version), with os-release's *ZOIOS_RELEASE_NOTES_URL* (else
 *HOME_URL*).
 
-*downgrade*, *dg* _PACKAGE_ [_VERSION_]::
+*downgrade*, *dg* _PACKAGE_ [_VERSION_] [*--scope*=_SCOPE_]::
   Install an older version of an installed package, in the scope it is
   installed in. Without _VERSION_, the versions in the local store and archive
   cache (full versions, *[epoch_]version-revision*) are offered in a selection
@@ -281,7 +281,7 @@ distribution (os-release's *VERSION_ID*, last seen in
   not root). Offline, a cached archive needs the checksum noted when it was
   last checked or a valid signature.
 
-*rollback* _PACKAGE_::
+*rollback* _PACKAGE_ [*--scope*=_SCOPE_]::
   Roll a package back to the newest stored version that is older than the
   installed one, restoring its shims, completions, database record and
   lockfile entry. A version that cannot be activated from the store (it
@@ -294,7 +294,7 @@ distribution (os-release's *VERSION_ID*, last seen in
   version rolled back to. The rollback is recorded as a transaction, so
   *transaction undo* returns to the version rolled back from.
 
-*pin* [_PACKAGE_[@_RANGE_] [_VERSION_]] [*--max* _VERSION_] [*--forbid*]::
+*pin* [_PACKAGE_[@_RANGE_] [_VERSION_]] [*--max* _VERSION_] [*--forbid*] [*--scope*=_SCOPE_]::
   Lock a package. Every resolution (install, update, the dependencies of
   other packages) respects the lock, and a plan that needs something else
   fails naming it. *pin* _PACKAGE_ keeps the installed version, *pin*
@@ -303,14 +303,15 @@ distribution (os-release's *VERSION_ID*, last seen in
   *pin* '_PACKAGE_@<2' or *--max* _VERSION_ allows only that range, and
   *--forbid* never installs the package. A lock names the package, so it
   covers all of its sub-packages and every way of writing it (*name*,
-  *@repo/name*, *name:sub*); a new lock replaces the old one. *pin list* (or
+  *@repo/name*, *name:sub*); a new lock replaces the old one. *--scope* says
+  which installed version to keep when there are several. *pin list* (or
   *pin* alone) shows the locks and their kinds.
 
 *unpin* _PACKAGE_::
   Remove a package's lock. For a lock that kept a version, also clears the
   shim version preference.
 
-*mark*, *m* _PACKAGES_... (*--as-dependency* | *--as-explicit*)::
+*mark*, *m* _PACKAGES_... (*--as-dependency* | *--as-explicit*) [*--scope*=_SCOPE_]::
   Change the installation reason of a package. *--as-dependency*
   (alias *--asdeps*) marks packages as dependencies; *--as-explicit*
   (alias *--asexpl*) marks them as explicitly installed. Only the installed
@@ -389,7 +390,8 @@ package (as `name:sub`) instead of one row per package.
   counted; *zoi tree* lists them.
 +
 *--raw*:: Print the unformatted package definition. *--purl*:: Resolve
-using the PURL specification.
+using the PURL specification. *--scope*=_SCOPE_:: Show the status of the
+package installed in _SCOPE_.
 
 *search*, *s* _TERM_ [_OPTIONS_]::
   Search for packages by name or description.
@@ -421,8 +423,8 @@ the databases already match.
 *-f*, *--force*:: Overwrite an existing zoi.lua. Without it, `init` refuses
 rather than risk clobbering an existing project.
 
-*files* _PACKAGE_::
-  List all files owned by an installed package, in any scope; when several
+*files* _PACKAGE_ [*--scope*=_SCOPE_]::
+  List all files owned by an installed package, in any scope or in _SCOPE_; when several
   installed packages match, Zoi asks which. The name of a split package
   lists the files of each of its installed sub-packages. Its recipe does not
   need to be in a registry.
@@ -518,8 +520,9 @@ the package that ships its debug info); sources are not served.
 *-r*, *--reverse*:: Show the packages in the synced registries that depend
   on them at runtime, recursively, instead (alias *--invert*).
 
-*why* _PACKAGE_::
-  Explain why a package is installed (direct request or dependency chain).
+*why* _PACKAGE_ [*--scope*=_SCOPE_]::
+  Explain why a package is installed (direct request or dependency chain),
+  in _SCOPE_ when it is in several.
 
 *man* _PACKAGE_|_PAGE_ [_OPTIONS_]::
   Show a manual page with the system *man* viewer (falling back to

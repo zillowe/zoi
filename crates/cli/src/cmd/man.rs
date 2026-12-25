@@ -175,15 +175,15 @@ fn index_has_package(indexes: &[(String, ManIndex)], name: &str) -> bool {
 /// recipe or archive that no registry knows: from the definition the store
 /// keeps, else from its install manifest.
 fn installed_package(term: &str) -> Option<(types::Package, Option<String>)> {
-    let (manifest, path) = crate::cmd::show::installed_definition(term)
+    let (manifest, path) = crate::cmd::show::installed_definition(term, None)
         .or_else(|| {
-            let request = resolve::parse_source_string(term).ok()?;
-            let manifest = local::get_installed_packages()
-                .ok()?
-                .into_iter()
-                .find(|m| m.name == request.name)?;
-            Some((manifest, std::path::PathBuf::new()))
-        })?;
+        let request = resolve::parse_source_string(term).ok()?;
+        let manifest = local::get_installed_packages()
+            .ok()?
+            .into_iter()
+            .find(|m| m.name == request.name)?;
+        Some((manifest, std::path::PathBuf::new()))
+    })?;
     let mut pkg = path
         .to_str()
         .filter(|p| !p.is_empty())

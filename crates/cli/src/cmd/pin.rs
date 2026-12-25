@@ -109,16 +109,26 @@ pub struct LockRequest<'a> {
     /// The newest version allowed (`--max`).
     pub max: Option<&'a str>,
     /// Never install the package (`--forbid`).
-    pub forbid: bool
+    pub forbid: bool,
+    /// Keep the version installed in this scope (`--scope`).
+    pub scope: Option<types::Scope>
 }
 
-/// The version of `name` installed in any scope, if it is installed.
-fn installed_version(name: &str) -> Option<String> {
-    local::get_installed_packages_with_type()
-        .ok()?
+/// The different versions of `name` that are installed, in the scope `only` or
+/// in any.
+fn installed_versions(name: &str, only: Option<types::Scope>) -> Vec<String> {
+    let mut versions: Vec<String> = local::get_installed_packages()
+        .unwrap_or_default()
         .into_iter()
-        .find(|pkg| pkg.name.eq_ignore_ascii_case(name))
+        .filter(|pkg| {
+            pkg.name.eq_ignore_ascii_case(name)
+                && only.is_none_or(|scope| pkg.scope == scope)
+        })
         .map(|pkg| pkg.version)
+        .collect();
+    versions.sort();
+    versions.dedup();
+    versions
 }
 
 /// Locks a package (see [`LockRequest`]): `zoi pin foo [version]` keeps a
@@ -151,7 +161,7 @@ pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
         let name = resolve::resolve_package_and_version(base, None, true, yes)
             .map(|(pkg, ..)| pkg.name)
             .or_else(|_| resolve::parse_source_string(base).map(|r| r.name))?;
-        if installed_version(&name).is_some() {
+        if !installed_versions(&name, None).is_empty() {
             eprintln!(
                 "{} {name} is installed: it stays, but nothing may install, \
                  update or depend on it. Remove it with: zoi uninstall {name}",
@@ -226,14 +236,27 @@ pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
                     .or_else(|_| {
                         resolve::parse_source_string(base).map(|r| r.name)
                     })?;
-            let installed = installed_version(&name).ok_or_else(|| {
-                anyhow!(
-                    "{name} is not installed, so there is no version to keep: \
-                     name one (zoi pin {name} <version>)."
-                )
-            })?;
-            let (_, rest) = zoi_core::version::split_epoch(&installed);
-            zoi_core::version::split_revision(rest).0.to_string()
+            match installed_versions(&name, request.scope).as_slice() {
+                [version] => version.clone(),
+                [] => {
+                    let place = request
+                        .scope
+                        .map(|scope| format!(" in {scope:?} scope"))
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    return Err(anyhow!(
+                        "{name} is not installed{place}, so there is no \
+                         version to keep: name one (zoi pin {name} <version>)."
+                    ));
+                }
+                several => {
+                    return Err(anyhow!(
+                        "Several versions of {name} are installed ({}): name \
+                         the one to keep, or the scope it is in with --scope.",
+                        several.join(", ")
+                    ));
+                }
+            }
         }
     };
     run_keep(base, &version, yes, true)

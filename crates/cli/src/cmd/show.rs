@@ -13,9 +13,11 @@ use crate::utils;
 /// The installed package `term` names (`name`, `name:sub` or
 /// `@repo/name`), with the definition the store keeps for it: for a package
 /// installed from a local recipe or archive, which no registry knows.
-/// `None` when nothing installed matches, or its definition was not kept.
+/// Only those in the scope `only` count, when it is given. `None` when nothing
+/// installed matches, or its definition was not kept.
 pub(crate) fn installed_definition(
-    term: &str
+    term: &str,
+    only: Option<types::Scope>
 ) -> Option<(types::InstallManifest, std::path::PathBuf)> {
     let request = resolve::parse_source_string(term).ok()?;
     let mut manifests: Vec<types::InstallManifest> =
@@ -24,6 +26,7 @@ pub(crate) fn installed_definition(
             .into_iter()
             .filter(|m| {
                 m.name == request.name
+                    && only.is_none_or(|scope| m.scope == scope)
                     && request.repo.as_ref().is_none_or(|r| *r == m.repo)
                     && request
                         .sub_package
@@ -43,7 +46,8 @@ pub(crate) fn installed_definition(
 ///
 /// This command fetches and parses the package definition (possibly from a
 /// PURL), and prints metadata such as description, version, dependencies, and
-/// installation status. Dependencies are only counted: `zoi tree` lists
+/// installation status: of the copy in the scope `only`, when it is given.
+/// Dependencies are only counted: `zoi tree` lists
 /// them.
 ///
 /// # Errors
@@ -52,7 +56,12 @@ pub(crate) fn installed_definition(
 /// - PURL fetching fails.
 /// - The package source cannot be resolved.
 /// - The package definition cannot be parsed.
-pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
+pub fn run(
+    source: &str,
+    raw: bool,
+    purl: bool,
+    only: Option<types::Scope>
+) -> Result<()> {
     let mut source_str = source.trim().to_string();
     if purl {
         println!(
@@ -83,7 +92,7 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
                 }
                 (resolved.path, resolved.repo_name, resolved.registry_handle)
             }
-            Err(e) => match installed_definition(source) {
+            Err(e) => match installed_definition(source, only) {
                 Some((manifest, path)) => {
                     (path, Some(manifest.repo), Some(manifest.registry_handle))
                 }
@@ -115,7 +124,7 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
             .unwrap_or_else(|_| "N/A".to_string())
     }));
 
-    let installed_manifest = match find_installed_manifest(&request) {
+    let installed_manifest = match find_installed_manifest(&request, only) {
         Ok(manifest) => manifest,
         Err(e) => {
             eprintln!("Warning: could not check installation status: {e}");
@@ -257,19 +266,13 @@ fn dependency_summary(pkg: &types::Package, source: &str) -> String {
     )
 }
 
-/// Finds the installed manifest for a package request.
+/// Finds the installed manifest for a package request, in the scope `only` or
+/// in any.
 fn find_installed_manifest(
-    request: &crate::pkg::resolve::PackageRequest
+    request: &crate::pkg::resolve::PackageRequest,
+    only: Option<types::Scope>
 ) -> Result<Option<types::InstallManifest>> {
-    let mut candidates = Vec::new();
-    for scope in [
-        types::Scope::User,
-        types::Scope::System,
-        types::Scope::Project
-    ] {
-        candidates
-            .extend(local::find_installed_manifests_matching(request, scope)?);
-    }
+    let candidates = crate::cmd::installed_select::candidates(request, only)?;
 
     if candidates.is_empty() {
         return Ok(None);

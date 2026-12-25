@@ -1,10 +1,11 @@
 //! Rolling back packages and transactions.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 use crate::pkg::{self};
 
-/// Rolls back a specific package to its previous state.
+/// Rolls back a specific package, the one in the scope `only` when it is
+/// given, to its previous state.
 ///
 /// This looks for an installed package matching the name and triggers a
 /// rollback operation.
@@ -15,37 +16,31 @@ use crate::pkg::{self};
 /// fails.
 pub fn run(
     package_name: &str,
+    only: Option<pkg::types::Scope>,
     yes: bool,
     plugin_manager: Option<&crate::pkg::plugin::PluginManager>
 ) -> Result<()> {
     let request = pkg::resolve::parse_source_string(package_name)?;
-    let mut candidates = Vec::new();
-    for scope in [
-        pkg::types::Scope::User,
-        pkg::types::Scope::System,
-        pkg::types::Scope::Project
-    ] {
-        candidates.extend(pkg::local::find_installed_manifests_matching(
-            &request, scope
-        )?);
-    }
+    let candidates = crate::cmd::installed_select::candidates(&request, only)?;
     if candidates.is_empty() && request.sub_package.is_none() {
         // A split package's name stands for its installed sub-packages.
         let subs = crate::cmd::utils::expand_split_packages(
             &[package_name.to_string()],
             "Rolling back",
-            None
+            only
         )?;
         if subs.len() > 1 || subs.first().is_some_and(|s| s != package_name) {
             for sub in &subs {
-                run(sub, yes, plugin_manager)?;
+                run(sub, only, yes, plugin_manager)?;
             }
             return Ok(());
         }
     }
     if candidates.is_empty() {
-        return Err(zoi_core::progress::Code::NotInstalled
-            .mark(anyhow!("Package '{package_name}' is not installed.")));
+        return Err(crate::cmd::installed_select::not_installed(
+            package_name,
+            only
+        ));
     }
     let chosen = crate::cmd::installed_select::choose_installed_manifest(
         package_name,

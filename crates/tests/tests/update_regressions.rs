@@ -518,6 +518,66 @@ fn rollback_by_name_never_picks_a_scope_on_its_own() {
 
     let err = rollback::run("both", true).expect_err("ambiguous");
     assert!(err.to_string().contains("Ambiguous"), "{err}");
+
+    // Nor do the commands, which can be told.
+    let err = zoi::cmd::rollback::run("both", None, true, None)
+        .expect_err("ambiguous");
+    assert!(err.to_string().contains("--scope"), "{err}");
+    let err = zoi::cmd::rollback::run(
+        "both",
+        Some(types::Scope::Project),
+        true,
+        None
+    )
+    .expect_err("not there");
+    assert!(err.to_string().contains("project scope"), "{err}");
+}
+
+#[test]
+fn scope_picks_one_of_two_installed_copies() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+
+    local::write_manifest(&manifest("both", None, "1.0.0", "1"))
+        .expect("write");
+    let mut system = manifest("both", None, "2.0.0", "1");
+    system.scope = types::Scope::System;
+    local::write_manifest(&system).expect("write");
+    let user = Some(types::Scope::User);
+
+    let names = ["both".to_string()];
+    zoi::cmd::mark::run(&names, true, false, user).expect("mark");
+    let reasons: Vec<bool> = [types::Scope::User, types::Scope::System]
+        .into_iter()
+        .flat_map(|scope| {
+            local::get_installed_manifests_in_scope(scope).expect("installed")
+        })
+        .map(|m| matches!(m.reason, types::InstallReason::Direct))
+        .collect();
+    assert_eq!(reasons, [false, true], "only the user's was marked");
+
+    for run in [zoi::cmd::files::run, zoi::cmd::why::run] {
+        run("both", user).expect("the user's");
+        run("both", Some(types::Scope::Project)).expect_err("not there");
+    }
+
+    // Which version to keep cannot be told from two.
+    let pin = |scope| {
+        zoi::cmd::pin::run_lock(
+            "both",
+            &zoi::cmd::pin::LockRequest {
+                scope,
+                ..Default::default()
+            },
+            true
+        )
+    };
+    let error = pin(None).expect_err("two versions").to_string();
+    assert!(error.contains("--scope"), "{error}");
+    // No registry has the package, so pinning it ends there.
+    let error = pin(user).expect_err("no recipe").to_string();
+    assert!(!error.contains("--scope"), "{error}");
 }
 
 #[test]
@@ -530,10 +590,11 @@ fn mark_and_files_work_without_a_registry_recipe() {
     gone.installed_files = vec!["${pkgstore}/bin/gone".to_string()];
     local::write_manifest(&gone).expect("write");
 
-    zoi::cmd::files::run("gone").expect("files of an installed package");
-    zoi::cmd::files::run("absent").expect_err("not installed");
+    zoi::cmd::files::run("gone", None).expect("files of an installed package");
+    zoi::cmd::files::run("absent", None).expect_err("not installed");
 
-    zoi::cmd::mark::run(&["gone".to_string()], true, false).expect("mark");
+    zoi::cmd::mark::run(&["gone".to_string()], true, false, None)
+        .expect("mark");
     assert!(matches!(
         installed("gone").first().map(|m| &m.reason),
         Some(types::InstallReason::Dependency { .. })

@@ -6,7 +6,7 @@ use colored::Colorize;
 
 use crate::pkg::{db, local, recorder, resolve, types};
 
-/// Runs the `mark` command.
+/// Runs the `mark` command, for the packages in the scope `only`, or in any.
 ///
 /// Only the installed package is consulted: its manifest, database row and
 /// lockfile entry get the new reason, and nothing else about them changes,
@@ -22,7 +22,8 @@ use crate::pkg::{db, local, recorder, resolve, types};
 pub fn run(
     package_names: &[String],
     as_dependency: bool,
-    as_explicit: bool
+    as_explicit: bool,
+    only: Option<types::Scope>
 ) -> Result<()> {
     let new_reason = if as_dependency {
         types::InstallReason::Dependency {
@@ -47,20 +48,13 @@ pub fn run(
         println!("Marking '{}' as {}...", name.blue().bold(), reason_str);
 
         let request = resolve::parse_source_string(name)?;
-        let mut candidates = Vec::new();
-        for scope in [
-            types::Scope::User,
-            types::Scope::System,
-            types::Scope::Project
-        ] {
-            candidates.extend(local::find_installed_manifests_matching(
-                &request, scope
-            )?);
-        }
+        let candidates =
+            crate::cmd::installed_select::candidates(&request, only)?;
         if candidates.is_empty() {
             eprintln!(
-                "{}: Package '{name}' is not installed.",
-                "Error".red().bold()
+                "{}: {}",
+                "Error".red().bold(),
+                crate::cmd::installed_select::not_installed(name, only)
             );
             failed += 1;
             continue;

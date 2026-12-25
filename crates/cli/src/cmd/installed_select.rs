@@ -1,6 +1,7 @@
 //! Utilities for selecting from multiple installed versions of a package.
 
 use std::collections::HashMap;
+use std::io::IsTerminal as _;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -89,13 +90,57 @@ fn build_candidate_displays(
         .collect()
 }
 
+/// The installed packages `request` names, only those in the scope `only` when
+/// one is given (`--scope`).
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+pub fn candidates(
+    request: &crate::pkg::resolve::PackageRequest,
+    only: Option<types::Scope>
+) -> Result<Vec<types::InstallManifest>> {
+    let mut found = Vec::new();
+    for scope in scopes(only) {
+        found.extend(local::find_installed_manifests_matching(request, scope)?);
+    }
+    Ok(found)
+}
+
+/// The scope `only`, or every one.
+pub fn scopes(only: Option<types::Scope>) -> Vec<types::Scope> {
+    match only {
+        Some(scope) => vec![scope],
+        None => vec![
+            types::Scope::User,
+            types::Scope::System,
+            types::Scope::Project,
+        ]
+    }
+}
+
+/// The error for a package that is not installed, or not in the scope `only`.
+pub fn not_installed(
+    package_name: &str,
+    only: Option<types::Scope>
+) -> anyhow::Error {
+    zoi_core::progress::Code::NotInstalled.mark(match only {
+        Some(scope) => anyhow!(
+            "Package '{package_name}' is not installed in {} scope.",
+            scope_label(scope)
+        ),
+        None => anyhow!("Package '{package_name}' is not installed.")
+    })
+}
+
 /// Prompts the user to select an installed manifest from a list of candidates.
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - The candidates list is empty.
-/// - Multiple candidates exist and `yes` is true (non-interactive mode).
+/// - Multiple candidates exist, and `yes` is true or there is no terminal to
+///   ask on.
 /// - User interaction fails.
 ///
 /// # Panics
@@ -116,11 +161,24 @@ pub fn choose_installed_manifest(
             .expect("should have at least one candidate")
             .clone());
     }
-    if yes {
-        return Err(anyhow!(
-            "Package '{package_name}' matches multiple installed packages. \
-             Use an explicit source like '#handle@repo/name[:sub]@version'."
-        ));
+    if yes || !std::io::stdin().is_terminal() {
+        let mut found: Vec<&str> =
+            candidates.iter().map(|m| scope_label(m.scope)).collect();
+        found.sort_unstable();
+        found.dedup();
+        return Err(if found.len() == candidates.len() {
+            anyhow!(
+                "Package '{package_name}' is installed in several scopes \
+                 ({}). Name one with --scope.",
+                found.join(", ")
+            )
+        } else {
+            anyhow!(
+                "Package '{package_name}' matches multiple installed \
+                 packages. Use an explicit source like \
+                 '#handle@repo/name[:sub]@version'."
+            )
+        });
     }
 
     let displays = build_candidate_displays(candidates);

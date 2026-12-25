@@ -1,29 +1,24 @@
 //! Logic for the `why` command.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use colored::Colorize;
 
 use crate::pkg::{local, resolve, types};
 
-/// Run the why command.
+/// Run the why command, for the package in the scope `only`, or in any.
 ///
 /// # Errors
 ///
 /// Returns an error if the package is not installed or if there is an error
 /// reading the package metadata or dependents.
-pub fn run(package_name: &str) -> Result<()> {
+pub fn run(package_name: &str, only: Option<types::Scope>) -> Result<()> {
     let request = resolve::parse_source_string(package_name)?;
-    let mut candidates = Vec::new();
-    for scope in [
-        types::Scope::User,
-        types::Scope::System,
-        types::Scope::Project
-    ] {
-        candidates
-            .extend(local::find_installed_manifests_matching(&request, scope)?);
-    }
+    let candidates = crate::cmd::installed_select::candidates(&request, only)?;
     if candidates.is_empty() {
-        return Err(anyhow!("Package '{package_name}' is not installed."));
+        return Err(crate::cmd::installed_select::not_installed(
+            package_name,
+            only
+        ));
     }
     let manifest = crate::cmd::installed_select::choose_installed_manifest(
         package_name,

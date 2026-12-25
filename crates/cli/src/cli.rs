@@ -275,6 +275,16 @@ pub enum InstallScope {
     Project
 }
 
+impl From<InstallScope> for crate::pkg::types::Scope {
+    fn from(scope: InstallScope) -> Self {
+        match scope {
+            InstallScope::User => Self::User,
+            InstallScope::System => Self::System,
+            InstallScope::Project => Self::Project
+        }
+    }
+}
+
 /// Subcommands for `zoi alt`, which manages alternative implementations.
 ///
 /// Separate from the main command enum because `Alt` carries its own
@@ -552,7 +562,10 @@ enum Commands {
         raw: bool,
         /// Use PURL (Package URL) specification for resolving package
         #[arg(long)]
-        purl: bool
+        purl: bool,
+        /// Show the installed copy of this scope
+        #[arg(long, value_enum)]
+        scope: Option<InstallScope>
     },
 
     /// Lock a package: keep its version, hold it to a range, or forbid it
@@ -577,7 +590,10 @@ enum Commands {
         max: Option<String>,
         /// Never install the package
         #[arg(long, conflicts_with_all = ["version", "max"])]
-        forbid: bool
+        forbid: bool,
+        /// Keep the version installed in this scope, when both have one
+        #[arg(long, value_enum, conflicts_with_all = ["version", "max", "forbid"])]
+        scope: Option<InstallScope>
     },
 
     /// Find which package provides a specific command or file
@@ -661,7 +677,11 @@ enum Commands {
 
         /// Mark packages as explicitly installed
         #[arg(long, aliases = ["asexpl"], conflicts_with = "as_dependency")]
-        as_explicit: bool
+        as_explicit: bool,
+
+        /// Only packages installed in this scope
+        #[arg(long, value_enum)]
+        scope: Option<InstallScope>
     },
 
     /// Updates one or more packages to their latest versions
@@ -810,7 +830,10 @@ enum Commands {
     Why {
         /// The package identifier.
         #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package_name: String
+        package_name: String,
+        /// Only the copy installed in this scope
+        #[arg(long, value_enum)]
+        scope: Option<InstallScope>
     },
 
     /// Find which package owns a file
@@ -825,7 +848,10 @@ enum Commands {
     Files {
         /// The package identifier.
         #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: String
+        package: String,
+        /// Only the copy installed in this scope
+        #[arg(long, value_enum)]
+        scope: Option<InstallScope>
     },
 
     /// Inspect and choose alternative implementations
@@ -1059,7 +1085,11 @@ enum Commands {
         /// The older version to install (1.2.0, or 1.2.0-2 for that build);
         /// asked for when left out
         #[arg(value_name = "VERSION")]
-        version: Option<String>
+        version: Option<String>,
+
+        /// Only the copy installed in this scope
+        #[arg(long, value_enum)]
+        scope: Option<InstallScope>
     },
 
     /// Manage Zoi extensions
@@ -1070,7 +1100,10 @@ enum Commands {
     Rollback {
         /// The package identifier.
         #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: String
+        package: String,
+        /// Only the copy installed in this scope
+        #[arg(long, value_enum)]
+        scope: Option<InstallScope>
     },
 
     /// Shows a manual page: a package's, a program's, or one by name
@@ -1880,16 +1913,23 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Show {
                 package_name,
                 raw,
-                purl
-            } => cmd::show::run(&package_name, raw, purl),
+                purl,
+                scope
+            } => {
+                cmd::show::run(&package_name, raw, purl, scope.map(Into::into))
+            }
             Commands::Pin {
                 package,
                 version,
                 max,
-                forbid
+                forbid,
+                scope
             } => match package.as_deref() {
                 Some("list") | None
-                    if version.is_none() && max.is_none() && !forbid =>
+                    if version.is_none()
+                        && max.is_none()
+                        && !forbid
+                        && scope.is_none() =>
                 {
                     cmd::pin::list()
                 }
@@ -1898,7 +1938,8 @@ fn run_command_line() -> anyhow::Result<()> {
                     &cmd::pin::LockRequest {
                         version: version.as_deref(),
                         max: max.as_deref(),
-                        forbid
+                        forbid,
+                        scope: scope.map(Into::into)
                     },
                     cli.yes
                 ),
@@ -1924,8 +1965,14 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Mark {
                 packages,
                 as_dependency,
-                as_explicit
-            } => cmd::mark::run(&packages, as_dependency, as_explicit),
+                as_explicit,
+                scope
+            } => cmd::mark::run(
+                &packages,
+                as_dependency,
+                as_explicit,
+                scope.map(Into::into)
+            ),
             Commands::Update {
                 package_names,
                 all,
@@ -1939,11 +1986,7 @@ fn run_command_line() -> anyhow::Result<()> {
             } => {
                 cmd::update::set_download_only(download_only);
                 cmd::update::run_scoped(
-                    scope.map(|s| match s {
-                        InstallScope::User => crate::types::Scope::User,
-                        InstallScope::System => crate::types::Scope::System,
-                        InstallScope::Project => crate::types::Scope::Project
-                    }),
+                    scope.map(Into::into),
                     all,
                     &package_names,
                     cli.yes,
@@ -2003,24 +2046,21 @@ fn run_command_line() -> anyhow::Result<()> {
             }
             Commands::Autoremove { dry_run, scope } => {
                 cmd::autoremove::run_scoped(
-                    scope.map(|scope| match scope {
-                        InstallScope::User => crate::pkg::types::Scope::User,
-                        InstallScope::System => {
-                            crate::pkg::types::Scope::System
-                        }
-                        InstallScope::Project => {
-                            crate::pkg::types::Scope::Project
-                        }
-                    }),
+                    scope.map(Into::into),
                     cli.yes,
                     dry_run,
                     Some(&plugin_manager)
                 )
             }
-            Commands::Why { package_name } => cmd::why::run(&package_name),
+            Commands::Why {
+                package_name,
+                scope
+            } => cmd::why::run(&package_name, scope.map(Into::into)),
             Commands::Owner { path } => cmd::owner::run(&path),
             Commands::Alt(ref args) => cmd::alt::run(args),
-            Commands::Files { package } => cmd::files::run(&package),
+            Commands::Files { package, scope } => {
+                cmd::files::run(&package, scope.map(Into::into))
+            }
             Commands::History {
                 verify,
                 export,
@@ -2207,18 +2247,26 @@ fn run_command_line() -> anyhow::Result<()> {
                 Some(&plugin_manager)
             ),
             Commands::Init { force } => cmd::init::run(cli.yes, force),
-            Commands::Downgrade { package, version } => cmd::downgrade::run(
+            Commands::Downgrade {
+                package,
+                version,
+                scope
+            } => cmd::downgrade::run(
                 &package,
                 version.as_deref(),
+                scope.map(Into::into),
                 cli.yes,
                 Some(&plugin_manager)
             ),
             Commands::Extension(args) => {
                 cmd::extension::run(args, cli.yes, Some(&plugin_manager))
             }
-            Commands::Rollback { package } => {
-                cmd::rollback::run(&package, cli.yes, Some(&plugin_manager))
-            }
+            Commands::Rollback { package, scope } => cmd::rollback::run(
+                &package,
+                scope.map(Into::into),
+                cli.yes,
+                Some(&plugin_manager)
+            ),
             Commands::Man {
                 package_name,
                 upstream,
@@ -2628,7 +2676,9 @@ mod tests {
         let parse = |argv: &[&str]| {
             let cli =
                 Cli::try_parse_from(argv).expect("arguments should parse");
-            let Some(Commands::Downgrade { package, version }) = cli.command
+            let Some(Commands::Downgrade {
+                package, version, ..
+            }) = cli.command
             else {
                 panic!("expected the downgrade command");
             };
@@ -2642,6 +2692,24 @@ mod tests {
             parse(&["zoi", "downgrade", "foo"]),
             ("foo".to_string(), None)
         );
+    }
+
+
+    #[test]
+    fn commands_for_an_installed_package_take_its_scope() {
+        for command in [
+            &["rollback", "a"][..],
+            &["downgrade", "a", "1.0"],
+            &["pin", "a"],
+            &["mark", "a", "--as-explicit"],
+            &["files", "a"],
+            &["why", "a"],
+            &["show", "a"]
+        ] {
+            let argv =
+                ["zoi"].iter().chain(command).chain(&["--scope", "system"]);
+            assert!(Cli::try_parse_from(argv).is_ok(), "{command:?}");
+        }
     }
 
     /// An argument ends up in the shell's history and in `ps`.

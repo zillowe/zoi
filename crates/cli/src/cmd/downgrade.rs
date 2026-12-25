@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use dialoguer::Select;
 use dialoguer::theme::ColorfulTheme;
+use zoi_core::progress::Code;
 use zoi_core::utils as core_utils;
 
 use crate::pkg::{cache, local, resolve, types};
@@ -123,8 +124,9 @@ fn check_older(name: &str, wanted: &str, current: &str) -> Result<()> {
     Ok(())
 }
 
-/// Runs the `downgrade` command to switch to an older version of a package:
-/// `version`, or the one the user selects. A version that is not kept here
+/// Runs the `downgrade` command to switch to an older version of a package
+/// (the one in the scope `only`, when it is given): `version`, or the one the
+/// user selects. A version that is not kept here
 /// is asked of the registry.
 ///
 /// # Errors
@@ -135,6 +137,7 @@ fn check_older(name: &str, wanted: &str, current: &str) -> Result<()> {
 pub fn run(
     package_name: &str,
     version: Option<&str>,
+    only: Option<types::Scope>,
     yes: bool,
     plugin_manager: Option<&crate::pkg::plugin::PluginManager>
 ) -> Result<()> {
@@ -144,22 +147,16 @@ pub fn run(
         package_name.cyan().bold()
     );
 
-    // The installation to downgrade, in whichever scope it is: its store
+    // The installation to downgrade, in the scope it is in: its store
     // holds the versions to offer, and the downgrade installs there.
     let request = resolve::parse_source_string(package_name)?;
-    let mut candidates = Vec::new();
-    for scope in [
-        types::Scope::User,
-        types::Scope::System,
-        types::Scope::Project
-    ] {
-        candidates
-            .extend(local::find_installed_manifests_matching(&request, scope)?);
-    }
+    let candidates = crate::cmd::installed_select::candidates(&request, only)?;
     if candidates.is_empty() {
-        return Err(anyhow!(
-            "Package '{package_name}' is not installed. Use 'zoi install' \
-             instead."
+        let missing =
+            crate::cmd::installed_select::not_installed(package_name, only);
+        return Err(Code::keep(
+            &missing,
+            anyhow!("{missing} Use 'zoi install' instead.")
         ));
     }
     let installed = crate::cmd::installed_select::choose_installed_manifest(

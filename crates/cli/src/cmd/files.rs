@@ -1,6 +1,6 @@
 //! Command for listing files associated with an installed package.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use colored::Colorize;
 
 use crate::pkg::{local, resolve, types};
@@ -9,7 +9,8 @@ use crate::pkg::{local, resolve, types};
 ///
 /// Lists all files installed as part of the specified package: the
 /// installed package the request names (`name`, `@repo/name`,
-/// `name:sub`...) in any scope, asking which one when several match. Only
+/// `name:sub`...) in the scope `only`, or in any, asking which one when
+/// several match. Only
 /// the installed package is read; its recipe does not need to be in a
 /// registry.
 ///
@@ -17,24 +18,13 @@ use crate::pkg::{local, resolve, types};
 ///
 /// Returns an error if the package is not installed or if there is an issue
 /// reading its manifest or expanding its file paths.
-pub fn run(package_name: &str) -> Result<()> {
+pub fn run(package_name: &str, only: Option<types::Scope>) -> Result<()> {
     let request = resolve::parse_source_string(package_name)?;
-    let mut candidates = Vec::new();
-    for scope in [
-        types::Scope::User,
-        types::Scope::System,
-        types::Scope::Project
-    ] {
-        candidates
-            .extend(local::find_installed_manifests_matching(&request, scope)?);
-    }
+    let mut candidates =
+        crate::cmd::installed_select::candidates(&request, only)?;
     // `name` of a split package names its installed sub-packages.
     if candidates.is_empty() && request.sub_package.is_none() {
-        for scope in [
-            types::Scope::User,
-            types::Scope::System,
-            types::Scope::Project
-        ] {
+        for scope in crate::cmd::installed_select::scopes(only) {
             candidates.extend(
                 local::get_installed_manifests_in_scope(scope)?
                     .into_iter()
@@ -74,7 +64,10 @@ pub fn run(package_name: &str) -> Result<()> {
         }
     }
     if candidates.is_empty() {
-        return Err(anyhow!("Package '{package_name}' is not installed."));
+        return Err(crate::cmd::installed_select::not_installed(
+            package_name,
+            only
+        ));
     }
     let manifest = crate::cmd::installed_select::choose_installed_manifest(
         package_name,

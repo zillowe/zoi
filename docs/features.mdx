@@ -393,6 +393,7 @@ Install an older version of an installed package. Without a version, choose one 
 
 - `<package>`: The name of the package to downgrade.
 - `[version]`: The version to install, without a question which one: `1.2.0` (its newest build kept here), `1.2.0-2` (that build) or a channel. A version that is not kept here is asked of the registry. A version that is not older than the installed one is an error. Without a terminal, or with `-y`, a version is required.
+- `--scope <user|system|project>`: The scope of the installed package, when it is in several (since Zoi 1.40.0).
 
 The package keeps its install reason. `zoi update` upgrades it again unless you pin it (`zoi pin`).
 
@@ -499,6 +500,7 @@ List all files owned by an installed package. The package is looked up among ins
 **Arguments:**
 
 - `<package>`: The name of the package (`name`, `@repo/name`, `name:sub`, ...).
+- `--scope <user|system|project>`: Only look in this scope (since Zoi 1.40.0).
 
 ---
 
@@ -689,6 +691,7 @@ Modify the installation reason of one or more packages. Only the installed packa
 
 - `--as-dependency` (alias: `--asdeps`): Mark packages as dependencies.
 - `--as-explicit` (alias: `--asexpl`): Mark packages as explicitly installed.
+- `--scope <user|system|project>`: Only mark the packages in this scope (since Zoi 1.40.0).
 
 The command fails when any of the packages is not installed.
 
@@ -846,6 +849,7 @@ A lock names the package, so it covers all of its sub-packages and every way of 
 - `<version>`: The version to keep (default: the installed one).
 - `--max <version>`: Allow no version past this one.
 - `--forbid`: Never install the package.
+- `--scope <user|system|project>`: Keep the version installed in this scope (since Zoi 1.40.0). Needed when different versions are installed and none is given. The lock itself is on the package's name, in every scope.
 
 ---
 
@@ -935,8 +939,9 @@ Rollback a package to the previously installed version.
 **Arguments:**
 
 - `<PACKAGE>`: The name of the package to rollback.
+- `--scope <user|system|project>`: Roll back the one in this scope (since Zoi 1.40.0).
 
-If multiple installed packages match the same name (including the same package in the user and system scopes), Zoi will prompt you to choose the exact installed package, and rolls back that one in its own scope. For non-interactive use, pass an explicit source such as `#handle@repo/name[:sub]@version`.
+If multiple installed packages match the same name (including the same package in the user and system scopes), Zoi will prompt you to choose the exact installed package, and rolls back that one in its own scope. For non-interactive use, pass `--scope`, or an explicit source such as `#handle@repo/name[:sub]@version`.
 
 The previous version is activated from the package store. If it installed files outside the store (as system packages do), or some of its files or a package it needs are missing, Zoi installs it again from its archive, since 1.40.0: from the archive cache, also offline, or from its registry. The same goes for a system package when you are not root. A package you built from source has no archive in the cache; build that version again.
 
@@ -1088,6 +1093,7 @@ Shows detailed information about a package. Its dependencies are only counted (`
 
 - `--raw`: Display the raw, unformatted package file.
 - `--purl`: Treat `<package_name>` as a Package URL (PURL) spec and resolve the package from it, e.g. `zoi show --purl pkg:zoi/zoidberg/core/curl`.
+- `--scope <user|system|project>`: Show the status of the package installed in this scope (since Zoi 1.40.0).
 
 If the package is installed more than once across scopes or registries, Zoi will prompt you to choose which installed package status to display.
 
@@ -1333,7 +1339,7 @@ Prints concise version and build information.
 
 Explains why a package is installed.
 
-If multiple installed packages match the same name, Zoi will prompt you to choose the exact installed package before inspecting dependency reasons.
+If multiple installed packages match the same name, Zoi will prompt you to choose the exact installed package before inspecting dependency reasons. `--scope <user|system|project>` picks the one in that scope (since Zoi 1.40.0).
 
 ---
 
