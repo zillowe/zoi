@@ -437,6 +437,7 @@ impl SoftwareCenter {
         title: String,
         about: String,
         yes: &'static str,
+        look: Look,
         cx: &mut Context<Self>
     ) -> AnyElement {
         let lines = self.entries.iter().enumerate().map(|(index, entry)| {
@@ -486,11 +487,11 @@ impl SoftwareCenter {
                     .child(button("cancel", "Cancel", Look::Plain).on_click(
                         cx.listener(|this, _, _, cx| this.close_dialog(cx))
                     ))
-                    .child(button("confirm", yes, Look::Primary).on_click(
-                        cx.listener(|this, _, window, cx| {
+                    .child(button("confirm", yes, look).on_click(cx.listener(
+                        |this, _, window, cx| {
                             this.submit(window, cx);
-                        })
-                    ))
+                        }
+                    )))
             )
             .test_support()
             .into_any_element()
@@ -789,7 +790,13 @@ impl SoftwareCenter {
                     } else {
                         field.about.clone()
                     };
-                    self.render_lines(field.title, hint, "Change", cx)
+                    self.render_lines(
+                        field.title,
+                        hint,
+                        "Change",
+                        Look::Primary,
+                        cx
+                    )
                 }
             }
             Dialog::Add { target, block } => {
@@ -810,6 +817,7 @@ impl SoftwareCenter {
                     title.to_string(),
                     about.to_string(),
                     "Add",
+                    Look::Primary,
                     cx
                 )
             }
@@ -817,6 +825,11 @@ impl SoftwareCenter {
                 question.title().to_string(),
                 question.about().to_string(),
                 question.yes(),
+                if question.takes_away() {
+                    Look::Danger
+                } else {
+                    Look::Primary
+                },
                 cx
             ),
             Dialog::Shot { source, index } => {

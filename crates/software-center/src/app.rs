@@ -943,7 +943,11 @@ impl SoftwareCenter {
                     &state,
                     window,
                     |this, _, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::PressEnter { .. }) {
+                        let takes_away = matches!(&this.dialog,
+                            Some(Dialog::Ask(question)) if question.takes_away());
+                        if matches!(event, InputEvent::PressEnter { .. })
+                            && !takes_away
+                        {
                             this.submit(window, cx);
                         }
                     }

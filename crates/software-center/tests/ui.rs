@@ -20,6 +20,7 @@ use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Task, Update
 };
 use zoi_software_center::pages::{maintenance, sources};
+use zoi_software_center::questions::Question;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::Said;
 use zoi_software_center::{testing, theme, upkeep};
@@ -1054,6 +1055,34 @@ fn tab(tabs: &'static str, at: &'static str) -> ElementId {
     (ElementId::from(tabs), SharedString::from(at)).into()
 }
 
+#[gpui_kit::test]
+fn enter_takes_nothing_away(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    for question in [Question::Files(41), Question::RemoveExtension] {
+        opened.update(cx, |c, window, cx| {
+            c.jobs.clear();
+            c.open_dialog(Dialog::Ask(question), window, cx);
+        });
+        opened.window(cx, |window, cx| window.input("/etc/ssh", cx));
+        opened.press(cx, "enter");
+        assert_eq!(opened.actions(cx), [] as [Action; 0]);
+        assert!(opened.read(cx, |c| c.dialog.is_some()));
+        opened.click(cx, "confirm");
+        assert!(matches!(
+            opened.actions(cx).first(),
+            Some(Action::Run(task)) if task.purpose == Purpose::Change
+        ));
+    }
+    // What only shows something needs no button.
+    opened.update(cx, |c, window, cx| {
+        c.jobs.clear();
+        c.open_dialog(Dialog::Ask(Question::Owner), window, cx);
+    });
+    opened.window(cx, |window, cx| window.input("/usr/bin/git", cx));
+    opened.press(cx, "enter");
+    assert_eq!(opened.actions(cx).len(), 1);
+}
+
 /// Whether `id` is on the page.
 fn shows(opened: &Opened, cx: &mut TestAppContext, id: ElementId) -> bool {
     opened.window(cx, |window, _| window.try_find(id).is_some())
@@ -1284,7 +1313,7 @@ fn a_snapshot_is_looked_after(cx: &mut TestAppContext) {
     // Which files are asked for.
     opened.click(cx, "files-41");
     opened.window(cx, |window, cx| window.input("/etc/ssh", cx));
-    opened.press(cx, "enter");
+    opened.click(cx, "confirm");
     assert_eq!(
         arguments(&opened, cx),
         ["system", "snapshot", "restore", "41", "/etc/ssh"]

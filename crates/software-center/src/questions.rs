@@ -142,6 +142,13 @@ impl Question {
         }
     }
 
+    /// Whether it takes something away for good: Enter in the line does not
+    /// do that, only the button.
+    #[must_use]
+    pub fn takes_away(self) -> bool {
+        matches!(self, Self::Files(_) | Self::RemoveExtension)
+    }
+
     /// Whether the answer is hidden while it is typed.
     #[must_use]
     pub fn is_hidden(self) -> bool {
