@@ -605,3 +605,59 @@ fn test_uninstall_removes_dependencies_nothing_else_needs_by_default() {
 fn test_uninstall_keep_deps_leaves_unneeded_dependencies() {
     uninstall_pkg2_beside_pkg1(true);
 }
+
+/// A plugin that refuses one of the packages stops the whole uninstall
+/// before anything is removed.
+#[test]
+fn test_uninstall_refused_by_a_plugin_removes_nothing() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("unwrap failed");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", &root);
+    ctx.set_env_var("ZOI_DB_DIR", root.join("db"));
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    for name in ["first", "second"] {
+        stage_with_deps(name, types::InstallReason::Direct, &[], &root);
+    }
+
+    // It refuses the second package it is asked about, whichever that is.
+    let plugin_manager = plugin::PluginManager::new().expect("unwrap failed");
+    plugin_manager
+        .lua
+        .load(
+            r#"
+        local asked = 0
+        zoi.on_pre_uninstall(function()
+            asked = asked + 1
+            if asked == 2 then error("this one stays") end
+        end)
+    "#
+        )
+        .exec()
+        .expect("Failed to load lua");
+    let error = cmd::uninstall::run(
+        &["first".to_string(), "second".to_string()],
+        Some(InstallScope::User),
+        false,
+        false,
+        false,
+        true,
+        false,
+        Some(&plugin_manager),
+        false,
+        false,
+        false
+    )
+    .expect_err("the plugin refused");
+    assert!(error.to_string().contains("this one stays"), "{error}");
+
+    for name in ["first", "second"] {
+        assert!(
+            local::is_package_installed(name, None, None, types::Scope::User)
+                .expect("unwrap failed")
+                .is_some(),
+            "{name} should still be installed"
+        );
+    }
+}

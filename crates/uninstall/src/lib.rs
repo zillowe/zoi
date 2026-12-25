@@ -5,9 +5,14 @@
 
 /// Logic for automatically removing unused dependencies.
 pub mod autoremove;
+/// Rebuilding the database of installed packages.
+pub mod database;
+/// Removing what interrupted installs and old versions left in the store.
+pub mod leftovers;
 /// Decides what a removal takes along and in which order.
 pub mod plan;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -140,13 +145,13 @@ pub fn unversioned_manifest_source(
 ///   transaction (and is being removed too) or was already broken.
 /// - A collection does not uninstall its dependencies; the transaction log
 ///   lists every package it installed, and rollback removes each one.
-/// - It is idempotent: a package that is no longer installed, or now active at
-///   another version, counts as already rolled back. Re-running an incomplete
+/// - It is idempotent: a package that is no longer installed, or now active as
+///   another build, counts as already rolled back. Re-running an incomplete
 ///   rollback therefore converges instead of failing again.
 ///
 /// # Errors
 ///
-/// Returns an error if the package is still installed at this version and
+/// Returns an error if this build of the package is still installed and
 /// cannot be removed.
 pub fn rollback_install(
     manifest: &types::InstallManifest,
@@ -158,42 +163,150 @@ pub fn rollback_install(
     else {
         return Ok(());
     };
-    if active.version != manifest.version
+    if manifest_full_version(&active) != manifest_full_version(manifest)
         || active.sub_package != manifest.sub_package
     {
         return Ok(());
     }
 
-    run_with_options(
-        &local::installed_manifest_source(manifest),
-        Some(manifest.scope),
-        true,
-        quiet,
-        false,
-        &RunOptions {
-            planned: true,
-            activate_version: None
-        }
-    )
-    .map(|_| ())
+    remove_planned(manifest, true, quiet).map(|_| ())
 }
 
-/// Removes the version an upgrade installed, as the first half of rolling
-/// the upgrade back; the caller then restores the previous version.
-///
-/// Dependents do not block it: they depended on the package before the
-/// upgrade too and are served again once the old version is restored.
-/// Idempotent like [`rollback_install`].
+/// The installed build of the package `manifest` describes (the same
+/// sub-package, in the same scope), whatever its version.
+#[must_use]
+pub fn installed_build(
+    manifest: &types::InstallManifest
+) -> Option<types::InstallManifest> {
+    let request =
+        resolve::parse_source_string(&unversioned_manifest_source(manifest))
+            .ok()?;
+    find_active_manifest(&request, Some(manifest.scope))
+        .ok()
+        .map(|(active, _)| active)
+        .filter(|active| active.sub_package == manifest.sub_package)
+}
+
+/// Whether two manifests are of the same build: epoch, version and
+/// revision.
+#[must_use]
+pub fn same_build(
+    a: &types::InstallManifest,
+    b: &types::InstallManifest
+) -> bool {
+    manifest_full_version(a) == manifest_full_version(b)
+}
+
+/// Replaces the installed build `current` with the build stored as
+/// `version`, to undo an upgrade. Packages that depend on it do not block
+/// it: the package stays installed.
 ///
 /// # Errors
 ///
-/// Returns an error if the new version is still active and cannot be
+/// Returns an error if `version` is not in the store or `current` cannot be
 /// removed.
-pub fn rollback_upgrade_removal(
-    new_manifest: &types::InstallManifest,
+pub fn replace_with_stored(
+    current: &types::InstallManifest,
+    version: &str,
     quiet: bool
 ) -> anyhow::Result<()> {
-    rollback_install(new_manifest, quiet)
+    let package_dir = local::get_package_dir(
+        current.scope,
+        &current.registry_handle,
+        &current.repo,
+        &current.name
+    )?;
+    let target =
+        activation_target(&package_dir, current, Some(version), false)?;
+    if core_utils::system_scope_needs_escalation(current.scope) {
+        remove_escalated(current, Some(version), true, quiet)?;
+    } else {
+        remove_installed(current, Some(version), true, quiet)?;
+    }
+    if let Some((version, stored)) = target {
+        record_activated_version(current.scope, &version, &stored, quiet);
+    }
+    Ok(())
+}
+
+/// Runs `zoi helper <subcommand> --input-json <file>` as root through sudo or
+/// doas, with `input` in the file, in the same root as this process.
+///
+/// # Errors
+///
+/// Returns an error if there is no escalator, the file cannot be written, or
+/// the helper fails (it printed why).
+pub fn run_helper_as_root(subcommand: &str, input: &str) -> anyhow::Result<()> {
+    let escalator = core_utils::get_privilege_escalator()
+        .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
+    let mut temp_file = tempfile::NamedTempFile::new()?;
+    temp_file.write_all(input.as_bytes())?;
+    let mut cmd = std::process::Command::new(escalator);
+    cmd.arg(std::env::current_exe()?);
+    if let Some(root) = zoi_core::sysroot::get_sysroot() {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg("helper")
+        .arg(subcommand)
+        .arg("--input-json")
+        .arg(temp_file.path());
+    if zoi_core::process::helper_succeeded(cmd.status()?) {
+        Ok(())
+    } else {
+        Err(anyhow!("zoi helper {subcommand} failed (see above)"))
+    }
+}
+
+/// Removes what is left of `replaced` after another build of the package,
+/// `by`, was installed over it: its links on the packages it depended on and
+/// its store directory. Changed configuration files in that directory are
+/// saved first, as an uninstall does.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be saved or the directory
+/// cannot be removed.
+pub fn finish_replacement(
+    replaced: &types::InstallManifest,
+    by: &types::InstallManifest,
+    quiet: bool
+) -> anyhow::Result<()> {
+    // Two revisions of one version share their link, which `by` needs.
+    if !local::installed_manifest_source(replaced)
+        .eq_ignore_ascii_case(&local::installed_manifest_source(by))
+    {
+        unlink_from_dependencies(replaced, quiet);
+    }
+    let version = replaced.store_version();
+    if version == by.store_version() {
+        return Ok(());
+    }
+    let package_dir = local::get_package_dir(
+        replaced.scope,
+        &replaced.registry_handle,
+        &replaced.repo,
+        &replaced.name
+    )?;
+    let version_dir = package_dir.join(&version);
+    let sub_package = replaced.sub_package.as_deref();
+    if local::find_store_manifest(&version_dir, sub_package).is_none() {
+        return Ok(());
+    }
+    // Files outside the store belong to `by` now.
+    let store_base = local::get_store_base_dir(replaced.scope).ok();
+    let in_store = types::InstallManifest {
+        backup: replaced.backup.as_ref().map(|files| {
+            files
+                .iter()
+                .filter(|file| !is_outside_store(file, store_base.as_deref()))
+                .cloned()
+                .collect()
+        }),
+        ..replaced.clone()
+    };
+    save_changed_backups(&in_store, &package_dir, &version_dir, quiet)?;
+    remove_stored_version_dir(&package_dir, &version, sub_package, quiet)?;
+    Ok(())
 }
 
 /// Finds the active installed manifest, ignoring any version pin in the
@@ -295,13 +408,11 @@ pub fn find_stored_version_anywhere(
             if !package_dir.is_dir() {
                 continue;
             }
-            for (stored_version, manifest) in list_stored_version_manifests(
+            let stored = list_stored_version_manifests(
                 &package_dir,
                 request.sub_package.as_deref()
-            ) {
-                if stored_version != version {
-                    continue;
-                }
+            );
+            if let Some((_, manifest)) = find_stored_version(&stored, version) {
                 if !manifest.name.eq_ignore_ascii_case(&request.name) {
                     continue;
                 }
@@ -315,7 +426,7 @@ pub fn find_stored_version_anywhere(
                 }) {
                     continue;
                 }
-                return Some((manifest, scope));
+                return Some((manifest.clone(), scope));
             }
         }
     }
@@ -347,8 +458,9 @@ fn find_stored_version<'a>(
         .or_else(|| stored.iter().rev().find(|(_, m)| m.version == wanted))
 }
 
-/// Removes a non-active stored version directory without touching the active
-/// install (shims, database, lockfile).
+/// Removes a non-active stored version without touching the active install
+/// (shims, database, lockfile): its whole directory, or only the files of
+/// `sub_package` while another sub-package of the build uses it.
 fn remove_stored_version_dir(
     package_dir: &std::path::Path,
     version: &str,
@@ -374,25 +486,63 @@ fn remove_stored_version_dir(
     if legacy_path != manifest_path && legacy_path.exists() {
         fs::remove_file(&legacy_path)?;
     }
-    // Remove the stored source snapshot for this version as well, unless
-    // another sub-package of the build still uses it.
-    let source_path = version_dir.join("package.pkg.lua");
-    if source_path.exists() && !has_store_manifests(&version_dir) {
-        let _ = fs::remove_file(&source_path);
+    if !has_store_manifests(&version_dir) {
+        fs::remove_dir_all(&version_dir)?;
+        return Ok(manifest);
     }
-    if version_dir.exists() {
-        let is_empty =
-            fs::read_dir(&version_dir).is_ok_and(|mut e| e.next().is_none());
-        if is_empty {
-            fs::remove_dir_all(&version_dir)?;
-        } else if !quiet {
-            println!(
-                "Keeping non-empty version directory: {}",
-                version_dir.display()
-            );
-        }
+    remove_store_files(&manifest, &version_dir);
+    if !quiet {
+        println!(
+            "Keeping {}: other sub-packages use it.",
+            version_dir.display()
+        );
     }
     Ok(manifest)
+}
+
+/// Removes the files `manifest` installed into `version_dir`, except those
+/// another sub-package with a manifest there also installed. Its own
+/// manifest is gone already. Nothing is removed when a manifest there cannot
+/// be read, as its files are not known then.
+fn remove_store_files(
+    manifest: &types::InstallManifest,
+    version_dir: &std::path::Path
+) {
+    let mut shared: HashSet<String> = HashSet::new();
+    for path in store_manifest_paths(version_dir) {
+        let Ok(other) = local::read_store_manifest(&path) else {
+            return;
+        };
+        shared.extend(other.installed_files);
+    }
+    for file in &manifest.installed_files {
+        if !file.starts_with("${pkgstore}/") || shared.contains(file) {
+            continue;
+        }
+        let Ok(path) =
+            core_utils::expand_placeholders(file, version_dir, manifest.scope)
+        else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let _ = fs::remove_dir(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+        for dir in path.ancestors().skip(1) {
+            // Fails on a directory that is not empty, which ends the walk.
+            if dir == version_dir
+                || !dir.starts_with(version_dir)
+                || fs::remove_dir(dir).is_err()
+            {
+                break;
+            }
+        }
+    }
 }
 
 /// Loads the richest package definition available for a stored manifest.
@@ -749,14 +899,13 @@ fn activate_stored_files(
     Ok(())
 }
 
-/// Records an activated stored version (see [`activate_stored_files`]) in
-/// the database and the lockfile, so it becomes the recorded install.
-fn record_activated_version(
+/// Records an activated stored version and its files in this user's
+/// database, and returns its package definition.
+fn index_activated_version(
     scope: types::Scope,
     version: &str,
-    manifest: &types::InstallManifest,
-    quiet: bool
-) {
+    manifest: &types::InstallManifest
+) -> types::Package {
     let version_dir = local::get_package_dir(
         scope,
         &manifest.registry_handle,
@@ -766,21 +915,31 @@ fn record_activated_version(
     .map(|dir| dir.join(version))
     .unwrap_or_default();
     let pkg = load_stored_package(&version_dir, manifest);
-    if let Ok(conn) = db::open_connection("local")
-        && let Ok(pkg_id) = db::update_package(
+    if let Ok(conn) = db::open_connection("local") {
+        let _ = db::record_installed_package(
             &conn,
             &pkg,
             &manifest.registry_handle,
-            Some(scope),
+            scope,
             manifest.sub_package.as_deref(),
-            Some(&manifest.reason)
-        )
-    {
-        let _ = db::clear_package_files(&conn, pkg_id);
-        let _ =
-            db::index_package_files(&conn, pkg_id, &manifest.installed_files);
+            &manifest.reason,
+            &manifest.installed_files
+        );
     }
-    if let Err(e) = recorder::record_package(
+    pkg
+}
+
+/// Records `version` of a package, which is in the store, in the database
+/// and the lockfile. `source` is where it came from, empty when that is not
+/// known.
+fn record_build(
+    scope: types::Scope,
+    version: &str,
+    manifest: &types::InstallManifest,
+    source: &str
+) -> anyhow::Result<()> {
+    let pkg = index_activated_version(scope, version, manifest);
+    recorder::record_package(
         &pkg,
         &manifest.reason,
         &manifest.installed_dependencies,
@@ -789,9 +948,38 @@ fn record_activated_version(
         &manifest.chosen_options,
         &manifest.chosen_optionals,
         manifest.sub_package.as_deref(),
-        "",
+        source,
         None
-    ) && !quiet
+    )
+}
+
+/// Records an installed package in the database and the lockfile, from its
+/// manifest: for one whose install ended before it was recorded.
+///
+/// # Errors
+///
+/// Returns an error if the lockfile cannot be read or written.
+pub fn record_installed(
+    manifest: &types::InstallManifest
+) -> anyhow::Result<()> {
+    let source = if manifest.registry_handle == "local" {
+        String::new()
+    } else {
+        local::installed_manifest_source(manifest)
+    };
+    record_build(manifest.scope, &manifest.store_version(), manifest, &source)
+}
+
+/// Records an activated stored version (see [`activate_stored_files`]) in
+/// the database and the lockfile, so it becomes the recorded install.
+fn record_activated_version(
+    scope: types::Scope,
+    version: &str,
+    manifest: &types::InstallManifest,
+    quiet: bool
+) {
+    if let Err(e) = record_build(scope, version, manifest, "")
+        && !quiet
     {
         eprintln!(
             "{} failed to record rolled-back version '{version}': {}",
@@ -873,6 +1061,52 @@ pub fn files_outside_store(manifest: &types::InstallManifest) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+/// Why the build `manifest` describes cannot be activated from the store
+/// alone, or `None` if it can: it installed files outside the store, some of
+/// its files are gone, or a package it needs is not installed any more.
+#[must_use]
+pub fn why_not_activatable(
+    manifest: &types::InstallManifest
+) -> Option<String> {
+    let outside = files_outside_store(manifest).len();
+    if outside > 0 {
+        return Some(format!(
+            "it installed {outside} file(s) outside the package store, which \
+             keeps no copy of them"
+        ));
+    }
+    let Ok(version_dir) = local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    ) else {
+        return Some("its store directory is unknown".to_string());
+    };
+    let gone = manifest
+        .installed_files
+        .iter()
+        .filter(|file| file.starts_with("${pkgstore}/"))
+        .filter(|file| {
+            !core_utils::expand_placeholders(file, &version_dir, manifest.scope)
+                .is_ok_and(|path| fs::symlink_metadata(path).is_ok())
+        })
+        .count();
+    if gone > 0 {
+        return Some(format!("{gone} of its files are missing in the store"));
+    }
+    let needed: Vec<&str> = manifest
+        .installed_dependencies
+        .iter()
+        .filter_map(|dep| zoi_dependency_source(dep))
+        .filter(|dep| find_dependency_manifest(dep, manifest.scope).is_none())
+        .collect();
+    (!needed.is_empty()).then(|| {
+        format!("it needs {}, not installed any more", needed.join(", "))
+    })
 }
 
 /// Returns whether a single manifest file entry lives outside the store.
@@ -1076,6 +1310,18 @@ struct LoadedPackage {
     from_store: bool
 }
 
+/// The definition of the installed package `manifest` describes: the one kept
+/// in the store, else the registry's, else what the manifest says.
+///
+/// # Errors
+///
+/// Returns an error if the one in the store cannot be read.
+pub fn installed_definition(
+    manifest: &types::InstallManifest
+) -> anyhow::Result<types::Package> {
+    Ok(load_installed_package(manifest, true, true)?.pkg)
+}
+
 /// Loads an installed package definition and its Lua source path from a
 /// manifest.
 ///
@@ -1165,6 +1411,7 @@ fn run_lua_uninstall(
     quiet: bool
 ) -> anyhow::Result<()> {
     let lua = Lua::new();
+    lua.set_app_data(zoi_lua::api::system::ChangesSystem);
     // `cmd` and other build-time APIs need a real working directory; the
     // uninstall script gets a throwaway one that is removed afterwards.
     let work_dir = tempfile::Builder::new()
@@ -1548,6 +1795,9 @@ pub fn remove_planned(
 /// (`pinned`) the newest other stored version. `None` removes the package
 /// completely.
 ///
+/// A version that installed files outside the store is not chosen for a
+/// pinned uninstall: those files are gone, so it would only seem installed.
+///
 /// # Errors
 ///
 /// Returns an error if `requested` is not in the store.
@@ -1577,7 +1827,11 @@ fn activation_target(
             })?;
         return Ok(Some(found));
     }
-    Ok(if pinned { remaining.pop() } else { None })
+    if !pinned {
+        return Ok(None);
+    }
+    remaining.retain(|(_, stored)| files_outside_store(stored).is_empty());
+    Ok(remaining.pop())
 }
 
 /// Removes a system package as root through `zoi helper elevate-uninstall`,
@@ -1628,7 +1882,7 @@ fn remove_escalated(
     let status = cmd
         .status()
         .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
-    if !status.success() {
+    if !zoi_core::process::helper_succeeded(status) {
         return Err(anyhow!("Escalated uninstallation failed."));
     }
     Ok(())
@@ -1642,9 +1896,9 @@ fn remove_escalated(
 /// This is every step of an uninstall that touches the filesystem: services,
 /// the `pre_remove` hook, the `uninstall()` script, configuration files
 /// (`backup`), shims, completions, installed files, the store and dependent
-/// links, and the `post_remove` hook. The database and the lockfile are left
-/// to the caller. It never escalates: `zoi helper elevate-uninstall` runs it
-/// as root for a system package.
+/// links, and the `post_remove` hook. The lockfile is left to the caller, and
+/// so is its database when that is not this user's. It never escalates: `zoi
+/// helper elevate-uninstall` runs it as root for a system package.
 ///
 /// # Errors
 ///
@@ -1678,6 +1932,19 @@ pub fn remove_installed(
             manifest.sub_package.as_deref(),
             quiet
         );
+        // The caller drops the row in its own database. When this runs as
+        // root for a user, root's can have one too, and a row left behind
+        // would keep claiming the files.
+        if let Ok(conn) = db::open_connection("local") {
+            let _ = db::delete_package(
+                &conn,
+                &manifest.name,
+                manifest.sub_package.as_deref(),
+                &manifest.repo,
+                Some(scope),
+                Some(&manifest.registry_handle)
+            );
+        }
         return Ok(());
     };
     if !quiet {
@@ -1689,7 +1956,10 @@ pub fn remove_installed(
             version.green()
         );
     }
-    activate_stored_files(&package_dir, scope, &version, &stored, quiet)
+    activate_stored_files(&package_dir, scope, &version, &stored, quiet)?;
+    // As above: the caller updates its own database, this is root's.
+    index_activated_version(scope, &version, &stored);
+    Ok(())
 }
 
 /// Removes every remaining stored version of a (sub-)package, as a complete
@@ -1784,7 +2054,7 @@ fn cleanup_package_dir(package_dir: &std::path::Path, quiet: bool) {
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(&path);
         } else {
-            let _ = fs::remove_file(&path);
+            let _ = core_utils::remove_link(&path);
         }
     }
     if !quiet {
@@ -1801,6 +2071,11 @@ fn cleanup_package_dir(package_dir: &std::path::Path, quiet: bool) {
 /// still as the package installed it (its pristine copy in `.zoiorig`, or
 /// its recorded digest) is not saved. A `<file>.zoinew` left by an install
 /// that kept a changed file is the package's own version and goes.
+///
+/// # Errors
+///
+/// Returns an error if a changed file cannot be saved, so it is not removed
+/// with the rest.
 fn save_changed_backups(
     manifest: &types::InstallManifest,
     package_dir: &std::path::Path,
@@ -1832,13 +2107,8 @@ fn save_changed_backups(
         if backup_unchanged(manifest, entry, &path, version_dir) {
             continue;
         }
-        let in_store = path.starts_with(version_dir);
-        let dest = if in_store {
-            let name = path
-                .file_name()
-                .ok_or_else(|| anyhow!("Invalid backup source name"))?
-                .to_string_lossy();
-            package_dir.join(format!("{name}.zoisave"))
+        let dest = if path.starts_with(version_dir) {
+            saved_config_path(backup_files, package_dir, version_dir, &path)
         } else {
             let mut name = path.file_name().unwrap_or_default().to_os_string();
             name.push(".zoisave");
@@ -1848,21 +2118,43 @@ fn save_changed_backups(
             println!("Saving {} to {}", path.display(), dest.display());
         }
         // Copy and remove: the store may be on another filesystem.
-        match fs::copy(&path, &dest) {
-            Ok(_) => {
-                let _ = fs::remove_file(&path);
-            }
-            Err(e) => {
-                if !quiet {
-                    eprintln!(
-                        "Warning: failed to save {}: {e}",
-                        path.display()
-                    );
-                }
-            }
+        if let Err(e) = fs::copy(&path, &dest) {
+            return Err(anyhow!(
+                "Could not save the configuration file {} to {}: {e}",
+                path.display(),
+                dest.display()
+            ));
         }
+        let _ = fs::remove_file(&path);
     }
     Ok(())
+}
+
+/// Where the changed configuration file `path`, in the store directory
+/// `version_dir`, is saved: `<name>.zoisave` in `package_dir`. When several
+/// of the package's `backup_files` have that name, its directories are part
+/// of it (`etc-a-config.toml.zoisave`).
+#[must_use]
+pub fn saved_config_path(
+    backup_files: &[String],
+    package_dir: &std::path::Path,
+    version_dir: &std::path::Path,
+    path: &std::path::Path
+) -> PathBuf {
+    let name = path.file_name().unwrap_or_default();
+    let same_name = backup_files
+        .iter()
+        .filter(|file| std::path::Path::new(file).file_name() == Some(name))
+        .count();
+    let saved = match path.strip_prefix(version_dir) {
+        Ok(relative) if same_name > 1 => relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("-"),
+        _ => name.to_string_lossy().into_owned()
+    };
+    package_dir.join(format!("{saved}.zoisave"))
 }
 
 /// Whether the configuration file `path` (manifest entry `entry`) is still
@@ -1948,9 +2240,29 @@ fn remove_shims(
                 link.display()
             );
         }
-        fs::remove_file(&link)?;
+        core_utils::remove_link(&link)?;
     }
     Ok(())
+}
+
+/// The files outside the store that packages other than `manifest`'s
+/// installed in its scope, as their manifests record them.
+fn files_of_other_packages(
+    manifest: &types::InstallManifest
+) -> HashSet<String> {
+    if files_outside_store(manifest).is_empty() {
+        return HashSet::new();
+    }
+    local::get_installed_packages()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|other| {
+            other.scope == manifest.scope
+                && !plan::same_package(other, manifest)
+        })
+        .flat_map(|other| other.installed_files)
+        .filter(|file| !file.starts_with("${pkgstore}"))
+        .collect()
 }
 
 /// Removes the files of the active version of an installed package (see
@@ -2007,8 +2319,8 @@ fn remove_active_version(
         Err(e) => {
             if !quiet {
                 eprintln!(
-                    "{} could not open the package database ({e}); shims and \
-                     files are removed without checking for other owners.",
+                    "{} could not open the package database ({e}); shims are \
+                     removed without checking for other owners.",
                     "Warning:".yellow()
                 );
             }
@@ -2031,6 +2343,17 @@ fn remove_active_version(
         .ok()
     });
 
+    // Root's database may lack system packages that a user installed through
+    // sudo with an earlier version of Zoi, this one or others. The other
+    // packages' manifests then say which files they own.
+    let incomplete = pkg_id.is_none()
+        || (scope == types::Scope::System && core_utils::is_admin());
+    let owned_by_others = if incomplete {
+        files_of_other_packages(manifest)
+    } else {
+        HashSet::new()
+    };
+
     for file_path_str in &manifest.installed_files {
         let expanded = core_utils::expand_placeholders(
             file_path_str,
@@ -2045,9 +2368,14 @@ fn remove_active_version(
             continue;
         };
 
-        if let (Some(conn), Some(pkg_id)) = (db_conn.as_ref(), pkg_id)
-            && let Ok(true) = db::has_other_owners(conn, file_path_str, pkg_id)
-        {
+        let shared = match (db_conn.as_ref(), pkg_id) {
+            (Some(conn), Some(pkg_id)) => {
+                db::has_other_owners(conn, file_path_str, pkg_id)
+                    .unwrap_or(false)
+            }
+            _ => owned_by_others.contains(file_path_str)
+        };
+        if shared {
             if !quiet {
                 println!(
                     "Keeping {} as it is still owned by other packages.",
@@ -2058,7 +2386,7 @@ fn remove_active_version(
         }
 
         if meta.file_type().is_symlink() {
-            let _ = fs::remove_file(&file_path);
+            let _ = core_utils::remove_link(&file_path);
         } else if meta.is_dir() {
             // Only remove if empty to be safe
             if fs::read_dir(&file_path).is_ok_and(|mut e| e.next().is_none()) {
@@ -2098,6 +2426,21 @@ fn remove_active_version(
         fs::remove_dir_all(&version_dir)?;
     }
 
+    unlink_from_dependencies(manifest, quiet);
+
+    if let Some(hooks) = &pkg.hooks
+        && let Err(e) =
+            hooks::run_hooks(hooks, hooks::HookType::PostRemove, scope)
+        && !quiet
+    {
+        eprintln!("{} post-remove hook failed: {}", "Warning:".yellow(), e);
+    }
+    Ok(())
+}
+
+/// Removes the dependent links `manifest` recorded on the packages it
+/// depends on.
+fn unlink_from_dependencies(manifest: &types::InstallManifest, quiet: bool) {
     // `remove_dependent` also matches the install-graph shape
     // (`#handle@repo/name@version`, without the sub-package), so links
     // recorded in either format are cleaned up.
@@ -2105,7 +2448,7 @@ fn remove_active_version(
     for dep_str in &manifest.installed_dependencies {
         if let Some(dep_source) = zoi_dependency_source(dep_str)
             && let Some(dep_manifest) =
-                find_dependency_manifest(dep_source, scope)
+                find_dependency_manifest(dep_source, manifest.scope)
         {
             match local::get_package_dir(
                 dep_manifest.scope,
@@ -2135,28 +2478,31 @@ fn remove_active_version(
             }
         }
     }
-
-    if let Some(hooks) = &pkg.hooks
-        && let Err(e) =
-            hooks::run_hooks(hooks, hooks::HookType::PostRemove, scope)
-        && !quiet
-    {
-        eprintln!("{} post-remove hook failed: {}", "Warning:".yellow(), e);
-    }
-    Ok(())
 }
 
 /// Whether a version directory still holds an install manifest (of another
 /// sub-package).
-fn has_store_manifests(version_dir: &std::path::Path) -> bool {
-    fs::read_dir(version_dir).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            name.starts_with("manifest")
-                && std::path::Path::new(&name).extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("json")
-                        || ext.eq_ignore_ascii_case("yaml")
-                })
+#[must_use]
+pub fn has_store_manifests(version_dir: &std::path::Path) -> bool {
+    !store_manifest_paths(version_dir).is_empty()
+}
+
+/// The install manifests in a version directory, one per installed
+/// sub-package.
+fn store_manifest_paths(version_dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(version_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("manifest")
+            }) && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("json")
+                    || ext.eq_ignore_ascii_case("yaml")
+            })
         })
-    })
+        .collect()
 }

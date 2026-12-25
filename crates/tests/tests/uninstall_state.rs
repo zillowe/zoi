@@ -104,13 +104,15 @@ fn db_package(name: &str, bins: Option<Vec<&str>>) -> types::Package {
     }
 }
 
-/// Puts a shim at `path`: a link to a Zoi executable, as install makes.
+/// Puts a shim at `path`: a link to a Zoi executable, as install makes. On
+/// Windows it can be a copy of it, which is known by its content.
 /// Uninstall removes nothing else from the bin directory.
 fn make_shim(path: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink("/usr/bin/zoi", path).expect("shim");
     #[cfg(not(unix))]
-    fs::write(path, "shim").expect("shim");
+    fs::copy(std::env::current_exe().expect("this program"), path)
+        .expect("shim");
 }
 
 #[test]

@@ -1,0 +1,660 @@
+//! Undoing the operations of a transaction.
+//!
+//! Everything is worked out ([`plan`]) and fetched ([`fetch`]) first: a
+//! package comes back from the store, or from an archive that was resolved,
+//! downloaded and verified. Only when every package can come back is anything
+//! changed ([`Step::run`]), and an old build is installed over the new one, as
+//! an upgrade is, so a package the system needs is never gone in between.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use anyhow::{Context, Result, anyhow};
+use colored::Colorize;
+use zoi_core::types;
+use zoi_install::installer::{self, PreparedNode};
+use zoi_install::plan::{InstallAction, archive_is_here, create_install_plan};
+use zoi_install::prebuilt;
+use zoi_install::resolver::{InstallNode, resolve_dependency_graph};
+use zoi_install::stale_files::remove_dropped_after_install;
+use zoi_resolver::{local, resolve};
+use zoi_uninstall as uninstall;
+
+use crate::{
+    PackageKey, dependency_key, dependency_matches, manifest_key,
+    manifest_label
+};
+
+/// How one operation is undone.
+pub(crate) enum Step<'a> {
+    /// The transaction installed this package: it is removed.
+    Remove(&'a types::InstallManifest),
+    /// This build is installed already; its install reason and links are
+    /// set back.
+    Keep {
+        /// The build to have.
+        old: &'a types::InstallManifest,
+        /// The same build, as installed.
+        build: Box<types::InstallManifest>
+    },
+    /// This build is in the store: it is activated.
+    Activate {
+        /// The build to restore.
+        old: &'a types::InstallManifest,
+        /// The build it replaces, if one is installed.
+        current: Option<Box<types::InstallManifest>>
+    },
+    /// This build is installed again from its archive.
+    Reinstall {
+        /// The build to restore.
+        old: &'a types::InstallManifest,
+        /// The build it replaces, if one is installed.
+        current: Option<Box<types::InstallManifest>>,
+        /// What to install, dependencies first: the build itself, and
+        /// dependencies of it that are missing.
+        builds: Vec<Build>
+    }
+}
+
+/// A build an undo installs.
+pub(crate) struct Build {
+    /// The build.
+    node: InstallNode,
+    /// Where it comes from.
+    action: InstallAction,
+    /// Its verified archive, once it was fetched.
+    prepared: Option<PreparedNode>
+}
+
+impl Build {
+    /// Downloads and verifies its archive, or builds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if that fails. Offline nothing is built.
+    fn fetch(&mut self) -> Result<()> {
+        if zoi_core::offline::is_offline()
+            && matches!(self.action, InstallAction::BuildAndInstall)
+        {
+            return Err(anyhow!(
+                "{} would have to be built from source, which is not done \
+                 offline",
+                self.node.pkg.name
+            ));
+        }
+        let prepared = installer::prepare_node(
+            &self.node,
+            &self.action,
+            None,
+            None,
+            false,
+            false
+        )
+        .with_context(|| {
+            format!("{} could not be fetched", self.node.pkg.name)
+        })?;
+        self.prepared = Some(prepared);
+        Ok(())
+    }
+
+    /// Where it comes from, for messages.
+    fn origin(&self) -> &'static str {
+        match &self.action {
+            InstallAction::DownloadAndInstall(details)
+                if !archive_is_here(details) =>
+            {
+                "an archive that is downloaded"
+            }
+            InstallAction::BuildAndInstall => "its source, which is built",
+            _ => "an archive that is here"
+        }
+    }
+}
+
+/// Works out how to undo `operations`, in this order. Nothing is downloaded,
+/// and nothing installed is changed.
+///
+/// # Errors
+///
+/// Returns an error naming every package that cannot be restored.
+pub(crate) fn plan<'a>(
+    operations: &[&'a types::TransactionOperation]
+) -> Result<Vec<Step<'a>>> {
+    // What the undo itself puts back need not be brought in as a missing
+    // dependency of something else.
+    let restored: Vec<PackageKey> = operations
+        .iter()
+        .filter_map(|op| match op {
+            types::TransactionOperation::Install { .. } => None,
+            types::TransactionOperation::Uninstall { manifest } => {
+                Some(manifest_key(manifest))
+            }
+            types::TransactionOperation::Upgrade { old_manifest, .. } => {
+                Some(manifest_key(old_manifest))
+            }
+        })
+        .collect();
+    let mut steps = Vec::new();
+    let mut problems = Vec::new();
+    let mut found = HashSet::new();
+    // What the steps so far put back, for a package the transaction changed
+    // twice.
+    let mut put_back: Vec<&types::InstallManifest> = Vec::new();
+    for operation in operations {
+        let old = match operation {
+            types::TransactionOperation::Install { manifest } => {
+                steps.push(Step::Remove(manifest));
+                continue;
+            }
+            types::TransactionOperation::Uninstall { manifest } => manifest,
+            types::TransactionOperation::Upgrade { old_manifest, .. } => {
+                old_manifest
+            }
+        };
+        // Looked up now, not when the step runs: once a sub-package of a
+        // split package is back, the old builds of the others in the store
+        // look installed.
+        let current = put_back
+            .iter()
+            .rev()
+            .find(|build| uninstall::plan::same_package(build, old))
+            .map(|build| (*build).clone())
+            .or_else(|| uninstall::installed_build(old));
+        // A removal that was interrupted can have left some of the package.
+        let removed =
+            matches!(operation, types::TransactionOperation::Uninstall { .. });
+        let damaged = removed && !is_intact(old);
+        match restore(old, current, damaged, &restored, &mut found) {
+            Ok(step) => {
+                put_back.push(old);
+                steps.push(step);
+            }
+            Err(e) => problems.push(problem(old, &e))
+        }
+    }
+    if problems.is_empty() {
+        return Ok(steps);
+    }
+    Err(cannot_undo(&problems))
+}
+
+/// Why `old` cannot be put back, as a line of [`cannot_undo`].
+fn problem(old: &types::InstallManifest, error: &anyhow::Error) -> String {
+    format!("{} {}: {error:#}", manifest_label(old), old.store_version())
+}
+
+/// Builds a transaction replaced or removed cannot come back, so nothing was
+/// undone. Says which.
+#[derive(Debug)]
+pub struct CannotUndo(String);
+
+impl std::fmt::Display for CannotUndo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CannotUndo {}
+
+/// The error that names every package that cannot be put back.
+fn cannot_undo(problems: &[String]) -> anyhow::Error {
+    let mut lines =
+        vec!["These packages cannot be put back, so nothing was undone:"];
+    lines.extend(problems.iter().map(String::as_str));
+    CannotUndo(lines.join("\n  - ")).into()
+}
+
+/// Fetches and verifies every archive `steps` need, so that they can run.
+///
+/// # Errors
+///
+/// Returns an error naming every package whose archive cannot be fetched.
+pub(crate) fn fetch(steps: &mut [Step<'_>]) -> Result<()> {
+    let mut problems = Vec::new();
+    for step in &mut *steps {
+        let Step::Reinstall { old, builds, .. } = step else {
+            continue;
+        };
+        println!(
+            "Fetching {} {}...",
+            manifest_label(old),
+            old.store_version()
+        );
+        if let Err(e) = builds.iter_mut().try_for_each(Build::fetch) {
+            problems.push(problem(old, &e));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    for step in &*steps {
+        if let Step::Reinstall { builds, .. } = step {
+            for prepared in builds
+                .iter()
+                .filter_map(|build| build.prepared.as_ref())
+                .filter(|prepared| prepared.is_build)
+            {
+                prebuilt::remove_built_archive(&prepared.archive_path);
+            }
+        }
+    }
+    Err(cannot_undo(&problems))
+}
+
+/// How the build `old` comes back, with `current` installed. `damaged` when
+/// some of its files are gone, so that it has to be installed again.
+///
+/// # Errors
+///
+/// Returns an error if it is neither installed nor in the store, and no
+/// archive of it is found.
+fn restore<'a>(
+    old: &'a types::InstallManifest,
+    current: Option<types::InstallManifest>,
+    damaged: bool,
+    restored: &[PackageKey],
+    found: &mut HashSet<String>
+) -> Result<Step<'a>> {
+    let current = current.map(Box::new);
+    let current = match current {
+        Some(build) if uninstall::same_build(&build, old) => {
+            if !damaged {
+                return Ok(Step::Keep { old, build });
+            }
+            None
+        }
+        other => other
+    };
+    // Activating a version writes to the store. With another version
+    // installed the uninstall does that, as root when needed.
+    let can_activate = current.is_some()
+        || !zoi_core::utils::system_scope_needs_escalation(old.scope);
+    if can_activate && is_stored(old) {
+        return Ok(Step::Activate { old, current });
+    }
+    let builds = find_builds(old, restored, found)?;
+    Ok(Step::Reinstall {
+        old,
+        current,
+        builds
+    })
+}
+
+/// Whether every file of the build `manifest` describes is there.
+#[must_use]
+pub fn is_intact(manifest: &types::InstallManifest) -> bool {
+    missing_files(manifest) == Some(0)
+}
+
+/// How many files of the build `manifest` describes are gone, or `None` when
+/// its manifest is not in the store.
+#[must_use]
+pub fn missing_files(manifest: &types::InstallManifest) -> Option<usize> {
+    let version_dir = local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    )
+    .ok()?;
+    local::find_store_manifest(&version_dir, manifest.sub_package.as_deref())?;
+    let is_gone = |file: &String| {
+        zoi_core::utils::expand_placeholders(file, &version_dir, manifest.scope)
+            .map_or(true, |path| {
+                // One this user may not look at is not gone.
+                std::fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+    };
+    Some(
+        manifest
+            .installed_files
+            .iter()
+            .filter(|f| is_gone(f))
+            .count()
+    )
+}
+
+/// Whether the store holds all of the build `manifest` describes. It keeps
+/// no copy of files outside it, which another version replaced: those come
+/// from its archive.
+fn is_stored(manifest: &types::InstallManifest) -> bool {
+    uninstall::files_outside_store(manifest).is_empty()
+        && is_intact(manifest)
+        && local::get_package_version_dir(
+            manifest.scope,
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name,
+            &manifest.store_version()
+        )
+        .is_ok_and(|dir| {
+            local::find_store_manifest(&dir, manifest.sub_package.as_deref())
+                .is_some_and(|path| local::read_store_manifest(&path).is_ok())
+        })
+}
+
+/// Resolves exactly the build `old` describes, with the dependencies it had
+/// that are not installed now. `found` holds the dependencies earlier steps
+/// already install.
+///
+/// # Errors
+///
+/// Returns an error if the registry and the archive cache do not have this
+/// build.
+fn find_builds(
+    old: &types::InstallManifest,
+    restored: &[PackageKey],
+    found: &mut HashSet<String>
+) -> Result<Vec<Build>> {
+    // The full version: another revision is another build.
+    let source = local::package_source_string(
+        &old.registry_handle,
+        &old.repo,
+        &old.name,
+        old.sub_package.as_deref(),
+        &old.store_version()
+    );
+    let (graph, _) = resolve_dependency_graph(
+        std::slice::from_ref(&source),
+        Some(old.scope),
+        true,
+        true,
+        false,
+        None,
+        true,
+        None
+    )?;
+    let root = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| is_build(node, old))
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| anyhow!("no archive of this build was found"))?;
+
+    // The build as it was: the options chosen then, not today's defaults.
+    let had: Vec<PackageKey> = old
+        .installed_dependencies
+        .iter()
+        .filter_map(|dep| dependency_key(dep))
+        .collect();
+    let mut wanted = HashMap::new();
+    let mut open = vec![root.clone()];
+    while let Some(id) = open.pop() {
+        let Some(node) = graph.nodes.get(&id) else {
+            continue;
+        };
+        if wanted.contains_key(&id) {
+            continue;
+        }
+        if id != root
+            && (found.contains(&id)
+                || restored
+                    .iter()
+                    .any(|key| dependency_matches(&node_key(node), key))
+                || is_installed(node)?)
+        {
+            continue;
+        }
+        let mut node = node.clone();
+        if id == root {
+            node.reason.clone_from(&old.reason);
+            node.chosen_options.clone_from(&old.chosen_options);
+            node.chosen_optionals.clone_from(&old.chosen_optionals);
+            node.dependencies.clone_from(&old.installed_dependencies);
+        }
+        wanted.insert(id.clone(), node);
+        for dep in graph.adj.get(&id).into_iter().flatten() {
+            let needed = id != root
+                || graph.nodes.get(dep).is_some_and(|node| {
+                    let key = node_key(node);
+                    had.iter().any(|dep| dependency_matches(dep, &key))
+                });
+            if needed {
+                open.push(dep.clone());
+            }
+        }
+    }
+
+    let mut actions = create_install_plan(&wanted, None, false)?;
+    let mut builds = Vec::new();
+    for id in graph.toposort().into_iter().flatten() {
+        if let (Some(node), Some(action)) =
+            (wanted.remove(&id), actions.remove(&id))
+        {
+            builds.push(Build {
+                node,
+                action,
+                prepared: None
+            });
+            found.insert(id);
+        }
+    }
+    Ok(builds)
+}
+
+/// The identity of the package `node` installs.
+fn node_key(node: &InstallNode) -> PackageKey {
+    (
+        node.registry_handle.clone(),
+        node.pkg.repo.clone(),
+        node.pkg.name.clone(),
+        node.sub_package.clone()
+    )
+}
+
+/// Whether `node` is the build `manifest` describes.
+fn is_build(node: &InstallNode, manifest: &types::InstallManifest) -> bool {
+    node.pkg.name.eq_ignore_ascii_case(&manifest.name)
+        && node.pkg.repo.eq_ignore_ascii_case(&manifest.repo)
+        && node
+            .registry_handle
+            .eq_ignore_ascii_case(&manifest.registry_handle)
+        && node.sub_package == manifest.sub_package
+        && node.pkg.epoch == manifest.epoch
+        && node.version == manifest.version
+        && node.revision == manifest.revision
+}
+
+/// Whether the package `node` installs is installed, at any version, in its
+/// scope or another one it allows.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn is_installed(node: &InstallNode) -> Result<bool> {
+    let request = resolve::PackageRequest {
+        handle: None,
+        repo: (!node.pkg.repo.is_empty()).then(|| node.pkg.repo.to_lowercase()),
+        name: node.pkg.name.to_lowercase(),
+        sub_package: node.sub_package.clone(),
+        version_spec: None
+    };
+    let allowed = node.pkg.scopes.iter().flatten().copied();
+    for scope in std::iter::once(node.pkg.scope).chain(allowed) {
+        if !local::find_installed_manifests_matching(&request, scope)?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A build that was replaced, and the one restored in its place.
+pub type Replaced = (types::InstallManifest, types::InstallManifest);
+
+impl Step<'_> {
+    /// What this step would do, for a dry run.
+    pub(crate) fn describe(&self) -> String {
+        let build = |manifest: &types::InstallManifest| {
+            format!(
+                "{} {}",
+                manifest_label(manifest).cyan(),
+                manifest.store_version().yellow()
+            )
+        };
+        match self {
+            Self::Remove(manifest) => {
+                format!("Would remove {}", build(manifest))
+            }
+            Self::Keep { old, .. } => format!("Would keep {}", build(old)),
+            Self::Activate { old, .. } => {
+                format!("Would restore {} from the store", build(old))
+            }
+            Self::Reinstall { old, builds, .. } => {
+                let mut lines = Vec::new();
+                for found in builds {
+                    let what = if is_build(&found.node, old) {
+                        format!("Would restore {}", build(old))
+                    } else {
+                        format!(
+                            "Would install {} {}, which it needs,",
+                            found.node.pkg.name.cyan(),
+                            found.node.store_version().yellow()
+                        )
+                    };
+                    lines.push(format!("{what} from {}", found.origin()));
+                }
+                lines.join("\n")
+            }
+        }
+    }
+
+    /// Says what this step does, then does it. Returns the build it
+    /// replaced, if any, for [`finish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the package cannot be removed or put back.
+    pub(crate) fn run(self) -> Result<Option<Replaced>> {
+        let (doing, manifest) = match &self {
+            Self::Remove(manifest) => ("Removing", *manifest),
+            Self::Keep { old, .. } => ("Keeping", *old),
+            Self::Activate { old, .. } | Self::Reinstall { old, .. } => {
+                ("Restoring", *old)
+            }
+        };
+        println!(
+            "{doing} {} {}...",
+            manifest_label(manifest).cyan(),
+            manifest.store_version().yellow()
+        );
+        self.apply()
+            .with_context(|| format!("'{}'", manifest_label(manifest)))
+    }
+
+    /// Does this step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the package cannot be removed or put back.
+    fn apply(self) -> Result<Option<Replaced>> {
+        let (old, current) = match self {
+            Self::Remove(manifest) => {
+                uninstall::rollback_install(manifest, false)?;
+                return Ok(None);
+            }
+            Self::Keep { old, mut build } => {
+                if !zoi_core::utils::system_scope_needs_escalation(old.scope) {
+                    build.reason.clone_from(&old.reason);
+                    uninstall::activate_stored_manifest(&build, true)?;
+                }
+                return Ok(None);
+            }
+            Self::Activate { old, current } => {
+                match &current {
+                    Some(current) => uninstall::replace_with_stored(
+                        current,
+                        &old.store_version(),
+                        false
+                    )?,
+                    None => uninstall::activate_stored_manifest(old, false)?
+                }
+                (old, current)
+            }
+            Self::Reinstall {
+                old,
+                current,
+                builds
+            } => {
+                for build in &builds {
+                    let node = &build.node;
+                    let prepared =
+                        build.prepared.as_ref().ok_or_else(|| {
+                            anyhow!("{} was not fetched", node.pkg.name)
+                        })?;
+                    // It was there before, and a rollback has to finish.
+                    zoi_install::file_conflicts::settle(&prepared.archive_path);
+                    installer::install_prepared_node(
+                        node, prepared, None, true, true, true, false
+                    )
+                    .with_context(|| {
+                        format!("{} could not be installed", node.pkg.name)
+                    })?;
+                }
+                (old, current)
+            }
+        };
+        let Some(current) = current else {
+            crate::rollback::restore_saved_configs(old);
+            return Ok(None);
+        };
+        Ok(Some((*current, old.clone())))
+    }
+}
+
+/// Clears away what is left of the builds an undo replaced, once every
+/// package is back: files only they installed, their links and their store
+/// directories. Changes to configuration files in the store are carried
+/// over to the restored builds.
+///
+/// Run as root, through `zoi helper finish-undo`, when a system package is
+/// among them and this process may not write there.
+///
+/// # Errors
+///
+/// Returns an error if a directory or link cannot be removed, or the helper
+/// fails.
+pub fn finish(replaced: &[Replaced]) -> Result<()> {
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    let (as_root, here): (Vec<&Replaced>, Vec<&Replaced>) =
+        replaced.iter().partition(|(old, _)| {
+            zoi_core::utils::system_scope_needs_escalation(old.scope)
+        });
+    if !as_root.is_empty() {
+        uninstall::run_helper_as_root(
+            "finish-undo",
+            &serde_json::to_string(&as_root)?
+        )?;
+    }
+    if here.is_empty() {
+        return Ok(());
+    }
+    let owned: BTreeSet<(types::Scope, String)> =
+        local::get_installed_packages()?
+            .into_iter()
+            .flat_map(|package| {
+                let scope = package.scope;
+                package
+                    .installed_files
+                    .into_iter()
+                    .filter(|file| !file.starts_with("${pkgstore}"))
+                    .map(move |file| (scope, file))
+            })
+            .collect();
+    for (old, restored) in here {
+        // A file can have moved between the sub-packages of a split
+        // package; what any installed package lists stays.
+        let mut dropped = old.clone();
+        dropped
+            .installed_files
+            .retain(|file| !owned.contains(&(old.scope, file.clone())));
+        remove_dropped_after_install(Some(&dropped), restored, false);
+        uninstall::finish_replacement(old, restored, false)?;
+        crate::rollback::restore_saved_configs(restored);
+    }
+    Ok(())
+}
