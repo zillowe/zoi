@@ -22,7 +22,7 @@ To make an application functional, you must explicitly opt-in to the resources i
 
 ## Example: Sandboxing Firefox
 
-Firefox is a complex application. It needs network access, access to X11/Wayland for the display, access to PulseAudio/PipeWire for sound, and access to a specific directory in the user's home folder (`~/.mozilla`) to save profiles.
+Firefox is a complex application. It needs network access, the display, sound, the graphics card, and access to a specific directory in the user's home folder (`~/.mozilla`) to save profiles.
 
 Here is how you translate those requirements into a Zoi `.pkg.lua` definition.
 
@@ -56,6 +56,18 @@ metadata({
     -- It does not need access to the terminal's working directory
     cwd = false,
 
+    -- The display, sound and the graphics card
+    wayland = true,
+    x11 = true,
+    audio = true,
+    gpu = true,
+
+    -- Notifications, and the name a second start finds the first one by
+    dbus = {
+      talk = { "org.freedesktop.Notifications" },
+      own = { "org.mozilla.firefox.*" }
+    },
+
     -- Firefox needs to READ specific host configurations (like fonts and icons)
     read = {
       "~/.config/fontconfig",
@@ -68,13 +80,6 @@ metadata({
       -- Its profile data
       "~/.mozilla",
       "~/.cache/mozilla",
-
-      -- X11, Wayland, and D-Bus sockets in /run/user/1000/
-      -- (Note: In a true production package, you'd use shell hooks to resolve XDG_RUNTIME_DIR)
-      "/run/user",
-
-      -- /tmp is needed for IPC
-      "/tmp",
 
       -- Downloads folder
       "~/Downloads"
@@ -120,6 +125,22 @@ function package()
 end
 ```
 
+Only paths in your home directory (not the home directory itself), Zoi's data directory and the package's store directory can be in `write`. Others, such as `/run/user` or `/tmp`, are ignored with a warning: the sandbox has its own empty `/tmp` and `/run`.
+
+## Graphical Programs
+
+The sockets of the display and the sound server are not in the sandbox, and neither is the graphics card. Since Zoi 1.40.0 each has its own field, off by default:
+
+- `wayland = true` shares the socket of the Wayland display.
+- `x11 = true` shares the socket of the X11 display and its cookie. X11 does not separate programs: this one can then see the windows of all others and everything that is typed. Its shared memory is also the one of your session.
+- `audio = true` shares the PulseAudio socket, which PipeWire offers too, for playing and recording.
+- `gpu = true` shares the graphics cards (`/dev/dri`, and the devices of NVIDIA's own driver) and the parts of `/sys` that drivers read. Without it, programs draw with the processor.
+- `dbus` lists the services of your session the program can use over D-Bus: `talk` for those it calls, `own` for names it takes itself. A name that ends in `.*` stands for all names below it.
+
+Most programs also need `system = true`, which includes the system's fonts. What your system does not have, such as an X11 display, is left out.
+
+D-Bus goes through `xdg-dbus-proxy`, which must be installed; without it the program runs without D-Bus, with a warning. List only what the program needs: some services, such as `org.freedesktop.systemd1`, start other programs outside the sandbox. The system's D-Bus is never shared.
+
 ## How It Works
 
 When a user runs `firefox` (or when it's launched from a desktop shortcut created by Zoi), the Zoi shim reads the `sandbox` block from the package's local manifest.
@@ -128,8 +149,9 @@ Instead of running `firefox` directly, Zoi executes:
 
 ```bash
 bwrap \
-  --unshare-all --new-session \
-  --share-net \               # Because network = true
+  --unshare-user-try --unshare-pid --unshare-uts --unshare-cgroup-try \
+  --new-session \            # --unshare-all without x11 = true
+  --cap-drop ALL \            # No administrator rights, even for root
   --tmpfs / \                 # Start with an empty root
   --ro-bind /usr /usr \       # Because system = true (brings in host libraries)
   --ro-bind /lib /lib \
@@ -141,6 +163,11 @@ bwrap \
   --bind /home/user/Downloads /home/user/Downloads \            # Downloads write access
   --clearenv \
   --setenv PATH ... \
+  --dev-bind /dev/dri /dev/dri \                                # gpu = true
+  --ro-bind /tmp/.X11-unix/X0 /tmp/.X11-unix/X0 \               # x11 = true
+  --ro-bind /run/user/1000/wayland-0 /run/user/1000/wayland-0 \ # wayland = true
+  --ro-bind /run/user/1000/pulse/native /run/user/1000/pulse/native \ # audio = true
+  --seccomp 3 \               # The system call filter, see below
   -- /home/user/.zoi/pkgs/store/.../bin/firefox
 ```
 
@@ -153,17 +180,43 @@ If Firefox is compromised by a malicious website, the attacker **cannot**:
 
 They are strictly confined to `~/.mozilla` and `~/Downloads`.
 
+## The System Call Filter
+
+Since Zoi 1.40, programs in the sandbox also run under a filter for system calls (seccomp), on x86-64, ARM64 and RISC-V. Everything is allowed except calls that normal programs do not make and that are known ways out of a sandbox. These fail with "Operation not permitted":
+
+- the kernel's keyring (`add_key`, `request_key`, `keyctl`), `bpf` and `userfaultfd`
+- the newer mount calls (`open_tree`, `move_mount`, `fsopen` and similar) and `open_by_handle_at`
+- administration of the machine: kernel modules, `kexec`, swap, quotas, `reboot`, `acct` and the kernel log
+- typing into the terminal the program was started from (`TIOCSTI`, `TIOCLINUX`)
+- debugging and profiling: `ptrace`, `perf_event_open` and access to the memory of other processes
+
+User namespaces and the classic mount calls stay allowed, because browsers build their own sandbox for web pages with them.
+
+Two fields change the filter:
+
+- `devel = true` allows debugging and profiling, for debuggers, profilers and development environments. Some programs also need it to write a crash report.
+- `multiarch = true` turns the filter off, for programs that run code of another architecture, such as Steam and Wine with 32-bit programs: the filter would kill them. A package whose program is itself 32-bit does not need it, but one that starts through a script or a 64-bit launcher does.
+
+Builds and hooks do not have this filter.
+
 ## Sandbox Fields
 
-| Field     | Description                                                                                                                                                                                                                                                                                                                            |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled` | `boolean`. Activates Bubblewrap execution for this package on Linux.                                                                                                                                                                                                                                                                   |
-| `network` | `boolean`. If `false`, the network namespace is unshared (no internet).                                                                                                                                                                                                                                                                |
-| `system`  | `boolean`. If `true`, read-only mounts `/usr`, `/lib`, `/bin`, `/sbin`, `/etc/ssl`, and basic DNS configs, and mounts `/dev` and `/proc`. Required for dynamically linked apps.                                                                                                                                                        |
-| `cwd`     | `boolean`. If `true`, the current terminal working directory is mounted read-write.                                                                                                                                                                                                                                                    |
-| `read`    | `string[]`. A list of paths to mount read-only. Supports `~/` expansion.                                                                                                                                                                                                                                                               |
-| `write`   | `string[]`. A list of paths to mount read-write. Supports `~/` expansion. Paths must be inside your home directory (not the home directory itself), the Zoi data directory, or the package store; `..` is rejected and other paths are ignored with a warning. Missing paths are only created once they pass this check.               |
-| `env`     | `string[]`. A list of host environment variables to pass through to the sandbox. (Note: If `system = true`, common GUI/Display variables are passed automatically). Secret-looking names (containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE`, ending in `_KEY`, starting with `AWS_`, and similar) are never forwarded. |
+| Field       | Description                                                                                                                                                                                                                                                                                                                            |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`   | `boolean`. Activates Bubblewrap execution for this package on Linux.                                                                                                                                                                                                                                                                   |
+| `network`   | `boolean`. If `false`, the network namespace is unshared (no internet). If `true`, the program also reaches servers on your machine, and those X11 displays that listen on an abstract socket.                                                                                                                                         |
+| `system`    | `boolean`. If `true`, read-only mounts `/usr`, `/lib`, `/bin`, `/sbin`, `/etc/ssl`, `/etc/fonts`, and basic DNS configs, and mounts `/dev` and `/proc`. Required for dynamically linked apps.                                                                                                                                          |
+| `cwd`       | `boolean`. If `true`, the current terminal working directory is mounted read-write. Your home directory itself, a directory above it and `/` are never mounted: the program then starts in `/`, with a warning.                                                                                                                        |
+| `multiarch` | `boolean`. If `true`, the program can run code of another architecture (32-bit programs on a 64-bit machine). This turns the system call filter off.                                                                                                                                                                                   |
+| `devel`     | `boolean`. If `true`, the system call filter allows debugging and profiling.                                                                                                                                                                                                                                                           |
+| `wayland`   | `boolean`. If `true`, the program can show windows on the Wayland display.                                                                                                                                                                                                                                                             |
+| `x11`       | `boolean`. If `true`, the program can show windows on the X11 display, and see those of others.                                                                                                                                                                                                                                        |
+| `audio`     | `boolean`. If `true`, the program can play and record sound.                                                                                                                                                                                                                                                                           |
+| `gpu`       | `boolean`. If `true`, the program can use the graphics card.                                                                                                                                                                                                                                                                           |
+| `dbus`      | `table`. `talk` and `own`: lists of names on the session's D-Bus the program can call or take.                                                                                                                                                                                                                                         |
+| `read`      | `string[]`. A list of paths to mount read-only. Supports `~/` expansion.                                                                                                                                                                                                                                                               |
+| `write`     | `string[]`. A list of paths to mount read-write. Supports `~/` expansion. Paths must be inside your home directory (not the home directory itself), the Zoi data directory, or the package store; `..` is rejected and other paths are ignored with a warning. Missing paths are only created once they pass this check.               |
+| `env`       | `string[]`. A list of host environment variables to pass through to the sandbox. (Note: If `system = true`, common GUI/Display variables are passed automatically). Secret-looking names (containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE`, ending in `_KEY`, starting with `AWS_`, and similar) are never forwarded. |
 
 ## Testing Your Sandbox
 

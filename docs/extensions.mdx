@@ -86,7 +86,7 @@ Changes the URL of the main package database that Zoi clones and syncs with.
 - **Purpose:** To point Zoi to a different central package database, such as a corporate mirror or a personal fork.
 - **`add` Value:** A valid Git repository URL.
 - **Effect:** The registry URL in Zoi's configuration is updated to the new URL.
-- **On Removal:** The previous default registry URL is restored.
+- **On Removal:** The previous default registry is restored, unless you chose another one since: that one is kept.
 
 #### `registry-add`
 
@@ -115,7 +115,7 @@ Adds a PGP key to Zoi's local key store.
   - `name`: A string that will be used as the name for the key in Zoi's store.
   - `key`: A string containing either a URL to the PGP key file (`.asc`) or the key's fingerprint.
 - **Effect:** Zoi downloads or fetches the key and adds it to the user data directory under `zoi/pgps/`.
-- **On Removal:** The PGP key file is deleted from the store.
+- **On Removal:** The PGP key file is deleted from the store, unless a key of that name was there before the extension was added.
 
 #### `plugin`
 
@@ -297,9 +297,10 @@ zoi extension add ./corp-bundle.pkg.lua
 When you add an extension, Zoi:
 
 1. Resolves the package definition.
-2. Verifies it is a valid `extension` package that is not already added, and that its plugin and hook names are plain file names.
-3. Applies each of the configuration changes listed in the `changes` block. If one fails, the changes already applied are reverted.
-4. Records a manifest to remember that the extension has been added, along with what removing it must restore (the default registry it replaced, the `zoi.lua` it wrote).
+2. Verifies it is a valid `extension` package that is not already added, that its plugin and hook names are plain file names, and that you have no plugin or hook of the same name (Zoi never replaces yours).
+3. Lists the changes, with the path of the recipe they are written out in, and asks whether to go on. `--yes` (`-y`) skips the list and the question; it is required when there is no terminal to ask on, where the command otherwise fails without changing anything.
+4. Applies each of the configuration changes listed in the `changes` block. If one fails, the changes already applied are reverted.
+5. Records a manifest to remember that the extension has been added, along with what removing it must restore (the default registry it replaced, the `zoi.lua` it wrote).
 
 Adding an extension that is already added is refused: remove it first (`zoi extension remove <name>`), then add it again. Re-applying it on top would overwrite the record of what it replaced.
 

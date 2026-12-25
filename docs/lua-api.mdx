@@ -26,10 +26,14 @@ These variables are automatically available in your script's scope.
 
 Zoi evaluates every `.pkg.lua` to read its metadata, including during `zoi sync`, `zoi show`, `zoi search` and dependency resolution, where nothing is being built or installed yet. In that phase the script runs in a restricted, sandboxed environment:
 
-- APIs that run commands or change files are unavailable and raise an error if called from top-level code: `cmd`, `zpatch`, `zsed`, the `z*` staging functions (`zcp`, `zlicense`, `zdoc`, `zman`, `zshell`, `zln`, `zchmod`, `zchown`, `zmkdir`, `zrm`), `addPgpKey`, `UTILS.FILE`, `UTILS.DOWNLOAD`, `UTILS.EXTRACT`, `UTILS.MAKE_ARCHIVE`, and `UTILS.FS.copy`/`move`/`chmod`. Call them inside lifecycle functions (`prepare`, `build`, `package`, …), which run with the full API.
+- APIs that run commands or change files are unavailable and raise an error if called from top-level code: `cmd`, `zpatch`, `zsed`, the `z*` staging functions (`zcp`, `zlicense`, `zdoc`, `zman`, `zshell`, `zln`, `zchmod`, `zchown`, `zsetcap`, `zmkdir`, `zrm`), `addPgpKey`, `UTILS.FILE`, `UTILS.DOWNLOAD`, `UTILS.EXTRACT`, `UTILS.MAKE_ARCHIVE`, and `UTILS.FS.copy`/`move`/`chmod`. Call them inside lifecycle functions (`prepare`, `build`, `package`, …), which run with the full API.
 - Read-only helpers stay available: `UTILS.FETCH.*`, `UTILS.PARSE.*`, `UTILS.FS.exists`, `UTILS.ARCHIVE.list`, `verifyHash`, `verifySignature`, `SYSTEM`, `ZOI`, and the registration functions (`metadata`, `dependencies`, …).
+- While a registry is indexed (`zoi sync`, and building a registry's index), recipes have no network access since Zoi 1.40.0: `UTILS.FETCH.*`, and `verifySignature` with the key given as a URL, raise an error. A recipe whose top-level code needs them is left out of the index, and Zoi says so. It is then missing from `zoi search` and lists, but `zoi show` and `zoi install` still find it by its name, and it may fetch then. Write versions into the recipes of a registry instead, or fetch in a lifecycle function.
 - Builtin libraries and `UTILS` are read-only, so top-level code cannot redefine functions such as `string.trim`.
 - `IMPORT` and `INCLUDE` only accept relative paths inside the package directory; `REQUIRE` only loads modules from `lua-utils` (below).
+- The evaluation fails when it computes for more than 30 seconds (waiting for a download does not count) or uses more than 1 GiB of memory. Builds have no such limits.
+
+Luau's own `require` is not available, neither here nor in builds, and every script must be Lua source, not compiled code.
 
 `cmd` always runs in the build directory Zoi created, never in a directory chosen by the script.
 
@@ -169,7 +173,7 @@ end
 ```
 
 <Callout>
-  The `${...}` placeholders (like `${pkgstore}`, `${pkgluadir}`) only work in build functions like `zcp`, `zln`, `zmkdir`, `zchmod`, `zchown`, `zrm`, `zlicense`, `zdoc`, and `zshell`. They do **not** work in `cmd()` or raw Lua strings.
+  The `${...}` placeholders (like `${pkgstore}`, `${pkgluadir}`) only work in build functions like `zcp`, `zln`, `zmkdir`, `zchmod`, `zchown`, `zsetcap`, `zrm`, `zlicense`, `zdoc`, and `zshell`. They do **not** work in `cmd()` or raw Lua strings.
 
 To use these paths in `cmd()` or custom Lua logic, use the `LOCATION` table, they map to the **same staging paths** as the placeholders. They exist once staging starts, so install from `package()`, not `build()`:
 
@@ -234,6 +238,21 @@ Sets the ownership of a staged file or directory. Nothing is changed while build
 - **group**: The group name or GID.
 
 Files without a `zchown` record no owner, so they belong to whoever installs the package (root, for a system install); `zoi package build --fakeroot` records `root:root` for all of them. In user and project installs, recorded owners are ignored.
+
+### `zsetcap(path, capabilities)`
+
+Gives a program file capabilities: single rights of root, instead of all of them as with setuid. Like the owner of `zchown`, they are recorded in the archive and set when the package is installed in the system scope, so no `setcap` in a hook is needed. Since Zoi 1.40.0.
+
+- **path**: Path to the program itself, already staged by an earlier `zcp`. Links and directories cannot have capabilities.
+- **capabilities**: The capabilities as `setcap` takes them: one or more names, `=` or `+`, and the letters `e`, `i` and `p`. Separate several such clauses with spaces.
+
+```lua
+zcp("ping", "${usrroot}/usr/bin/ping")
+zsetcap("${usrroot}/usr/bin/ping", "cap_net_raw=ep")
+zsetcap("${usrroot}/usr/bin/btop", "cap_dac_read_search,cap_perfmon=ep")
+```
+
+A capability Linux does not know, or a file that is not staged, fails the build. On a filesystem that cannot store capabilities, the program is installed without them, with a warning. User and project installs ignore them. Older versions of Zoi install the program without them.
 
 ### `zmkdir(path)`
 
@@ -394,6 +413,7 @@ Declares the package's background service. See [Creating Packages](./creating-pa
 - `units`: (table) Service files the package ships, by manager: `{ systemd = { "sshd.service" }, openrc = { "sshd" }, launchd = { "org.example.daemon" }, windows = { "Example" } }`.
 - `run`: (string) A command Zoi generates a service for, where the manager has no shipped units. `${pkgstore}`, `${usrroot}` and `${usrhome}` are expanded.
 - `run_at_load`: (boolean) Enable and start the service on its first install.
+- `restart`: (boolean, default `true`) Restart the service on an upgrade if it runs, and stop it when the package is removed. `false` leaves it running and tells the user (since Zoi 1.40.0).
 - `working_dir`: (string) Directory to run in.
 - `env`: (table) Environment variables.
 - `log_path`: (string) Path for standard output.
@@ -439,6 +459,8 @@ Optional, for ZoiOS-only packages: decides on another system whether the host al
 
 ### `UTILS.FETCH`
 
+Not available while a registry is indexed (see [Metadata evaluation](#metadata-evaluation)).
+
 - `UTILS.FETCH.url(url)`: Fetches the content of a URL as a string. An error status (404, 500, ...) raises an error instead of returning the error page.
 - `UTILS.FETCH.<PROVIDER>.LATEST.<TYPE>({ repo, domain, branch })`
   - **Providers**: `GITHUB`, `GITLAB`, `GITEA`, `FORGEJO`.
@@ -458,7 +480,7 @@ Downloads a file from a URL to `path`, relative to `BUILD_DIR` (missing parent d
 
 ### `UTILS.DOWNLOAD(url, filename, hash)`
 
-Downloads a file from a URL and optionally verifies its hash.
+Downloads a file from a URL and optionally verifies its hash. A download whose connection is lost goes on where it stopped when the server supports that, and a server that is busy or restarting is asked again, as often as the `--retry` setting allows. A file that is already there is only replaced by a complete download. `UTILS.FILE` and `UTILS.EXTRACT` download in the same way.
 
 - **url**: (string) The URL to download from.
 - **filename**: (string, optional) The output filename. If omitted, the filename is extracted from the URL.
@@ -494,7 +516,7 @@ Relative paths are resolved against `BUILD_DIR` (an existing source is looked fo
 
 ### `UTILS.EXTRACT(source, [out_dir])`
 
-Downloads (if URL) and extracts an archive (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.zst`, `.zpa`, `.zsa`, `.7z`, `.rar`, `.deb`, `.dmg`, `.pkg`) into `BUILD_DIR/out_dir`. `out_dir` is optional and defaults to `extracted`; it must be a subdirectory of `BUILD_DIR`. A relative local `source` is looked up in `BUILD_DIR` first.
+Downloads (if URL) and extracts an archive (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.zst`, `.zpa`, `.zsa`, `.7z`, `.rar`, `.deb`, `.dmg`, `.pkg`) into `BUILD_DIR/out_dir`. `out_dir` is optional and defaults to `extracted`; it must be a subdirectory of `BUILD_DIR`. A relative local `source` is looked up in `BUILD_DIR` first. Only a `source` that starts with `http://` or `https://` is a URL. A `.deb` without a payload, or with one Zoi cannot unpack, is an error.
 
 <Callout title="Important" type="warn">
   Extraction of `.dmg` and `.pkg` files is only supported when running on macOS.
@@ -506,7 +528,7 @@ Downloads (if URL) and extracts an archive (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.
 
 Creates an archive from local source(s) and places it in the `BUILD_DIR`.
 
-- **source**: (string or table) A single file/directory path or a list of paths relative to `BUILD_DIR` (or absolute).
+- **source**: (string or table) A single file/directory path or a list of paths relative to `BUILD_DIR` (or absolute). An absolute path is stored under its last component. Permissions are kept, and symbolic links stay links.
 - **output**: (string) The destination path for the created archive. If relative, it is placed in `BUILD_DIR`.
 - **algorithm**: (string, optional) The compression algorithm. Supported values: `"tar"`, `"zip"`, `"gz"`, `"tar.gz"`, `"tar.xz"`, `"tar.zst"`, `"zst"`. Defaults to `"zst"` (`tar.zst`).
 

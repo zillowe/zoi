@@ -46,7 +46,7 @@ registries({
     custom = {
         url = "https://github.com/YourOrg/custom-registry.git",
         revision = "main", -- Can be a branch, tag, or commit hash
-        type = "added",    -- Reached as #custom@repo/name ("set" makes it the default)
+        type = "added",    -- Reached as #custom@repo/name
     },
 })
 
@@ -85,6 +85,8 @@ tasks({
     {
         cmd = "build",
         run = "cargo build --release",
+        cache_files = {"src/**", "Cargo.*"},
+        outputs = {"target/release/my-app"},
     },
 })
 
@@ -122,12 +124,12 @@ checks({
   - `name`: (string) Required project name.
   - `config.local`: (boolean, default `true`) Where the project's packages are installed. With `true` they go into the project root (`./.zoi/pkgs`), `zoi dev` and the shell hook put `./.zoi/pkgs/bin` on `PATH`, and `zoi.lock` records them. With `false`, `zoi install` (without `--local`), `zoi dev` and shims install them into your user scope (the system scope on ZoiOS for `zoi install`), where they are recorded in the user's record rather than in the project's `zoi.lock`; `--frozen` then cannot be used.
 - **`imports`**: A map of repository aliases imported by the project.
-  - `repo`: (string) Repository in `owner/repo`, provider-prefixed, URL, or local Git form.
-  - `rev`: (string) Optional branch, tag, or commit. The exact commit is pinned in `zoi.lock`.
-  - Refer to exports as `alias:selector`. Imports are cloned under `.zoi/imports/alias`.
+  - `repo`: (string) `owner/repo` (on GitHub), with a provider prefix (`gh:`, `gl:`, `cb:`), a URL (`https://`, `ssh://`, `file://`), `git@host:path`, or the absolute path of a local repository. Relative paths are refused.
+  - `rev`: (string) Optional branch, tag, or commit. When a branch and a tag have the same name, the branch is used. The exact commit is pinned in `zoi.lock`.
+  - Refer to exports as `alias:selector`. Imports are cloned under `.zoi/imports/alias`, with only the commit that is needed when the server allows it, else with the whole history (as for a shortened commit hash); `.zoi` and `.zoi/imports` must be real directories, not links. An alias cannot contain `/`, `\` or `:`.
 - **`package`**: Optional repository export declaration. `main` is selected by default; `packages` maps selectors to `.pkg.lua` files or repository-relative folders. `package("path")` remains shorthand for `package({ main = "path" })`. This is separate from the `.pkg.lua` lifecycle function named `package`.
-- **`registries`**: A map of handles to registry definitions (`url`, `revision`, `type`). `zoi sync --local` fetches them into `./.zoi/pkgs/db`; `zoi install` and `zoi dev` in the project make them available to package resolution through the project's `./.zoi/pkgs/config.yaml` (entries Zoi wrote there are replaced when `zoi.lua` changes; your own entries in that file are kept).
-  - `type`: (string) `"added"` (default): the registry is reached with an explicit `#handle@repo/name`. `"set"`: the registry becomes the project's default registry, so bare names such as `@core/eza` resolve from it. At most one registry can be `"set"`.
+- **`registries`**: A map of handles to registry definitions (`url`, `revision`, `type`). `zoi sync --local` fetches them into `./.zoi/pkgs/db`. Zoi uses them in the project's directory once you have [approved the project](#approving-a-project) with `zoi env allow`; until then `zoi install` and `zoi dev` ignore them and say so. Nothing is written to a configuration file. A project's registries come without trusted keys, follow the system's policy and never replace yours: one with the handle of a registry you have configured is left out, and `zoi sync --local` refuses it, unless it is the same registry, whose revision the project then pins.
+  - `type`: (string) `"added"` (default): the registry is reached with an explicit `#handle@repo/name`. `"set"` does the same, with a warning: since Zoi 1.40.0 a project cannot replace your default registry, so bare names such as `@core/eza` always resolve from it.
 - **`packages`**: A map or list of `@repo/package` identifiers. An entry may name a sub-package (`@core/llvm:clang`) or another package manager (`npm:lodash`); `alias:selector` is read as an import reference only when `alias` is declared in `imports`.
   - `version`: (string) Version requirement, supports ranges (`^1.0`, `>=2.0`, `~1.2.3`) and channels (`@nightly`). The syntax is described in [Dependencies](/docs/zds/zoi/dependencies).
   - `sub_packages`: (list of string) Install these sub-packages (each as `name:sub`) instead of the package's default ones. The entry's other settings apply to each of them.
@@ -141,6 +143,7 @@ checks({
   - `run`: (string or platform map) Command to execute.
   - `depends_on`: (list of string) Task aliases that must run first.
   - `cache_files`: (list of string) Glob patterns, relative to the project root, of the files the task reads. `*`, `?` and `[...]` match within a name and `**` any number of directories (`src/**/*.rs`); a pattern that matches a directory (`src`, `src/**`) covers every file below it. The task is skipped ("up to date") when its command line (with the arguments given to `zoi run`), its `env` and the names and contents of those files are all what they were the last time it succeeded. When the patterns match no file, the task always runs. The cache is kept in `.zoi/cache/tasks.json`.
+  - `outputs`: (list of string) Glob patterns, as in `cache_files`, of the files the task makes. When one of them matches no file, the task runs even if it is up to date, so what you deleted is made again. The contents of the files are not checked. When a pattern still matches nothing after the task ran, Zoi warns. Needs `cache_files`.
   - `env`: (object or platform map) Environment variables for the task.
   - Tasks run with the project's `./.zoi/pkgs/bin` first on `PATH` (when `config.local` is true), as in `zoi dev` and the shell hook, unless the task's `env` sets `PATH` itself. A task that fails stops `zoi run`, which exits with the task's exit code ("Task 'build' exited with code 5").
 - **`environments`**: An array of environment setup objects (runnable via `zoi env <alias>`).
@@ -152,7 +155,7 @@ checks({
   - `env`: (object or platform map) Environment variables for the dev shell.
 - **`checks`**: An array of declarative system checks verified by `zoi env`.
   - `name`: (string) Display name (e.g. `"Git"`).
-  - `check`: (string) Command that must exit successfully (e.g. `"git --version"`).
+  - `check`: (string) Command that must exit successfully (e.g. `"git --version"`). It runs with the project's `./.zoi/pkgs/bin` first on `PATH`, as tasks do.
 
 ### The `ENV` Table
 
@@ -167,13 +170,17 @@ packages({
 })
 ```
 
-Every command that reads `zoi.lua` (`zoi install`, `zoi dev`, `zoi run`, `zoi env`, `zoi sync --local`, the shell hook and shims) sees the same `ENV`. The exception is `zoi dev --repo`, which evaluates a repository it just cloned with an empty `ENV`, so a remote `zoi.lua` cannot read your environment.
+Every command that reads `zoi.lua` (`zoi install`, `zoi dev`, `zoi run`, `zoi env`, `zoi sync --local`, the shell hook and shims) sees the same `ENV`. The exceptions are repositories of other people: `zoi dev --repo`, `zoi install --repo` and imported repositories evaluate the `zoi.lua` they cloned with an empty `ENV`, so it cannot read your environment. Variables that are not valid UTF-8 are left out of `ENV`.
+
+### Limits
+
+`zoi.lua` is one file: it cannot load others, and Luau's `require` is not available. Its evaluation fails when it computes for more than 30 seconds or uses more than 1 GiB of memory. Tasks and environments have no such limits.
 
 ---
 
 ## The `zoi.lock` File (Spec v2)
 
-Zoi Specification v2 lockfiles are designed for absolute reproducibility. They pin not only package versions but also the exact Git revisions of your registries and the cryptographic hashes of your local state.
+Zoi Specification v2 lockfiles are designed for absolute reproducibility. They pin not only package versions but also the exact Git revisions of your registries and the hash of each installed package.
 
 ### Lockfile Structure
 
@@ -226,9 +233,7 @@ Zoi Specification v2 lockfiles are designed for absolute reproducibility. They p
       "git_sha": null,
       "required_by": []
     }
-  },
-  "packages_hash": "sha512-...",
-  "registries_hash": "sha512-..."
+  }
 }
 ```
 
@@ -239,6 +244,10 @@ Zoi Specification v2 lockfiles are designed for absolute reproducibility. They p
 - `install_method` is how this install got the package: `"pre-compiled"` for a published archive, `"source"` when it was built.
 
 Lockfiles written by older versions, which recorded registry packages as `kind: "local"` with the absolute path of the recipe in the user's registry copy, are still read: such an entry is installed from its registry (`#registry@repo/name@version`).
+
+### Other Platforms
+
+A `zoi.lock` belongs to the platform it was written on. When it is from another one, Zoi leaves it alone and reads and writes `zoi.<platform>.lock` next to it (`zoi.macos-arm64.lock`), so a team on several systems can commit one lockfile for each. With `--frozen`, the project must already be locked for your platform.
 
 ### Verification
 
@@ -252,9 +261,53 @@ When `zoi.lock` already exists, `zoi install` (without package names) checks the
 - **Enter a dev shell**: `zoi dev`. For another repository, use `zoi dev --repo <url>`; an existing local path or a `file://` URL is cloned from where it is, without going to a hosting provider.
 - **Run a task**: `zoi run <alias> [args...]`. Everything after the alias is passed to the task, flags included (even `-h`, `-y` or `--`), each appended to the task's command quoted as one word; Zoi's own options go before the alias. Without an alias, `zoi run` asks which task to run (on a terminal) or lists the tasks.
 - **Set up environment**: `zoi env <alias>`.
-- **Activate projects automatically**: add `eval "$(zoi shell --hook bash)"` (or `zsh`) or `zoi shell --hook fish | source` to your shell's startup file. In a project (found from the current directory upward), the hook puts `./.zoi/pkgs/bin` first on `PATH` when `config.local` is true and exports the `shell()` environment; leaving the project restores the previous `PATH` and variables. Outside a project it does nothing.
+- **Activate projects automatically**: add `eval "$(zoi shell --hook bash)"` (or `zsh`) or `zoi shell --hook fish | source` to your shell's startup file. In a project (found from the current directory upward), the hook puts `./.zoi/pkgs/bin` first on `PATH` when `config.local` is true and exports the `shell()` environment; leaving the project restores the previous `PATH` and variables. Outside a project it does nothing. The hook only does this for projects you approved, see [below](#approving-a-project).
 - **Sync local registries**: `zoi sync --local` (pins revisions from `zoi.lua`).
 - **Sync from lockfile**: `zoi sync --local --frozen` (pins revisions from `zoi.lock`).
+
+## Approving a Project
+
+A repository you just cloned is somebody else's. Two things in it need your approval first: what the shell hook does with it, and the package sources it adds.
+
+The shell hook works by itself when you enter a directory, so the repository could change your shell. Since Zoi 1.40.0 it therefore ignores a project until you approve it. It does not even read the project's `zoi.lua`, and prints one line when you enter:
+
+```text
+zoi: the project in /home/you/app is not approved; run 'zoi env allow' to let the shell hook use it
+```
+
+Look at `zoi.lua`, then run:
+
+```sh
+zoi env allow   # Approve the project you are in
+zoi env deny    # Take the approval back
+```
+
+- An approval is for this directory and this content of `zoi.lua`. After any change to `zoi.lua`, also one that `git pull` brings, approve it again. Only what Zoi itself changes in an approved `zoi.lua` (`zoi install --save`, `zoi uninstall`, `zoi init --force`) keeps the approval.
+- It lets the project add package sources, which join yours and never replace one: the `registries` of its `zoi.lua`, and the [`git_repos`](/docs/zds/zoi/config#git_repos) of its `.zoi/pkgs/config.yaml`. The approval covers that file too, so approve again after a change to it. `pkg_dirs`, `cache_mirrors` and policies in it are always ignored.
+- It lets Zoi use the project's [package database](#the-projects-package-database), also when you did not sync it, but not one that git tracks.
+- It also lets the hook put the project's `./.zoi/pkgs/bin` on your `PATH`. The programs in there are not checked.
+- In fish, the hook runs when you change directory, so an approval takes effect at the next `cd`.
+- Approvals are kept in `approved-projects.json` in your user state directory, never in the project.
+- Commands you run yourself (`zoi env`, `zoi run`, `zoi dev`, `zoi install`) need no approval, but use the project's registries only with one. In CI, run `zoi env allow` before `zoi install` when the project has its own registries. `zoi dev --repo` works on a temporary clone, which cannot be approved.
+- Root has its own approvals: `sudo zoi` does not go by yours.
+- `allow` and `deny` cannot be used as the `cmd` of an environment.
+
+### The Project's Package Database
+
+`zoi sync --local` writes the project's registries to `./.zoi/pkgs/db`, and commands in the project's directory look packages up there before the global database. Since Zoi 1.40.0 that needs one of these:
+
+- You made it with your own `zoi sync --local`. Zoi records that in `project-databases.json` in your user state directory. The first sync deletes a database that came with the checkout.
+- You approved the project. The database must not hold a registry you have configured then: only your own sync can pin one of those.
+
+Neither helps when git tracks files in `./.zoi/pkgs/db`, as every `git pull` could change them. Take them out of the repository with `git rm -r --cached .zoi/pkgs/db`, then run `zoi sync --local`.
+
+Zoi ignores any other `./.zoi/pkgs/db` and prints which one and what to run:
+
+```text
+Warning: ignoring /home/you/app/.zoi/pkgs/db, which you did not sync. Run 'zoi sync --local' to make your own.
+```
+
+Shims and the `zoid` daemon never use a project's database, and root only one that root synced or approved. Do not commit `./.zoi/pkgs`.
 
 ## Best Practices
 

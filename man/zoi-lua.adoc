@@ -181,11 +181,18 @@ Further optional keys: *readme* (URL or path),
 *archive_size* (bytes), *ci* (a table with *tags*, mapping OS to CI runner
 tag), *alternatives* (a list of `{name, path, link, priority}` entries;
 *priority* defaults to 100), *sandbox* (a table with booleans *enabled*,
-*network*, *system*, *cwd* and string lists *read*, *write*, *env*),
+*network*, *system*, *cwd*, *multiarch* (it runs programs of another
+architecture, such as 32-bit ones: no system call filter), *devel* (the
+filter allows debugging), *wayland*, *x11*, *audio* and *gpu* (it can use
+the display, the sound server and the graphics card), string lists *read*,
+*write* and *env*, and *dbus*, a table with the lists *talk* and *own* of
+names on the session's D-Bus it can call or take),
 *extension* (a table with *type* and a *changes* list, for extension
 packages), *alt* (a pointer to an alternative package definition),
 *completions* (optional: a list of `{shell, filename}` entries naming the
-files staged with *zshell*, which Zoi records by itself), *build_flags*,
+files staged with *zshell*, which Zoi records by itself), *build_network*
+(`true` when `build()`, `package()` or `test()` download something, so that
+*zoi package build --offline-build* leaves them the network), *build_flags*,
 *debug* and *sources* (see below).
 *backup* accepts the placeholders `${pkgstore}`, `${usrroot}` and
 `${usrhome}`.
@@ -221,6 +228,11 @@ an operating system (`linux`) or platform (`linux-arm64`) to such changes
 for it alone. *CXXFLAGS* start from the final *CFLAGS*. A debug
 sub-package adds `-g` (and `-C debuginfo=2` to *RUSTFLAGS*). A variable
 already set in Zoi's environment is passed on unchanged instead.
+
+*SOURCE_DATE_EPOCH* is exported to the commands of `build()`, `package()`
+and `test()`: the date of the newest file of the sources, unless it is set
+in Zoi's environment. No packaged file is recorded as newer, so that a build
+can be repeated.
 
 *sources* lists the upstream files the build needs. Each entry has a
 *url* (a string, or a list of mirrors tried in order; https or http) or a
@@ -288,7 +300,9 @@ package lint --recipe* check the field without downloading.
   by manager (*systemd*, *openrc*, *launchd*, *windows*); *run* is a
   command Zoi generates a service for instead, with *working_dir*, *env*,
   *log_path* and *error_log_path*. *run_at_load* enables and starts it on
-  its first install.
+  its first install. *restart* (default true) restarts it on an upgrade if
+  it runs and stops it on removal; *false* leaves it running and tells the
+  user.
 
 == Lifecycle functions
 
@@ -384,6 +398,11 @@ immediately.
   to whoever installs the package (*--fakeroot* records `root:root` for
   all of them).
 
+*zsetcap*(_path_, _capabilities_)::
+  Record file capabilities for a staged program, as *setcap*(8) takes them
+  (`"cap_net_raw=ep"`). They are set when the package is installed in the
+  system scope.
+
 *zmkdir*(_path_)::
   Create a directory in the package.
 
@@ -456,7 +475,9 @@ immediately.
 
 *UTILS.FETCH.url*(_url_)::
   GET a URL body as a string. An error status (404, 500, ...) raises an
-  error.
+  error. While a registry is indexed (*zoi sync*), all of *UTILS.FETCH*
+  raises an error: a recipe that fetches in its top-level code is left out
+  of the index.
 
 *UTILS.FETCH.GITHUB* / *GITLAB* / *GITEA* / *FORGEJO*::
   Query forge APIs for the latest tag, release, or commit of a
@@ -477,7 +498,8 @@ immediately.
 
 *UTILS.DOWNLOAD*(_url_, [_out_name_], [_hash_])::
   Download into *BUILD_DIR* (default: URL basename) with optional hash
-  verification and retries. Returns the filename.
+  verification. A lost connection is resumed and a busy server asked again,
+  within *--retry*. Returns the filename.
 
 *UTILS.EXTRACT*(_source_, [_out_name_])::
   Unpack an archive (zip; `.tar`, `.tar.gz`, `.tar.xz`, `.tar.bz2`,

@@ -40,12 +40,13 @@ without installing Zoi.
 == Commands
 
 *install*, *i* _PACKAGE_::
-  Install _PACKAGE_ (`name` or `@repo/name`) into the user scope.
+  Install _PACKAGE_ (`name` or `@repo/name`) into the user scope. A
+  sub-package (`name:sub`) and a version (`name@1.2.0`) can be given.
 
 *update*, *up* _PACKAGE_::
   Compare the installed build of _PACKAGE_ with the registry's and, when
   the registry has a newer one, reinstall the package at it. Otherwise
-  report that it is up to date.
+  report that it is up to date. _PACKAGE_ is named without a version.
 
 *uninstall*, *un* _PACKAGE_::
   Uninstall _PACKAGE_ from the user scope.

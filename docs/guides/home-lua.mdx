@@ -41,7 +41,7 @@ packages({
 
 Manages symbolic links for configuration files. Zoi will automatically create the symlink and its parent directories. Supports `~/` expansion for the source path.
 
-Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories.
+Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories. A source that does not exist is an error, and what is at the target stays (since Zoi 1.40.0); the other dotfiles and `env` are still applied.
 
 | Key                      | Value                          |
 | :----------------------- | :----------------------------- |
@@ -62,7 +62,7 @@ dotfiles({
 
 ### `env(table)`
 
-Defines personal environment variables. Zoi writes these to the user configuration directory under `zoi/env`, which you can source in your shell profile.
+Defines personal environment variables. Zoi writes these to the user configuration directory under `zoi/env`, which you can source in your shell profile. Only you can read the file, since it holds your decrypted secrets.
 
 ```lua
 env({

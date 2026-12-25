@@ -166,28 +166,35 @@ reboot.
 `scripts/distro-check/` in the Zoi repository checks a system against the
 specifications programs and users rely on, section by section:
 
-| Section                 | Checked against                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| os-release              | freedesktop.org [`os-release(5)`](/zds/zoidberg/man?page=os-release.5): syntax, ID rules, URLs, `ANSI_COLOR`, and that `LOGO` names an installed icon                                                                                                                                                                                                                                                            |
-| System identity files   | [`machine-id(5)`](/zds/zoidberg/man?page=machine-id.5), [`hostname(5)`](/zds/zoidberg/man?page=hostname.5), [`machine-info(5)`](/zds/zoidberg/man?page=machine-info.5), [`locale.conf(5)`](/zds/zoidberg/man?page=locale.conf.5) (and that `LANG` is generated), [`vconsole.conf(5)`](/zds/zoidberg/man?page=vconsole.conf.5) (and that the keymap exists), [`localtime(5)`](/zds/zoidberg/man?page=localtime.5) |
-| Filesystem layout       | FHS 3.0: required and optional directories, `/tmp` and `/var/tmp` permissions, `/var/run` and `/var/lock` links, the dynamic loader                                                                                                                                                                                                                                                                              |
-| systemd hierarchy       | systemd [`file-hierarchy(7)`](/zds/zoidberg/man?page=file-hierarchy.7)                                                                                                                                                                                                                                                                                                                                           |
-| freedesktop.org desktop | XDG Base Directory, Icon Theme (`hicolor`), Shared MIME-info, Desktop Entry, the D-Bus system bus                                                                                                                                                                                                                                                                                                                |
-| POSIX utilities         | POSIX.1-2024: the utilities of each option group, and the shell's built-in utilities                                                                                                                                                                                                                                                                                                                             |
-| POSIX behaviour         | about 40 checks that run the shell and utilities and compare their output with what POSIX requires                                                                                                                                                                                                                                                                                                               |
-| POSIX system interfaces | the C library's POSIX and X/Open versions, mandatory and optional options, limits against the POSIX minimums, the locales and clocks (through the C helper), and that every POSIX header compiles                                                                                                                                                                                                                |
-| Common practice         | accounts, system configuration, boot files, common Linux utilities and, on a running system, mounts, devices, cgroup v2, NSS and failed systemd units                                                                                                                                                                                                                                                            |
+| Section            | Checked against                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `os-release`       | [`os-release(5)`](/zds/zoidberg/man?page=os-release.5): syntax, the rules for each field, and that `LOGO` names an installed icon                                                                                                                                                                                                                                                                               |
+| `identity`         | [`machine-id(5)`](/zds/zoidberg/man?page=machine-id.5), [`hostname(5)`](/zds/zoidberg/man?page=hostname.5), [`machine-info(5)`](/zds/zoidberg/man?page=machine-info.5), [`locale.conf(5)`](/zds/zoidberg/man?page=locale.conf.5), [`vconsole.conf(5)`](/zds/zoidberg/man?page=vconsole.conf.5), [`localtime(5)`](/zds/zoidberg/man?page=localtime.5), and that the locale, keymap and time zone they name exist |
+| `filesystem`       | FHS 3.0: directories, links, `/tmp` and `/var/tmp`, and the dynamic loader                                                                                                                                                                                                                                                                                                                                      |
+| `systemd`          | [`file-hierarchy(7)`](/zds/zoidberg/man?page=file-hierarchy.7), units and the programs they start, `sysusers.d` and `tmpfiles.d`                                                                                                                                                                                                                                                                                |
+| `desktop`          | XDG Base Directory, Icon Theme, Shared MIME-info, Desktop Entry, Autostart, and D-Bus services                                                                                                                                                                                                                                                                                                                  |
+| `accounts`         | the account files, login shells, PAM and `sudoers`                                                                                                                                                                                                                                                                                                                                                              |
+| `config`           | name lookup, CA certificates, `fstab` and other files in `/etc`                                                                                                                                                                                                                                                                                                                                                 |
+| `locale`           | locales, time zones and terminal descriptions                                                                                                                                                                                                                                                                                                                                                                   |
+| `boot`             | init, kernel, initramfs, modules, and the Boot Loader Specification's entries                                                                                                                                                                                                                                                                                                                                   |
+| `posix-utilities`  | POSIX.1-2024: the utilities of each option group                                                                                                                                                                                                                                                                                                                                                                |
+| `posix-behaviour`  | runs the shell and utilities and compares their output with what POSIX requires (running system only)                                                                                                                                                                                                                                                                                                           |
+| `utilities`        | utilities most distributions provide                                                                                                                                                                                                                                                                                                                                                                            |
+| `posix-interfaces` | the C library's versions, options, limits and functions (through the C helper), and that every POSIX header compiles                                                                                                                                                                                                                                                                                            |
+| `programs`         | broken commands, missing interpreters and, with `--deep`, missing libraries                                                                                                                                                                                                                                                                                                                                     |
+| `security`         | permissions and owners, private keys, and kernel settings                                                                                                                                                                                                                                                                                                                                                       |
+| `runtime`          | mounts, devices, cgroup v2, NSS and failed units (running system only)                                                                                                                                                                                                                                                                                                                                          |
 
-Each result is `PASS`, `FAIL`, `WARN` or `INFO`, with a summary per section.
-It checks presence, validity and a set of behaviours; it is not a POSIX
-certification.
+Each result is `PASS`, `FAIL`, `WARN` or `INFO`, with an ID such as
+`os-release.id`. It checks presence, validity and a set of behaviours; it is
+not a POSIX certification.
 
 From the Zoi repository, `just distro-check` builds the C helper with clang
 (set `CC`, `CFLAGS` and `LDFLAGS` to change that) and runs the check. Check the
 folder from the host, before creating the image:
 
 ```sh
-just distro-check --root ./zoios-vm
+just distro-check --root ./zoios-vm --profile image
 ```
 
 With `--root`, nothing from the folder is run, except for the C library
@@ -200,6 +207,27 @@ In the VM, copy `scripts/distro-check/distro-check.sh` over (for example with
 
 ```sh
 sh distro-check.sh --network
+```
+
+These options change what is checked and shown (`distro-check(1)` and `--help`
+list all of them):
+
+| Option                     | Effect                                                                                                                                                           |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--profile NAME`           | `system`; `image`, which also warns about files that must differ on each machine; `container`, which expects no kernel, init or hardware; or `auto`, the default |
+| `--section`, `--skip LIST` | Run only these sections, or leave them out                                                                                                                       |
+| `--deep`                   | Also check the libraries programs need, and permissions in the whole file system                                                                                 |
+| `--ignore IDS`             | Accept these results, for example `posix-utilities.base/pax`; `--ignore-file FILE` reads them from a file                                                        |
+| `--strict`                 | Warnings fail too                                                                                                                                                |
+| `--quiet`, `--verbose`     | Show only `FAIL` and `WARN`, or every item of a long list                                                                                                        |
+| `--format FORMAT`          | `text`, `json`, `tap` or `markdown`                                                                                                                              |
+
+The exit status is 1 when a check failed, 2 for wrong usage, and 0 otherwise.
+
+After changing the script, run its tests. They need no root and no network:
+
+```sh
+sh scripts/distro-check/test.sh
 ```
 
 ## SSH from the host

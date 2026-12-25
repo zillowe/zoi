@@ -108,6 +108,22 @@ bootloader({
 })
 ```
 
+`esp_copies` (a list of strings, since Zoi 1.40.0) names FAT partitions Zoi keeps
+the same as the EFI system partition (or Limine's FAT `/boot`), so a mirror
+starts from its other disks: `UUID=...`, `PARTUUID=...` or a path in `/dev`. They
+are written after each change to the kernels, the boot menu or the snapshots'
+entries. Files on them that did not come from the EFI system partition stay.
+Nothing is copied while the EFI system partition is not mounted. A partition
+that cannot be written is a warning.
+
+```lua
+bootloader({
+    type = "limine",
+    efi_dir = "/boot",
+    esp_copies = { "UUID=ABCD-1234" },
+})
+```
+
 Leaving `type` unset lets Zoi detect the bootloader from the filesystem, probing
 `systemd-boot` first, then GRUB 2, then Limine.
 
@@ -158,8 +174,8 @@ line (`kernel_params`, with the parameters of [`security`](#securitytable)),
 built with systemd's `ukify` (on Parlex, `@core/systemd:ukify`) inside the
 system's root, and written to `<efi_dir>/EFI/Linux/zoios-<version>.efi`. With
 `systemd-boot` that is where it lists them by itself; GRUB (on UEFI) gets an
-entry per image that chainloads it. The images are rebuilt on every kernel,
-initramfs or command line change, the images of removed kernels are deleted, and
+entry per image that chainloads it. An image is rebuilt when its kernel,
+initramfs or command line changes, the images of removed kernels are deleted, and
 the kernels' `.conf` entries are removed (or, for GRUB, rewritten to point at
 the images) so each is listed once (snapshot entries stay). When the boot chain
 is signed for Secure Boot the owner's key signs them. Turning `uki` off again
@@ -222,12 +238,18 @@ written in the meantime and starts the computer once more. A system built with
 an SELinux policy, Zoi gives every file it installs or writes its label before
 it is put in place.
 
+This also covers other distributions that use SELinux, such as Fedora: programs
+in Zoi's package store get the labels they would have in `/usr`, so services
+can run them.
+
 Lockdown keeps root from changing the running kernel (`integrity`: no unsigned
 modules, no `/dev/mem`, no kexec of unsigned kernels, no hibernation) or also
 from reading its memory (`confidentiality`). It is only worth it with Secure
 Boot, which keeps the kernel and its command line from being replaced, so
 `"auto"` turns it on exactly when Secure Boot is enforced (see below).
-Hibernation does not work under lockdown.
+Hibernation does not work under lockdown, and
+[modules built with DKMS](/docs/zds/zoi/zoios#modules-built-with-dkms) are usually not
+used.
 
 Parameters already in `kernel_params` win: an `lsm=`, `apparmor=`, `selinux=` or
 `lockdown=` there is never doubled or overridden.
@@ -284,8 +306,9 @@ distribution signed) is never signed again. Signing uses
 `/usr/lib/systemd/systemd-sbsign` when systemd has it, else `sbctl sign` (with
 sbctl's keys), else `sbsign` (sbsigntools).
 
-Snapshot boot entries boot a separate kernel and initramfs, so they do not boot
-under Secure Boot.
+With systemd-boot and GRUB, snapshot boot entries boot a separate kernel and
+initramfs, so they do not boot under Secure Boot. The snapshot that undoes the
+last rollback does: it has a signed image of its own.
 
 `zoi system secure-boot status` shows the firmware's state, the key, and which
 boot files are signed; `zoi system secure-boot sign` rebuilds and signs them
@@ -365,8 +388,11 @@ Accounts are written directly to `/etc/passwd`, `/etc/shadow`, `/etc/group` and
 - **Existing UIDs are never reassigned.** Changing a UID under a populated home directory would orphan every file in it.
 - **Home directories are created from `/etc/skel`** with mode `0700`.
 - **An account with no `password_hash` is locked, not passwordless.** It cannot be logged into with a password, but root `su` and SSH key login still work.
-- **SSH keys are kept outside the home directory.** Zoi makes sshd read `/etc/ssh/authorized_keys.d/` with a drop-in in `/etc/ssh/sshd_config.d/`; the user's own `~/.ssh/authorized_keys` still works and is never changed. A key removed from `ssh_keys` can no longer log in. The SSH server itself is enabled with `services({ ["sshd.service"] = { enable = true } })`.
-- **`ZOISEC:` values are decrypted automatically**, so an encrypted secret works directly as `password_hash`.
+- **`password_hash` is the first password.** Since Zoi 1.40.0, it is set when the account is made, and again only when you change the value in `system.lua`. A password changed with `passwd` or in the desktop's settings stays. A value that is not a hash (such as a plain password) is refused.
+- **You cannot lock yourself out by accident.** Since Zoi 1.40.0, `zoi system apply` changes no account if afterwards neither root nor a member of `wheel` (or `sudo`, `admin`) could log in, with a password or an SSH key. `--allow-lockout` applies it anyway. If the only administrators have just an SSH key and no password, it warns, since `sudo` may ask for one.
+- **A group taken out of `groups` is left.** Since Zoi 1.40.0, removing `"wheel"` from a user's `groups` takes the user out of `wheel`. Memberships that `system.lua` never listed stay. When the whole entry of an account Zoi did not create is removed, the account keeps its groups.
+- **SSH keys are kept outside the home directory.** Zoi makes sshd read `/etc/ssh/authorized_keys.d/` with a drop-in in `/etc/ssh/sshd_config.d/`; the user's own `~/.ssh/authorized_keys` still works and is never changed. A key removed from `ssh_keys` can no longer log in. A file in `/etc/ssh/authorized_keys.d/` that Zoi did not write is never changed: declaring `ssh_keys` for the same user is an error. sshd uses only one `AuthorizedKeysFile` setting, so Zoi warns when yours names other places. The SSH server itself is enabled with `services({ ["sshd.service"] = { enable = true } })`.
+- **`ZOISEC:` values are decrypted automatically**, so an encrypted hash works directly as `password_hash`. Encrypt the hash, not the password, and use `sudo`: `sudo zoi system secret encrypt` asks for it. Each user has their own key, and `system.lua` is read with root's.
 - **A missing group reference warns rather than failing**, so one typo does not abort an apply.
 - **A new user gets a private group** named after it, as `useradd -U` makes, with the GID equal to the UID when that is free. A group with the user's name that already exists (or is declared in `groups({...})`) is used instead.
 - **A user Zoi created that is removed from `users({...})` is removed** from `/etc/passwd`, `/etc/shadow` and its groups (with its private group), but its home directory is kept, so nothing it owned is lost. Accounts Zoi did not create are never removed.
@@ -435,6 +461,8 @@ Defines the disk layout and mount points for `/etc/fstab`.
 
 `/etc/fstab` is only written when the block lists at least one filesystem; without it, the existing file is left alone.
 
+Since Zoi 1.40.0, the file that is replaced is kept as `/etc/fstab.zoi-bak`. On the running system, Zoi first checks the new one with `findmnt --verify` (when it is installed), and leaves `/etc/fstab` as it is if that finds an error, such as a device that does not exist. A device with the option `nofail` may be missing.
+
 | Field     | Type     | Description                                                |
 | :-------- | :------- | :--------------------------------------------------------- |
 | `device`  | `string` | Device path or Label (e.g. `"/dev/sda1"`, `"LABEL=root"`). |
@@ -466,6 +494,8 @@ filesystems({
 To apply your changes to the live system:
 
 ```sh
+sudo zoi system diff              # what the file declares differently from the last apply
+sudo zoi system apply --dry-run   # what applying it would change, changing nothing
 sudo zoi system apply
 ```
 
@@ -511,18 +541,21 @@ then make it permanent with `zoi system snapshot rollback <n>` (or
 
 One part failing (an invalid setting, a service that cannot be enabled, a group
 whose `gid` is taken) does not stop the others. `zoi system apply` prints what
-changed and exits with an error listing every part that was not applied.
+changed and exits with an error listing every part that was not applied. If the
+users or groups could not be applied, the ones no longer declared are kept until
+they can be.
 
 ### Removing things from system.lua
 
-What an apply did is recorded in `/var/lib/zoi/applied-state.json`, and the next
+What an apply did is recorded in `/var/lib/zoi/applied-state.json`, which only
+root can read because it holds password hashes, and the next
 apply undoes what the configuration no longer declares:
 
 | Removed from `system.lua`                      | What happens                                                                                                                                                                                                                                                                                                                         |
 | :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `hostname`                                     | `/etc/hostname` is removed, and Zoi's block in `/etc/hosts`.                                                                                                                                                                                                                                                                         |
 | `timezone`                                     | `/etc/localtime` is removed (the system uses UTC).                                                                                                                                                                                                                                                                                   |
-| `locale`, `locales`, `locale_settings`         | `/etc/locale.conf` is removed, and Zoi's block in `/etc/locale.gen`.                                                                                                                                                                                                                                                                 |
+| `locale`, `locales`, `locale_settings`         | `/etc/locale.conf` is removed when neither `locale` nor `locale_settings` is left, and Zoi's block in `/etc/locale.gen` when no locale is left to generate.                                                                                                                                                                          |
 | `keymap`, `console_font`                       | `/etc/vconsole.conf` is removed.                                                                                                                                                                                                                                                                                                     |
 | `keyboard`                                     | `/etc/X11/xorg.conf.d/00-keyboard.conf` is removed.                                                                                                                                                                                                                                                                                  |
 | `network = "networkd"` (removed, or `"none"`)  | `/etc/systemd/network/20-wired.network` is removed, `/etc/resolv.conf` too while it points at systemd-resolved's stub, and systemd-networkd and systemd-resolved are disabled. While NetworkManager is enabled, systemd-resolved and the stub stay: NetworkManager resolves through them. Configure networking some other way first. |
@@ -530,6 +563,8 @@ apply undoes what the configuration no longer declares:
 | `ntp = true`                                   | The NTP service it enabled is disabled.                                                                                                                                                                                                                                                                                              |
 | a `services({...})` entry with `enable = true` | The unit is disabled.                                                                                                                                                                                                                                                                                                                |
 | a user or group Zoi created                    | It is removed; a user's home directory is kept.                                                                                                                                                                                                                                                                                      |
+| a group in a user's `groups`                   | The user leaves the group. Memberships `system.lua` never listed stay.                                                                                                                                                                                                                                                               |
+| a user's `ssh_keys`, or the user's whole entry | The keys in `/etc/ssh/authorized_keys.d/` are removed, also for accounts Zoi did not create, such as `root`.                                                                                                                                                                                                                         |
 | `filesystems({...})`                           | Nothing: `/etc/fstab` is left as it is.                                                                                                                                                                                                                                                                                              |
 | a package                                      | It is uninstalled if you installed it directly (not as a dependency).                                                                                                                                                                                                                                                                |
 

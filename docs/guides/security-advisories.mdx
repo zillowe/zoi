@@ -23,6 +23,12 @@ zoi audit
 
 If any vulnerable packages are found, Zoi will display a report including the severity, a summary of the issue, and the version that contains a fix.
 
+In a script, use the exit status (`3` when vulnerable packages are found, `1` when something could not be checked) and `--json`:
+
+```sh
+zoi audit --json > audit.json
+```
+
 ### Advanced Auditing
 
 You can also list all advisories in the database, even for packages you haven't installed:

@@ -68,7 +68,7 @@ users({
     admin = {
         groups = { "wheel", "video" },
         shell = "/bin/bash",
-        -- Generate with: sudo zoi system secret hash 'your-password'
+        -- Generate with: sudo zoi system secret hash
         password_hash = "$y$j9T$...",
     }
 })
@@ -116,7 +116,8 @@ sudo mount /dev/sdX1 /mnt/boot/efi
 
 <Callout title="Preview first">
   `zoi system distro build --dry-run` prints the full build plan, including the
-  filesystems and packages it will touch, without modifying anything.
+  filesystems and packages it will touch and the accounts, settings and services
+  it will write, without modifying anything.
 </Callout>
 
 ---

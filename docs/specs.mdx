@@ -101,6 +101,8 @@ repos:
 - **`delta`** (List of Objects): Delta patch mirrors for bandwidth-efficient upgrades. Same placeholders as `pkg`, for the target version.
 - **`db`** (String, Optional): URL of a pre-indexed registry database (`{platform}`, `{os}` and `{arch}` are replaced), downloaded instead of indexing the registry locally.
 - **`db_hash`** (String, Optional): Digest of the `db` file, as `sha512-<hex>`, `sha256-<hex>` or bare SHA-512 hex. A database that does not match is discarded. A registry with authorities only uses `db` when `db_hash` is set, since the signature covers `repo.yaml` (and so the digest) but not the database.
+- **`max_age_days`** (Integer, Optional): The registry makes a new signed state at least every this many days. A sync warns when the newest state it gets is older, by the date of its Git commit or of its snapshot's signature (since Zoi 1.40.0).
+- **`require_package_identity`** (Boolean, Optional): Refuse a package archive (`.zpa`) whose manifest has no `package_identity`, which archives built before Zoi 1.40.0 lack. Defaults to `false` (since Zoi 1.40.0).
 - **`pgp`** (List of Objects): Trusted PGP keys for signature verification.
 - **`repos`** (List of Objects, Optional): Sub-repositories contained within this registry.
   - **`name`** (String): Name of the sub-repo (e.g. `main`).
@@ -362,24 +364,20 @@ The `zoi.lock` file records enough information to reproduce a project environmen
       "git_sha": null,
       "required_by": []
     }
-  },
-  "packages_hash": "sha512-...",
-  "registries_hash": "sha512-..."
+  }
 }
 ```
 
 ### Top-level fields
 
 - **`version`**: Lockfile format version, currently `"2"`.
-- **`platform`**: Platform for which this lock state was generated.
+- **`platform`**: Platform for which this lock state was generated. On any other platform Zoi uses `zoi.<platform>.lock` instead and does not change this file.
 - **`manifest`**: Project manifest filename and SHA-512 hash.
 - **`project`**: Hashes for the manifest, tasks, environments, shell configuration, and checks, plus project-local mode.
 - **`registries`**: Registry URL and exact Git commit.
 - **`imports`**: Import alias to requested repository, resolved commit, manifest hash, optional manifest path, and resolved exports.
 - **`root_requirements`**: Original root sources and normalized `PackageSpec` values.
 - **`installed_packages`**: Fully resolved package state keyed by package identifier.
-- **`packages_hash`**: SHA-512 hash of the project store.
-- **`registries_hash`**: SHA-512 hash of the project registry database.
 
 ### Package fields
 

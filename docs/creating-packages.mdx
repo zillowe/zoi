@@ -87,20 +87,32 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `sub_packages`     | `list`                         | A list of sub-package names to define a split package. See [Split Packages](#6-split-packages).                                                                                                                                                                                                                                                                                                      |
 | `main_subs`        | `list`                         | For a split package, a list of the default sub-packages to install.                                                                                                                                                                                                                                                                                                                                  |
 | `extension`        | `table`                        | Extension metadata for `type = "extension"` packages. Usually declared directly in `metadata`.                                                                                                                                                                                                                                                                                                       |
-| `alt`              | `string`                       | A URL or source string for an alternative package definition to use instead of this one. **Note:** If using a remote URL, you should append a hash fragment (e.g. `#sha256-...`) for security verification.                                                                                                                                                                                          |
+| `alt`              | `string`                       | A URL or source string for an alternative package definition to use instead of this one. **Note:** If using a remote URL, you should append a hash fragment (e.g. `#sha256-...`) for security verification: content with another hash is refused.                                                                                                                                                    |
 | `tags`             | `list`                         | A list of keywords to help users find the package via `zoi search`.                                                                                                                                                                                                                                                                                                                                  |
 | `readme`           | `string`                       | A URL to the package's README file.                                                                                                                                                                                                                                                                                                                                                                  |
 | `installed_size`   | `integer`                      | The expected size of the package after installation (in bytes). Used for disk space checks.                                                                                                                                                                                                                                                                                                          |
 | `archive_size`     | `integer`                      | The size of the pre-compiled archive (in bytes).                                                                                                                                                                                                                                                                                                                                                     |
 | `quiet`            | `boolean` \| `list` \| `table` | Silence command output during lifecycle functions. Can be a boolean (`true`), a list of stage names (`{ "prepare", "build" }`), or a map (`{ build = true }`). When a command run with `check = true` fails, the last 100 lines of its output are shown anyway (since Zoi 1.40.0).                                                                                                                   |
-| `sandbox`          | `table`                        | Configuration for Linux-native Bubblewrap isolation. See the [Sandboxing Apps](/docs/zds/zoi/guides/sandboxing) guide.                                                                                                                                                                                                                                                                               |
+| `sandbox`          | `table`                        | Configuration for Linux-native Bubblewrap isolation, with a system call filter (`multiarch = true` turns it off, `devel = true` allows debuggers). See the [Sandboxing Apps](/docs/zds/zoi/guides/sandboxing) guide.                                                                                                                                                                                 |
 | `completions`      | `list`                         | Optional: the shell completion files the package stages with `zshell`, as `{ shell = "bash", filename = "my-tool" }` tables. Zoi records the files `zshell` stages by itself, so uninstalling or rolling back removes and restores their links either way.                                                                                                                                           |
 | `build_flags`      | `boolean` \| `table`           | Changes to the compiler and linker flags (`CFLAGS`, `CXXFLAGS`, `LDFLAGS`, `RUSTFLAGS`) the package is built with, applied after the registry's; `false` builds without any. See [Build Flags](#build-flags).                                                                                                                                                                                        |
+| `build_network`    | `boolean`                      | `true` when `build()`, `package()` or `test()` download something: `zoi package build --offline-build` then leaves them the network. Better is to download in `prepare()` or with `sources`.                                                                                                                                                                                                         |
 | `debug`            | `table`                        | How ELF files are stripped at build time, and whether the removed debug information ships as a `<name>:debug` sub-package. See [Stripping and Debug Sub-packages](#stripping-and-debug-sub-packages).                                                                                                                                                                                                |
 | `sources`          | `list`                         | Upstream files the build needs (tarballs, patches), each pinned with `sha512`/`sha256` and optionally signed. Zoi downloads, verifies and unpacks them into `BUILD_DIR` before `prepare()`. See [Declarative Sources](#declarative-sources).                                                                                                                                                         |
 | `auto_deps`        | `boolean`                      | `false` turns off detecting the shared libraries and pkg-config packages the build provides and needs. See [Automatic Dependencies](#automatic-dependencies).                                                                                                                                                                                                                                        |
 | `provides_exclude` | `list`                         | Patterns of detected provides to leave out (globs, or regular expressions starting with `^` or ending with `$`). See [Automatic Dependencies](#automatic-dependencies).                                                                                                                                                                                                                              |
 | `requires_exclude` | `list`                         | Patterns of detected requirements to leave out. See [Automatic Dependencies](#automatic-dependencies).                                                                                                                                                                                                                                                                                               |
+
+### Versions Before a Release
+
+Write a `~` before the part that marks a version as one before a release: `1.0.0~rc1`, not `1.0.0-rc1`. Zoi compares versions part by part, and more parts mean a newer version, so `1.0.0-rc1` is newer than `1.0.0` and nobody who has it is updated to the release. A `~` sorts before everything else. When the URL has the upstream spelling, turn it back there:
+
+```lua
+local version = ZOI.VERSION or "1.0.0~rc1"
+local upstream = version:gsub("~", "-")
+```
+
+`zoi package lint --recipe <pkg.lua>` warns about such versions (`version-prerelease`). A package that already published `1.0.0-rc1` needs a higher `epoch` for `1.0.0~rc2` or `1.0.0`, which are both older to Zoi.
 
 ### Software Centers
 
@@ -353,7 +365,7 @@ Like rpm's `elfdeps` and `pkgconfigdeps`, `zoi package build` looks at what each
 
 A library the sub-package ships itself (by shared object name or file name) is not required. A library another sub-package of the same build ships is: the solver resolves it to that sub-package. Split debug information provides and needs nothing. ELF files are only read for Linux targets.
 
-When installing, every requirement is resolved through the packages that provide it, from the synced registries' index: a single provider is installed as a dependency; among several, one of the same package (another sub-package), an installed one, or else the solver's choice. On a system other than ZoiOS, a library the host already has (with every symbol version needed) needs no package, so host-provided dependencies stay out as before. A package built before builds recorded what they provide is still found by the library or `.pc` file in its file list (without checking symbol versions). Archives installed from a file (`zoi install ./foo.zpa`) or built locally record what their own manifest says, so they count as installed providers too. `zoi tree` marks these dependencies `(auto: so:...)`, `zoi show` lists what a build provides, `zoi tree --all` what it requires, and `zoi provides so:libssl.so.3` (or `pkgconfig:zlib`) lists the packages that provide one.
+When installing, every requirement is resolved through the packages that provide it, from the synced registries' index: a single provider is installed as a dependency; among several, one of the same package (another sub-package), an installed one, one that is part of the same transaction, or else the first in the registry's own order of its repositories, then by name. On a system other than ZoiOS, a library the host already has (with every symbol version needed) needs no package, so host-provided dependencies stay out as before. A package built before builds recorded what they provide is still found by the library or `.pc` file in its file list (without checking symbol versions). Archives installed from a file (`zoi install ./foo.zpa`) or built locally record what their own manifest says, so they count as installed providers too. `zoi tree` marks these dependencies `(auto: so:...)`, `zoi show` lists what a build provides, `zoi tree --all` what it requires, and `zoi provides so:libssl.so.3` (or `pkgconfig:zlib`) lists the packages that provide one.
 
 When no known package provides a requirement (no package records it, no file list has it, nothing installed or on the host has it), Zoi warns, naming the file that needs it, and continues with the package's declared dependencies. This keeps packages installing while a registry is rebuilt and its library packages do not record what they provide yet: declare the dependencies a package needs as before, and they keep working until the whole registry is rebuilt. Set `strict_auto_deps: true` in the configuration (or `ZOI_STRICT_AUTO_DEPS=1`) to make it an error instead. A provider that is known but lacks a symbol version (or a pkg-config version) the package needs is always an error: the program would not run with it.
 
@@ -457,6 +469,7 @@ When Zoi executes your script, it provides a rich environment of global variable
 | `zln(target, link)`                       | Creates a symbolic link in the package.                                                                                                                                                                                                                                                |
 | `zchmod(path, mode)`                      | Sets the permissions of a file or directory in the package.                                                                                                                                                                                                                            |
 | `zchown(path, owner, group)`              | Records the owner and group of a staged file or directory in the archive; they are applied when the package is installed in the system scope (nothing is changed while building).                                                                                                      |
+| `zsetcap(path, capabilities)`             | Gives a staged program file capabilities (`"cap_net_raw=ep"`), set when the package is installed in the system scope.                                                                                                                                                                  |
 | `zmkdir(path)`                            | Creates a directory in the package.                                                                                                                                                                                                                                                    |
 | `zrm(path)`                               | Used in `uninstall()` to remove files/directories. See [Target Paths for `zrm`](#target-paths-for-zrm).                                                                                                                                                                                |
 | `verifyHash(file, "algo-hash")`           | Verifies a file's checksum (e.g. `"sha512-..."`; sha512, sha256). Returns `false` on a mismatch instead of raising, so check the result.                                                                                                                                               |
@@ -465,7 +478,7 @@ When Zoi executes your script, it provides a rich environment of global variable
 | `UTILS.EXTRACT(url_or_path, [out_dir])`   | Downloads (if a URL) and extracts a `.zip`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.7z`, `.rar`, `.deb`, `.dmg`, or `.pkg` archive into `BUILD_DIR/out_dir`. `out_dir` is optional (default `extracted`).                                                              |
 | `UTILS.MAKE_ARCHIVE(src, out, algo)`      | Creates an archive from a source file, directory, or a list of paths.                                                                                                                                                                                                                  |
 | `UTILS.ARCHIVE.list(path)`                | Returns the list of paths inside an archive (`.zip`, `.tar.*`, `.zpa`, `.zsa`, `.7z`, `.rar`, `.deb`).                                                                                                                                                                                 |
-| `UTILS.FETCH.url(url)`                    | Fetches a URL's content as a string. An error status (404, 500, ...) raises an error.                                                                                                                                                                                                  |
+| `UTILS.FETCH.url(url)`                    | Fetches a URL's content as a string. An error status (404, 500, ...) raises an error. Not while a registry is indexed.                                                                                                                                                                 |
 | `UTILS.FETCH.GITHUB.LATEST.release{...}`  | Fetches the latest release tag from a GitHub repository.                                                                                                                                                                                                                               |
 | `UTILS.FIND.file(dir, name)`              | Finds a file within the `BUILD_DIR`.                                                                                                                                                                                                                                                   |
 | `UTILS.FILE(url, path)`                   | Downloads a file from a URL to `path` inside `BUILD_DIR`.                                                                                                                                                                                                                              |
@@ -799,15 +812,31 @@ The order, each step changing the one before:
 2. The registry's `build_flags`. A recipe's registry is the nearest directory above it with a `repo.yaml`; a `.zsa` bundle carries the registry's `build_flags` with it.
 3. The recipe's `build_flags`.
 4. The debug flags, for a debug sub-package (unless a step said `false`).
-5. **The user's environment wins:** a variable already set when Zoi runs (`CFLAGS="-O0 -g" zoi package build ...`, even to an empty value) is passed on unchanged instead. Bubblewrap builds see the host's environment; `--pure` and Docker builds do not, so they always get the resolved flags.
+5. **The user's environment wins:** a variable already set when Zoi runs (`CFLAGS="-O0 -g" zoi package build ...`, even to an empty value) is passed on unchanged instead. Bubblewrap builds see the host's environment, without variables that look like secrets; `--pure` and Docker builds do not, so they always get the resolved flags.
 
 A recipe can still change a variable for one command, with `cmd("make", { env = { CFLAGS = "..." } })`, or for the rest of the build, with `cmd("export CFLAGS=...")`. Note that cargo ignores the `rustflags` of a project's `.cargo/config.toml` when `RUSTFLAGS` is set; a recipe that relies on them sets `rustflags = ""` (or adds them to `RUSTFLAGS`).
+
+### Reproducible Builds
+
+Since Zoi 1.40.0, building the same recipe twice with the same tools gives the same archive, as long as the package's own build does. Anyone can then check that an archive was made from its recipe. For this, Zoi:
+
+- exports `SOURCE_DATE_EPOCH` to the commands of `build()`, `package()` and `test()`. Compilers and archivers write this date into their files instead of the current time.
+- records no file as newer than that date.
+- writes the archive in a fixed order, and builds in a directory with a fixed name.
+
+The date is that of the newest file of the sources, as their release archive records it. Files that are downloaded one by one, cloned with Git or changed in `prepare()` have the current time and do not count; if there are no others, the date is the time of the build. A variable you set yourself always wins:
+
+```sh
+SOURCE_DATE_EPOCH=1767225600 zoi package build ./my-package.pkg.lua
+```
+
+The archive's `manifest.json` records the date as `source_date_epoch`, so set it to that value to repeat a build. Use the same Zoi, the same versions of the build dependencies (`--pure`) and the same umask, and do not run two builds of one package at a time: the second then gets a directory with another name. Signatures differ each time, so compare unsigned archives, or the `manifest.json` of signed ones.
 
 ---
 
 ## 7. Hooks
 
-Zoi allows you to run scripts at specific points in a package's lifecycle using the `hooks{...}` block. This is useful for tasks like starting/stopping system services, creating users, or other setup/cleanup actions that fall outside of simple file installation.
+Zoi allows you to run scripts at specific points in a package's lifecycle using the `hooks{...}` block. This is useful for tasks like updating databases, creating users, or other setup/cleanup actions that fall outside of simple file installation.
 
 The `hooks` block is a top-level function in your `.pkg.lua`, similar to `dependencies`.
 
@@ -824,6 +853,8 @@ The following hooks are available, executed at different stages:
 
 A system-wide package's hooks run as root: when Zoi asks for `sudo` or `doas` to install or remove it, they run in that privileged step, not as the user who ran Zoi.
 
+Since Zoi 1.40.0, closing the terminal or pressing Ctrl-C does not end a running hook (it starts with `SIGHUP` and `SIGINT` ignored, and so do the programs it runs): Zoi lets it finish and then rolls back. A hook can still ask for a password with `sudo`, and Ctrl-C leaves that question. Do not write hooks that wait forever.
+
 ### Hook Definition
 
 Each hook can be defined as a simple list of command strings or as a platform-specific map. A map's keys are tried in order: the full platform (`linux-amd64`), then the OS alone (`linux`), then `default`.
@@ -838,15 +869,14 @@ hooks({
 
   -- Platform-specific commands to run before removal
   pre_remove = {
-    linux = { "systemctl stop my-service" },
-    windows = { "sc.exe stop my-service" },
-    default = { "echo 'Stopping my-service...'" }
+    linux = { "my-cli unregister" },
+    default = { "echo 'Removing my-cli...'" }
   },
 
   -- Commands to run after an upgrade
   post_upgrade = {
-    "echo 'Package upgraded. Restarting service...'",
-    "systemctl restart my-service"
+    "echo 'Package upgraded.'",
+    "my-cli migrate"
   }
 })
 ```
@@ -890,12 +920,27 @@ service({
   },
   -- Enable and start the service on its first install.
   run_at_load = false,
+  -- Restart it on an upgrade if it runs (the default).
+  restart = true,
 })
 ```
 
 - Keys are `systemd` (unit names; `.service` is added when a name has no suffix), `openrc` (init scripts in `/etc/init.d`), `launchd` (labels of plists in `/Library/LaunchDaemons`) and `windows` (service names).
-- A unit belongs to the (sub-)package that installs its file. In a split package, each sub-package manages only the units it ships.
-- Shipped services run system-wide, so the package must be installed in the system scope.
+- A unit belongs to the (sub-)package that installs its file. In a split package, each sub-package manages only the units it ships. A unit that moves to another sub-package in a new version stays enabled if that sub-package is installed.
+- In a split package, list the units of all sub-packages: `zoi service start <package>` acts on those that are installed, together.
+- Shipped services run system-wide, so the package must be installed in the system scope. Units for users (`/usr/lib/systemd/user`) are listed the same way; people manage them with `zoi service --user`.
+- List what a user means by the package's name, not each unit: no helpers, templates (`getty@.service`) or units other programs start.
+
+#### When no declaration is needed
+
+`zoi service` finds the unit of a package without a `service{}` block by the files it ships: the unit named like the package, else the only one with an `[Install]` section, else the only one. Of a service and its socket or timer it takes the one that can be enabled, and the service if both can. Declare `units` when the name differs (`openssh` ships `sshd.service`), when several belong together (`cups.socket`, `cups.path`, `cups.service`), or for `run_at_load` and `restart`. Upgrades and removals only touch declared services.
+
+#### Services that must not be restarted
+
+`restart = false` (since Zoi 1.40.0) is for services whose restart ends the user's session or loses something: a display manager, a seat or container daemon, a firewall with rules added at run time. Then:
+
+- An upgrade makes the service manager read the new files, but leaves the running service alone. After the transaction Zoi prints one line: that the package uses its new version after `zoi service restart <package>`, or, for a display manager, after the next start of the computer.
+- Removing the package disables the service but does not stop it, and Zoi says that it still runs.
 
 ### Services Zoi generates
 
@@ -931,23 +976,14 @@ Zoi checks the block when it reads the recipe: it needs `run` or `units`, the ma
 ### What install, upgrade and uninstall do
 
 - **First install:** a generated service is written. With `run_at_load`, the services are enabled and started.
-- **Upgrade:** a generated service is rewritten, and services that are running are restarted. Enablement is left as the user set it.
-- **Uninstall:** the services are stopped and disabled before the package's files are removed, and a generated service is deleted.
+- **Upgrade:** a generated service is rewritten, and services that are running are restarted (unless `restart = false`), all of a package in one step. What was stopped stays stopped. Enablement is left as the user set it. A service the new version no longer has is stopped and disabled (and deleted if it was generated). If it was enabled, the services that are new in this version are enabled in its place, so a service can be renamed. On a running OpenRC system, a removed service whose init script is gone keeps running until the next boot, and Zoi says so.
+- **Uninstall:** the services are stopped (unless `restart = false`) and disabled before the package's files are removed, and a generated service is deleted.
 - **Installing into another root** (`--root`, image builds) or a chroot: the service manager is not running there, so services are only enabled or disabled, and start when that system boots.
+- **Without a service manager** (most containers), or with one the package has no service for, nothing happens. Zoi says so once if a package has `run_at_load`.
 
 ### Managing Services
 
-Once a package with a service is installed, manage it with `zoi service`:
-
-- `zoi service start <package>`
-- `zoi service stop <package>`
-- `zoi service restart <package>`
-- `zoi service status <package>`
-- `zoi service enable <package>` (start at boot, and now)
-- `zoi service disable <package>` (stop, and not at boot)
-- `zoi service list`: each package's services and their state, and the service manager in use.
-
-Starting, stopping and restarting need a running service manager; in a `--root` only `enable` and `disable` work.
+Users manage the services with `zoi service start`, `stop`, `restart`, `enable`, `disable`, `status` and `logs`, by the package's name. See [`zoi service`](./features#zoi-service-action-name).
 
 ---
 
@@ -1070,6 +1106,8 @@ You can sign a source bundle for distribution:
 zoi package bundle --sign <KEY> /path/to/your-package.pkg.lua
 ```
 
+The signature covers every file in the bundle: Zoi refuses to build a signed bundle in which anything was changed, added or removed.
+
 #### Excluding files with `.zoiignore`
 
 You can create a `.zoiignore` file in the same directory as your `.pkg.lua` to exclude specific files or directories from being bundled into the `.zsa` archive. It follows the same pattern syntax as `.gitignore`.
@@ -1105,18 +1143,19 @@ zoi package build --type <build-type> --test /path/to/your-package.pkg.lua
 **`zoi package build` Flags:**
 
 - `--type <TYPE>`: The build type to use (e.g. `source`). If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type, once, for both the bundling and the build.
-- `--platform <PLATFORM>`: Build for a specific platform (e.g. `linux-arm64`); can be repeated. Defaults to `current`, your own platform. `all` builds every platform the package declares in `platforms` (`linux` meaning `linux-amd64` and `linux-arm64`, a `ci:<target>:<builder>` entry its target); it is an error for a package that declares none. When the programs or libraries staged for a platform are built for another architecture (an x86-64 binary staged for `linux-arm64`), the build warns.
+- `--platform <PLATFORM>`: Build for a specific platform (e.g. `linux-arm64`); can be repeated. Defaults to `current`, your own platform. `all` builds every platform the package declares in `platforms` (`linux` meaning `linux-amd64` and `linux-arm64`, a `ci:<target>:<builder>` entry its target); it is an error for a package that declares none. When the programs or libraries staged for a platform are built for another architecture (an x86-64 binary staged for `linux-arm64`), the build warns. Each platform gets a source bundle of its own, so `sources` and `prepare()` can fetch other files for each.
 - `--no-zsa`: Skip creating the intermediate source bundle and build directly from the `.pkg.lua` file.
 - `--verbose`: Report every dependency installed for the build (with `--pure` or `--install-deps`) on its own lines: downloaded, hash and signature verified, installed. By default, on a terminal, the build environment and the build dependencies are installed as one set and shown as summary progress bars (the archives downloading, how many are ready and verified, how many are installed); warnings and errors still show in full. Output that is not a terminal, such as a CI log, always gets the full lines.
-- `--keep-zsa`: Keep the intermediate source bundle, copying it to the output directory next to the built archives, instead of discarding it. Not compatible with `--no-zsa`.
+- `--keep-zsa`: Keep the intermediate source bundle, copying it to the output directory next to the built archives, instead of discarding it. When several platforms are built, each bundle has its platform in its name. Not compatible with `--no-zsa`.
 - `--sub <SUB_PACKAGE...>`: For a split package, build only the specified sub-packages.
 - `--sign <KEYS>`: Sign the resulting archive. `<KEYS>` is one or more secret key files separated by commas, or `env:VAR` for an armored secret key held in the environment variable `VAR`. Zoi signs by itself (no `gpg` needed) and puts one signature per key into the same signature, so you can sign with a classical and a post-quantum key at once. Encrypted keys are unlocked with the passphrase in `ZOI_SIGNING_PASSWORD` (`GPG_PASSWORD` is still read); to give one key its own passphrase, append `#VAR` to it, naming the environment variable that holds it (`--sign old.secret.asc#OLD_PASS,new.secret.asc#NEW_PASS`). With `--method docker` or `bwrap` (including `--pure`), signing happens on the host after the build, so the build environment never sees the keys or the passphrase. See [Post-quantum signing](#post-quantum-signing).
 - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used. Default: `embed`. The `embed` mode stores a `manifest.sig` entry inside the archive so the signature travels with it. The `file` mode writes a detached `<archive>.sig` sidecar file (legacy behavior).
 - `--test`: Run the `test()` function on each sub-package's staged files during the build; the archive is only written if it passes.
 - `--install-deps`: Automatically install build-time dependencies from other package managers (e.g. Pacman, APT, Cargo) before building.
 - `--version-override <VERSION>`: Override the package version defined in the `.pkg.lua` file. The archive records the version it was built as (the bundled `.pkg.lua` is kept as written), so it installs as that version.
-- `--method <native|bwrap|docker>`: The build method to use. Defaults to `native`. `bwrap` builds in a Bubblewrap sandbox (Linux only) and `docker` in a container (with `--image`). Both run `zoi package build` again inside, which bundles the source archive there, so `prepare()` never runs on the host; `--no-zsa` and `--keep-zsa` are passed on to it.
+- `--method <native|bwrap|docker>`: The build method to use. Defaults to `native`. `bwrap` builds in a Bubblewrap sandbox (Linux only) and `docker` in a container (with `--image`). Both run `zoi package build` again inside, which bundles the source archive there, so `prepare()` never runs on the host; `--no-zsa` and `--keep-zsa` are passed on to it. The build does not see environment variables that look like secrets (names with `TOKEN`, `PASSWORD`, `SECRET` and similar) or that `--sign` names; `--secret` gives one to a `--pure` build. It writes to a directory of its own, and only archives of this package are taken from there: if it writes anything else, or a platform fails, nothing is kept. In a container the build runs as root, with the Zoi you started if it runs in the image, else with the latest release.
 - `--pure`: Build in a clean, isolated sysroot using Bubblewrap (Linux only, not compatible with `--method docker`). Zoi copies the registries you have synced into the sysroot, then installs the root package and the package's build dependencies (plus test dependencies with `--test`) into it from their prebuilt archives, so `--install-deps` is implied. The build then only sees those packages, not your host system. Dependencies are resolved for the ZoiOS sysroot, so `SYSTEM.DISTRO` is `zoios` while they are evaluated. Every build dependency must be a Zoi package (e.g. `zoi:@core/make`). Dependencies from host package managers such as `pacman:` or `native:` would be installed on the host rather than the sysroot, so Zoi rejects them before populating the sysroot. The same restriction applies for the whole build, including the build dependencies of any Zoi package that has to be built from source along the way. Everything that runs package code happens inside the sysroot: bundling the source archive (so `prepare()`, which fetches, patches and vendors the sources), the tests with `--test`, and the build itself. `prepare()` therefore only sees the sysroot's packages, never the host's tools, and must declare every tool it uses (such as `patch`, `curl` or `cargo`) as a build dependency. The sandbox runs with a minimal `/dev`, a read-only `/sys`, and network access for fetching sources, using the host's DNS configuration (`/etc/resolv.conf`, bound read-only). Its `/tmp`, where the build tree lives, is the sysroot's own directory on the host's disk rather than a memory-backed tmpfs, so large builds such as Rust fit.
+- `--offline-build`: Build without a network. Zoi first fetches the sources and runs `prepare()` with one, then runs `build()`, `package()` and `test()` in a second sandbox that has only a loopback device, so nothing gets into the package that the recipe does not pin or `prepare()` did not fetch. Needs `--pure` or `--method bwrap`, and does not go with `--no-zsa`. A `.zsa` is built without a network from the start. Recipes with `build_network = true` are built as without the option, with a message; a package with `zsa = false` needs that too, or the build fails. Since Zoi 1.40.0.
 - `--secret <NAME=FILE>`: Gives a `--pure` build a secret, such as a key it signs something with: the contents of `FILE`, which the recipe reads at `/run/zoi-secrets/NAME`. It exists in the build's sandbox only, never in the sysroot or an archive, but the package's code can read it: give it only to recipes you trust with it. Repeat the option for several. Since Zoi 1.40.0.
 - `--root-package <SOURCE>`: The base package to install into the sysroot when using `--pure`. Defaults to `@core/base:dev`, the minimal base system plus the standard build toolchain.
 - `--image <IMAGE>`: The Docker image to use for the build (required when `--method docker` is used).
@@ -1240,8 +1279,8 @@ metadata({
 Each entry has four fields:
 
 - `name`: the alternative group, e.g. `awk`. Every implementation of one command shares it.
-- `path`: the absolute path of this implementation.
-- `link`: the absolute path of the canonical link to create, e.g. `/usr/bin/awk`.
+- `path`: the absolute path of this implementation, with or without `${usrroot}` in front.
+- `link`: the absolute path of the canonical link to create, e.g. `/usr/bin/awk`. It must not be the same as `path`, and a real file there is never replaced.
 - `priority`: higher wins. Defaults to `100` when omitted.
 
 Zoi maintains a two-hop symlink so switching is a single rename and the implementations never touch each other:

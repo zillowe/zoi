@@ -62,8 +62,9 @@ metadata({
 Each entry has four fields:
 
 - `name`: the group. Every implementation of one command shares it.
-- `path`: this implementation's path.
-- `link`: the canonical link to create.
+- `path`: this implementation's path, absolute (`${usrroot}/...` or `/...`).
+- `link`: the canonical link to create, absolute too. It must differ from
+  `path`: ship the implementation under its own name (`mawk`), not as `awk`.
 - `priority`: higher wins. Defaults to `100`.
 
 <Callout title="Use `alternatives` only for genuine contention">
@@ -96,6 +97,8 @@ zoi alt remove awk /usr/bin/busybox
 
 Highest priority wins. Ties go to the most recently registered implementation,
 because that is the one an administrator most likely just installed on purpose.
+Updating or reinstalling a package keeps its place, so an update never switches
+between two equals.
 
 A manual selection from `zoi alt set` is **sticky**. Installing a higher-priority
 package afterwards does not silently undo it. This is a deliberate choice: a
@@ -114,6 +117,13 @@ zoi remove mawk
 Removing the _last_ implementation removes the links entirely, rather than leaving
 a dangling `/usr/bin/awk`. A missing command produces an obvious error; a dangling
 symlink produces a confusing one.
+
+## Files in the way
+
+Zoi replaces links only. When a real file or directory is at the canonical path,
+it is left alone, and Zoi warns that the alternative could not be set up. Move
+the file away and reinstall the package. In the same way, a real file that took
+the place of the link is kept when the alternative goes.
 
 ## How state is maintained
 

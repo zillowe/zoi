@@ -65,7 +65,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Development Shells (`zoi dev`):** Enter a subshell where all project dependencies are locally installed and environment variables like `LD_LIBRARY_PATH`, `CPATH`, and `PKG_CONFIG_PATH` are automatically configured for seamless development.
 
-- **Service Management (`zoi service`):** Packages declare their background services in `.pkg.lua`, either the unit files they ship or a command, and Zoi sets them up, restarts them on upgrade and removes them on uninstall, through the system's own manager (systemd, OpenRC, launchd or `sc.exe`).
+- **Service Management (`zoi service`):** One command to start, stop, enable and look at services on every init system, by the name of the package or of the service. Packages declare their background services in `.pkg.lua`, either the unit files they ship or a command, and Zoi sets them up, restarts them on upgrade and removes them on uninstall, through the system's own manager (systemd, OpenRC, launchd or `sc.exe`).
 
 - **Reverse Search (`zoi provides`):** Instantly find which package provides a specific binary or file path across the entire registry.
 
@@ -128,7 +128,7 @@ Zoi is packed with features designed to make package management and environment 
   - **Checksums:** Verify downloads against `SHA512` or `SHA256` hashes.
     - **OpenPGP Signatures:** Verify package archives against maintainer PGP keys. Manage keys easily with the `zoi pgp` command set.
     - **Built-in Keyring:** Supports baking trusted public keys directly into the Zoi binary for out-of-the-box registry verification.
-    - **Enhanced File Conflict Detection:** Prevents packages from accidentally overwriting existing files. Supports checking conflicts via remote metadata **before** downloading the package and automatically handles safe upgrades by ignoring existing files owned by the same package.
+    - **Enhanced File Conflict Detection:** Prevents packages from accidentally overwriting existing files. All packages of an install or update are checked together before the first one changes anything, and `-y` never agrees to overwrite a file (see [File conflicts](#file-conflicts)).
     - **No Leftovers After Upgrades:** When a new version no longer ships a file the old one installed, the upgrade removes it, along with directories that leaves empty. It keeps files the new version installs under another path (`/usr/sbin/x` is `/usr/bin/x` when `/usr/sbin` links to `bin`), files another package owns, and configuration files (`backup`) that were changed since they were installed.
     - **Configuration File Handling:** Automatically handles updates to configuration files, creating `.zoinew` files for new versions and `.zoisave` files for user-modified configurations upon removal.
 
@@ -138,7 +138,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Package Replacement (`replaces`) and Obsolete Packages:** A package can declare that it replaces another (moved, renamed or merged, optionally for a version range); `zoi update` moves installed copies to it and the old ID resolves to it. Packages retired without a successor are listed in the registry's `obsolete.yaml`, and `zoi update` offers to remove them. See [Moving, Renaming and Retiring Packages](/docs/zds/zoi/guides/moving-packages).
 
-- **Smart Provider Selection:** When multiple packages provide the same virtual dependency (e.g. `mariadb` and `mysql` both providing `sql-server`), Zoi presents an interactive comparison table showing licenses, sizes, and descriptions, allowing you to choose the best provider for your needs.
+- **Smart Provider Selection:** When multiple packages provide the same virtual dependency (e.g. `mariadb` and `mysql` both providing `sql-server`), Zoi presents an interactive comparison table showing licenses, sizes, and descriptions, allowing you to choose the best provider for your needs. With `--yes` or without a terminal, Zoi takes the first one and prints which it took and what the others are. The order is always the same, in the table too: a provider that is installed, one that is part of the same transaction, a package with that very name, the registry's own order of its repositories, then the name. Only a name you type that is a package in several repositories is an error with `--yes`: it lists the exact IDs (`@core/foo, @extra/foo`) to pick from.
 
 - **Versatile Package Types:** Zoi supports more than just standard applications:
   - `Package`: A standard software package.
@@ -171,7 +171,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi cache`: Manage and populate the local package archive cache. Use `zoi cache clear` to free disk space by wiping the entire cache.
   - `zoi clone`: Clone the git repository of a package to a local directory.
   - `zoi dev`: Enter a development shell for the current project, with environment variables (PATH, LD_LIBRARY_PATH, CPATH, etc.) automatically set up based on dependencies.
-  - `zoi downgrade`: Interactively choose and install an older version of a package.
+  - `zoi downgrade`: Install an older version of a package, chosen from a list or given by you.
   - `zoi exec`: Download and run a package's binary in a temporary cache without a full installation.
   - `zoi files`: List all files owned by an installed package.
   - `zoi history`: View the audit log of past package operations (install, uninstall, upgrade).
@@ -188,7 +188,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi rollback`: Revert a package to its previously installed version.
   - `zoi transaction undo`: Revert every operation recorded in a transaction (defaults to the most recent).
   - `zoi search`: Searches for packages by name or description.
-  - `zoi service`: Manage background services for installed packages.
+  - `zoi service`: Start, stop and show services, of installed packages or the system.
   - `zoi tree`: Visualize the dependency tree of a package.
   - `zoi transaction`: Inspect recorded transactions and the files they changed.
   - `zoi unpin`: Unpin a package, allowing it to be updated again.
@@ -196,6 +196,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi why`: Understand why a specific package is installed (e.g. as a dependency).
   - `zoi doctor`: Checks for common issues with your Zoi installation and provides actionable suggestions. It performs the following checks:
     - **External Tools:** Reports a missing `git` (essential) or `bwrap` (recommended, for sandboxed and pure builds).
+    - **Interrupted Transactions:** Reports transactions that did not finish, and how to undo or keep them. Since Zoi 1.40.0.
     - **Broken Symlinks:** Scans for broken symbolic links in Zoi's binary directories.
     - **PATH Configuration:** Verifies that the Zoi binary directory is included in your system's `PATH`.
     - **Outdated Repositories:** Checks if your local package database has been synced recently.
@@ -206,6 +207,7 @@ Zoi is packed with features designed to make package management and environment 
     - **PGP Configuration:** Verifies if trusted PGP keys specified in your configuration are present in the local keyring.
     - **Package Record Integrity:** Validates that all packages recorded in the lockfile are actually present in the installation store.
     - **Ghost Dependents:** Scans for broken dependent links where the parent package is missing, offering to prune them.
+    - **Boot Menu:** On ZoiOS, as root: checks that every entry of the boot menu has its files and that the bootloader accepts them (see [The check of the menu](/docs/zds/zoi/zoios#bootloaders-and-kernels)). Since Zoi 1.40.0.
 
 - **Shell Integration:**
   - `zoi shell`: Automatically configures your shell's PATH for Zoi and installs shell completion scripts for Bash, Zsh, Fish, Elvish and Powershell.
@@ -222,12 +224,60 @@ This section provides a detailed reference for all of Zoi's commands.
 
 These options can be used with any command:
 
-- `-y`, `--yes`: Automatically answer "yes" to all confirmation prompts.
+- `-y`, `--yes`: Automatically answer "yes" to all confirmation prompts, except those about overwriting files and about packages that conflict (see [File conflicts](#file-conflicts) and [Package conflicts](#package-conflicts)).
 - `-v`, `--version`: Print detailed version information.
 - `--root <DIR>`: Operate on a different root directory (sysroot).
 - `--offline`: Do not attempt to connect to the network.
 - `--pkg-dir <DIR>`: Additional directory to search for `.zpa` archives.
+- `--overwrite <GLOB>`: Let packages overwrite files matching this pattern that belong to another package or to none, without asking (since Zoi 1.40.0). Repeatable. The pattern is matched against the whole path inside the root, with or without its leading `/`, and `*` also matches `/`: `--overwrite '/usr/share/man/*'`, or `--overwrite '*'` for everything. See [File conflicts](#file-conflicts).
 - `--archives <DIR>`: Install offline from an [offline package set](/docs/zds/zoi/zoios#offline-installation) (or a folder of `.zpa` archives): implies `--offline`, uses the set's verified registries as the package database, and lists every missing package before installing anything.
+- `--progress-fd <FD>`: Write what the command does as JSON lines to this open file descriptor, for programs that run Zoi. See [Progress for other programs](#progress-for-other-programs). Linux and macOS only (since Zoi 1.40.0).
+
+#### Progress for other programs
+
+`zoi --progress-fd <FD> <command>` writes one JSON object per line to the open file descriptor `FD`:
+
+- With `1`, standard output has only these lines, and what Zoi prints for people goes to standard error. Use it through `pkexec` and `sudo`, which close every descriptor above 2. Not together with `--plan-json`.
+- With `3` or more, standard output and standard error are as always. `0`, `2` and a descriptor that is not open are refused.
+
+Read the lines as they come: a full pipe makes Zoi wait. When nobody reads them any more, Zoi goes on without them. Programs that Zoi starts do not get the descriptor.
+
+Every line has an `event`. Any line can have a `percent` (0 to 100, for the whole transaction), once that is known. Ignore events, fields and values you do not know: `format` only goes up when an older reader would misread the lines.
+
+| Event      | Fields                                                                                                                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `start`    | `format` (`1`) and `zoi`, its version. The first line. It comes again when `zoi update --all` has updated Zoi itself and goes on with the new one.                                         |
+| `phase`    | `phase`: `sync`, `resolve`, `download`, `verify`, `change` (packages are installed or removed), `undo` or `finish` (hooks and boot files). `cancel`: see below.                            |
+| `plan`     | `packages`, how many change, and `bytes`, the size of their archives.                                                                                                                      |
+| `package`  | `package` (`#zoidberg@main/gcc:libs`), `version` and `state`: `download` (or built), `ready`, `install`, `remove`, `done` or `failed`. A failed one has a `code` and a `message`.          |
+| `registry` | `registry` (its handle, or its URL while that is not known) and `state`: `download`, `done` or `failed`. A failed one has a `code` and a `message`.                                        |
+| `bytes`    | `done` and `total` (left out when it is not known) of the download for a `package` or `registry`. At most about ten a second. `done` can go down, when a download starts over.             |
+| `end`      | `ok`; `changed`: `no`, `undone` (packages changed and were put back) or `yes`. When it is not `ok`, a `code` and a `message`. The last line.                                               |
+
+`code` is one of `cancelled`, `offline`, `download`, `not-published`, `verification` (a checksum, a signature, or a registry state that is refused), `not-found`, `not-installed`, `dependencies`, `conflict`, `file-conflict`, `no-space`, `permission`, `busy` (another Zoi is at work) and `failed` (anything else). `message` is for people.
+
+`cancel` says what `SIGINT` or `SIGTERM` does from then on:
+
+- `now`: it ends Zoi at once. No package was changed, and there is no `end` line.
+- `undo`: the packages being installed are finished, then everything is rolled back, and the command ends with the code `cancelled`. Send `SIGTERM`, as a second `SIGINT` ends Zoi at once.
+- `no`: Zoi finishes.
+
+A signal can arrive just as the phase changes, so go by the `end` line when there is one.
+
+```json
+{"event":"start","format":1,"zoi":"1.40.0"}
+{"event":"phase","phase":"resolve","cancel":"now"}
+{"event":"plan","packages":1,"bytes":2097152,"percent":0}
+{"event":"phase","phase":"download","cancel":"now","percent":0}
+{"event":"package","package":"#zoidberg@main/btop","version":"1.4.0-1","state":"download","percent":0}
+{"event":"bytes","done":1048576,"total":2097152,"package":"#zoidberg@main/btop","percent":30}
+{"event":"package","package":"#zoidberg@main/btop","version":"1.4.0-1","state":"ready","percent":60}
+{"event":"phase","phase":"change","cancel":"undo","percent":60}
+{"event":"package","package":"#zoidberg@main/btop","version":"1.4.0-1","state":"install","percent":60}
+{"event":"package","package":"#zoidberg@main/btop","version":"1.4.0-1","state":"done","percent":95}
+{"event":"phase","phase":"finish","cancel":"no","percent":95}
+{"event":"end","ok":true,"changed":"yes","percent":100}
+```
 
 ---
 
@@ -241,21 +291,25 @@ Shows detailed application information and credits.
 
 Scans installed packages for known security vulnerabilities. It can also be used to inspect all advisories in the registry.
 
+Exit status: `0` when no installed package is vulnerable, `3` when some are, and `1` when the audit is incomplete: a registry is not synced or cannot be read, or an advisory's versions cannot be compared with the installed one. The message names what could not be checked. When vulnerable packages are found and the audit is incomplete too, the status is `3` and the message is a warning. `--all` only lists advisories, so it never exits with `3`.
+
 **Options:**
 
 - `-a`, `--all`: List all security advisories in the database, not just for installed packages.
 - `--registry <HANDLE>`: Filter advisories by specific registry handle.
 - `--repo <REPO>`: Filter advisories by specific repository.
+- `--json`: Print the result as JSON: `vulnerabilities` and `unchecked` (packages whose version could not be compared), each entry with `package`, `sub_package`, `version`, `registry`, `repo`, `scope` and `advisory`, and `errors` (`registry`, `error`). With `--all`: `advisories` (`registry`, `repo`, `advisory`) and `errors`.
 
 ---
 
 ### `zoi autoremove`
 
-Removes packages that were installed as dependencies but that no package you installed needs any more, directly or through others. The removals of each scope are recorded as one transaction, so `zoi transaction undo` brings them back.
+Removes packages that were installed as dependencies but that no package you installed needs any more, directly or through others. The removals of each scope are recorded as one transaction, so `zoi transaction undo` brings them back. If the record of an installed package cannot be read, nothing is removed, as what that package needs is not known.
 
 **Options:**
 
 - `--dry-run`: Do not actually remove packages, just show what would be done.
+- `--scope <user|system|project>`: Only remove packages installed in this scope (default: every scope).
 
 ---
 
@@ -266,11 +320,12 @@ Manage Zoi's local package archive cache.
 **Subcommands:**
 
 - `add <FILES...>`: Add `.zpa` archives to the local cache.
-- `list` (alias: `ls`): List all archives currently in the cache.
+- `list` (alias: `ls`): List all archives currently in the cache, and how much space the packages kept from `zoi exec` and `zoi shell -p` take.
 - `mirror add <URL>`: Add a binary/cache mirror base URL. It must be an `http://` or `https://` URL; archives are fetched from `<URL>/<archive file>`.
 - `mirror remove <URL>`: Remove a configured binary/cache mirror.
 - `mirror list` (alias: `ls`): List configured binary/cache mirrors.
-- `clear` (alias: `clean`): Clear the entire Zoi cache, including downloaded archives and cached package definitions. `--dry-run` only shows what would be removed.
+- `clear --store`: Remove leftover directories from the package store instead of clearing the cache: versions without an install manifest, and the staging directories of interrupted installs (`.tmp-install-*`). Installed packages, versions kept for `zoi rollback` and the cache are not touched. Run it as root for the system store, where only directories unchanged for a day are removed. Add `--dry-run` to only list them. Since Zoi 1.40.0.
+- `clear` (alias: `clean`): Clear the entire Zoi cache, including downloaded archives and cached package definitions, and the packages kept from `zoi exec` and `zoi shell -p`. `--dry-run` only shows what would be removed.
 
 When run as root, `list` and `clear` also cover the system-wide archive cache (`/var/cache/zoi/archives`) that `zoi system distro build` and other installs into a `--root` target use, so a failed build can be retried without downloading everything again.
 
@@ -322,19 +377,28 @@ Downloads the binary archive (`.zpa`) or source bundle (`.zsa`) of packages with
 - `--scope <user|system>`: The scope to resolve for.
 - `--db <DIR>`: Resolve with the [offline package set](/docs/zds/zoi/zoios#offline-installation) at `DIR`, download into its `archives/` directory, and record the archives in its manifest.
 
+For a split package, the archive of every sub-package its `main_subs` lists is downloaded; name one (`foo:bin`) to get only that. A download that does not match the checksum the registry publishes is deleted and reported as an error.
+
 Without `-o`, an archive already in the cache is not downloaded again.
 
 ---
 
-### `zoi downgrade <package>`
+### `zoi downgrade <package> [version]`
 
 (alias: `dg`)
 
-Interactively choose and install an older version of an installed package from the local store or archive cache. Zoi finds the installed package first (asking which one when it is installed in several scopes), offers the full versions (`[epoch_]version-revision`) of its older builds (never the installed one, nor a newer build that happens to be cached) and the recipe's channels, shows the installed one as the current version, and installs the chosen version into the same scope. With no older build available it says so and exits without prompting.
+Install an older version of an installed package. Without a version, choose one from the local store or archive cache. Zoi finds the installed package first (asking which one when it is installed in several scopes), offers the full versions (`[epoch_]version-revision`) of its older builds (never the installed one, nor a newer build that happens to be cached) and the recipe's channels, shows the installed one as the current version, and installs the chosen version into the same scope. With no older build available it says so and exits without prompting.
 
 **Arguments:**
 
 - `<package>`: The name of the package to downgrade.
+- `[version]`: The version to install, without a question which one: `1.2.0` (its newest build kept here), `1.2.0-2` (that build) or a channel. A version that is not kept here is asked of the registry. A version that is not older than the installed one is an error. Without a terminal, or with `-y`, a version is required.
+
+The package keeps its install reason. `zoi update` upgrades it again unless you pin it (`zoi pin`).
+
+Since Zoi 1.40.0, a version kept in the local store is activated from there, as `zoi rollback` does, with or without a connection. The archive is needed instead (from the cache or the registry) when that version installed files outside the package store, when some of its files or a package it needs are gone, or when it is a system package and you are not root. A cached archive can be installed even if the registry no longer has that version.
+
+Offline, a cached archive is checked against the checksum published for that very version: the one `zoi sync` cached, if the registry still offers that version, or the one Zoi noted next to the archive (`<archive>.hash`, since Zoi 1.40.0) when it last checked it. Without either, the signature has to vouch for it, in the archive or cached as `<archive>.sig`, if the registry has trusted keys. If nothing does, the downgrade is refused and the error says what is missing.
 
 ---
 
@@ -357,11 +421,15 @@ Manage and set up project environments from a local `zoi.lua` file.
 
 **Arguments:**
 
-- `[env_alias]`: The alias of the environment to set up. If not provided, an interactive prompt is shown.
+- `[env_alias]`: The alias of the environment to set up. If not provided, an interactive prompt is shown. Two names are reserved:
+  - `allow`: Approve the project you are in, so the shell hook uses it and its registries can be used. Needed again when its `zoi.lua` was changed by anything but Zoi.
+  - `deny`: Take the approval back.
+
+See [Approving a Project](/docs/zds/zoi/project-config#approving-a-project).
 
 **Options:**
 
-- `--export-shell <shell>`: (Hidden) Outputs the commands the shell hook evaluates at each prompt (see `zoi shell --hook`): for the project found from the current directory upward, `./.zoi/pkgs/bin` first on `PATH` (when `config.local` is true) and the `shell()` environment (plus `[env_alias]`'s variables when given), every value quoted for the shell; after leaving a project, the commands restoring the previous `PATH` and variables. Outside a project it prints nothing. It always exits 0, so a prompt never breaks; a `zoi.lua` that cannot be read is reported on stderr.
+- `--export-shell <shell>`: (Hidden) Outputs the commands the shell hook evaluates at each prompt (see `zoi shell --hook`): for the project found from the current directory upward, `./.zoi/pkgs/bin` first on `PATH` (when `config.local` is true) and the `shell()` environment (plus `[env_alias]`'s variables when given), every value quoted for the shell; after leaving a project, the commands restoring the previous `PATH` and variables. Outside a project, or in one that is not approved, it applies nothing; the latter is said once on stderr. It always exits 0, so a prompt never breaks; a `zoi.lua` that cannot be read is reported on stderr.
 
 ---
 
@@ -369,7 +437,11 @@ Manage and set up project environments from a local `zoi.lua` file.
 
 (alias: `x`)
 
-Resolve a package and its dependencies into an ephemeral environment, then run the specified binary directly. Uses `bwrap` for sandboxed packages. Cleans up ephemeral packages (and the shell-completion links they made) after execution, however the program ends: Ctrl-C goes to the program while it runs and Zoi cleans up once it has exited; Ctrl-C during the install stops it and removes what was installed. Zoi exits with the program's exit code (`128 + signal` when a signal ended it). `zoi shell -p` does the same.
+Resolve a package and its dependencies into an ephemeral environment, then run the specified binary directly. Uses `bwrap` for sandboxed packages. Takes ephemeral packages out of the store again (and the shell-completion links they made) after execution, however the program ends: Ctrl-C goes to the program while it runs and Zoi cleans up once it has exited; Ctrl-C during the install stops it and removes what was installed (a second Ctrl-C ends Zoi at once and leaves it). `SIGTERM` sent to Zoi is passed on to the program. Zoi exits with the program's exit code (`128 + signal` when a signal ended it). `zoi shell -p` does the same.
+
+An ephemeral package that another `zoi exec` or `zoi shell -p` still uses, or that you installed in the meantime, is kept. When several packages have a program of the same name, the package you asked for comes first (for `zoi shell -p` and `zoi dev`, in the order given), then dependencies by name.
+
+Since Zoi 1.40.0, packages downloaded from a registry are kept for a week after their last use, in `.zoi_ephemeral` in your package store, so that running them again does not download and install them again. They do not count as installed. One is downloaded again when the registry has another build of it. Packages that are built from source, come from a local file, have hooks or install files outside their own directory are installed for each run, as is everything with `--root`. `zoi cache list` shows how much space the kept packages take and `zoi cache clear` removes them.
 
 **Arguments:**
 
@@ -436,9 +508,10 @@ Shows the history of past package operations (install, uninstall, upgrade) from 
 
 **Options:**
 
-- `--verify`: Verify audit log chain integrity instead of printing entries.
+- `--verify`: Verify audit log chain integrity instead of printing entries. A line that cannot be read, such as one cut short by a crash, is reported. A log written before Zoi 1.40.0 is not read: it is renamed to `audit.json.old` and a new one is started.
 - `--export <PATH>`: Export audit history to a file.
 - `--ndjson`: Export as newline-delimited JSON instead of a JSON array. Requires `--export`.
+- `--json`: Print the history as one JSON document (since Zoi 1.40.0): `schema` is `zoi.history.v1`, and each of the `entries` has `timestamp`, `user`, `action` (`Install`, `Uninstall` or `Upgrade`), `package_name`, `version`, `repo`, `package_type`, `scope` and `registry`. Without a history, `entries` is empty.
 
 ---
 
@@ -507,13 +580,39 @@ A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-p
 
 `name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache (as `zoi downgrade` offers it), and is an error otherwise. A version the registry does not offer is reported as such.
 
-Zoi resolves dependencies, checks for conflicts, and then downloads, verifies and installs the packages as a pipeline: each package is installed as soon as its archive is verified and the packages it depends on are installed, while the others are still downloading (`download_jobs` downloads and `jobs` installs at a time). A system-scope install downloads and verifies every archive before it changes anything on the system, then installs them in dependency order.
+Zoi resolves dependencies, checks for conflicts, and then downloads, verifies and installs the packages as a pipeline: each package is installed as soon as its archive is verified and the packages it depends on are installed, while the others are still downloading (`download_jobs` downloads and `jobs` installs at a time). A system-scope install, and one that may write files outside the package store, downloads and verifies every archive before it changes anything, then installs them in dependency order.
 
-An install is one transaction. If a package fails to download, verify or install, nothing more is installed, and everything the transaction already installed is rolled back. Steps that run after the packages are in place (global hooks, alternatives, the kernel pipeline) do not roll them back, but a failure there makes the command fail.
+#### File conflicts
+
+Before the first package of an install or update is installed, the files of all of them are compared with what is there. A file is a conflict when it would be overwritten and
+
+- it belongs to another installed package,
+- it belongs to no package (you or a script made it), or
+- two of the packages being installed have different files at its path.
+
+Zoi lists the files with their owners and asks. Since Zoi 1.40.0, `-y` does not answer that question: the command fails, before any package is changed. Move the file away, remove its owner, run the command without `-y`, or allow it with `--overwrite <GLOB>`.
+
+These are no conflicts: a file with the same content, a file that moves from one package of the update to another or to the package that `replaces` its owner, configuration files (`backup`; yours is kept and the new one is written next to it as `.zoinew`), directories, and a file two packages already shared before an update.
+
+Dependencies outside Zoi (`native:`, `npm:`, ...) are installed after this check. A package that is built from source and needs one of them to build has to declare it as a build dependency: those are installed for the build, which comes first. Packages you install that are built from source are checked with the others. Those built because another build needs them are checked one at a time, each before it is installed: their files are only known once they are built, and building one can need the others installed.
+
+#### Package conflicts
+
+A package can declare that it cannot be installed together with another one (`conflicts`). Zoi lists the conflicts with installed packages and between the packages being installed, and asks. Since Zoi 1.40.0, `-y` does not answer that question either: the command fails before anything is downloaded and names both packages. Remove the other one first (`zoi uninstall <package>`), or run the command without `-y`.
+
+This does not apply to a package that the new one `replaces`, nor to two packages that are already installed together although they conflict. `zoi install -y` still continues when two packages only have a program name (`bins`) in common, or when a name in `conflicts` is a command of your system that no Zoi package installed. An update with `-y` also fails when two of the updated packages newly have the same program.
+
+An install is one transaction. If a package fails to download, verify or install, nothing more is installed, and everything the transaction already installed is rolled back: a new package is removed, and one that was installed before gets its previous build back. Ctrl-C does the same since Zoi 1.40.0: the packages being installed at that moment are finished, then everything is rolled back (a second Ctrl-C ends Zoi at once). Before the first package is installed, Ctrl-C just ends Zoi. `SIGTERM` (a shutdown, `kill`) works like the first Ctrl-C, however often it is sent. Hooks and the tools that write the boot files are not ended by Ctrl-C or by closing the terminal; they finish first. On Linux with systemd, a change made as root also holds off a shutdown or suspend until it is done (since Zoi 1.40.0); `systemctl poweroff -i` ignores that. Steps that run after the packages are in place (global hooks, alternatives, the kernel pipeline) do not roll them back, but a failure there makes the command fail.
 
 If a requested package is already installed in the target scope at the same version and revision, Zoi skips it with an "already installed" message instead of reinstalling.
 If an older version is installed, Zoi skips it and prints a hint pointing to `zoi update <package>`. A package installed from a local archive or recipe is in no registry, so `zoi update` cannot find its new version: installing a file with another version replaces the installed one (an upgrade, or a downgrade).
-If the package is installed in a different scope than requested, Zoi notes that but proceeds installing into the requested scope. `--force` bypasses these checks entirely and reinstalls.
+In a project, `zoi install` without package names does not replace an installed package either. When its version is not one that `zoi.lua` or `zoi.lock` asks for, Zoi prints a warning with the installed and the wanted version (since Zoi 1.40.0). `zoi install --frozen` installs the version in `zoi.lock`; `zoi update --scope project <package>` updates it.
+An installed dependency is left at its version when that is one the new package accepts. When it is too old, Zoi updates it first (since Zoi 1.40.0), or stops before changing anything when the newest version does not fit either. It is also too old when it lacks a library, or a symbol version of one, that the new package was linked against and the newest version has.
+A build that an installed package does not accept, because that package declares another version, is refused before anything is changed (since Zoi 1.40.0). `--force` and `--frozen` install it with a warning.
+Packages that need each other are installed together, in one transaction (since Zoi 1.40.0).
+If the package is installed in a different scope than requested, Zoi notes that but proceeds installing into the requested scope. `--force` bypasses these checks entirely and reinstalls. It downloads the archive again too; when that is not possible, the one in the archive cache is used.
+
+Zoi asks before it installs. Without a terminal to ask on (a CI job, cron, a Dockerfile) and without `-y`, the command fails and changes nothing. The same goes for `zoi uninstall`, `zoi update`, `zoi autoremove` and `zoi transaction undo`.
 
 **Arguments:**
 
@@ -521,7 +620,7 @@ If the package is installed in a different scope than requested, Zoi notes that 
 
 **Options:**
 
-- `--purl`: Treat each source as a Package URL (PURL) and resolve it before installing, e.g. `zoi install --purl pkg:zoi/zoidberg/core/curl`.
+- `--purl`: Treat each source as a Package URL (PURL) and resolve it before installing, e.g. `zoi install --purl pkg:zoi/zoidberg/core/curl`. From a registry you have synced, the synced recipe is used. Recipes of any other registry are only used by this command: they are kept in the cache, not in the package database.
 - `--repo <REPO>`: Install from a git repository (e.g. 'zillowe/hello', 'gh:zillowe/hello').
 - `--force`: Force re-installation even if the package is already installed.
 - `--all-optional`: Accept all optional dependencies.
@@ -534,12 +633,12 @@ If the package is installed in a different scope than requested, Zoi notes that 
 - `--keep-siblings`: Leave installed sub-packages of the same package at their build. By default, installing a sub-package (`zoi install zoi:installer`) first updates the package's installed sub-packages that are at an older build (`zoi:main`) to the build being installed, so a package's sub-packages come from the same build (see [Split Packages](/docs/zds/zoi/creating-packages#6-split-packages)). Use it when the sub-package you install does not need the others updated.
 - `--type <TYPE>`: The type of package to build if building from source. Specifying a type other than `pre-compiled` or `pre-built` will force a local build.
 - `--build` (alias: `-b`): Force building from source even if a pre-compiled archive is available in the registry.
-- `--frozen`: Install exactly what is pinned in `zoi.lock` (project scope only, lockfile must already exist, no lockfile updates are allowed, and recorded sub-package/dependency selections are preserved). Fails when `zoi.lua` changed since `zoi.lock` was written. Afterwards every locked package must be installed at its locked version.
+- `--frozen`: Install exactly what is pinned in `zoi.lock` (project scope only, lockfile must already exist, no lockfile updates are allowed, and recorded sub-package/dependency selections are preserved). Fails when `zoi.lua` changed since `zoi.lock` was written. A package installed at another version is replaced with the locked one. Afterwards every locked package must be installed at its locked version.
 - `--retry <N>`: Retry failed downloads up to `N` attempts (minimum `1`, default `3`).
 - `-v`, `--verbose`: Show additional install details, including package origins and preflight information.
 - `--explain`: Print a dependency-selection and install-decision explanation, including why each package was chosen and which action will be taken.
-- `--plan-json`: Emit machine-readable install plan JSON (requires `--dry-run`).
-- `--dry-run`: Do not actually install, just show what would be done. A dry run makes the checks that would refuse the install (the policy, ZoiOS-only packages on another system, allowed scopes) and fails as the install would.
+- `--plan-json`: Emit machine-readable install plan JSON (requires `--dry-run`). It is always one `zoi.plan.v1` document, with an empty `packages` when there is nothing to install. `disk_space` lists each file system the install writes to, with `path`, `required_bytes` and `available_bytes` (since Zoi 1.40.0).
+- `--dry-run`: Do not actually install, just show what would be done. A dry run makes the checks that would refuse the install (the policy, ZoiOS-only packages on another system, allowed scopes) and fails as the install would. In a project it uses the imports in `.zoi/imports` as they are. It does not clone or update them: when one is missing, it says so and leaves out the packages that need it.
 
 ---
 
@@ -622,24 +721,26 @@ Build, create, and manage Zoi packages.
   - `-o`, `--output-dir <DIR>`: Directory to output the built package to (created if missing).
   - `--verbose`: Report every dependency installed for the build (with `--pure` or `--install-deps`) on its own lines instead of summary progress bars.
   - `--no-zsa`: Skip creating the intermediate source bundle and build directly from the `.pkg.lua` file.
-  - `--keep-zsa`: Keep the intermediate source bundle in the output directory instead of discarding it.
+  - `--keep-zsa`: Keep the intermediate source bundle in the output directory instead of discarding it (one for each platform, named after it, when several are built).
   - `--sign <KEYS>`: Sign the package with one or more secret key files (comma-separated, or `env:VAR`), classical or post-quantum. Zoi signs by itself; `gpg` is not needed. Encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`; append `#VAR` to a key (`old.secret.asc#OLD_PASS`) to unlock it with the passphrase in the environment variable `VAR` instead.
   - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used (default: `embed`). `embed` stores a `manifest.sig` entry inside the archive so authenticity travels with it; `file` writes a legacy `<archive>.sig` sidecar.
   - `--sub <SUB_PACKAGES...>`: For a split package, build only the specified sub-packages.
   - `--test`: Run package tests during the build, on the staged files.
-  - `--install-deps`: Automatically install build-time dependencies defined in the package before building.
+  - `--install-deps`: Automatically install build-time dependencies defined in the package before building. Ctrl-C meanwhile finishes the dependency being installed and stops; `zoi autoremove` removes those already installed.
   - `--version-override <VERSION>`: Override the package version.
-  - `--method <native|bwrap|docker>`: The build method to use (default: `native`). `bwrap` runs the build inside a bubblewrap sandbox, `docker` in a container. Either way the source bundle is made inside, so `prepare()` never runs on the host.
+  - `--method <native|bwrap|docker>`: The build method to use (default: `native`). `bwrap` runs the build inside a bubblewrap sandbox, `docker` in a container. Either way the source bundle is made inside, so `prepare()` never runs on the host, and the build sees no environment variables that look like secrets.
   - `--image <IMAGE>`: The Docker image to use for the build (required for `--method docker`).
   - `--fakeroot`: Force root ownership (UID/GID 0) in the built archive: every file is recorded as `root:root`. Without it, only files given an owner with `zchown` record one.
   - `--pure`: Build in a clean, isolated sysroot (implies `bwrap`). The base package (`--root-package`) and the package's build dependencies are installed into the sysroot, and everything that runs package code (bundling the `.zsa`, so `prepare()`, the tests and the build) runs inside it. Only `zoi:` dependencies are allowed, including nested ones; host package managers are rejected.
+  - `--offline-build`: Fetch the sources and run `prepare()` first, then build, package and test in a sandbox without a network. Needs `--pure` or `--method bwrap`. Recipes with `build_network = true` keep the network.
   - `--secret <NAME=FILE>`: Give a `--pure` build a secret such as a signing key, readable at `/run/zoi-secrets/NAME` during the build only.
   - `--root-package <PACKAGE>`: The base package to install into the sysroot when using `--pure` (default: `@core/base:dev`).
 - `bundle <package_file>`: Bundle a package into a source archive (`.zsa`): the `.pkg.lua`, the files next to it, what it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, and what its `prepare()` fetches. Hidden files, `.zoiignore`d paths, and archives and sidecars of earlier builds (`.zpa`, `.zsa`, `.zdelta`, `.files`, `.hash`, `.size`, `.sig`) are left out.
   - `-o`, `--output-dir <DIR>`: Directory to write the bundle to.
   - `-t`, `--build-type <TYPE>`: The build type `prepare()` runs for (default: as for `build`).
+  - `-p`, `--platform <PLATFORM>`: The platform to fetch the sources for (default: `current`).
   - `--sign <KEYS>`, `--sign-mode <embed|file>`, `--version-override <VERSION>`: As for `build`.
-- `test <package_file>`: Run tests for a package: `prepare()` and `build()` once, then `package()` and `test()` for each sub-package. This command accepts the same arguments as `build`.
+- `test <package_file>`: Run tests for a package: `prepare()` and `build()` once, then `package()` and `test()` for each sub-package. It runs on this machine, without isolation: `--pure`, `--method`, `--image` and more than one `--platform` are refused. To test in a sandbox, use `build --test`.
   - `--type <TYPE>`: The build type to use for testing. If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type.
   - `-p`, `--platform <PLATFORM>`: The platform to test on (default: `current`, this machine's).
   - `--sub <SUB_PACKAGES...>`: For a split package, test only the specified sub-packages.
@@ -654,7 +755,7 @@ Build, create, and manage Zoi packages.
   - `--version-override <VERSION>`: Override package version while validating.
 - `lint <archive>...`: Check built `.zpa` archives for packaging faults, as `doctor` checks recipes. Each check has a keyword and a level: errors for an executable stack (`elf-execstack`), an RPATH/RUNPATH into the build tree (`elf-rpath-build`) and world-writable files (`perm-world-writable`); warnings for text relocations, programs that are not PIE, no RELRO, debug information outside `:debug`, setuid/setgid files, libtool archives, sub-packages without a license and empty sub-packages; information about lazy binding (no `-z now`), missing FORTIFY_SOURCE and static libraries outside a static or dev sub-package. Exits with status 1 when there are errors.
   - `--list`: List every check with its level.
-  - `--recipe <FILE>`: The package's recipe, whose `lint_ignore` waives checks.
+  - `--recipe <FILE>`: The package's recipe, whose `lint_ignore` waives checks. Its `sources` are checked too, and its versions: one such as `1.0.0-rc1` gets a warning (`version-prerelease`).
   - `--ignore <CHECKS>`: Checks to leave out, comma-separated.
   - `--strict`: Fail on warnings too.
   - `--json`: Output the findings as JSON.
@@ -667,13 +768,13 @@ Build, create, and manage Zoi packages.
 - `verify [installed|archive] [PACKAGES]...`: Verify package integrity. Without arguments, checks every installed package's files against digests recorded at install time; `verify installed <PACKAGES>...` checks only those. With `archive --file <PATH>`, checks a `.zpa` archive against its internal pooled manifest.
   - `--scope <user|system>`: Scope to verify (installed mode).
   - `--file <PATH>`: Path to the `.zpa` archive to verify (required in archive mode).
-  - `--json`: Output results as JSON.
+  - `--json`: Output results as JSON. The exit status is `1` when a file fails verification, with and without `--json`.
 - `delta <old_archive> <new_archive>`: Generate a `.zdelta` patch between an older and a newer `.zpa` archive. The delta contains only the changed content as bsdiff patches, transferred through a zstd-compressed tar container. Also generates `.zdelta.hash`, `.zdelta.size`, and optionally `.zdelta.sig` sidecar files.
   - `-o, --output <PATH>`: Output path for the `.zdelta` file. Defaults to the new archive's name with `.zpa` replaced by `.zdelta` (`<name>-<full_version>-<platform>[.<sub>].zdelta`), the name a registry's delta URL template (`{name}-{full_version}-{platform}.zdelta`) uses.
   - Publish the delta next to the new archive, where the registry's `delta` URL template points: `zoi install` and `zoi update` fetch and apply it automatically when the previous build is in the archive cache.
   - `--sign <KEYS>`: Sign the delta patch with one or more secret key files (comma-separated, or `env:VAR`). Generates a `.zdelta.sig` file.
 - `migrate scoop <input>`: Convert an external package manifest (such as Scoop `.json`/JSON5) into a Zoi `.pkg.lua` package file with broad field coverage.
-  - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua` (default: `<name>.pkg.lua`).
+  - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua` (default: `<name>.pkg.lua`). An existing file is not overwritten.
   - `--repo <REPO>`: Value for `metadata.repo` in generated package (default: `community`).
   - `--name <NAME>`: Override output package name (default: the input file's name).
   - `--version <VERSION>`: Override package version (default: the manifest's).
@@ -724,7 +825,9 @@ Lock a package. Every operation that resolves packages (install, update, the dep
 - `zoi pin foo 1.2` or `zoi pin foo@1.2`: keep version 1.2.
 - `zoi pin 'foo@<2'` or `zoi pin foo --max 1.9`: allow only versions in the range.
 - `zoi pin --forbid foo`: never install foo.
-- `zoi pin list` (or `zoi pin`): show the locks and their kinds.
+- `zoi pin list` (or `zoi pin`): show the locks and their kinds. Root's are marked `(system)`.
+
+Root's locks (`sudo zoi pin foo`) also hold the packages installed in the system scope when another user looks for updates.
 
 A lock that keeps a version writes two stores, because they answer different questions:
 
@@ -835,6 +938,8 @@ Rollback a package to the previously installed version.
 
 If multiple installed packages match the same name (including the same package in the user and system scopes), Zoi will prompt you to choose the exact installed package, and rolls back that one in its own scope. For non-interactive use, pass an explicit source such as `#handle@repo/name[:sub]@version`.
 
+The previous version is activated from the package store. If it installed files outside the store (as system packages do), or some of its files or a package it needs are missing, Zoi installs it again from its archive, since 1.40.0: from the archive cache, also offline, or from its registry. The same goes for a system package when you are not root. A package you built from source has no archive in the cache; build that version again.
+
 Configuration files the package keeps across upgrades (its `backup` files) are carried back too: what the removed version saved is restored into the version rolled back to. The rollback is recorded as a transaction (and in `zoi history`), so `zoi transaction undo` returns to the version rolled back from.
 
 To revert an entire transaction, use `zoi transaction undo` instead.
@@ -856,11 +961,11 @@ Execute a command defined in a local `zoi.lua` file. Tasks run with the project'
 
 (alias: `s`)
 
-Searches for packages by name or description. Without `--repo`, the default registry's packages are listed only from the active repositories (those a bare package name resolves in); `--repo` searches the repository asked for, active or not.
+Searches for packages by name or description. Without `--repo`, the default registry's packages are listed only from the active repositories (those a bare package name resolves in); `--repo` searches the repository asked for, active or not. The index `zoi sync` made answers the search. The default registry's recipes are read themselves, which is slower, only when its index cannot be read, or when nothing is found and the index is not known to match the registry (one in a local directory, or an interrupted sync).
 
 **Arguments:**
 
-- `<search_term>`: The term to search for.
+- `<search_term>`: The term to search for. Every word of it must start a word in the package's name, description, tags or commands, or the name must contain the whole term. Punctuation is matched as written (`foo-bar`, `c++`).
 
 **Options:**
 
@@ -876,29 +981,83 @@ Searches for packages by name or description. Without `--repo`, the default regi
 
 ---
 
-### `zoi service <ACTION> [PACKAGE]`
+### `zoi service <ACTION> [NAME]...`
 
 (alias: `svc`)
 
-Manage the background services of installed packages (their `service{}` block, see [Creating Packages](./creating-packages#9-services)). Zoi uses the system's service manager: systemd or OpenRC on Linux, launchd on macOS, `sc.exe` on Windows. Services a package ships (`sshd.service`) are managed as they are; for a command, Zoi generates a `zoi-<package>` service at install. Installing with `run_at_load` enables and starts a service, upgrading restarts it if running, and uninstalling stops and disables it.
+Start, stop, enable and look at services through the system's service manager: systemd or OpenRC on Linux, launchd on macOS, `sc.exe` on Windows. It works for the services of installed packages and, since Zoi 1.40.0, for any other the service manager knows. Zoi always prints the services it acted on.
+
+**What a name means**, the first that fits:
+
+1. An installed package that declares its services (its `service{}` block, see [Creating Packages](./creating-packages#9-services)): all of them, from every installed sub-package. `pipewire:pulse` means that sub-package only, and `@core/openssh` works too.
+2. An installed package that ships service files without declaring them: the one named like the package, else the only one that can be enabled. If several fit, Zoi lists them and does nothing.
+3. A service the manager knows: `sshd`, `fstrim.timer`, `getty@tty1`. On systemd a name without an ending is a `.service`, else a `.socket`, else a `.timer`.
 
 **Subcommands:**
 
-- `start <package>`: Start the package's services.
-- `stop <package>`: Stop them.
-- `restart <package>`: Restart them.
-- `status <package>`: Show their status, as the service manager reports it.
-- `enable <package>`: Start them at boot (or login), and now.
-- `disable <package>`: Stop them, and no longer start them at boot.
-- `list` (alias `ls`): Each installed package's services, their state, and the service manager in use.
+- `start <name>...`, `stop <name>...`, `restart <name>...`: Start, stop or restart services. Stopping a systemd socket also stops the service it started.
+- `reload <name>...`: Make services read their configuration again. One that cannot do that while it runs is restarted, and Zoi says so.
+- `enable <name>...`: Start them at boot (or login), and now. `--no-start`: only at boot.
+- `disable <name>...`: No longer start them at boot, and stop them. `--no-stop`: leave them running.
+- `status [name]...`: Whether they run and since when, whether they start at boot, their process, memory and last log lines. Without a name: how many services run, and which failed. `--json` prints JSON.
+- `logs <name>...` (alias `log`): What they logged, the last 100 lines. The log of a systemd socket or timer includes that of the service it starts.
+  - `-f`, `--follow`: Keep showing new lines.
+  - `-n`, `--lines <N>`: How many of the last lines.
+  - `--since <TIME>`: Only since then: `10m`, `2h`, `today`, `yesterday`, `2026-12-01` (systemd).
+  - `-b`, `--boot`: Only since the computer started (systemd).
+  - `--json`: Print a JSON object per line.
+- `list` (alias `ls`): The services of installed packages, their state, and the service manager in use.
+  - `-a`, `--all`: Every service the manager knows.
+  - `--failed`, `--running`, `--enabled`: Only those. `--failed` looks at every service, not only those of packages.
+  - `--json`: Print JSON.
+- `info <name>...`: The package and file a service comes from, the files that change it, and what it needs. `--json` prints JSON.
+- `block <name>...` (alias `mask`): Keep anything from starting services, other services too. `unblock` (alias `unmask`) undoes it. Not on OpenRC and launchd. A blocked service that runs is not stopped.
 
-In a `--root` or chroot the service manager is not running, so only `enable` and `disable` work there.
+`--user`, with every subcommand, means your own services instead of the system's. Packages installed for your user need no `--user`.
+
+**Rights:** for the system's services Zoi asks for them through `sudo` or `doas`; without either, systemd asks itself.
+
+**Exit status of `status`:** `0` when all named services run, `3` when one does not, `4` when there is no such service. A socket that waits for its service counts as running.
+
+**Another root:** in a `--root`, a chroot or a container the service manager is not running, so only `enable`, `disable`, `list` and `info` work there. launchd and Windows only manage the running system.
+
+**ZoiOS:** `zoi system apply` sets the services `system.lua` names back to what it says. When `enable` or `disable` goes against it, Zoi tells you the line to change.
+
+**Coming from `systemctl`:**
+
+| `systemctl` and others         | `zoi service`                        |
+| ------------------------------ | ------------------------------------ |
+| `systemctl start NAME`         | `zoi service start NAME`             |
+| `systemctl stop NAME`          | `zoi service stop NAME`              |
+| `systemctl restart NAME`       | `zoi service restart NAME`           |
+| `systemctl reload-or-restart`  | `zoi service reload NAME`            |
+| `systemctl enable --now NAME`  | `zoi service enable NAME`            |
+| `systemctl enable NAME`        | `zoi service enable --no-start NAME` |
+| `systemctl disable --now NAME` | `zoi service disable NAME`           |
+| `systemctl disable NAME`       | `zoi service disable --no-stop NAME` |
+| `systemctl mask NAME`          | `zoi service block NAME`             |
+| `systemctl unmask NAME`        | `zoi service unblock NAME`           |
+| `systemctl status NAME`        | `zoi service status NAME`            |
+| `systemctl --failed`           | `zoi service list --failed`          |
+| `systemctl list-units --all`   | `zoi service list --all`             |
+| `systemctl show NAME`          | `zoi service info NAME`              |
+| `systemctl --user ...`         | `zoi service ... --user`             |
+| `systemctl daemon-reload`      | not needed: Zoi does it when it must |
+| `journalctl -u NAME`           | `zoi service logs NAME`              |
+| `journalctl -fu NAME`          | `zoi service logs -f NAME`           |
+| `journalctl -b -u NAME`        | `zoi service logs -b NAME`           |
+
+**What differs between the managers:**
+
+- **OpenRC** keeps no log of its own: `logs` shows the files a service names (`output_log`, `error_log`) or its lines in the system log. It has no services of a user.
+- **launchd** cannot reload: `reload` restarts. `logs` shows the files the property list names. `enable` loads a service, which starts it.
+- **Windows** cannot reload either, and keeps no log for each service, so `logs` points to the Event Viewer. A disabled service can still be started by hand; a blocked one cannot.
 
 ---
 
 ### `zoi shell [shell]`
 
-Installs completion scripts for a given shell and setup PATH for Zoi. If `--hook` is provided, it outputs shell-specific hook scripts for automatic environment activation (direnv-style). If packages are provided, it enters an ephemeral environment.
+Installs completion scripts for a given shell and adds Zoi's bin directory to `PATH` in that shell's startup file (`$ZDOTDIR` and `$XDG_CONFIG_HOME` are honoured; on Windows, `PATH` is set in the registry). Completions go where the shell looks for them: bash-completion's user directory, fish's `vendor_completions.d`, `~/.zsh/completions` (add it to `$fpath`), or Elvish's `lib` (add `use zoi` to `rc.elv`). PowerShell's are loaded by one line added to your profile. If `--hook` is provided, it outputs shell-specific hook scripts for automatic environment activation (direnv-style). If packages are provided, it enters an ephemeral environment.
 
 **Arguments:**
 
@@ -906,10 +1065,11 @@ Installs completion scripts for a given shell and setup PATH for Zoi. If `--hook
 
 **Options:**
 
-- `--hook`: Generate a shell hook script to be evaluated by your shell configuration (e.g. `eval "$(zoi shell --hook bash)"`, or `zoi shell --hook fish | source`). At each prompt (in fish, on each directory change) it applies `zoi env --export-shell`: inside a project, found from the current directory upward, the project's `bin` first on `PATH` and its `shell()` environment; when you leave, the previous values back. Running it again in the same project changes nothing, so `PATH` never grows.
+- `--hook`: Generate a shell hook script to be evaluated by your shell configuration (e.g. `eval "$(zoi shell --hook bash)"`, or `zoi shell --hook fish | source`). At each prompt (in fish, on each directory change) it applies `zoi env --export-shell`: inside a project you approved with `zoi env allow`, found from the current directory upward, the project's `bin` first on `PATH` and its `shell()` environment; when you leave, the previous values back. Running it again in the same project changes nothing, so `PATH` never grows.
 - `-p`, `--package <PACKAGE>`: Package(s) to include in the ephemeral environment.
 - `-r`, `--run <COMMAND>`: Run a command in the ephemeral environment and exit.
-- `--scope <user|system>`: The scope to apply the shell setup to (default: `user`).
+- `--remove`: Take back what `zoi shell <shell>` set up: the completion script, the line that loads it from a PowerShell profile, and Zoi's bin directory on `PATH`. Only what Zoi added is removed: lines you wrote or changed yourself stay, such as the one with `--hook`, and so does a completion script that came with a package or was installed before Zoi 1.40.0 (its path is printed). On Windows, all shells share the `PATH` it is removed from. Since Zoi 1.40.0.
+- `--scope <user|system>`: The scope to apply the shell setup to, or remove it from (default: `user`).
 - `-v`, `--verbose`: Show additional details (resolution, installation progress, etc.).
 
 ---
@@ -937,11 +1097,13 @@ If the package is installed more than once across scopes or registries, Zoi will
 
 Downloads or updates the package database from the remote repository.
 
-It syncs every registry the merged configuration names (system, user and project, plus the built-in default), honouring system policy such as `default_registry_unoverridable`. Indexes go to the scope's database (or `ZOI_DB_DIR`), never to a project's `.zoi/pkgs/db` (that is `--local`'s), even when run inside a project. What a sync learns about a registry (its handle, its pinned signing keys) is written back only to registries in your user configuration, and the detected package managers are recorded in Zoi's cache, never in the configuration. Offline, registries already on disk are used as they are.
+It syncs every registry the merged configuration names (the system's and yours, plus the built-in default; a project's own are for `--local`), honouring system policy such as `default_registry_unoverridable`. Indexes go to the scope's database (or `ZOI_DB_DIR`), never to a project's `.zoi/pkgs/db` (that is `--local`'s), even when run inside a project. What a sync learns about a registry (its handle, its pinned signing keys) is written back only to registries in your user configuration, and the detected package managers are recorded in Zoi's cache, never in the configuration. Offline, registries already on disk are used as they are.
 
-When a registry's Git history was rewritten, a sync follows the new history (after the usual signature check), but refuses one whose latest commit is older than the copy on disk. Zoi 1.39.0 and older instead print "Cannot fast-forward" and keep the old copy; run `zoi sync --force` once to replace it.
+When a registry's Git history was rewritten, a sync follows the new history (after the usual signature check). A state older than the copy on disk is refused, because a mirror that is behind, or somebody replaying an old state, would otherwise bring back old versions and hide security advisories: a Git commit that comes before (or, after a rewrite, was made before) the one on disk, or a signed `.zrepo` snapshot signed before it. When a signed registry is synced once as a snapshot and once from Git, the two are compared too: a snapshot must not be signed before the commit on disk was made, and a commit with other recipes must not be more than a day older than the signature of the snapshot on disk. With `--fallback` the next mirror is tried. If the registry really went back, accept its state with `zoi sync --force`. A new copy replaces the old one only once it was fetched and verified, so a failed sync, forced or not, keeps what was there. When one registry fails, the others are still synced and the command ends with an error. Two syncs of the same database do not run at once: the second waits. Zoi 1.39.0 and older instead print "Cannot fast-forward" and keep the old copy; run `zoi sync --force` once to replace it.
 
 Indexing is incremental: a recipe that has not changed since the last sync is left as it is, so a sync only parses, looks up (archive file lists, sizes and checksums, per sub-package for split packages, which the install conflict check and offline installs then read locally) and rewrites the packages whose recipe changed, for example through a version or revision bump, and removes packages whose recipe is gone. Lookups that failed are retried on the next sync, and all of them are refreshed after a day. A registry's signing keys are downloaded again at most once a week.
+
+Since Zoi 1.40.0, a sync tells how many packages of each registry are new, updated and removed, which mirror or fallback a registry came from when it is not the first one, and which new security advisories affect packages you have installed. It warns when a registry's newest state is older than the registry says it can be ([`max_age_days`](/docs/zds/zoi/repositories)).
 
 **Flags:**
 
@@ -952,7 +1114,7 @@ Indexing is incremental: a recipe that has not changed since the last sync is le
 - `--full-history`: Clone registries with their full Git history, and deepen existing shallow clones, instead of fetching only the latest commit. `--pure` builds use the history to fall back to a package's last published version. Cannot be combined with `--local`.
 - `--no-outdated`: Do not list outdated packages afterwards. By default, a successful sync ends by listing the installed packages that have a newer version in the freshly synced index, as `zoi list --outdated` does (with how to update them), or saying everything is up to date. The check reads only the local index.
 - `--notice <FILE>`: Write how many updates there are to `FILE`, or remove it when there are none, instead of listing them (since Zoi 1.40.0). See [update notices](/docs/zds/zoi/zoios#update-notices).
-- `--local`: Sync registries to the project's local `.zoi/pkgs/db/` using revisions from `zoi.lua`. A registry in a local directory is cloned (or, if it is not a Git repository, copied) into the project, so checking out the project's revision never moves your own checkout.
+- `--local`: Sync registries to the project's local `.zoi/pkgs/db/` using revisions from `zoi.lua`. A registry in a local directory is cloned (or, if it is not a Git repository, copied) into the project, so checking out the project's revision never moves your own checkout. A database that came with the project's checkout is replaced. See [The Project's Package Database](/docs/zds/zoi/project-config#the-projects-package-database).
 - `--frozen`: Sync using revisions from `zoi.lock` instead of `zoi.lua`. Requires `--local`.
 - `--scope <user|system>`: The scope to sync the registries to. Cannot be combined with `--local`.
 - `--output <DIR>`: Sync into an [offline package set](/docs/zds/zoi/zoios#offline-installation) at `DIR` instead of this machine's database, which stays untouched, as do its keyring and configuration: the registries go to `DIR/db` (each `.zrepo` snapshot with its verified signature, or its Git clone), their keys to `DIR/keys`, and the manifest to `DIR/zoi-offline.json`. Cannot be combined with `--local`, `--scope` or `--force`.
@@ -972,27 +1134,28 @@ Manage telemetry settings.
 
 **Arguments:**
 
-- `<action>`: `status`, `enable`, `disable`, or `crash <list|show|send|clear>` for local crash reports.
+- `<action>`: `status`, `enable`, `disable`, `show` (since Zoi 1.40.0: print the events that wait to be sent, exactly as they are sent), or `crash <list|show|send|clear>` for local crash reports.
 
 ---
 
 ### `zoi system`
 
-Manage the underlying ZoiOS system. Everything but `secret` and `distro` works on ZoiOS only and goes through the `zoid` daemon. See [ZoiOS](/docs/zds/zoi/zoios) for details.
+Manage the underlying ZoiOS system. Everything but `secret` and `distro` works on ZoiOS only, and most of it goes through the `zoid` daemon. See [ZoiOS](/docs/zds/zoi/zoios) for details.
 
 **Subcommands:**
 
-- `apply [file]`: Apply a declarative system configuration (default: `/etc/zoi/system.lua`).
+- `apply [file]`: Apply a declarative system configuration (default: `/etc/zoi/system.lua`). `--allow-lockout` applies it even if nobody could log in and administer the system afterwards. `--dry-run` shows what would change in each part of the system and changes nothing (since Zoi 1.40.0).
+- `diff [generation]`: Show what `/etc/zoi/system.lua` declares differently from a generation, or from the configuration applied last (since Zoi 1.40.0).
 - `show`, `add`, `remove`, `set`, `unset`, `edit`: Show or change `/etc/zoi/system.lua` and apply it, as [`zoi home`](#zoi-home) does for `home.lua` (since Zoi 1.39.0). See [Changing it from the command line](/docs/zds/zoi/guides/system-lua#changing-it-from-the-command-line).
 - `list`: List system generations, with the snapshot taken before each.
 - `status`: Show the system status and the active generation.
 - `rollback <id> [--snapshot]`: Roll back to a previous generation; with `--snapshot`, restore the btrfs snapshot holding it at the next boot.
-- `snapshot list|create|rollback <n>|delete <n>|pin <n>|unpin <n>`: Manage the btrfs snapshots of `/` taken before system changes (see [Snapshots](/docs/zds/zoi/zoios#snapshots)).
+- `snapshot list|create|rollback [<n>] [--force]|delete <n>|pin <n>|unpin <n>|status <n>|diff <n> [<path>...]|restore <n> <path>...`: Manage the btrfs snapshots of `/` taken before system changes, see what changed since one, and get files back from it (see [Snapshots](/docs/zds/zoi/zoios#snapshots)).
 - `pin <id>` / `unpin <id>`: Protect a generation from pruning, or allow it again.
-- `secret hash <password> [-a, --algorithm <yescrypt|argon2>]`: Hash a password for `system.lua` (default `yescrypt`, which logins can check).
-- `secret encrypt <value>` / `secret decrypt <secret>`: Encrypt a string for this machine, or decrypt one.
-- `secret export-key` / `secret import-key <key>`: Export or import the ZoiSEC master key (base64).
-- `distro build -t, --target <DEV|DIR> -c, --config <LUA> [--dry-run]`: Install a ZoiOS system into a target.
+- `secret hash [-a, --algorithm <yescrypt|argon2>]`: Hash a password for `system.lua` (default `yescrypt`, which logins can check).
+- `secret encrypt` / `secret decrypt <secret>`: Encrypt a string for this machine, or decrypt one.
+- `secret export-key` / `secret import-key`: Export or import the ZoiSEC master key (base64). `hash`, `encrypt` and `import-key` ask for the secret, or read it from standard input.
+- `distro build -t, --target <DEV|DIR> -c, --config <LUA> [--dry-run] [--optional-service <UNIT>]`: Install a ZoiOS system into a target.
 - `distro chroot <target> [-r, --run <CMD>] [-v, --verbose]`: Enter a ZoiOS root with `/dev`, `/proc` and `/sys` mounted.
 
 ---
@@ -1025,6 +1188,7 @@ Show or change the settings of [`config.yaml`](/docs/zds/zoi/config) (since Zoi 
 - `get <key>`: Print the value of a setting.
 - `set <key> <value>...`: Give a setting a value; several for a list.
 - `unset <key>`: Remove a setting, going back to the system's value or the default.
+- `check`: Look for mistakes in the configuration files (since Zoi 1.40.0). See [Checking the Files](/docs/zds/zoi/config#checking-the-files).
 - `edit <file|->`: Make several changes at once, from a JSON object of settings and values, where `null` removes one.
 
 `set`, `unset` and `edit` change your own configuration, or the whole system's with `--system` (as root).
@@ -1065,6 +1229,8 @@ Uninstalls one or more packages. To uninstall a sub-package, use the `package:su
 - `<PACKAGES>...`: One or more packages to uninstall.
 
 A package that another installed package needs is not removed: Zoi names what needs it and changes nothing. Name those packages too to remove them together. Only the sub-package that is needed counts, so `foo:dev` can go while something needs `foo:main`.
+
+The removal is one transaction. Since Zoi 1.40.0, Ctrl-C lets the package being removed finish, then puts back the ones already removed; if it was the last one, the command just finishes. A second Ctrl-C ends Zoi at once. `zoi rollback` and `zoi transaction undo` are always finished after the first Ctrl-C.
 
 `foo@1.2.0` removes only that version: when it is the active one and an older version is still stored, that one becomes active again. Without a version the package goes completely. Directories inside `/usr/include`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/usr/share`, `/usr/src` and `/opt` that this leaves empty go too.
 
@@ -1110,7 +1276,9 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 
 - **Split packages:** the installed sub-packages of a package are upgraded together, in one transaction, so all of them move to the new version (`zoi update foo:bin` upgrades the installed `foo:libs` as well).
 - **Install reasons:** an upgraded package keeps its install reason; a dependency stays a dependency, so `zoi autoremove` can still remove it once nothing needs it.
-- **Transactions:** every package the upgrade installs is recorded, including dependencies the new version adds, so a failed upgrade (or `zoi transaction undo`) removes them as well as restoring the previous versions. The previous version's dependent links are dropped from its dependencies.
+- **Transactions:** every package the upgrade installs is recorded, including dependencies the new version adds, so a failed upgrade (or `zoi transaction undo`) removes them as well as restoring the previous versions. Ctrl-C during the upgrade rolls it back too, as for `zoi install`. A package whose new version needs a newer version of an installed dependency is not upgraded without it: update both, or use `--all`. The previous version's dependent links are dropped from its dependencies.
+- **One resolution:** with `--all`, the updates of a scope are resolved together (since Zoi 1.40.0) and installed in dependency order, the system's first. A dependency several of them add is installed once. An update that another update or an installed package cannot work with, because it needs an older version, is held back, together with the updates that need it: they are listed and left at their installed versions. Naming such a package (`zoi update <package>`) is an error. The new dependencies are listed before the question and in a `--dry-run`. When Zoi itself is updated first, the new Zoi resolves the rest, so they are not listed then.
+- **Checks first:** with `--all`, every update is resolved, checked (conflicts, policy, advisories, disk space), downloaded and verified (or built), and its files are checked for [conflicts](#file-conflicts), before the first package changes. The plan, also with `--dry-run`, shows the space needed and free on each file system. When one cannot be prepared, nothing is changed. A package that was moved to another one but could not be replaced (or whose replacement you declined) is left out, and the others are updated.
 - **Hooks:** the package's `pre_upgrade` and `post_upgrade` hooks run around the upgrade.
 - **Pins:** pinned packages are skipped (see `zoi pin`).
 - **Old versions:** once the upgrade is committed, older versions are removed from the store. The newest three are kept for `zoi rollback` when `rollback_enabled` is set and the recipe does not say `rollback = false` (then only the new one is kept), and so is any version a sub-package that was not upgraded still uses.
@@ -1126,8 +1294,8 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 - `--interactive`: Interactively choose a subset of upgrade candidates (requires `--all`).
 - `--explain`: Explain why each package is selected or skipped.
 - `-v`, `--verbose`: Show additional update details.
-- `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`).
-- `--dry-run`: Do not actually perform the update, just show what would be done.
+- `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew. With `--all`, `packages` lists the updates and `held_back` those that do not fit them; when the updates cannot be resolved, `error` says why (otherwise it is `null`).
+- `--dry-run`: Do not actually perform the update, just show what would be done. With `--all` it fails when the updates cannot be resolved, except with `--plan-json`.
 
 ---
 
@@ -1138,6 +1306,8 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 Upgrades the Zoi binary to the latest version. This is for standalone installs (such as the install script).
 
 It downloads the release's `SHA512SUMS` and checks its signature with Zoi's built-in release keys (the post-quantum `SHA512SUMS.sig.pq` first, then `SHA512SUMS.asc`) before trusting any file it lists. Zoi 1.35.6 and earlier look for `checksums.txt`, which releases no longer publish, so they cannot upgrade to later releases by themselves: reinstall them with the install script.
+
+Since Zoi 1.40.0, the list must also be that of the release asked for: it has to name the release's source archive, `Zoi-<tag>.tar.gz`. An older release's list served in its place is refused.
 
 If the running binary belongs to an installed Zoi package, such as `@core/zoi` on ZoiOS, `zoi upgrade` stops and prints the command to use instead, for example `sudo zoi update zoi @core/zoid`. Only `zoi update` keeps Zoi's records of the package (manifest, file list, database entry) in step with its files. `zoi update --all` updates such a Zoi package first, in its own transaction, then continues with the new Zoi (see [Updates](/docs/zds/zoi/zoios#updates)); `zoi update --all --download-only` only downloads and verifies the updates into the archive cache, for `zoi --offline update` to install later. Binaries owned by Homebrew, Scoop, Cargo or a system package manager are refused the same way, with that manager's upgrade command.
 
@@ -1169,20 +1339,26 @@ If multiple installed packages match the same name, Zoi will prompt you to choos
 
 (alias: `tx`)
 
-Inspect recorded transactions.
+Inspect recorded transactions. The logs of transactions made before Zoi 1.40.0 are not read: they are renamed to `<id>.json.old`, and those transactions cannot be undone.
 
 **Subcommands:**
 
-- `list` (alias: `ls`): List available transaction logs with their start time and operation count.
+- `list` (alias: `ls`): List available transaction logs with their start time and operation count. `--json` prints one JSON document (since Zoi 1.40.0): `schema` is `zoi.transactions.v1`, and each of the `transactions`, the newest first, has `id`, `start_time`, `operations` (how many) and `failed_steps`.
 - `show <id>`: Show the ordered operations recorded in a transaction.
 - `files <id>`: List the unique files modified by a transaction.
-- `undo [id]`: Revert all operations recorded in a transaction (installs are uninstalled, uninstalls are restored, upgrades are downgraded). Defaults to the most recent transaction when no ID is given (aliases: `rollback`). Packages the transaction installed are removed even if they depend on each other, a collection only removes itself (each package it pulled in is its own step), and packages installed before the transaction are never touched. If a rollback is incomplete, its log is kept and running it again picks up where it stopped.
-- `commit <id>`: Keep the changes of a transaction that was interrupted, so it is no longer reported as unfinished.
+- `undo [id]`: Revert all operations recorded in a transaction (installs are uninstalled, uninstalls are restored, upgrades are downgraded). Defaults to the most recent transaction when no ID is given (aliases: `rollback`). Packages the transaction installed are removed even if they depend on each other, a collection only removes itself (each package it pulled in is its own step), and packages installed before the transaction are never touched. Before it changes anything, Zoi makes sure that every removed or upgraded package can come back as the build it was, from the store or from an archive it fetches and verifies; if one cannot, it names it and changes nothing. If a rollback is incomplete, its log is kept and running it again picks up where it stopped. `--dry-run` (since Zoi 1.40.0) shows what would be removed and restored, and from where, and downloads and changes nothing. A transaction that changed the packages of a project can only be undone in that project's directory.
+- `commit <id>`: Keep the changes of a transaction that was interrupted, so it is not undone. A package it was installing at that moment is put back as it was before, and one it was removing is removed. The packages it changed are brought up to date in Zoi's package record (`zoi.lock`), which is otherwise written once all packages of a transaction are done. The hooks and the boot files' step that follow the packages run, too. For packages of a project, run it in the project's directory.
 
-Before each package is installed, upgraded or removed, Zoi writes what it is about to do to the transaction's log. If Zoi is interrupted (killed, or the machine loses power), the next `install`, `update`, `uninstall` or similar command warns that the transaction did not finish, says which operations completed and which package was half done, and suggests `zoi transaction undo <id>` or `zoi transaction commit <id>`. Undoing it also removes the half-installed build from the store when it has no manifest yet; files it had already placed outside the store were not recorded and are left in place.
+Before each package is installed, upgraded or removed, Zoi writes what it is about to do to the transaction's log, and before an install changes a file, it writes that to a journal in the package store (`.zoi-journal`). If Zoi is interrupted (killed, or the machine loses power), the next `install`, `update`, `uninstall` or similar command undoes the unfinished transaction before it does its own work, since Zoi 1.40.0. Files the interrupted install replaced come back as they were, also outside the store, except on filesystems without hard links. If all packages were in place already and only the steps after them were interrupted (hooks, the initramfs, boot entries), the next command does not undo the transaction: it runs these steps again and finishes it.
+
+This recovery downloads nothing and builds nothing. If a package can only come back that way, nothing is undone: Zoi warns, keeps the changes that were finished, as `zoi transaction commit <id>` does, and goes on. `zoi update --all` then completes an update that was interrupted, and `zoi transaction undo <id>` can still undo the changes; it does download. A dry run and a transaction of another project only give the warning. To keep an interrupted transaction's changes, run `zoi transaction commit <id>` before any other command that changes packages; `zoi transaction list` shows the ID.
 
 ---
 
 ### `zoi doctor`
 
 Checks for common issues and provides actionable suggestions.
+
+**Options:**
+
+- `--rebuild-db`: Instead of running the checks, write the database of installed packages and their files anew from the package store (since Zoi 1.40.0). Use it when Zoi reports a damaged database, or wrong owners of files. A damaged database is kept as `local.db.old`. Each user has a database of their own; root's, which Zoi asks when it installs system packages, is rebuilt with `sudo zoi doctor --rebuild-db`. Packages of other projects stay recorded as they are, unless the database was damaged.
