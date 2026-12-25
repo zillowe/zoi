@@ -158,11 +158,17 @@ pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
                 "Note:".yellow()
             );
         }
-        return save_lock(pin::PinnedPackage {
-            source: name.clone(),
-            version: String::new(),
-            kind: pin::LockKind::Forbid
-        })
+        let bins = resolve::resolve_package_and_version(base, None, true, yes)
+            .ok()
+            .and_then(|(pkg, ..)| pkg.bins);
+        return save_lock(
+            pin::PinnedPackage {
+                source: name.clone(),
+                version: String::new(),
+                kind: pin::LockKind::Forbid
+            },
+            bins.as_deref()
+        )
         .map(|()| println!("Forbade {}", name.green()));
     }
 
@@ -187,10 +193,9 @@ pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
             resolve::resolve_package_and_version(base, None, false, yes)?;
         let known = known_versions(&pkg, registry_handle.as_deref());
         if !known.registry.is_empty()
-            && !known
-                .all()
-                .iter()
-                .any(|v| install::pubgrub::version_in_range(v, Some(&range)))
+            && !known.all().iter().any(|v| {
+                install::pubgrub::build_in_range(v, pkg.epoch, Some(&range))
+            })
         {
             eprintln!(
                 "{} No known version of {} is in {range} (known: {}): nothing \
@@ -200,11 +205,14 @@ pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
                 known.all().join(", ")
             );
         }
-        save_lock(pin::PinnedPackage {
-            source: pkg.name.clone(),
-            version: range.clone(),
-            kind: pin::LockKind::Range
-        })?;
+        save_lock(
+            pin::PinnedPackage {
+                source: pkg.name.clone(),
+                version: range.clone(),
+                kind: pin::LockKind::Range
+            },
+            pkg.bins.as_deref()
+        )?;
         println!("Held {} to {}", pkg.name.green(), range.yellow());
         return Ok(());
     }
@@ -237,30 +245,81 @@ pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
 ///
 /// Returns an error if the locks cannot be read.
 pub fn list() -> Result<()> {
-    let locks = pin::get_pinned_packages()?;
-    if locks.is_empty() {
+    let own = pin::get_pinned_packages()?;
+    let system = pin::get_system_pinned_packages()?;
+    if own.is_empty() && system.is_empty() {
         println!("No packages are pinned.");
         return Ok(());
     }
-    let width = locks.iter().map(|l| l.source.len()).max().unwrap_or(0);
-    for lock in locks {
+    let width = own
+        .iter()
+        .chain(&system)
+        .map(|l| l.source.len())
+        .max()
+        .unwrap_or(0);
+    // Root's hold the packages of the system, also when a user updates them.
+    let all = own
+        .iter()
+        .map(|lock| (lock, ""))
+        .chain(system.iter().map(|lock| (lock, "  (system)")));
+    for (lock, whose) in all {
         let what = match lock.kind {
             pin::LockKind::Keep => format!("keep {}", lock.version),
             pin::LockKind::Range => format!("range {}", lock.version),
             pin::LockKind::Forbid => "forbid".to_string()
         };
-        println!("{:width$}  {}", lock.source.green(), what.yellow());
+        println!("{:width$}  {}{whose}", lock.source.green(), what.yellow());
     }
     Ok(())
 }
 
-/// Saves `lock`, replacing the package's previous lock.
+/// Drops the preferred versions `zoi pin` wrote to `config.yaml` when it kept
+/// a version of `name`, whose recipe declares `bins`. Without this its shims
+/// would point at the old version forever.
+///
+/// Only the keys the package owns are removed, so another package's
+/// preference stays.
 ///
 /// # Errors
 ///
-/// Returns an error if the locks cannot be read or written.
-fn save_lock(lock: pin::PinnedPackage) -> Result<()> {
+/// Returns an error if the user configuration cannot be read or written.
+pub(crate) fn forget_kept_version(
+    name: &str,
+    bins: Option<&[String]>
+) -> Result<()> {
+    let mut config = config::read_user_config()?;
+    let mut changed = false;
+    match bins {
+        Some(bins) if !bins.is_empty() => {
+            for bin in bins {
+                changed |= config.versions.remove(bin).is_some();
+            }
+        }
+        // A package without `bins` was written under its own name.
+        _ => changed = config.versions.remove(name).is_some()
+    }
+    if changed {
+        config::write_user_config(&config)?;
+    }
+    Ok(())
+}
+
+/// Saves `lock`, a range or a ban, replacing the package's previous lock.
+/// `bins` are the binaries its recipe declares: the version the previous
+/// lock kept is no longer preferred for them.
+///
+/// # Errors
+///
+/// Returns an error if the locks or the user configuration cannot be read or
+/// written.
+fn save_lock(lock: pin::PinnedPackage, bins: Option<&[String]>) -> Result<()> {
     let mut locks = pin::get_pinned_packages()?;
+    if locks
+        .iter()
+        .any(|l| l.is_for(&lock.source) && l.kind == pin::LockKind::Keep)
+    {
+        forget_kept_version(&lock.source, bins)?;
+    }
     locks.retain(|l| !l.is_for(&lock.source));
     locks.push(lock);
     pin::write_pinned_packages(&locks)?;

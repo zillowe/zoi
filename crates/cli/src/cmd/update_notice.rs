@@ -91,15 +91,18 @@ fn count() -> Result<(usize, usize)> {
         ) else {
             continue;
         };
-        let held =
-            pin::lock_for(&manifest.name)
-                .unwrap_or(None)
-                .is_some_and(|lock| {
-                    lock.kind != pin::LockKind::Range
-                        || !lock.allows(&version, |v, req| {
-                            install::pubgrub::version_in_range(v, Some(req))
-                        })
-                });
+        let held = pin::lock_for_scope(&manifest.name, manifest.scope)
+            .unwrap_or(None)
+            .is_some_and(|lock| {
+                lock.kind != pin::LockKind::Range
+                    || !lock.allows(&version, |v, req| {
+                        install::pubgrub::build_in_range(
+                            v,
+                            new.epoch,
+                            Some(req)
+                        )
+                    })
+            });
         let old_build = FullVersion::new(
             manifest.epoch,
             &manifest.version,

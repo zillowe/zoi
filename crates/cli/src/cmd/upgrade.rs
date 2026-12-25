@@ -12,7 +12,9 @@ use crate::pkg::types::{InstallManifest, Scope};
 ///
 /// # Errors
 ///
-/// Returns an error if the upgrade fails.
+/// Returns an error if the upgrade fails, and the errors
+/// `managed_by_package_manager` and `already_on_latest` when nothing was
+/// upgraded for that reason (already told to the user).
 pub fn run(
     branch: &str,
     status: &str,
@@ -44,12 +46,7 @@ pub fn run(
 
     println!("{} Upgrading Zoi...", "::".bold().blue());
 
-    match pkg::upgrade::run(branch, status, number, force, tag, custom_branch) {
-        Ok(()) => {}
-        Err(e) if e.to_string() == "already_on_latest" => {}
-        Err(e) => return Err(e)
-    }
-    Ok(())
+    pkg::upgrade::run(branch, status, number, force, tag, custom_branch)
 }
 
 /// An installed Zoi package that owns the running `zoi` binary.
