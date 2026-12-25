@@ -22,9 +22,11 @@
 //! trusts what is on the stick as such: each registry's snapshot is checked
 //! against the signature of its authorities (the ones this machine has
 //! configured for it, which for Zoidberg are built into Zoi), or its Git
-//! tree's signed head is, and only then is it copied, with its index, into
-//! a working database of this machine. The index must belong to the
-//! snapshot verified. Each archive is then verified by its signature as an
+//! tree's signed head is, and only then is it unpacked into a working
+//! database of this machine. A verified registry's index is made again from
+//! that tree; the set's own, which must belong to the snapshot, only adds
+//! the files, sizes and hashes of the archives, which no signature covers
+//! online either. Each archive is then verified by its signature as an
 //! online install verifies it.
 
 use std::fs;
@@ -187,10 +189,12 @@ pub fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<()> {
 #[must_use]
 pub fn transport_of(db_root: &Path, handle: &str) -> Transport {
     let tree = db_root.join(handle);
-    if zrepo::base_artifact_path(db_root, handle).is_file() {
-        Transport::Zrepo
-    } else if tree.join(".git").exists() {
+    // A clone first: a snapshot can be left from before the registry was
+    // synced with Git.
+    if tree.join(".git").exists() {
         Transport::Git
+    } else if zrepo::base_artifact_path(db_root, handle).is_file() {
+        Transport::Zrepo
     } else {
         Transport::Local
     }
@@ -352,6 +356,83 @@ fn copy_index(from: &Path, to: &Path, handle: &str) -> Result<()> {
     Ok(())
 }
 
+/// Makes the index of registry `handle` in `work` from its verified tree
+/// there. The set's own index in `set_db` is on the stick for anyone to
+/// change, so only what it recorded about the archives is taken from it.
+fn rebuild_index(
+    set_db: &Path,
+    work: &Path,
+    handle: &str,
+    verbose: bool
+) -> Result<()> {
+    let copy = tempfile::Builder::new()
+        .prefix(".set-index")
+        .tempdir_in(work)?;
+    copy_index(set_db, copy.path(), handle)?;
+    let recorded = {
+        let conn = db::open_connection_in(copy.path(), handle)?;
+        db::load_index_cache(&conn).unwrap_or_default()
+    };
+    db::close_cached_connections();
+    // A new file, not the set's: a database can hold more than its rows.
+    let index = work.join(format!("{handle}.db"));
+    if index.exists() {
+        fs::remove_file(&index)?;
+    }
+    crate::remove_journal(&index);
+    crate::refresh_registry_db(
+        handle,
+        &work.join(handle),
+        work,
+        &crate::IndexSource::Recorded(&recorded),
+        None,
+        verbose,
+        None
+    )?;
+    Ok(())
+}
+
+/// Copies the Git registry at `from` (in a set) to `tree`, verifies its head
+/// against `authorities` and checks that out. The set's working tree and
+/// Git configuration are left behind: the signature says nothing about them.
+fn open_signed_clone(
+    from: &Path,
+    tree: &Path,
+    authorities: &[String],
+    verbose: bool
+) -> Result<()> {
+    let source = from.join(".git");
+    if !source.is_dir() || source.is_symlink() {
+        bail!("it is not a Git clone");
+    }
+    let git_dir = tree.join(".git");
+    fs::create_dir_all(&git_dir)?;
+    for file in ["HEAD", "packed-refs", "shallow"] {
+        let path = source.join(file);
+        if path.is_file() {
+            fs::copy(&path, git_dir.join(file))?;
+        }
+    }
+    for dir in ["objects", "refs"] {
+        core_utils::copy_dir_all(&source.join(dir), &git_dir.join(dir))?;
+    }
+    // Would point Git at objects outside the set.
+    let alternates = git_dir.join("objects/info/alternates");
+    if alternates.exists() {
+        fs::remove_file(&alternates)?;
+    }
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+    )?;
+    crate::verify_registry_signature(tree, authorities, verbose)?;
+    let repo = git2::Repository::open(tree)?;
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.force();
+    repo.checkout_head(Some(&mut checkout))?;
+    Ok(())
+}
+
 /// Verifies and copies registry `registry` of the set at `dir` into the
 /// working database `work`, with `trust`.
 fn open_registry(
@@ -435,17 +516,22 @@ fn open_registry(
                      'zoi sync --output'"
                 );
             }
+            if !trust.authorities.is_empty() {
+                rebuild_index(&set_db, work, handle, verbose)?;
+            }
         }
         Transport::Git => {
-            core_utils::copy_dir_all(&set_db.join(handle), &tree)?;
             if trust.authorities.is_empty() {
+                core_utils::copy_dir_all(&set_db.join(handle), &tree)?;
+                copy_index(&set_db, work, handle)?;
                 eprintln!(
                     "{} Registry '{handle}' has no authorities: its tree in \
                      the package set is used unverified.",
                     "Warning:".yellow()
                 );
             } else {
-                crate::verify_registry_signature(
+                open_signed_clone(
+                    &set_db.join(handle),
                     &tree,
                     &trust.authorities,
                     verbose
@@ -456,10 +542,18 @@ fn open_registry(
                          verify: {e}"
                     )
                 })?;
+                rebuild_index(&set_db, work, handle, verbose)?;
             }
-            copy_index(&set_db, work, handle)?;
         }
         Transport::Local => {
+            if !trust.authorities.is_empty() {
+                bail!(
+                    "Registry '{handle}' in the package set is a plain \
+                     directory without a signature, but the registry has \
+                     trusted authorities; make the set again with 'zoi sync \
+                     --output'"
+                );
+            }
             eprintln!(
                 "{} Registry '{handle}' of the package set is a local \
                  directory: it is used unverified.",

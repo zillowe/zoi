@@ -47,7 +47,8 @@ fn registry_tree(root: &Path, version: &str) {
     fs::write(
         root.join("main/hello/hello.pkg.lua"),
         format!(
-            "metadata({{name=\"hello\",repo=\"main\",version={version:?}}})\n"
+            "metadata({{name='hello',repo='main',version={version:?},\
+             description='Hello',maintainer={{name='t',email='t@t'}}}})\n"
         )
     )
     .expect("recipe");
@@ -121,6 +122,51 @@ fn write_set(
     });
     offline_set::write_manifest(set, &manifest).expect("manifest");
     hash
+}
+
+/// Makes `tree` a Git repository whose head, on `main`, is signed by `key`.
+/// The files signing needs go into `scratch`.
+fn commit_signed(tree: &Path, key: &Signer, scratch: &Path) {
+    let repo = git2::Repository::init(tree).expect("repository");
+    let mut index = repo.index().expect("index");
+    index
+        .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+        .expect("added");
+    let written = index.write_tree().expect("tree");
+    let written = repo.find_tree(written).expect("tree");
+    let who = git2::Signature::now("t", "t@example.invalid").expect("author");
+    let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+    let parents: Vec<_> = parent.iter().collect();
+    let content = repo
+        .commit_create_buffer(&who, &who, "signed", &written, &parents)
+        .expect("commit");
+    let unsigned = scratch.join("commit");
+    let signature = scratch.join("commit.sig");
+    fs::write(&unsigned, &*content).expect("commit content");
+    pgp::sign_detached(&unsigned, &signature, &key.secret.to_string_lossy())
+        .expect("signature");
+    let armored = {
+        use std::io::Write as _;
+        let mut writer = openpgp::armor::Writer::new(
+            Vec::new(),
+            openpgp::armor::Kind::Signature
+        )
+        .expect("armor");
+        writer
+            .write_all(&fs::read(&signature).expect("signature"))
+            .expect("armor");
+        String::from_utf8(writer.finalize().expect("armor")).expect("text")
+    };
+    let commit = repo
+        .commit_signed(
+            content.as_str().expect("text"),
+            armored.trim_end(),
+            None
+        )
+        .expect("signed commit");
+    repo.reference("refs/heads/main", commit, true, "test")
+        .expect("branch");
+    repo.set_head("refs/heads/main").expect("head");
 }
 
 #[test]
@@ -239,4 +285,186 @@ fn an_unsigned_snapshot_of_a_registry_with_authorities_is_refused() {
     fs::remove_file(set.join("db/testreg.zrepo.sig")).expect("unsign");
     let error = offline_set::open(&set, false).expect_err("unsigned");
     assert!(error.to_string().contains("has no signature"), "{error:#}");
+}
+
+/// The recipe versions in the index of `testreg` in the database `db_root`.
+fn indexed_versions(db_root: &Path) -> Vec<String> {
+    let conn = zoi_db::open_connection_in(db_root, "testreg").expect("index");
+    zoi_db::load_index_cache(&conn)
+        .expect("index cache")
+        .values()
+        .filter_map(|entry| {
+            serde_json::from_str::<zoi_core::types::Package>(
+                &entry.package_json
+            )
+            .ok()?
+            .version
+        })
+        .collect()
+}
+
+#[test]
+fn a_signed_registrys_index_is_not_taken_from_the_set() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
+    ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    let tree = tmp.path().join("tree");
+    registry_tree(&tree, "1.0");
+    let key = signer(tmp.path(), "testreg-signer");
+    let set = tmp.path().join("set");
+    write_set(&set, &tree, &key, &key);
+    // An index somebody edited: it still names the right snapshot.
+    let conn =
+        zoi_db::open_connection_in(&set.join(offline_set::DB_DIR), "testreg")
+            .expect("index");
+    zoi_db::store_index_cache(
+        &conn,
+        &[zoi_db::IndexCacheEntry {
+            path: "main/hello/hello.pkg.lua".to_string(),
+            fingerprint: String::new(),
+            package_json: serde_json::to_string(&zoi_core::types::Package {
+                name: "hello".to_string(),
+                repo: "main".to_string(),
+                version: Some("6.6.6".to_string()),
+                ..Default::default()
+            })
+            .expect("json"),
+            files: None,
+            sizes: None,
+            hash: None,
+            subs: Vec::new(),
+            complete: true,
+            fetched_at: 0
+        }]
+    )
+    .expect("edited");
+    drop(conn);
+    zoi_db::close_cached_connections();
+
+    let opened = offline_set::open(&set, false).expect("the set opens");
+    assert_eq!(indexed_versions(&opened.db_root), ["1.0"]);
+}
+
+#[test]
+fn a_registry_with_authorities_is_not_taken_from_a_plain_directory() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
+    ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    let tree = tmp.path().join("tree");
+    registry_tree(&tree, "1.0");
+    let key = signer(tmp.path(), "testreg-signer");
+    let set = tmp.path().join("set");
+    write_set(&set, &tree, &key, &key);
+    registry_tree(&set.join("db/testreg"), "6.6.6");
+    let mut manifest = offline_set::read_manifest(&set).expect("manifest");
+    if let Some(registry) = manifest.registries.first_mut() {
+        registry.transport = Transport::Local;
+    }
+    offline_set::write_manifest(&set, &manifest).expect("manifest");
+    let error = offline_set::open(&set, false).expect_err("unsigned");
+    assert!(
+        error.to_string().contains("without a signature"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_git_registry_of_a_set_is_its_signed_commit() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
+    ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    let key = signer(tmp.path(), "testreg-signer");
+    let set = tmp.path().join("set");
+    let source = tmp.path().join("source");
+    registry_tree(&source, "1.0");
+    write_set(&set, &source, &key, &key);
+
+    // The same registry as a clone whose head is signed.
+    let tree = set.join("db/testreg");
+    registry_tree(&tree, "1.0");
+    commit_signed(&tree, &key, tmp.path());
+
+    let mut manifest = offline_set::read_manifest(&set).expect("manifest");
+    if let Some(registry) = manifest.registries.first_mut() {
+        registry.transport = Transport::Git;
+        registry.snapshot_sha512 = None;
+    }
+    offline_set::write_manifest(&set, &manifest).expect("manifest");
+
+    // Edited beside the genuine clone, with a hook-running configuration.
+    registry_tree(&tree, "6.6.6");
+    fs::create_dir_all(tree.join("main/extra")).expect("extra");
+    fs::write(
+        tree.join("main/extra/extra.pkg.lua"),
+        concat!(
+            "metadata({name='extra',repo='main',version='6.6.6',",
+            "description='Extra',maintainer={name='t',email='t@t'}})\n"
+        )
+    )
+    .expect("extra recipe");
+    let config = tree.join(".git/config");
+    let edited = fs::read_to_string(&config).expect("config")
+        + "[alias]\n\tplanted = !false\n";
+    fs::write(&config, edited).expect("config");
+
+    let opened = offline_set::open(&set, false).expect("the set opens");
+    let opened_tree = opened.db_root.join("testreg");
+    assert!(!opened_tree.join("main/extra").exists());
+    assert_eq!(indexed_versions(&opened.db_root), ["1.0"]);
+    assert!(
+        !fs::read_to_string(opened_tree.join(".git/config"))
+            .expect("config")
+            .contains("planted")
+    );
+}
+
+/// The set gets the authority's key from this machine's keyring: only the
+/// built-in ones are there by themselves.
+#[test]
+fn a_registry_with_its_own_authority_goes_into_a_set() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    ctx.set_env_var("HOME", &home);
+    ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    ctx.set_env_var("XDG_CONFIG_HOME", tmp.path().join("config"));
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
+    let key = signer(tmp.path(), "company");
+    pgp::add_key_from_bytes(&key.public, "company", true).expect("keyring");
+    let source = tmp.path().join("source");
+    registry_tree(&source, "1.0");
+    commit_signed(&source, &key, tmp.path());
+    zoi_core::config::write_user_config(&zoi_core::types::Config {
+        default_registry: Some(zoi_core::types::Registry {
+            handle: "testreg".to_string(),
+            url: common::file_url(&source),
+            authorities: Some(vec![key.fingerprint.clone()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .expect("config");
+
+    let set = tmp.path().join("set");
+    zoi_sync::sync_to_dir(&set, false, false).expect("the set is written");
+    assert!(set.join("db/testreg/main/hello/hello.pkg.lua").is_file());
+    assert!(set.join("keys/company.asc").is_file());
+
+    // What an offline installation keeps as its database syncs afterwards:
+    // the clone of the set comes without its remote.
+    let opened = offline_set::open(&set, false).expect("the set opens");
+    assert_eq!(indexed_versions(&opened.db_root), ["1.0"]);
+    registry_tree(&source, "2.0");
+    commit_signed(&source, &key, tmp.path());
+    ctx.set_env_var("ZOI_DB_DIR", &opened.db_root);
+    zoi_sync::run(false, false, true, false, None).expect("synced");
+    assert_eq!(indexed_versions(&opened.db_root), ["2.0"]);
 }

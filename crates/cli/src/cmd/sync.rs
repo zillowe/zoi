@@ -25,7 +25,7 @@ pub fn run(
 
     if force {
         println!(
-            "{} Force sync enabled, removing existing databases...",
+            "{} Force sync enabled, fetching every registry again...",
             "::".bold().yellow()
         );
     }
@@ -90,8 +90,6 @@ pub fn run_local(
     );
 
     pkg::sync::run_local(verbose, fallback, force, frozen)?;
-    // Make the synced registries usable without a `zoi install` first.
-    zoi_project::config::load()?.apply_registries(std::path::Path::new("."))?;
 
     println!("{}", "Local sync complete.".green());
     Ok(())
