@@ -33,6 +33,8 @@ pub mod downgrade;
 pub mod download;
 /// The `env` command.
 pub mod env;
+/// Packages kept from `zoi exec` and `zoi shell -p`.
+pub mod ephemeral;
 /// The `exec` command.
 pub mod exec;
 /// The `extension` command.
@@ -53,6 +55,8 @@ pub mod init;
 pub mod install;
 /// The `installed_select` command.
 pub mod installed_select;
+/// The `system kernel` command.
+pub mod kernel;
 /// The `list` command.
 pub mod list;
 /// The `man` command.
@@ -93,10 +97,15 @@ pub mod shell;
 pub mod show;
 /// Snapshots of `/` before system changes.
 pub mod snapshot;
+/// Comparing a snapshot of `/` and getting files back from it.
+#[cfg(target_os = "linux")]
+pub mod snapshot_files;
 /// The `sync` command.
 pub mod sync;
 /// The `system` command.
 pub mod system;
+/// What `zoi system apply --dry-run` and `zoi system diff` show.
+pub mod system_plan;
 /// The `telemetry` command.
 pub mod telemetry;
 /// The `transaction` command.

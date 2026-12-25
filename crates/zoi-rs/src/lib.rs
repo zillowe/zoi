@@ -66,6 +66,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use colored::Colorize;
+pub use zoi_cli::cmd::install::Outcome as InstallOutcome;
 pub use zoi_cli::{cli, cmd, pkg, project};
 pub use zoi_core::types::{self, Scope};
 pub use zoi_core::{alternatives, utils};
@@ -272,7 +273,7 @@ pub fn build_with_options(
                     let dep = zoi_deps::parse_dependency_string(&dep_str)?;
                     zoi_install::dep_install::install_dependency(
                         &dep,
-                        "build",
+                        zoi_install::dep_install::FOR_BUILD,
                         zoi_core::types::Scope::User,
                         true,
                         false,
@@ -289,7 +290,7 @@ pub fn build_with_options(
         package_file,
         options.build_type,
         &options.platforms,
-        options.sign_key.clone(),
+        options.sign_key.as_deref(),
         options.sign_mode,
         options.output_dir.as_deref(),
         options.version_override,
@@ -331,13 +332,16 @@ pub fn install_package_with_options(
 /// Sources can be registry package names, local `.pkg.lua` files, URLs, or
 /// local manifests.
 ///
+/// Returns how it ended: with `yes` unset, the user can decline the install,
+/// which is not an error.
+///
 /// # Errors
 ///
 /// Returns an error if the installation fails.
 pub fn install_sources(
     sources: &[String],
     options: &SourceInstallOptions
-) -> Result<()> {
+) -> Result<InstallOutcome> {
     let _lock = zoi_core::lock::acquire_lock()?;
     let plugin_manager = if zoi_core::utils::is_mini_mode() {
         None

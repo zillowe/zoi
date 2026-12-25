@@ -51,6 +51,7 @@ impl RepoWorkspace {
             .map(|root| root.path().to_path_buf())
             .ok_or_else(|| anyhow!("Repository workspace is unavailable"))?;
         let source = workspace.resolve_repository_source(
+            &spec.url,
             &root_path,
             &manifest_path,
             spec.selector.as_deref(),
@@ -75,7 +76,8 @@ impl RepoWorkspace {
         &self.revision
     }
 
-    /// Resolves a repository export while detecting recursive import cycles.
+    /// Resolves an export of the repository cloned from `url` while
+    /// detecting recursive import cycles.
     ///
     /// # Errors
     ///
@@ -83,17 +85,14 @@ impl RepoWorkspace {
     /// export is unavailable, or an import cycle is detected.
     fn resolve_repository_source(
         &mut self,
+        url: &str,
         repository_root: &Path,
         manifest_path: &Path,
         selector: Option<&str>,
         stack: &mut HashSet<String>
     ) -> Result<PathBuf> {
-        let repository_key = repository_root.to_string_lossy().into_owned();
-        if !stack.insert(repository_key.clone()) {
-            return Err(anyhow!(
-                "Repository import cycle detected at '{}'",
-                manifest_path.display()
-            ));
+        if !stack.insert(url.to_string()) {
+            return Err(anyhow!("Repository import cycle detected at '{url}'"));
         }
 
         let result = (|| {
@@ -110,7 +109,7 @@ impl RepoWorkspace {
             resolve_source(repository_root, &source, &imports, self, stack)
         })();
 
-        stack.remove(&repository_key);
+        stack.remove(url);
         result
     }
 }
@@ -148,7 +147,6 @@ fn clone_repository(
 
     let output = Command::new("git")
         .arg("clone")
-        .arg("--no-tags")
         .arg("--")
         .arg(url)
         .arg(destination)
@@ -162,21 +160,7 @@ fn clone_repository(
         ));
     }
     if let Some(revision) = revision {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(destination)
-            .arg("checkout")
-            .arg("--detach")
-            .arg(revision)
-            .output()
-            .map_err(|error| anyhow!("Failed to run git checkout: {error}"))?;
-        if !output.status.success() {
-            return Err(anyhow!(
-                "Failed to check out import revision '{}': {}",
-                revision,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
+        zoi_project::imports::checkout_revision(destination, revision)?;
     }
     Ok(())
 }
@@ -276,24 +260,16 @@ fn resolve_source(
     if let Some((alias, selector)) = source.split_once(':')
         && let Some(import) = imports.get(alias)
     {
-        let destination = workspace
-            .roots
-            .first()
-            .map(TempDir::path)
-            .ok_or_else(|| anyhow!("Repository workspace is unavailable"))?
-            .join("imports")
-            .join(alias);
-        if destination.exists() {
-            std::fs::remove_dir_all(&destination)?;
-        }
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        clone_repository(
-            &repository_url(&import.repo)?,
-            &destination,
-            import.rev.as_deref()
-        )?;
+        // Each import gets a directory of its own: its name comes from the
+        // repository and could lead anywhere, and two repositories may use
+        // the same name.
+        let clone = tempfile::Builder::new()
+            .prefix("zoi-repo-import-")
+            .tempdir()?;
+        let destination = clone.path().to_path_buf();
+        workspace.roots.push(clone);
+        let url = zoi_project::imports::repository_url(&import.repo)?;
+        clone_repository(&url, &destination, import.rev.as_deref())?;
         let manifest_path = destination.join("zoi.lua");
         if !manifest_path.is_file() {
             return Err(anyhow!(
@@ -302,6 +278,7 @@ fn resolve_source(
             ));
         }
         return workspace.resolve_repository_source(
+            &url,
             &destination,
             &manifest_path,
             Some(selector),
@@ -401,34 +378,6 @@ fn ensure_within(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Expands a provider-qualified repository specification into a Git URL.
-///
-/// # Errors
-///
-/// Returns an error when the repository provider is unknown.
-fn repository_url(spec: &str) -> Result<String> {
-    if spec.starts_with("http://")
-        || spec.starts_with("https://")
-        || spec.starts_with("file://")
-        || spec.starts_with("git@")
-        || Path::new(spec).is_absolute()
-    {
-        return Ok(spec.to_string());
-    }
-
-    let (provider, path) = match spec.split_once(':') {
-        Some((provider, path)) => (provider, path),
-        None => ("github", spec)
-    };
-    let base = match provider {
-        "gh" | "github" => "https://github.com/",
-        "gl" | "gitlab" => "https://gitlab.com/",
-        "cb" | "codeberg" => "https://codeberg.org/",
-        _ => return Err(anyhow!("Unknown repository provider: {provider}"))
-    };
-    Ok(format!("{base}{}.git", path.trim_end_matches('/')))
-}
-
 /// Parses a user repository specification into its URL and package selector.
 ///
 /// # Errors
@@ -438,6 +387,7 @@ fn parse_repo_spec(spec: &str) -> Result<RepoSpec> {
     if spec.starts_with("http://")
         || spec.starts_with("https://")
         || spec.starts_with("file://")
+        || spec.starts_with("ssh://")
         || spec.starts_with("git@")
     {
         let (url, selector) = spec

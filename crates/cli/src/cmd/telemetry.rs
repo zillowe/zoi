@@ -38,10 +38,25 @@ pub enum TelemetryCommand {
     Enable,
     /// Disable telemetry.
     Disable,
+    /// Print the events that wait to be sent.
+    Show,
     /// Manage local crash reports.
     Crash(CrashCommand),
     /// Deliver queued analytics events (internal flusher entry point).
     Flush
+}
+
+/// Said when telemetry is on in a build that has no keys for it.
+const NOWHERE_TO_SEND: &str = "This build of Zoi was made without the keys \
+                               telemetry needs: nothing is sent.";
+
+/// Writes whether telemetry is on to the user's configuration, also when
+/// that is the default: the system's configuration may say otherwise.
+fn set_enabled(on: bool) -> Result<()> {
+    use zoi_core::config_settings::{Setting, change, path};
+    let setting = Setting::find("telemetry_enabled")
+        .context("there is no telemetry setting")?;
+    change(&path(false)?, &[(setting, Some(on.into()))])
 }
 
 /// Resolves a user-supplied crash file (bare name or path) against the crash
@@ -90,7 +105,10 @@ pub fn run(cmd: TelemetryCommand) -> Result<()> {
                 status
             );
 
-            if cfg.telemetry_enabled {
+            if cfg.telemetry_enabled && !crate::pkg::telemetry::is_configured()
+            {
+                println!("{NOWHERE_TO_SEND}");
+            } else if cfg.telemetry_enabled {
                 let id = crate::pkg::telemetry::get_anonymous_id();
                 println!("Anonymous Client ID: {}", id.cyan());
                 println!(
@@ -134,8 +152,6 @@ pub fn run(cmd: TelemetryCommand) -> Result<()> {
             }
         }
         TelemetryCommand::Enable => {
-            let mut cfg = crate::pkg::config::read_user_config()?;
-
             println!(
                 "{}",
                 "Notice: Enabling telemetry shares anonymous usage data to \
@@ -154,16 +170,20 @@ pub fn run(cmd: TelemetryCommand) -> Result<()> {
                 "https://zillowe.qzz.io/legal/privacy".cyan()
             );
 
-            cfg.telemetry_enabled = true;
-            crate::pkg::config::write_user_config(&cfg)?;
+            set_enabled(true)?;
             println!("{} telemetry enabled", "Success:".green());
+            if !crate::pkg::telemetry::is_configured() {
+                println!("{NOWHERE_TO_SEND}");
+            }
         }
         TelemetryCommand::Disable => {
-            let mut cfg = crate::pkg::config::read_user_config()?;
-            cfg.telemetry_enabled = false;
-            crate::pkg::config::write_user_config(&cfg)?;
+            set_enabled(false)?;
+            // What was not sent yet is not sent later either.
+            crate::pkg::telemetry::queue::clear()
+                .context("The events not sent yet could not be deleted")?;
             println!("{} telemetry disabled", "Success:".green());
         }
+        TelemetryCommand::Show => show_queue()?,
         TelemetryCommand::Crash(crash_cmd) => run_crash(crash_cmd)?,
         TelemetryCommand::Flush => {
             let summary = crate::pkg::telemetry::queue::flush_queue();
@@ -173,6 +193,25 @@ pub fn run(cmd: TelemetryCommand) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Prints the events that wait to be sent, exactly as they are sent.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be written as JSON.
+fn show_queue() -> Result<()> {
+    use crate::pkg::telemetry::{posthog, queue};
+    let events: Vec<_> = queue::queued_events()
+        .iter()
+        .map(posthog::event_body)
+        .collect();
+    // Not among the JSON, which can be read by a program.
+    if events.is_empty() {
+        eprintln!("No events wait to be sent.");
+    }
+    println!("{}", serde_json::to_string_pretty(&events)?);
     Ok(())
 }
 

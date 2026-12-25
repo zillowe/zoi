@@ -111,3 +111,42 @@ fn test_helper_validate_package_recipe() {
     std::fs::write(&bad, "metadata({ name = ").expect("write");
     assert!(helper::validate::run(&bad).is_err());
 }
+
+/// The input of a root helper is judged by the file, not by where it is:
+/// the caller's temp directory is often not root's.
+#[test]
+fn test_helper_reads_input_outside_the_temp_dir() {
+    let dir = tempfile::tempdir_in(
+        std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")
+    )
+    .expect("directory outside the temp directory");
+    let mut input =
+        tempfile::NamedTempFile::new_in(dir.path()).expect("input file");
+    write!(input, "{{}}").expect("write");
+    assert_eq!(
+        helper::read_temp_input(input.path()).expect("readable input"),
+        "{}"
+    );
+    assert!(helper::read_temp_input(dir.path()).is_err());
+}
+
+/// An input another user could have planted or changed is refused.
+#[cfg(unix)]
+#[test]
+fn test_helper_refuses_links_and_writable_input() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("input.json");
+    std::fs::write(&input, "{}").expect("write");
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod");
+    let link = dir.path().join("link.json");
+    std::os::unix::fs::symlink(&input, &link).expect("symlink");
+    assert!(helper::read_temp_input(&input).is_ok());
+    assert!(helper::read_temp_input(&link).is_err());
+
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o666))
+        .expect("chmod");
+    assert!(helper::read_temp_input(&input).is_err());
+}

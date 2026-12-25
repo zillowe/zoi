@@ -120,3 +120,35 @@ fn test_owner_matches_subpackage() {
 
     assert!(owner::run(&tool_file).is_ok());
 }
+
+/// A package that owns only a link to a file is found by that file, though
+/// their names differ.
+#[cfg(unix)]
+#[test]
+fn test_owner_follows_a_link_with_another_name() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", &root);
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let mut manifest = sample_manifest("foo-dev", "1.0.0");
+    manifest.installed_files = vec!["${pkgstore}/lib/libfoo.so".to_string()];
+    local::write_manifest(&manifest).expect("write manifest");
+    let lib_dir = local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    )
+    .expect("version dir")
+    .join("lib");
+    fs::create_dir_all(&lib_dir).expect("lib dir");
+    let target = root.join("libfoo.so.1");
+    fs::write(&target, "elf").expect("target");
+    std::os::unix::fs::symlink(&target, lib_dir.join("libfoo.so"))
+        .expect("symlink");
+
+    assert!(owner::run(&target).is_ok());
+}

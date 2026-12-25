@@ -70,6 +70,8 @@ zoios-installer.workspace = true
 diffy.workspace = true
 ratatui.workspace = true
 rayon.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

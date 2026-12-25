@@ -238,3 +238,70 @@ fn a_file_that_is_not_a_key_is_refused_before_it_is_called_valid() {
             .exists()
     );
 }
+
+/// A revocation published after a key was stored takes effect, and an older
+/// copy of the key does not undo it.
+#[test]
+fn a_revoked_key_is_no_longer_trusted() {
+    if running_as_root() {
+        return;
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate_keyring(&mut ctx, tmp.path());
+
+    let (cert, revocation) =
+        CertBuilder::general_purpose(["Reg <reg@example.org>"])
+            .generate()
+            .expect("certificate should generate");
+    let public = cert.armored().to_vec().expect("armor");
+    let secret = tmp.path().join("secret.asc");
+    fs::write(&secret, cert.as_tsk().armored().to_vec().expect("armor"))
+        .expect("secret key");
+    let revoked = cert
+        .clone()
+        .insert_packets(revocation)
+        .expect("revocation")
+        .0
+        .armored()
+        .to_vec()
+        .expect("armor");
+
+    let data = tmp.path().join("data.bin");
+    let signature = tmp.path().join("data.sig");
+    // Larger than one read of the file.
+    fs::write(&data, vec![7u8; 300_000]).expect("data");
+    pgp::sign_detached_with_password(
+        &data,
+        &signature,
+        &secret.to_string_lossy(),
+        None
+    )
+    .expect("sign");
+    let verify = || {
+        let certs = pgp::get_certs_by_name_or_fingerprint(&["reg".to_string()])
+            .expect("stored key");
+        pgp::verify_trusted_signature(&data, &signature, certs)
+    };
+
+    pgp::add_key_from_bytes(&public, "reg", true).expect("store");
+    verify().expect("a good signature");
+    pgp::add_key_from_bytes(&revoked, "reg", true).expect("update");
+    assert!(verify().is_err(), "a revoked key must not verify");
+    pgp::add_key_from_bytes(&public, "reg", true).expect("an old copy");
+    assert!(verify().is_err(), "an old copy must not undo it");
+
+    // A revoked key that is not stored yet is refused.
+    assert!(pgp::add_key_from_bytes(&revoked, "other", true).is_err());
+
+    // The data is still checked to its end.
+    pgp::add_key_from_bytes(&public, "fresh", true).expect("store");
+    let certs = pgp::get_certs_by_name_or_fingerprint(&["fresh".to_string()])
+        .expect("stored key");
+    let mut changed = vec![7u8; 300_000];
+    if let Some(last) = changed.last_mut() {
+        *last = 8;
+    }
+    fs::write(&data, changed).expect("data");
+    assert!(pgp::verify_trusted_signature(&data, &signature, certs).is_err());
+}

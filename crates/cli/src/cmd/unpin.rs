@@ -3,7 +3,7 @@
 use anyhow::Result;
 use colored::Colorize;
 
-use crate::pkg::{config, pin, resolve};
+use crate::pkg::{pin, resolve};
 
 /// Run the unpin command.
 ///
@@ -36,32 +36,11 @@ pub fn run(source: &str, yes: bool) -> Result<()> {
     pinned_packages.retain(|p| !p.is_for(&name));
     pin::write_pinned_packages(&pinned_packages)?;
 
-    // Drop the shim preference for this package's binaries, mirroring the keys
-    // `zoi pin` wrote. Without this, an unpinned package would keep pointing
-    // its shim at the old version forever.
-    //
-    // Only the exact keys this package owns are removed, so unpinning one
-    // package never clobbers another package's preference for a shared binary
-    // name.
     if removed.kind == pin::LockKind::Keep {
-        let mut config = config::read_user_config()?;
-        let owned: Vec<String> =
-            match resolved.as_ref().and_then(|pkg| pkg.bins.as_ref()) {
-                Some(bins) if !bins.is_empty() => bins.clone(),
-                // `zoi pin` falls back to the package name when it declares
-                // no bins, so that is the only key that could have been
-                // written for it.
-                _ => vec![name.clone()]
-            };
-        let mut changed = false;
-        for key in owned {
-            if config.versions.remove(&key).is_some() {
-                changed = true;
-            }
-        }
-        if changed {
-            config::write_user_config(&config)?;
-        }
+        crate::cmd::pin::forget_kept_version(
+            &name,
+            resolved.as_ref().and_then(|pkg| pkg.bins.as_deref())
+        )?;
     }
 
     println!("Unpinned {}", name.green());

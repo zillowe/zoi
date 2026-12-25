@@ -15,18 +15,11 @@ fn main() {
     #[cfg(windows)]
     colored::control::set_virtual_terminal(true).ok();
 
-    let args: Vec<String> = std::env::args().collect();
-    let program_name = args
-        .first()
-        .and_then(|path| std::path::Path::new(path).file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-
-    if !program_name.is_empty()
-        && program_name != "zoi"
-        && !program_name.starts_with("zoi-")
-        && !program_name.contains("target")
-    {
+    // Not `args()`: a tool's arguments can be file names that are not UTF-8.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(program_name) = zoi_cli::cli::shim_name(args.first(), "zoi") {
+        // The tool may run in any directory, a fresh checkout too.
+        zoi_core::project_trust::ignore_projects();
         let plugin_manager = match zoi_cli::pkg::plugin::PluginManager::new() {
             Ok(m) => {
                 let _ = m.load_all(false);
@@ -67,6 +60,7 @@ fn main() {
             // The install writes to the store, so it holds the store lock
             // like `zoi install` does; it is released before the tool runs.
             let _lock = zoi_cli::lock::acquire_lock()?;
+            let _unattended = zoi_cli::unattended::start();
             zoi_cli::cmd::install::run(
                 &[spec],
                 None,
@@ -93,10 +87,11 @@ fn main() {
                 true,
                 None
             )
+            .map(|_| ())
         };
 
         if let Err(e) = zoi_cli::pkg::shim::run_shim(
-            program_name,
+            &program_name,
             args.get(1..).unwrap_or_default().to_vec(),
             Some(&plugin_manager),
             Some(&auto_install)

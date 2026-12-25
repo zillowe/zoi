@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -75,6 +74,8 @@ pub fn run(
     let install_lock = crate::pkg::lock::acquire_lock()?;
     // Ctrl-C must not kill Zoi before it removed what it installed.
     let interrupts = crate::cmd::shell::InterruptGuard::install();
+    // Nor may its messages when nobody reads them any more.
+    let unattended = crate::unattended::start();
 
     let installed_manifests = local::get_installed_packages()?;
 
@@ -101,18 +102,18 @@ pub fn run(
 
     let mut install_plan =
         install::plan::create_install_plan(&graph.nodes, None, false)?;
-    crate::cmd::shell::drop_already_installed(
+    let kept = crate::cmd::shell::drop_already_installed(
         &mut install_plan,
         &graph.nodes,
         &installed_manifests
     );
-    let stages = graph.toposort()?;
-    // Removes what was installed if anything below fails.
-    let mut guard = crate::cmd::shell::EphemeralGuard::new(
-        &graph,
-        &install_plan,
-        &installed_manifests
-    );
+    let stages = graph.toposort();
+    // Takes what an earlier session left, and cleans up if anything below
+    // fails.
+    let guard = crate::cmd::shell::EphemeralGuard::new(
+        &graph.nodes,
+        &mut install_plan
+    )?;
 
     let mut session_installed = Vec::new();
     if !install_plan.is_empty() {
@@ -169,6 +170,12 @@ pub fn run(
                 &graph.nodes,
                 &prepared,
                 &graph.host_provided
+            )?;
+            install::file_conflicts::check_prepared(
+                prepared.iter().filter_map(|(id, prepared)| {
+                    Some((graph.nodes.get(id)?, prepared))
+                }),
+                false
             )?;
         }
 
@@ -256,16 +263,13 @@ pub fn run(
     let temp_bin_dir = temp_dir.path().join("bin");
     fs::create_dir_all(&temp_bin_dir)?;
 
-    for gnode in graph.nodes.values() {
-        let Ok(pkg_dir) = local::get_package_dir(
-            gnode.pkg.scope,
-            &gnode.registry_handle,
-            &gnode.pkg.repo,
-            &gnode.pkg.name
-        ) else {
-            continue;
-        };
-        let version_dir = pkg_dir.join(gnode.store_version());
+    let ordered = crate::cmd::shell::nodes_by_priority(
+        &graph.nodes,
+        &[source.to_string()]
+    );
+    for (id, gnode) in ordered {
+        let version_dir =
+            crate::cmd::shell::node_version_dir(id, gnode, &kept)?;
         for bin_dir in crate::cmd::shell::store_bin_dirs(&version_dir) {
             for entry in fs::read_dir(bin_dir)? {
                 let entry = entry?;
@@ -274,7 +278,8 @@ pub fn run(
                     && let Some(file_name) = path.file_name()
                 {
                     let dest = temp_bin_dir.join(file_name);
-                    // A program in `bin` wins over one in `usr/bin`.
+                    // A program in `bin` wins over one in `usr/bin`, and
+                    // the package itself over a dependency.
                     if !dest.exists() {
                         let _ = crate::utils::symlink_file(&path, &dest);
                     }
@@ -283,13 +288,8 @@ pub fn run(
         }
     }
 
-    let package_dir = local::get_package_dir(
-        node.pkg.scope,
-        &node.registry_handle,
-        &node.pkg.repo,
-        &node.pkg.name
-    )?;
-    let version_dir = package_dir.join(node.store_version());
+    let version_dir =
+        crate::cmd::shell::node_version_dir(root_id, node, &kept)?;
     let actual_bin_path =
         crate::cmd::shell::find_store_program(&version_dir, &bin_name)
             .ok_or_else(|| {
@@ -341,8 +341,8 @@ pub fn run(
 
             let exe_inside_root = actual_bin_path
                 .strip_prefix(&root)
-                .map(PathBuf::from)
-                .unwrap_or(actual_bin_path.clone());
+                .unwrap_or(&actual_bin_path)
+                .to_path_buf();
 
             crate::sandbox::wrap_command_in_root(
                 &root,
@@ -381,40 +381,19 @@ pub fn run(
     };
 
     drop(install_lock);
-    let status = cmd.status()?;
+    unattended.hand_over();
+    let status = crate::cmd::shell::InterruptGuard::run(&mut cmd);
+    // The terminal may be gone with the program.
+    let unattended = crate::unattended::start();
+    let status = status?;
 
-    // Cleanup removes store directories, so it needs the lock back. If
-    // another Zoi process holds it now, skipping cleanup is safer than
-    // deleting files underneath it.
-    let cleanup_lock = if session_installed.is_empty() {
-        None
-    } else {
-        match crate::pkg::lock::acquire_lock() {
-            Ok(guard) => Some(guard),
-            Err(e) => {
-                eprintln!(
-                    "Warning: skipping cleanup of ephemeral packages: {e}"
-                );
-                session_installed.clear();
-                None
-            }
-        }
-    };
-
-    crate::cmd::shell::cleanup_ephemeral_installs(
-        session_installed,
-        &installed_manifests,
-        verbose
-    );
-    guard.disarm();
-
-    drop(cleanup_lock);
+    guard.finish(session_installed, verbose);
+    // `process::exit` runs no destructors, so everything ends here.
+    drop(temp_dir);
     drop(interrupts);
+    drop(unattended);
 
     if !status.success() {
-        // `process::exit` runs no destructors: the temporary directory is
-        // removed first.
-        drop(temp_dir);
         std::process::exit(crate::cmd::shell::exit_code_of(status));
     }
 

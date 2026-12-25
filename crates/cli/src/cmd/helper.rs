@@ -40,6 +40,10 @@ pub enum HelperCommands {
     #[command(hide = true)]
     ActivateServices(ActivateServicesCommand),
 
+    /// Internal: Start, stop, enable or disable services as root
+    #[command(hide = true)]
+    ControlServices(InputJsonCommand),
+
     /// Internal: Run the steps after a system-scope transaction (global
     /// hooks, alternatives, kernel pipeline) as root
     #[command(hide = true)]
@@ -57,6 +61,16 @@ pub enum HelperCommands {
     /// Internal: Run a system package's post-upgrade hooks as root
     #[command(hide = true)]
     PostUpgradeHooks(InputJsonCommand),
+
+    /// Internal: Clear away the system builds an undone transaction
+    /// replaced, as root
+    #[command(hide = true)]
+    FinishUndo(InputJsonCommand),
+
+    /// Internal: Put back what interrupted installs of system packages
+    /// changed, as root
+    #[command(hide = true)]
+    RecoverInstalls(InputJsonCommand),
 
     /// Internal: Write the system scope's lockfile (the record of system
     /// packages) as root, for an unprivileged Zoi
@@ -92,7 +106,10 @@ pub struct SnapshotRecordCommand {
     pub number: u32,
     /// A transaction made after the snapshot (repeatable)
     #[arg(long = "transaction")]
-    pub transactions: Vec<String>
+    pub transactions: Vec<String>,
+    /// They changed what the system starts with
+    #[arg(long)]
+    pub important: bool
 }
 
 /// Arguments for internal helpers that read one JSON input file.
@@ -118,6 +135,10 @@ pub struct ActivateServicesCommand {
     /// Path to the JSON file containing the serialized `InstallManifest`
     #[arg(long)]
     pub manifest_json: std::path::PathBuf,
+    /// Path to the JSON file containing the serialized `InstallManifest` of
+    /// the version this one replaced
+    #[arg(long)]
+    pub previous_json: Option<std::path::PathBuf>,
     /// A first install: enable `run_at_load` services
     #[arg(long)]
     pub fresh: bool
@@ -140,7 +161,15 @@ pub struct ElevateInstallNodeCommand {
     pub yes: bool,
     /// Whether to create shims for binaries
     #[arg(long)]
-    pub link_bins: bool
+    pub link_bins: bool,
+    /// The caller checked which files are overwritten, for its whole
+    /// transaction
+    #[arg(long)]
+    pub files_checked: bool,
+    /// Path to the JSON file with the files other packages of the caller's
+    /// transaction install, which stay when the old build is removed
+    #[arg(long)]
+    pub claimed_json: Option<std::path::PathBuf>
 }
 
 /// Arguments for the escalated uninstall command.
@@ -196,6 +225,36 @@ pub enum HashAlgorithm {
 ///
 /// Returns an error if any of the subcommands fail.
 pub fn run(args: HelperCommand) -> Result<()> {
+    if matches!(
+        args.command,
+        HelperCommands::GetHash(_) | HelperCommands::Validate(_)
+    ) {
+        return run_command(args);
+    }
+    // Ctrl+C reaches this process too, sometimes only this one: it finishes
+    // its work and tells the Zoi that started it, which undoes the rest.
+    let _interrupts = crate::interrupt::start_change();
+    let tells = !matches!(
+        args.command,
+        HelperCommands::WriteSystemLockfile(_)
+            | HelperCommands::SnapshotPre(_)
+            | HelperCommands::SnapshotRecord(_)
+    );
+    run_command(args)?;
+    if tells && zoi_core::process::stop_requested() {
+        // `exit` runs no destructors: what was printed goes out first.
+        crate::unattended::release();
+        std::process::exit(zoi_core::process::DONE_BUT_STOP);
+    }
+    Ok(())
+}
+
+/// Runs the subcommand.
+///
+/// # Errors
+///
+/// Returns an error if it fails.
+fn run_command(args: HelperCommand) -> Result<()> {
     match args.command {
         HelperCommands::GetHash(cmd) => {
             let hash_type = match cmd.hash {
@@ -218,6 +277,10 @@ pub fn run(args: HelperCommand) -> Result<()> {
         HelperCommands::ActivateServices(cmd) => {
             crate::pkg::helper::activate_services(&cmd)
         }
+        HelperCommands::ControlServices(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            crate::cmd::service::run_from_helper(&input)
+        }
         HelperCommands::WriteSystemLockfile(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
             crate::pkg::recorder::write_system_lockfile(&input)
@@ -230,6 +293,18 @@ pub fn run(args: HelperCommand) -> Result<()> {
             crate::cmd::update::finish_upgrades_in_store(&serde_json::from_str(
                 &input
             )?)
+        }
+        HelperCommands::FinishUndo(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            let replaced: Vec<crate::pkg::transaction::undo::Replaced> =
+                serde_json::from_str(&input)?;
+            crate::pkg::transaction::undo::finish(&replaced)
+        }
+        // There is nothing to read: the store has it.
+        HelperCommands::RecoverInstalls(_) => {
+            crate::pkg::install::journal::recover(
+                crate::pkg::types::Scope::System
+            )
         }
         HelperCommands::PreUpgradeHooks(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
@@ -253,7 +328,11 @@ pub fn run(args: HelperCommand) -> Result<()> {
             crate::cmd::snapshot::helper_pre(&cmd.trigger, &cmd.description)
         }
         HelperCommands::SnapshotRecord(cmd) => {
-            crate::cmd::snapshot::helper_record(cmd.number, &cmd.transactions)
+            crate::cmd::snapshot::helper_record(
+                cmd.number,
+                &cmd.transactions,
+                cmd.important
+            )
         }
     }
 }
@@ -277,5 +356,17 @@ mod tests {
             parsed.command,
             HelperCommands::WriteSystemLockfile(_)
         ));
+    }
+
+    #[test]
+    fn an_undo_names_the_recovery_helper() {
+        let parsed = HelperCommand::try_parse_from([
+            "helper",
+            zoi_transaction::RECOVER_INSTALLS_HELPER,
+            "--input-json",
+            "/tmp/null.json"
+        ])
+        .expect("the helper subcommand exists");
+        assert!(matches!(parsed.command, HelperCommands::RecoverInstalls(_)));
     }
 }

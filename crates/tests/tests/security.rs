@@ -51,6 +51,19 @@ fn test_directory_hashing() {
     assert_ne!(hash1, hash3, "Hash must change when content changes");
 }
 
+/// Outside Windows a `\` is part of a name, not between two.
+#[cfg(unix)]
+#[test]
+fn a_directory_hash_tells_a_backslash_from_a_directory() {
+    let hash_of = |file: &str| {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join("a")).expect("mkdir");
+        fs::write(dir.path().join(file), "x").expect("write");
+        hash::calculate_dir_hash(dir.path()).expect("hash")
+    };
+    assert_ne!(hash_of("a\\b"), hash_of("a/b"));
+}
+
 #[test]
 fn test_builtin_pgp_loading() {
     let res = pgp::ensure_builtin_keys();

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,11 +11,17 @@ use clap_complete::{Shell, generate};
 use colored::Colorize;
 
 use crate::cli::{Cli, SetupScope};
+use crate::cmd::ephemeral::{self, CompletionLink, Part};
 use crate::pkg::{install, local, plugin, types};
 use crate::utils;
 
 /// Returns the path to the completion script for a given shell and scope.
-fn get_completion_path(shell: Shell, scope: SetupScope) -> Result<PathBuf> {
+///
+/// # Errors
+///
+/// Returns an error if the shell is not supported, a directory cannot be
+/// determined, or system-wide setup is asked for without root.
+pub fn get_completion_path(shell: Shell, scope: SetupScope) -> Result<PathBuf> {
     if scope == SetupScope::System {
         if !crate::pkg::utils::is_admin() {
             return Err(anyhow!(
@@ -40,25 +46,26 @@ fn get_completion_path(shell: Shell, scope: SetupScope) -> Result<PathBuf> {
             }
         })
     } else {
-        let config_dir = crate::pkg::utils::get_user_config_dir()?;
-        let data_dir = crate::pkg::utils::get_user_data_dir()?;
         let home = dirs::home_dir()
             .ok_or_else(|| anyhow!("Home directory not found"))?;
         Ok(match shell {
-            Shell::Bash => data_dir.join("bash-completion/completions/zoi"),
+            Shell::Bash => get_completions_dir(scope, "bash")?.join("zoi"),
             Shell::Zsh => home.join(".zsh/completions/_zoi"),
-            Shell::Fish => config_dir.join("fish/completions/zoi.fish"),
-            Shell::Elvish => config_dir.join("elvish/completions/zoi.elv"),
-            Shell::PowerShell => {
-                if cfg!(windows) {
-                    home.join(
-                        "Documents/PowerShell/Microsoft.PowerShell_profile.ps1"
-                    )
+            Shell::Fish => get_completions_dir(scope, "fish")?.join("zoi.fish"),
+            // Elvish's module directory.
+            Shell::Elvish => {
+                let config = if cfg!(windows) {
+                    dirs::config_dir().ok_or_else(|| {
+                        anyhow!("Configuration directory not found")
+                    })?
                 } else {
-                    home.join(
-                        ".config/powershell/Microsoft.PowerShell_profile.ps1"
-                    )
-                }
+                    utils::config_home(&home, &utils::process_env)
+                };
+                config.join("elvish/lib/zoi.elv")
+            }
+            // Loaded from the profile (see `load_from_profile`).
+            Shell::PowerShell => {
+                get_completions_dir(scope, "powershell")?.join("zoi.ps1")
             }
             _ => {
                 return Err(anyhow!(
@@ -69,6 +76,10 @@ fn get_completion_path(shell: Shell, scope: SetupScope) -> Result<PathBuf> {
         })
     }
 }
+
+/// The last line of a completion script `zoi shell` installed, by which it
+/// knows its own from one that came with a package.
+const COMPLETION_MARK: &str = "# Installed by zoi shell";
 
 /// Installs the completion script for a given shell and scope.
 fn install_completions(
@@ -87,36 +98,39 @@ fn install_completions(
         fs::create_dir_all(parent)?;
     }
 
+    let mut script_buf = Vec::new();
+    generate(shell, cmd, "zoi", &mut script_buf);
+    let script = post_process_completions(
+        shell,
+        String::from_utf8_lossy(&script_buf).to_string()
+    );
+    // An installed Zoi package links its own completions there: the link is
+    // replaced, not the package's file behind it.
+    if path.is_symlink() {
+        fs::remove_file(&path)?;
+    }
+    let script = format!("{}\n{COMPLETION_MARK}\n", script.trim_end());
+    let mut file = fs::File::create(&path)?;
     if shell == Shell::PowerShell {
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&path)?;
-        writeln!(file)?;
-        let mut script_buf = Vec::new();
-        generate(shell, cmd, "zoi", &mut script_buf);
-        let script = post_process_completions(
-            shell,
-            String::from_utf8_lossy(&script_buf).to_string()
-        );
-        file.write_all(script.as_bytes())?;
+        // Windows PowerShell reads a script without a mark as ANSI.
+        file.write_all("\u{feff}".as_bytes())?;
+    }
+    file.write_all(script.as_bytes())?;
+    println!("{shell} completions installed in: {}", path.display());
+
+    if shell == Shell::PowerShell {
+        for profile in powershell_profiles()? {
+            if load_from_profile(&profile, &path)? {
+                println!("Your profile now loads them: {}", profile.display());
+            }
+        }
         println!(
-            "PowerShell completion script appended to your profile: {}",
-            path.display()
+            "Please restart your shell or run '. $PROFILE' to activate them."
         );
-        println!(
-            "Please restart your shell or run '. $PROFILE' to activate it."
-        );
-    } else {
-        let mut script_buf = Vec::new();
-        generate(shell, cmd, "zoi", &mut script_buf);
-        let script = post_process_completions(
-            shell,
-            String::from_utf8_lossy(&script_buf).to_string()
-        );
-        let mut file = fs::File::create(&path)?;
-        file.write_all(script.as_bytes())?;
-        println!("{shell} completions installed in: {}", path.display());
+    }
+
+    if shell == Shell::Elvish && scope == SetupScope::User {
+        println!("Add this to your rc.elv if it is not there: use zoi");
     }
 
     if shell == Shell::Zsh && scope == SetupScope::User {
@@ -137,6 +151,101 @@ fn install_completions(
 
     Ok(())
 }
+
+/// The user's PowerShell profiles. On Windows those of PowerShell and of
+/// Windows PowerShell, as each names it: the Documents folder they are in
+/// can be moved (`OneDrive`).
+fn powershell_profiles() -> Result<Vec<PathBuf>> {
+    let home =
+        dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
+    if !cfg!(windows) {
+        let config = utils::config_home(&home, &utils::process_env);
+        return Ok(vec![config.join(utils::POWERSHELL_PROFILE)]);
+    }
+    let mut profiles = Vec::new();
+    for program in ["pwsh", "powershell"] {
+        let Ok(output) = Command::new(program)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE"
+            ])
+            .output()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let path = PathBuf::from(
+            text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        );
+        if path.is_absolute() && !profiles.contains(&path) {
+            profiles.push(path);
+        }
+    }
+    if profiles.is_empty() {
+        profiles.push(
+            home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1")
+        );
+    }
+    Ok(profiles)
+}
+
+/// The line of a PowerShell profile that loads `script`.
+fn profile_line(script: &std::path::Path) -> String {
+    format!(
+        ". {}",
+        zoi_core::utils::powershell_quote(&script.to_string_lossy())
+    )
+}
+
+/// Makes a PowerShell `profile` load `script`, with one line added at its
+/// end unless it is there. The script itself cannot go into the profile: it
+/// starts with `using`, which PowerShell only accepts first in a file.
+/// Returns whether the line was added.
+///
+/// # Errors
+///
+/// Returns an error if the profile cannot be read or written, or is in
+/// UTF-16, which a line in UTF-8 would damage.
+pub fn load_from_profile(
+    profile: &std::path::Path,
+    script: &std::path::Path
+) -> Result<bool> {
+    let line = profile_line(script);
+    let content = match fs::read(profile) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into())
+    };
+    if content.starts_with(&[0xff, 0xfe]) || content.starts_with(&[0xfe, 0xff])
+    {
+        return Err(anyhow!(
+            "Your profile '{}' is in UTF-16. Add this line to it: {line}",
+            profile.display()
+        ));
+    }
+    if String::from_utf8_lossy(&content)
+        .lines()
+        .any(|known| known.trim() == line)
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = profile.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(profile)?;
+    file.write_all(utils::profile_block(&line).as_bytes())?;
+    Ok(true)
+}
+
+/// The help of the names `zoi service` takes, by which the generated script
+/// for zsh is searched for them.
+const SERVICE_NAMES_HELP: &str =
+    " -- Installed packages, or services the service manager knows";
 
 /// Adds package completion to a generated completion script: package
 /// arguments complete from `zoi complete`, which lists packages with their
@@ -179,13 +288,29 @@ _zoi_all_packages() {
 _zoi_installed_packages() {
     _zoi_packages
 }
+
+# Services for `zoi service <subcommand>`, those of the user after --user.
+# `words` only has the names here, so _zoi keeps the whole line in
+# `_zoi_words`.
+_zoi_services() {
+    local -a entries typed
+    local line
+    [[ -n ${_zoi_words[(r)--user]} ]] && typed=(--user)
+    typed=(zoi service start $typed "$PREFIX")
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        entries+=("$line")
+    done < <("${_zoi_cmd[@]:-zoi}" complete zsh ${#typed} "${typed[@]}" 2>/dev/null)
+    _describe -t services 'services' entries
+}
 "#;
             // The command being completed (`zoi`, a path to it, or an alias
             // such as `zoi-dev`), recorded before `_arguments` narrows
             // `words`, so package completion asks that same Zoi.
             script = script.replacen(
                 "\n_zoi() {\n",
-                "\n_zoi() {\n    local -a _zoi_cmd\n    \
+                "\n_zoi() {\n    local -a _zoi_cmd _zoi_words\n    \
+                 _zoi_words=(\"${words[@]}\")\n    \
                  _zoi_cmd=(${(Q)${(z)${aliases[${words[1]}]:-${words[1]}}}})\n",
                 1
             );
@@ -205,16 +330,23 @@ _zoi_installed_packages() {
             // Package arguments complete from `zoi complete`. They are the
             // positional arguments documented as package identifiers
             // (`PKG_SOURCE_HELP`), whose action clap leaves at `_default`.
+            // Likewise the services `zoi service` takes.
             script = script
                 .lines()
                 .map(|line| {
-                    if line.contains(" -- Package identifier")
+                    let action = if line.contains(SERVICE_NAMES_HELP) {
+                        ":_zoi_services'"
+                    } else {
+                        ":_zoi_packages'"
+                    };
+                    if (line.contains(" -- Package identifier")
+                        || line.contains(SERVICE_NAMES_HELP))
                         && let Some(pos) = line.rfind(":_default'")
                     {
                         let mut line = line.to_string();
                         line.replace_range(
                             pos..pos + ":_default'".len(),
-                            ":_zoi_packages'"
+                            action
                         );
                         line
                     } else {
@@ -273,6 +405,27 @@ _zoi_wrapper() {
     local prev="${COMP_WORDS[COMP_CWORD-1]}"
     local cmd="${COMP_WORDS[1]}"
 
+    # Services, after the subcommand of `zoi service`.
+    if [[ ( $cmd == service || $cmd == svc ) && $COMP_CWORD -ge 3 && $cur != -* ]]; then
+        case $prev in
+            -n|--lines|--since) COMPREPLY=(); return 0 ;;
+        esac
+        local line=${COMP_LINE:0:COMP_POINT} word before="" name
+        local typed=${line##*[[:space:]]}
+        local -a user=()
+        for word in "${COMP_WORDS[@]}"; do
+            [[ $word == --user ]] && user=(--user)
+        done
+        # The part bash already split off, at a ':' or '@'.
+        [[ $typed == *[:@]* ]] && before=${typed%"${typed##*[:@]}"}
+        COMPREPLY=()
+        while IFS=$'\t' read -r name _; do
+            COMPREPLY+=("${name#"$before"}")
+        done < <("${COMP_WORDS[0]}" complete bash $((4 + ${#user[@]})) \
+            zoi service start "${user[@]}" "$typed" 2>/dev/null)
+        return 0
+    fi
+
     if [[ "$prev" == -* || "$cur" == -* || $COMP_CWORD -lt 2 ]]; then
         _zoi
         return 0
@@ -301,6 +454,7 @@ function __zoi_complete_packages
     $tokens[1] complete fish (math (count $tokens) + 1) $tokens (commandline -ct)
 end
 complete -c zoi -n "__fish_seen_subcommand_from install i in add show exec x create clone use tree man shell uninstall un rm remove mark m update up why files pin unpin downgrade dg rollback" -f -a "(__zoi_complete_packages)"
+complete -c zoi -n "__fish_seen_subcommand_from service svc; and __fish_seen_subcommand_from start stop restart reload enable disable status logs log info block mask unblock unmask" -f -a "(__zoi_complete_packages)"
 "#;
             script = format!("{script}\n{helpers}");
         }
@@ -309,15 +463,14 @@ complete -c zoi -n "__fish_seen_subcommand_from install i in add show exec x cre
     script
 }
 
-/// Runs the shell setup command.
+/// Runs this command again as root when `scope` needs it, and exits with its
+/// status.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - Root privileges are required for system-wide setup but elevation fails.
-/// - The shell completion installation fails.
-/// - The system path setup fails.
-pub fn run(shell: Shell, scope: SetupScope) -> Result<()> {
+/// Returns an error if there is no program to become root with, or it cannot
+/// be started.
+fn elevate_for(scope: SetupScope) -> Result<()> {
     if scope == SetupScope::System && !crate::pkg::utils::is_admin() {
         let exe = std::env::current_exe()?;
         let args: Vec<String> = std::env::args().collect();
@@ -336,6 +489,94 @@ pub fn run(shell: Shell, scope: SetupScope) -> Result<()> {
             .map_err(|e| anyhow!("Failed to elevate privileges: {e}"))?;
         std::process::exit(status.code().unwrap_or(1));
     }
+    Ok(())
+}
+
+/// Takes back what [`run`] set up for `shell`: the completions, the line in
+/// a PowerShell profile that loads them, and Zoi's directory on `PATH`. Only
+/// what Zoi wrote goes; lines the user added are named instead.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read, changed or removed, or if
+/// root is needed and cannot be had.
+pub fn remove(shell: Shell, scope: SetupScope) -> Result<()> {
+    if cfg!(windows) && scope == SetupScope::System {
+        return Err(anyhow!(
+            "System-wide shell setup is not supported on Windows."
+        ));
+    }
+    elevate_for(scope)?;
+
+    println!(
+        "{} Removing the setup of {}...",
+        "::".bold().blue(),
+        shell.to_string().cyan()
+    );
+    let path = get_completion_path(shell, scope)?;
+    // Before the script: a profile must not load one that is gone.
+    if shell == Shell::PowerShell {
+        for profile in powershell_profiles()? {
+            if utils::remove_profile_block(&profile, &profile_line(&path))? {
+                println!(
+                    "Your profile no longer loads completions: {}",
+                    profile.display()
+                );
+            }
+        }
+    }
+    remove_completion_script(&path)?;
+
+    let path_scope = match scope {
+        SetupScope::User => types::Scope::User,
+        SetupScope::System => types::Scope::System
+    };
+    utils::remove_path(path_scope, shell)?;
+
+    println!(
+        "Lines you added yourself stay, such as the one running 'zoi shell \
+         --hook'."
+    );
+    Ok(())
+}
+
+/// Removes the completion script at `path` if `zoi shell` installed it.
+fn remove_completion_script(path: &std::path::Path) -> Result<()> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("No completions are installed in: {}", path.display());
+            return Ok(());
+        }
+        Err(e) => return Err(e.into())
+    };
+    if path.is_symlink()
+        || !content
+            .trim_ascii_end()
+            .ends_with(COMPLETION_MARK.as_bytes())
+    {
+        println!(
+            "Left the completions in place, as 'zoi shell' did not install \
+             them: {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    fs::remove_file(path)?;
+    println!("Removed completions: {}", path.display());
+    Ok(())
+}
+
+/// Runs the shell setup command.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Root privileges are required for system-wide setup but elevation fails.
+/// - The shell completion installation fails.
+/// - The system path setup fails.
+pub fn run(shell: Shell, scope: SetupScope) -> Result<()> {
+    elevate_for(scope)?;
 
     println!(
         "{} Setting up shell: {}...",
@@ -354,7 +595,7 @@ pub fn run(shell: Shell, scope: SetupScope) -> Result<()> {
         SetupScope::User => types::Scope::User,
         SetupScope::System => types::Scope::System
     };
-    utils::setup_path(scope_to_pass)?;
+    utils::setup_path(scope_to_pass, shell)?;
     Ok(())
 }
 
@@ -482,14 +723,19 @@ _zoi_hook
 /// and its version directory exists. The installed copy is used as-is even
 /// if the registry now has a newer revision of that version; a warning points
 /// to `zoi update` in that case.
+///
+/// Returns the store version of each package kept, by its ID in `nodes`: the
+/// directory its files are in (see [`node_version_dir`]).
 pub fn drop_already_installed<P, N>(
     install_plan: &mut HashMap<String, install::plan::InstallAction, P>,
     nodes: &HashMap<String, install::resolver::InstallNode, N>,
     installed: &[types::InstallManifest]
-) where
+) -> HashMap<String, String>
+where
     P: std::hash::BuildHasher,
     N: std::hash::BuildHasher
 {
+    let mut kept = HashMap::new();
     install_plan.retain(|pkg_id, _| {
         let Some(node) = nodes.get(pkg_id) else {
             return true;
@@ -530,8 +776,77 @@ pub fn drop_already_installed<P, N>(
                 node.revision
             );
         }
+        kept.insert(pkg_id.clone(), manifest.store_version());
         false
     });
+    kept
+}
+
+/// The nodes of a graph in the order their programs are looked up: the
+/// packages asked for in `sources`, in that order, then the others by ID.
+/// The first package with a program of some name provides it.
+pub fn nodes_by_priority<'a, S>(
+    nodes: &'a HashMap<String, install::resolver::InstallNode, S>,
+    sources: &[String]
+) -> Vec<(&'a String, &'a install::resolver::InstallNode)>
+where
+    S: std::hash::BuildHasher
+{
+    let requested: Vec<_> = sources
+        .iter()
+        .map(|source| {
+            crate::pkg::resolve::parse_source_string(source)
+                .ok()
+                .map(|request| (request.name, request.sub_package))
+        })
+        .collect();
+    let position = |node: &install::resolver::InstallNode| {
+        // A package asked for by a name it moved from matches no source.
+        let unmatched = requested.len();
+        if !matches!(node.reason, types::InstallReason::Direct) {
+            return unmatched + 1;
+        }
+        requested
+            .iter()
+            .position(|request| {
+                request.as_ref().is_some_and(|(name, sub)| {
+                    name.eq_ignore_ascii_case(&node.pkg.name)
+                        && (sub.is_none() || *sub == node.sub_package)
+                })
+            })
+            .unwrap_or(unmatched)
+    };
+    let mut ordered: Vec<_> = nodes.iter().collect();
+    ordered.sort_by_key(|(id, node)| (position(node), *id));
+    ordered
+}
+
+/// The store directory the node `id` runs from: that of the installed build
+/// when it was kept (`kept`, see [`drop_already_installed`]), which can be
+/// another revision than the registry's.
+///
+/// # Errors
+///
+/// Returns an error if the store directory cannot be determined.
+pub fn node_version_dir<S>(
+    id: &str,
+    node: &install::resolver::InstallNode,
+    kept: &HashMap<String, String, S>
+) -> Result<PathBuf>
+where
+    S: std::hash::BuildHasher
+{
+    let version = kept
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| node.store_version());
+    local::get_package_version_dir(
+        node.pkg.scope,
+        &node.registry_handle,
+        &node.pkg.repo,
+        &node.pkg.name,
+        &version
+    )
 }
 
 /// Enters an ephemeral shell with the given packages installed.
@@ -565,6 +880,8 @@ pub fn enter_ephemeral_shell(
     let install_lock = crate::pkg::lock::acquire_lock()?;
     // Ctrl-C must not kill Zoi before it removed what it installed.
     let interrupts = InterruptGuard::install();
+    // Nor may its messages when nobody reads them any more.
+    let unattended = crate::unattended::start();
 
     let installed_manifests = local::get_installed_packages()?;
 
@@ -591,15 +908,15 @@ pub fn enter_ephemeral_shell(
 
     let mut install_plan =
         install::plan::create_install_plan(&graph.nodes, None, false)?;
-    drop_already_installed(
+    let kept = drop_already_installed(
         &mut install_plan,
         &graph.nodes,
         &installed_manifests
     );
-    let stages = graph.toposort()?;
-    // Removes what was installed if anything below fails.
-    let mut guard =
-        EphemeralGuard::new(&graph, &install_plan, &installed_manifests);
+    let stages = graph.toposort();
+    // Takes what an earlier session left, and cleans up if anything below
+    // fails.
+    let guard = EphemeralGuard::new(&graph.nodes, &mut install_plan)?;
 
     let mut session_installed = Vec::new();
 
@@ -654,6 +971,12 @@ pub fn enter_ephemeral_shell(
             &prepared_nodes,
             &graph.host_provided
         )?;
+        install::file_conflicts::check_prepared(
+            prepared_nodes.iter().filter_map(|(id, prepared)| {
+                Some((graph.nodes.get(id)?, prepared))
+            }),
+            false
+        )?;
 
         for stage in stages {
             use rayon::prelude::*;
@@ -690,17 +1013,13 @@ pub fn enter_ephemeral_shell(
     }
 
     InterruptGuard::check()?;
+    guard.link_completions();
     let temp_dir = tempfile::Builder::new().prefix("zoi-shell-").tempdir()?;
     let temp_bin_dir = temp_dir.path().join("bin");
     fs::create_dir_all(&temp_bin_dir)?;
 
-    for node in graph.nodes.values() {
-        let handle = &node.registry_handle;
-        let pkg = &node.pkg;
-
-        let package_dir =
-            local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
-        let version_dir = package_dir.join(node.store_version());
+    for (id, node) in nodes_by_priority(&graph.nodes, package_sources) {
+        let version_dir = node_version_dir(id, node, &kept)?;
         for bin_dir in store_bin_dirs(&version_dir) {
             for entry in fs::read_dir(bin_dir)? {
                 let entry = entry?;
@@ -710,7 +1029,8 @@ pub fn enter_ephemeral_shell(
                         anyhow!("Path has no file name: {}", path.display())
                     })?;
                     let dest = temp_bin_dir.join(file_name);
-                    // A program in `bin` wins over one in `usr/bin`.
+                    // A program in `bin` wins over one in `usr/bin`, and
+                    // a requested package over a dependency.
                     if !dest.exists() {
                         utils::symlink_file(&path, &dest)?;
                     }
@@ -816,10 +1136,10 @@ pub fn enter_ephemeral_shell(
             } else {
                 Command::new("bash")
             };
-            if !cfg!(windows) {
-                c.arg("-c");
-            } else {
+            if cfg!(windows) {
                 c.arg("-Command");
+            } else {
+                c.arg("-c");
             }
             c.arg(&cmd_str);
             c.envs(&envs);
@@ -838,40 +1158,19 @@ pub fn enter_ephemeral_shell(
     };
 
     drop(install_lock);
-    let status = shell_command.status()?;
+    unattended.hand_over();
+    let status = InterruptGuard::run(&mut shell_command);
+    // The terminal may be gone with the program.
+    let unattended = crate::unattended::start();
+    let status = status?;
 
-    // Cleanup removes store directories, so it needs the lock back. If
-    // another Zoi process holds it now, skipping cleanup is safer than
-    // deleting files underneath it.
-    let cleanup_lock = if session_installed.is_empty() {
-        None
-    } else {
-        match crate::pkg::lock::acquire_lock() {
-            Ok(guard) => Some(guard),
-            Err(e) => {
-                eprintln!(
-                    "Warning: skipping cleanup of ephemeral packages: {e}"
-                );
-                session_installed.clear();
-                None
-            }
-        }
-    };
-
-    cleanup_ephemeral_installs(
-        session_installed,
-        &installed_manifests,
-        verbose
-    );
-    guard.disarm();
-
-    drop(cleanup_lock);
+    guard.finish(session_installed, verbose);
+    // `process::exit` runs no destructors, so everything ends here.
+    drop(temp_dir);
     drop(interrupts);
+    drop(unattended);
 
     if !status.success() {
-        // `process::exit` runs no destructors: the temporary directory is
-        // removed first.
-        drop(temp_dir);
         std::process::exit(exit_code_of(status));
     }
 
@@ -912,27 +1211,81 @@ pub fn find_store_program(
         })
 }
 
-/// Set when Zoi receives `SIGINT`, `SIGQUIT` or `SIGHUP` while an
-/// [`InterruptGuard`] is installed.
+/// Set when Zoi is interrupted while an [`InterruptGuard`] is installed.
 static INTERRUPTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Notes that the user interrupted Zoi (see [`InterruptGuard`]).
+/// Set by the first Ctrl-C of an [`InterruptGuard`].
 #[cfg(unix)]
-extern "C" fn note_interrupt(_signal: std::os::raw::c_int) {
-    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+static ASKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The process ID of the program [`InterruptGuard::run`] runs, -1 while it is
+/// being started, 0 without one.
+#[cfg(unix)]
+static PROGRAM: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+/// Set when `SIGTERM` arrives while a program runs.
+#[cfg(unix)]
+static TERMINATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Passes `SIGTERM` on to the program that runs.
+#[cfg(unix)]
+fn terminate_program() {
+    let pid = PROGRAM.load(std::sync::atomic::Ordering::SeqCst);
+    if pid > 0 {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGTERM
+        );
+    }
 }
 
-/// While alive, Ctrl-C (`SIGINT`), `SIGQUIT` and `SIGHUP` do not kill Zoi:
-/// they are noted instead, so an ephemeral session (`zoi exec`,
-/// `zoi shell -p`) always removes the packages it installed.
+/// Notes that the user interrupted Zoi (see [`InterruptGuard`]).
+#[cfg(unix)]
+extern "C" fn note_interrupt(signal: std::os::raw::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use nix::errno::Errno;
+    use nix::sys::signal::Signal;
+
+    let errno = Errno::last_raw();
+    let is = |other: Signal| signal == other as std::os::raw::c_int;
+    if PROGRAM.load(SeqCst) != 0 {
+        // The terminal sent the others to the program as well.
+        if is(Signal::SIGTERM) {
+            TERMINATED.store(true, SeqCst);
+            terminate_program();
+        }
+    } else {
+        INTERRUPTED.store(true, SeqCst);
+        // A closed terminal and `timeout` can send theirs twice.
+        if is(Signal::SIGINT) || is(Signal::SIGQUIT) {
+            if ASKED.swap(true, SeqCst) {
+                crate::interrupt::end_by(signal);
+            } else {
+                crate::interrupt::tell();
+            }
+        }
+    }
+    Errno::set_raw(errno);
+}
+
+/// While alive, Ctrl-C (`SIGINT`), `SIGQUIT`, `SIGTERM` and `SIGHUP` do not
+/// kill Zoi: they are noted instead, so an ephemeral session (`zoi exec`,
+/// `zoi shell -p`) always removes the packages it installed. A second Ctrl-C
+/// ends Zoi at once.
 ///
-/// While the program runs, the terminal sends Ctrl-C to it as well (it is
-/// in the same process group); the program decides what to do with it, and
-/// Zoi cleans up once it has exited. The signals are caught by a handler
-/// rather than ignored, because an ignored signal stays ignored in the
-/// programs Zoi starts. During the install, [`InterruptGuard::check`] turns
-/// an interruption into an error, which removes what was installed.
+/// While the program runs ([`InterruptGuard::run`]), the terminal sends
+/// Ctrl-C to it as well (it is in the same process group); the program
+/// decides what to do with it, and Zoi cleans up once it has exited.
+/// `SIGTERM` is only sent to Zoi, which passes it on. The signals are caught
+/// by a handler rather than ignored, because an ignored signal stays ignored
+/// in the programs Zoi starts; one that is ignored already is left so. During
+/// the install, [`InterruptGuard::check`] turns an interruption into an
+/// error, which removes what was installed.
 pub struct InterruptGuard {
     /// The dispositions the signals had before, restored on drop.
     #[cfg(unix)]
@@ -946,25 +1299,61 @@ impl InterruptGuard {
         #[cfg(unix)]
         {
             use nix::sys::signal::{
-                SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
+                SaFlags, SigAction, SigHandler, SigSet, Signal
             };
+            ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
+            TERMINATED.store(false, std::sync::atomic::Ordering::SeqCst);
             let action = SigAction::new(
                 SigHandler::Handler(note_interrupt),
                 SaFlags::SA_RESTART,
                 SigSet::empty()
             );
             let mut previous = Vec::new();
-            for signal in [Signal::SIGINT, Signal::SIGQUIT, Signal::SIGHUP] {
-                // SAFETY: `note_interrupt` only stores to an atomic, which
-                // is async-signal-safe.
-                if let Ok(old) = unsafe { sigaction(signal, &action) } {
-                    previous.push((signal, old));
-                }
+            for signal in [
+                Signal::SIGINT,
+                Signal::SIGQUIT,
+                Signal::SIGTERM,
+                Signal::SIGHUP
+            ] {
+                // SAFETY: `note_interrupt` only uses atomics and calls that
+                // are allowed in a signal handler.
+                let old =
+                    unsafe { crate::interrupt::catch_default(signal, &action) };
+                previous.extend(old.map(|old| (signal, old)));
             }
             Self { previous }
         }
         #[cfg(not(unix))]
         Self {}
+    }
+
+    /// Runs the user's program and waits for it. Signals are for the program
+    /// meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be started or waited for.
+    pub fn run(
+        command: &mut Command
+    ) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            PROGRAM.store(-1, SeqCst);
+            let status = command.spawn().and_then(|mut child| {
+                PROGRAM.store(i32::try_from(child.id()).unwrap_or(-1), SeqCst);
+                if TERMINATED.load(SeqCst) {
+                    // It arrived while the program was being started.
+                    terminate_program();
+                }
+                child.wait()
+            });
+            PROGRAM.store(0, SeqCst);
+            status
+        }
+        #[cfg(not(unix))]
+        command.status()
     }
 
     /// Whether Zoi was interrupted since the guard was installed.
@@ -1006,121 +1395,375 @@ pub fn exit_code_of(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-/// Removes the shell-completion links (see `link_completions` in the
-/// installer) that point into `version_dir`, from the directories `scope`
-/// links completions into and the legacy per-user one, and those
-/// directories when this leaves them empty.
-pub fn remove_completion_links(
+/// The shell-completion links (see `link_completions` in the installer) that
+/// point into `version_dir`, with where they point, in the directories
+/// `scope` links completions into and the legacy per-user one.
+fn completion_links(
     version_dir: &std::path::Path,
     scope: types::Scope
-) {
+) -> Vec<CompletionLink> {
     let Ok(shells) = fs::read_dir(version_dir.join("shell")) else {
-        return;
+        return Vec::new();
     };
+    let mut links = Vec::new();
     for shell in shells.flatten() {
         let shell_name = shell.file_name().to_string_lossy().to_string();
-        let mut dirs = Vec::new();
-        if let Ok(dir) =
-            zoi_core::utils::get_completions_dir(scope, &shell_name)
-        {
-            dirs.push(dir);
-        }
-        if let Ok(dir) =
+        let dirs = [
+            zoi_core::utils::get_completions_dir(scope, &shell_name),
             zoi_core::utils::get_legacy_user_completions_dir(&shell_name)
-        {
-            dirs.push(dir);
-        }
-        for dir in dirs {
+        ];
+        for dir in dirs.into_iter().flatten() {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if fs::read_link(&path)
-                    .is_ok_and(|target| target.starts_with(version_dir))
+                if let Ok(target) = fs::read_link(&path)
+                    && target.starts_with(version_dir)
+                    && !links.iter().any(|(link, _)| *link == path)
                 {
-                    let _ = fs::remove_file(&path);
+                    links.push((path, target));
                 }
             }
-            if fs::read_dir(&dir).is_ok_and(|mut e| e.next().is_none()) {
-                let _ = fs::remove_dir(&dir);
-            }
+        }
+    }
+    links
+}
+
+/// Removes the links [`completion_links`] finds, and their directories when
+/// this leaves them empty.
+pub fn remove_completion_links(
+    version_dir: &std::path::Path,
+    scope: types::Scope
+) {
+    for (link, _) in completion_links(version_dir, scope) {
+        let _ = fs::remove_file(&link);
+        // Only succeeds when it is empty.
+        if let Some(dir) = link.parent() {
+            let _ = fs::remove_dir(dir);
         }
     }
 }
 
-/// Removes what an ephemeral session started installing when it stops
-/// early (a failed download or install, a missing binary): the version
-/// directories of its planned packages, unless a package installed before
-/// the session uses them. The normal end of a session calls
-/// [`cleanup_ephemeral_installs`] and then [`EphemeralGuard::disarm`].
+/// Removes the directory of a package in the store when no version is left
+/// in it.
+fn remove_empty_package_dir(package_dir: &std::path::Path) {
+    if let Ok(mut entries) = fs::read_dir(package_dir)
+        && !entries.any(|e| {
+            e.as_ref().is_ok_and(|e| {
+                e.file_name() != "latest" && e.file_name() != "dependents"
+            })
+        })
+    {
+        let _ = fs::remove_dir_all(package_dir);
+    }
+}
+
+/// Whether the store directory `version_dir` belongs to an installed
+/// package: only those have an install manifest.
+fn is_installed_dir(version_dir: &std::path::Path) -> bool {
+    fs::read_dir(version_dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("manifest")
+                && std::path::Path::new(name.as_ref())
+                    .extension()
+                    .is_some_and(|ext| ext == "json" || ext == "yaml")
+        })
+    })
+}
+
+/// A store version directory an ephemeral session uses.
+struct SessionDir {
+    /// The version directory.
+    dir: PathBuf,
+    /// The file sessions using the directory hold a shared lock on.
+    lock_path: PathBuf,
+    /// That lock; the system releases it if Zoi is killed.
+    lock: Option<fs::File>,
+    /// What the session installs into it, when all of that can be kept for
+    /// later sessions.
+    parts: Option<Vec<Part>>,
+    /// The links to its completions when it was kept from an earlier
+    /// session, `None` when this one installs it.
+    reused: Option<Vec<CompletionLink>>
+}
+
+impl SessionDir {
+    /// Marks `dir` as used by this session. Called with the store lock held.
+    fn acquire(dir: PathBuf, parts: Option<Vec<Part>>) -> Result<Self> {
+        let locks = zoi_core::utils::get_user_state_dir()?
+            .join("pkgs")
+            .join("ephemeral");
+        fs::create_dir_all(&locks)?;
+        let lock_path =
+            locks.join(format!("{}.lock", ephemeral::name_of(&dir)));
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.lock_shared()?;
+        Ok(Self {
+            dir,
+            lock_path,
+            lock: Some(lock),
+            parts,
+            reused: None
+        })
+    }
+
+    /// Ends this session's use of the directory, and tells whether another
+    /// session still uses it. Called with the store lock held, so no session
+    /// can start using it meanwhile.
+    fn release(&mut self) -> bool {
+        drop(self.lock.take());
+        let Ok(file) = fs::OpenOptions::new().write(true).open(&self.lock_path)
+        else {
+            return false;
+        };
+        if file.try_lock().is_err() {
+            return true;
+        }
+        drop(file);
+        let _ = fs::remove_file(&self.lock_path);
+        false
+    }
+
+    /// Whether what `installed` says the session installed here is complete
+    /// and all in this directory, apart from the completion `links`. Files
+    /// elsewhere would stay behind when the directory is moved.
+    fn holds_everything(
+        &self,
+        parts: &[Part],
+        installed: &[types::InstallManifest],
+        links: &[CompletionLink]
+    ) -> bool {
+        if self.reused.is_some() {
+            return true;
+        }
+        let links: Vec<String> = links
+            .iter()
+            .map(|(link, _)| {
+                zoi_core::utils::tracked_path(link, types::Scope::User)
+            })
+            .collect();
+        let mut found = 0;
+        for manifest in installed {
+            let dir = get_version_dir_from_manifest(manifest).ok();
+            if dir.as_ref() != Some(&self.dir) {
+                continue;
+            }
+            found += 1;
+            if !manifest.installed_files.iter().all(|file| {
+                file.starts_with("${pkgstore}/") || links.contains(file)
+            }) {
+                return false;
+            }
+        }
+        found == parts.len()
+    }
+
+    /// Keeps the directory for later sessions, once no session uses it.
+    /// Returns whether nothing is left to clean up.
+    fn keep(&self, installed: &[types::InstallManifest]) -> bool {
+        if is_installed_dir(&self.dir) {
+            // It is the installed package's by now. What this session added
+            // to it is not.
+            return self.reused.is_some();
+        }
+        let Some(parts) = &self.parts else {
+            return false;
+        };
+        let mut links = completion_links(&self.dir, types::Scope::User);
+        if !self.holds_everything(parts, installed, &links) {
+            return false;
+        }
+        for known in self.reused.iter().flatten() {
+            if !links.contains(known) {
+                links.push(known.clone());
+            }
+        }
+        remove_completion_links(&self.dir, types::Scope::User);
+        if ephemeral::put(&self.dir, parts.clone(), links).is_err() {
+            return false;
+        }
+        if let Some(package_dir) = self.dir.parent() {
+            remove_empty_package_dir(package_dir);
+        }
+        true
+    }
+
+    /// Removes the directory and the links into it.
+    fn remove(&self) {
+        remove_completion_links(&self.dir, types::Scope::User);
+        if self.dir.exists() && fs::remove_dir_all(&self.dir).is_err() {
+            eprintln!(
+                "Warning: could not remove the ephemeral package at {}",
+                self.dir.display()
+            );
+        }
+        if let Some(package_dir) = self.dir.parent() {
+            remove_empty_package_dir(package_dir);
+        }
+    }
+}
+
+/// Keeps track of the packages an ephemeral session installs or takes from
+/// an earlier one, so that the store is left as it was when the session ends
+/// ([`EphemeralGuard::finish`]) and when it stops early (a failed download
+/// or install, a missing binary). What later sessions can use again is kept
+/// for them (see [`ephemeral`]), the rest removed. A package that was
+/// installed persistently since, or that another session still uses, stays.
 pub struct EphemeralGuard {
-    /// Version directories the session may create, not used before it.
-    planned: Vec<PathBuf>,
-    /// Whether the session ended normally.
-    disarmed: bool
+    /// The version directories the session uses, apart from those of
+    /// installed packages.
+    planned: Vec<SessionDir>
 }
 
 impl EphemeralGuard {
-    /// A guard for installing `plan`'s nodes of `graph`, given what was
-    /// installed before.
-    pub fn new<P>(
-        graph: &install::resolver::DependencyGraph,
-        plan: &HashMap<String, P>,
-        installed_before: &[types::InstallManifest]
-    ) -> Self {
-        let used: Vec<PathBuf> = installed_before
-            .iter()
-            .filter_map(|m| get_version_dir_from_manifest(m).ok())
-            .collect();
-        let planned = plan
-            .keys()
-            .filter_map(|id| graph.nodes.get(id))
-            .filter_map(|node| {
-                local::get_package_version_dir(
-                    node.pkg.scope,
-                    &node.registry_handle,
-                    &node.pkg.repo,
-                    &node.pkg.name,
-                    &node.store_version()
-                )
-                .ok()
-            })
-            .filter(|dir| !used.contains(dir))
-            .collect();
-        Self {
-            planned,
-            disarmed: false
+    /// A guard for a session with the packages of `plan`, some of `nodes`.
+    /// Those kept from an earlier session are put into the store and taken
+    /// out of `plan`. Called with the store lock held.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the use of a directory cannot be recorded.
+    pub fn new<N, S>(
+        nodes: &HashMap<String, install::resolver::InstallNode, N>,
+        plan: &mut HashMap<String, install::plan::InstallAction, S>
+    ) -> Result<Self>
+    where
+        N: std::hash::BuildHasher,
+        S: std::hash::BuildHasher
+    {
+        // Sub-packages share a directory.
+        let mut dirs: BTreeMap<PathBuf, Vec<(String, Option<Part>)>> =
+            BTreeMap::new();
+        for (id, action) in plan.iter() {
+            let Some(node) = nodes.get(id) else {
+                continue;
+            };
+            let dir = local::get_package_version_dir(
+                node.pkg.scope,
+                &node.registry_handle,
+                &node.pkg.repo,
+                &node.pkg.name,
+                &node.store_version()
+            )?;
+            dirs.entry(dir)
+                .or_default()
+                .push((id.clone(), ephemeral::part_of(node, action)));
+        }
+
+        ephemeral::sweep();
+        // Built step by step: when one fails, dropping it undoes the others.
+        let mut guard = Self {
+            planned: Vec::new()
+        };
+        for (dir, packages) in dirs {
+            let parts: Option<Vec<Part>> =
+                packages.iter().map(|(_, part)| part.clone()).collect();
+            let mut session = SessionDir::acquire(dir, parts)?;
+            session.reused = session
+                .parts
+                .as_ref()
+                .and_then(|parts| ephemeral::take(&session.dir, parts));
+            if session.reused.is_some() {
+                for (id, _) in &packages {
+                    plan.remove(id);
+                }
+            }
+            guard.planned.push(session);
+        }
+        Ok(guard)
+    }
+
+    /// Links the completions of the packages kept from an earlier session
+    /// again, as installing them did, for a shell the user types in. One in
+    /// whose place something else is by now is left out.
+    pub fn link_completions(&self) {
+        let reused = self.planned.iter().filter_map(|dir| dir.reused.as_ref());
+        for (link, target) in reused.flatten() {
+            if fs::symlink_metadata(link).is_ok() || !target.is_file() {
+                continue;
+            }
+            if let Some(dir) = link.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = zoi_core::utils::symlink_file(target, link);
         }
     }
 
-    /// The session ended normally and cleaned up after itself.
-    pub fn disarm(&mut self) {
-        self.disarmed = true;
+    /// Ends the session, which installed `session_installed`.
+    pub fn finish(
+        mut self,
+        mut session_installed: Vec<types::InstallManifest>,
+        verbose: bool
+    ) {
+        let mut planned = std::mem::take(&mut self.planned);
+        if planned.is_empty() {
+            return;
+        }
+        let Some(_lock) = cleanup_lock() else {
+            return;
+        };
+        let mut done = Vec::new();
+        for session in &mut planned {
+            if session.release() || session.keep(&session_installed) {
+                done.push(session.dir.clone());
+            } else if session.reused.is_some() {
+                session.remove();
+            }
+        }
+        session_installed.retain(|manifest| {
+            get_version_dir_from_manifest(manifest)
+                .map_or(true, |dir| !done.contains(&dir))
+        });
+        if session_installed.is_empty() {
+            return;
+        }
+        match local::get_installed_packages() {
+            Ok(installed) => cleanup_ephemeral_installs(
+                session_installed,
+                &installed,
+                verbose
+            ),
+            Err(e) => skipped_cleanup(&e)
+        }
     }
+}
+
+/// Says that packages a session installed stay in the store: leaving files
+/// behind is safer than deleting them underneath another Zoi.
+fn skipped_cleanup(reason: &anyhow::Error) {
+    eprintln!("Warning: skipping cleanup of ephemeral packages: {reason}");
+}
+
+/// The store lock, which removing store directories needs. `None`, with a
+/// warning, when another Zoi holds it for too long.
+fn cleanup_lock() -> Option<crate::pkg::lock::LockGuard> {
+    crate::pkg::lock::acquire_lock()
+        .inspect_err(skipped_cleanup)
+        .ok()
 }
 
 impl Drop for EphemeralGuard {
     fn drop(&mut self) {
-        if self.disarmed {
+        if self.planned.is_empty() {
             return;
         }
-        for dir in &self.planned {
-            remove_completion_links(dir, types::Scope::User);
-            if dir.exists() && fs::remove_dir_all(dir).is_err() {
-                eprintln!(
-                    "Warning: could not remove the unfinished ephemeral \
-                     package at {}",
-                    dir.display()
-                );
+        let Some(_lock) = cleanup_lock() else {
+            return;
+        };
+        for session in &mut self.planned {
+            if session.release() || is_installed_dir(&session.dir) {
+                continue;
             }
-            if let Some(package_dir) = dir.parent()
-                && let Ok(entries) = fs::read_dir(package_dir)
-                && entries.flatten().all(|e| {
-                    e.file_name() == "latest" || e.file_name() == "dependents"
-                })
-            {
-                let _ = fs::remove_dir_all(package_dir);
+            // What this session was installing may be incomplete.
+            if session.reused.is_none() || !session.keep(&[]) {
+                session.remove();
             }
         }
     }
@@ -1128,16 +1771,16 @@ impl Drop for EphemeralGuard {
 
 /// Removes the packages an ephemeral session installed.
 ///
-/// `installed_before` is the snapshot of installed manifests taken before the
-/// session. A session manifest that matches one of them exactly (same package,
-/// sub-package, version and scope) belongs to a persistent installation and is
-/// left alone. When another persistently installed sub-package shares the
-/// version directory, only the session's own store files are removed, since
-/// deleting the directory would also remove that sub-package. Otherwise the
-/// version directory (and an emptied package directory) is removed.
+/// `installed` are the packages installed persistently now. A session manifest
+/// that matches one of them exactly (same package, sub-package, version and
+/// scope) belongs to a persistent installation and is left alone. When another
+/// persistently installed sub-package shares the version directory, only the
+/// session's own store files are removed, since deleting the directory would
+/// also remove that sub-package. Otherwise the version directory (and an
+/// emptied package directory) is removed.
 pub fn cleanup_ephemeral_installs(
     session_installed: Vec<types::InstallManifest>,
-    installed_before: &[types::InstallManifest],
+    installed: &[types::InstallManifest],
     verbose: bool
 ) {
     if session_installed.is_empty() {
@@ -1148,9 +1791,9 @@ pub fn cleanup_ephemeral_installs(
     }
     for manifest in session_installed {
         let ident = local::installed_manifest_source(&manifest);
-        if installed_before.iter().any(|before| {
-            before.scope == manifest.scope
-                && local::installed_manifest_source(before) == ident
+        if installed.iter().any(|other| {
+            other.scope == manifest.scope
+                && local::installed_manifest_source(other) == ident
         }) {
             continue;
         }
@@ -1162,8 +1805,8 @@ pub fn cleanup_ephemeral_installs(
             }
         };
 
-        let shares_version_dir = installed_before.iter().any(|before| {
-            get_version_dir_from_manifest(before)
+        let shares_version_dir = installed.iter().any(|other| {
+            get_version_dir_from_manifest(other)
                 .is_ok_and(|dir| dir == version_dir)
         });
         if shares_version_dir {
@@ -1197,17 +1840,8 @@ pub fn cleanup_ephemeral_installs(
                 "Warning: failed to cleanup ephemeral package {ident}: {e}"
             );
         }
-        if let Some(package_dir) = version_dir.parent()
-            && let Ok(mut entries) = fs::read_dir(package_dir)
-        {
-            let has_other_entries = entries.any(|e| {
-                e.as_ref().is_ok_and(|e| {
-                    e.file_name() != "latest" && e.file_name() != "dependents"
-                })
-            });
-            if !has_other_entries {
-                let _ = fs::remove_dir_all(package_dir);
-            }
+        if let Some(package_dir) = version_dir.parent() {
+            remove_empty_package_dir(package_dir);
         }
     }
 }
@@ -1242,4 +1876,34 @@ fn get_version_dir_from_manifest(
         &manifest.name,
         &manifest.store_version()
     )
+}
+
+/// The completion scripts.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn services_are_completed() {
+        let script = |shell: Shell| {
+            let mut script = Vec::new();
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "zoi", &mut script);
+            post_process_completions(
+                shell,
+                String::from_utf8_lossy(&script).into_owned()
+            )
+        };
+        let zsh = script(Shell::Zsh);
+        let names: Vec<&str> = zsh
+            .lines()
+            .filter(|line| line.contains(SERVICE_NAMES_HELP))
+            .collect();
+        // start, stop, restart, reload, enable, disable, status, logs,
+        // info, block and unblock.
+        assert!(names.len() >= 11, "{names:?}");
+        assert!(names.iter().all(|line| line.contains(":_zoi_services'")));
+        assert!(script(Shell::Bash).contains("zoi service start"));
+        assert!(script(Shell::Fish).contains("from service svc"));
+    }
 }

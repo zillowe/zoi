@@ -192,8 +192,6 @@ fn test_complete_lockfile_round_trip_preserves_reproducibility_state() {
     detail.required_by.push("app@1.0.0".to_string());
     let lock = ZoiLockV2 {
         version: "2".to_string(),
-        packages_hash: Some("sha512-store".to_string()),
-        registries_hash: Some("sha512-db".to_string()),
         registries: std::collections::BTreeMap::default(),
         installed_packages: [("@community/hello".to_string(), detail)]
             .into_iter()
@@ -334,4 +332,53 @@ fn test_install_frozen_requires_zoi_lock() {
     .expect_err("missing zoi.lock must fail in frozen mode");
 
     assert!(err.to_string().contains("--frozen requires zoi.lock"));
+}
+
+/// A lock made on another platform stays that platform's: this one gets a
+/// file of its own.
+#[test]
+fn test_foreign_lock_is_left_alone() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir should be created");
+    ctx.set_current_dir(tmp.path());
+    let manifest = tmp.path().join("zoi.lua");
+    std::fs::write(&manifest, "project({ name = 'test' })\n")
+        .expect("zoi.lua should be created");
+    let shared = tmp.path().join("zoi.lock");
+    let foreign = r#"{ "version": "2", "platform": "plan9-mips" }"#;
+    std::fs::write(&shared, foreign).expect("zoi.lock should be created");
+
+    let config = zoi::project::config::load().expect("config");
+    lockfile::record_project_config(&config, &manifest).expect("record");
+
+    assert_eq!(std::fs::read_to_string(&shared).expect("lock"), foreign);
+    let platform = zoi_core::utils::get_platform().expect("platform");
+    assert!(tmp.path().join(format!("zoi.{platform}.lock")).is_file());
+    let lock = lockfile::read_zoi_lock().expect("read");
+    assert_eq!(lock.platform.as_deref(), Some(platform.as_str()));
+}
+
+/// Writing the lockfile does not read the whole store: no hash of it is
+/// recorded, and one an older lockfile has goes away.
+#[test]
+fn test_lock_has_no_store_hashes() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir should be created");
+    ctx.set_current_dir(tmp.path());
+    for dir in [".zoi/pkgs/store/a", ".zoi/pkgs/db"] {
+        let dir = tmp.path().join(dir);
+        std::fs::create_dir_all(&dir).expect("directory");
+        std::fs::write(dir.join("file"), "x").expect("file");
+    }
+    std::fs::write(
+        tmp.path().join("zoi.lock"),
+        r#"{ "version": "2", "packages_hash": "sha512-old" }"#
+    )
+    .expect("zoi.lock");
+    let mut lock = lockfile::read_zoi_lock().expect("read");
+    lockfile::write_zoi_lock(&mut lock).expect("write");
+    let content =
+        std::fs::read_to_string(tmp.path().join("zoi.lock")).expect("zoi.lock");
+    assert!(!content.contains("packages_hash"), "{content}");
+    assert!(!content.contains("registries_hash"), "{content}");
 }

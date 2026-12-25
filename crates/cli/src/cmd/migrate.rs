@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -211,9 +212,23 @@ fn run_scoop(args: &ScoopCommand) -> Result<()> {
         .output
         .clone()
         .unwrap_or_else(|| default_output_path(&args.input, &name));
-    std::fs::write(&output, lua).map_err(|e| {
-        anyhow!("Failed to write '{}': {}", output.display(), e)
-    })?;
+    // `create_new`: a recipe already there may have been edited since.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output)
+        .and_then(|mut file| file.write_all(lua.as_bytes()))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow!(
+                    "'{}' already exists. Remove it, or name another file \
+                     with --output.",
+                    output.display()
+                )
+            } else {
+                anyhow!("Failed to write '{}': {}", output.display(), e)
+            }
+        })?;
 
     println!(
         "{} Generated {} from {}.",
@@ -908,10 +923,7 @@ fn render_pkg_lua(g: &Generated) -> String {
 
     out.push_str("local function split_hash(hash)\n");
     out.push_str("  if not hash or hash == \"\" then return nil, nil end\n");
-    out.push_str(
-        "  local algo, digest = \
-         hash:match(\"^(sha512|sha256|sha1)[:%-](.+)$\")\n"
-    );
+    out.push_str("  local algo, digest = hash:match(\"^(%w+)[:%-](.+)$\")\n");
     out.push_str("  if algo and digest then return algo, digest end\n");
     out.push_str("  return \"sha256\", hash\n");
     out.push_str("end\n\n");
@@ -1169,5 +1181,66 @@ mod tests {
         assert!(specs.iter().any(|s| s.arch_key == "64bit"));
         assert!(specs.iter().any(|s| s.arch_key == "arm64"));
         assert!(specs.iter().any(|s| s.arch_key == "default"));
+    }
+
+    /// The command migrating a small Scoop manifest with a prefixed hash,
+    /// written to `dir`.
+    fn scoop_command(dir: &std::path::Path) -> ScoopCommand {
+        let input = dir.join("tool.json");
+        std::fs::write(
+            &input,
+            r#"{ "version": "1.0", "url": "https://example.com/a.zip",
+                 "hash": "sha512:abc", "bin": "tool.exe" }"#
+        )
+        .expect("manifest");
+        ScoopCommand {
+            input,
+            output: Some(dir.join("tool.pkg.lua")),
+            repo: "community".to_string(),
+            name: None,
+            version: None,
+            maintainer_name: "Test".to_string(),
+            maintainer_email: "test@example.com".to_string(),
+            dry_run: false
+        }
+    }
+
+    /// The generated recipe reads Scoop's `sha512:<hex>` hashes, and takes
+    /// a bare one as SHA-256.
+    #[test]
+    fn generated_recipes_split_prefixed_hashes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        run_scoop(&scoop_command(dir.path())).expect("migrate");
+        let recipe = std::fs::read_to_string(dir.path().join("tool.pkg.lua"))
+            .expect("recipe");
+        let start = recipe
+            .find("local function split_hash")
+            .expect("split_hash in the recipe");
+        let end = recipe
+            .find("local function source_roots_for_download")
+            .expect("the function after it");
+        let function = recipe.get(start..end).expect("function text");
+        let lua = mlua::Lua::new();
+        for (hash, algo, digest) in [
+            ("sha512:ab", "sha512", "ab"),
+            ("sha1:ab", "sha1", "ab"),
+            ("ab", "sha256", "ab")
+        ] {
+            let found: (String, String) = lua
+                .load(format!("{function}\nreturn split_hash('{hash}')"))
+                .eval()
+                .expect("split_hash");
+            assert_eq!(found, (algo.to_string(), digest.to_string()));
+        }
+    }
+
+    /// Migrating again does not replace a recipe edited since.
+    #[test]
+    fn an_existing_recipe_is_not_replaced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output = dir.path().join("tool.pkg.lua");
+        std::fs::write(&output, "edited").expect("recipe");
+        assert!(run_scoop(&scoop_command(dir.path())).is_err());
+        assert_eq!(std::fs::read_to_string(&output).expect("recipe"), "edited");
     }
 }

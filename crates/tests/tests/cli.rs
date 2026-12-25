@@ -162,11 +162,73 @@ fn offline_package_sets_are_made_and_used_from_the_command_line() {
             "/mnt",
             "--config",
             "system.lua",
+            // As zoios-installer passes the services the user added.
+            "--optional-service",
+            "a.service",
+            "--optional-service",
+            "b.service",
         ]
     ] {
         let matches = Cli::command()
             .try_get_matches_from(args)
             .expect("--archives");
-        assert!(matches.get_one::<std::path::PathBuf>("archives").is_some());
+        assert!(
+            matches
+                .get_one::<std::path::PathBuf>("offline_archives")
+                .is_some()
+        );
     }
+}
+
+/// Collects the arguments of `cmd` and its subcommands that share their
+/// identifier with a different global argument.
+fn clashing_ids(
+    cmd: &clap::Command,
+    globals: &[clap::Arg],
+    found: &mut Vec<String>
+) {
+    for arg in cmd.get_arguments() {
+        let clash = globals.iter().any(|global| {
+            global.get_id() == arg.get_id()
+                && (global.get_long() != arg.get_long()
+                    || format!("{:?}", global.get_action())
+                        != format!("{:?}", arg.get_action())
+                    || global.get_value_parser().type_id()
+                        != arg.get_value_parser().type_id())
+        });
+        if clash {
+            found.push(format!("{} {}", cmd.get_name(), arg.get_id()));
+        }
+    }
+    for sub in cmd.get_subcommands() {
+        clashing_ids(sub, globals, found);
+    }
+}
+
+/// clap copies a global argument's value into any argument of a subcommand
+/// with the same identifier, and panics when their types differ. Its own
+/// checks do not find that.
+#[test]
+fn subcommand_arguments_do_not_clash_with_global_ones() {
+    let cmd = Cli::command();
+    let globals: Vec<clap::Arg> = cmd
+        .get_arguments()
+        .filter(|arg| arg.is_global_set())
+        .cloned()
+        .collect();
+    assert_ne!(globals, [] as [clap::Arg; 0]);
+    let mut found = Vec::new();
+    for sub in cmd.get_subcommands() {
+        clashing_ids(sub, &globals, &mut found);
+    }
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn package_lint_takes_archives() {
+    use clap::Parser;
+
+    let cli = Cli::try_parse_from(["zoi", "package", "lint", "a.zpa", "b.zpa"])
+        .expect("package lint");
+    assert!(cli.archives.is_none());
 }

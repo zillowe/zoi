@@ -127,3 +127,110 @@ fn test_version_range_matching() {
     assert!(!req.matches(&Version::parse("1.1.0").expect("unwrap failed")));
     assert!(!req.matches(&Version::parse("0.9.9").expect("unwrap failed")));
 }
+
+/// An advisory for `core/tool` affecting `range`.
+fn tool_advisory(range: &str) -> types::Advisory {
+    types::Advisory {
+        id: "ZSA-2026-D0009".to_string(),
+        package: "tool".to_string(),
+        sub_package: None,
+        summary: "A bug".to_string(),
+        severity: types::Severity::High,
+        cvss: None,
+        affected_range: range.to_string(),
+        fixed_in: None,
+        description: "Test".to_string(),
+        references: None
+    }
+}
+
+/// `core/tool` installed at `version` from the registry `test-reg`.
+fn installed_tool(version: &str) -> types::InstallManifest {
+    serde_json::from_value(serde_json::json!({
+        "name": "tool",
+        "version": version,
+        "revision": "1",
+        "repo": "core",
+        "repo_type": "official",
+        "registry_handle": "test-reg",
+        "package_type": "package",
+        "description": "",
+        "reason": "Direct",
+        "scope": "user",
+        "bins": null,
+        "conflicts": null,
+        "replaces": null,
+        "provides": null,
+        "backup": null,
+        "installed_dependencies": [],
+        "chosen_options": [],
+        "chosen_optionals": [],
+        "install_method": null,
+        "service": null,
+        "installed_files": []
+    }))
+    .expect("manifest")
+}
+
+/// An advisory whose range cannot be compared with the installed version is
+/// reported as such, not as "not affected".
+#[test]
+fn audit_tells_affected_from_unchecked() {
+    use zoi::cmd::audit::match_installed;
+
+    let known = |range: &str| {
+        [(
+            tool_advisory(range),
+            "core".to_string(),
+            "test-reg".to_string()
+        )]
+    };
+    let counts = |version: &str, range: &str| {
+        let (vulnerable, unchecked) =
+            match_installed(&[installed_tool(version)], &known(range));
+        (vulnerable.len(), unchecked.len())
+    };
+    assert_eq!(counts("1.0", "<2.0"), (1, 0));
+    assert_eq!(counts("2.0", "<2.0"), (0, 0));
+    // `^` is semver, and 9.9p2 is not a semver version.
+    assert_eq!(counts("9.9p2", "^1.2"), (0, 1));
+}
+
+/// A registry that was never synced, or whose database is damaged, fails the
+/// audit instead of passing it.
+#[test]
+fn audit_fails_when_a_registry_cannot_be_read() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("temp dir");
+    ctx.set_env_var("ZOI_DB_DIR", dir.path());
+    let audit = || {
+        zoi::cmd::audit::run(false, Some("test-reg".to_string()), None, true)
+    };
+
+    let error = audit().expect_err("the registry is not synced");
+    assert!(error.to_string().contains("incomplete"), "{error}");
+
+    std::fs::write(dir.path().join("test-reg.db"), "not a database")
+        .expect("damaged database");
+    assert!(audit().is_err());
+}
+
+/// The audit says whether an installed package is vulnerable.
+#[test]
+fn audit_reports_a_vulnerable_installed_package() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("temp dir");
+    ctx.set_env_var("ZOI_DB_DIR", dir.path());
+    ctx.set_env_var("XDG_DATA_HOME", dir.path().join("data"));
+    let conn = db::open_connection("test-reg").expect("database");
+    db::update_advisory(&conn, &tool_advisory("<2.0"), "core", "test-reg")
+        .expect("advisory");
+    let audit = || {
+        zoi::cmd::audit::run(false, Some("test-reg".to_string()), None, false)
+    };
+
+    zoi::pkg::local::write_manifest(&installed_tool("2.0")).expect("install");
+    assert!(!audit().expect("audit"));
+    zoi::pkg::local::write_manifest(&installed_tool("1.0")).expect("install");
+    assert!(audit().expect("audit"));
+}

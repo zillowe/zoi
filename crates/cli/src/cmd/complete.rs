@@ -58,6 +58,16 @@ pub fn run(shell: Shell, index: usize, words: &[String]) -> Result<()> {
         return Ok(());
     }
 
+    if matches!(subcmd.as_str(), "service" | "svc") {
+        // The word after `service` is one of its subcommands.
+        if index > 3 {
+            for (value, description) in service_candidates(words, current) {
+                println!("{}", format_candidate(shell, &value, &description));
+            }
+        }
+        return Ok(());
+    }
+
     // `name@` continues with the package's release channels and version.
     if REGISTRY_COMMANDS.contains(&subcmd.as_str())
         && let Some((package, typed)) = split_version(current)
@@ -100,6 +110,31 @@ pub fn run(shell: Shell, index: usize, words: &[String]) -> Result<()> {
         println!("{}", format_candidate(shell, value, &description));
     }
     Ok(())
+}
+
+/// What can be given to `zoi service`: installed packages with services, and
+/// the services there are, the user's own after `--user`.
+fn service_candidates(
+    words: &[String],
+    current: &str
+) -> Vec<(String, String)> {
+    let user = words.iter().any(|word| word == "--user");
+    let Ok(target) = zoi_core::service::Target::detect(user) else {
+        return Vec::new();
+    };
+    let installed = local::get_installed_packages().unwrap_or_default();
+    crate::pkg::service::known_names(&installed, &target)
+        .into_iter()
+        .filter(|name| name.starts_with(current))
+        .map(|name| {
+            let description =
+                installed.iter().find(|pkg| pkg.name == name).map_or_else(
+                    || "service".to_string(),
+                    |pkg| pkg.description.clone()
+                );
+            (name, description)
+        })
+        .collect()
 }
 
 /// `(package, typed version)` when `current` is a package followed by `@`

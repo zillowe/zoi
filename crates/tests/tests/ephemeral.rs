@@ -1,4 +1,7 @@
-//! Integration tests for ephemeral environment management.
+//! Integration tests for ephemeral environment management, with a shell
+//! script as the program.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -95,21 +98,12 @@ repos:
     fs::create_dir_all(&bin_dir).expect("unwrap failed");
 
     let binary_path = bin_dir.join(bin_name);
-    #[cfg(unix)]
-    {
-        fs::write(&binary_path, "#!/bin/sh\necho 'hello'")
-            .expect("unwrap failed");
-
-        let mut perms = fs::metadata(&binary_path)
-            .expect("unwrap failed")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&binary_path, perms).expect("unwrap failed");
-    }
-    #[cfg(windows)]
-    {
-        fs::write(&binary_path, "@echo hello").expect("unwrap failed");
-    }
+    fs::write(&binary_path, "#!/bin/sh\necho 'hello'").expect("unwrap failed");
+    let mut perms = fs::metadata(&binary_path)
+        .expect("unwrap failed")
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&binary_path, perms).expect("unwrap failed");
 
     let manifest = types::InstallManifest {
         name: "test-pkg".to_string(),
@@ -168,7 +162,13 @@ repos:
 
     let pm = plugin::PluginManager::new().expect("unwrap failed");
 
-    let run_cmd = format!("{} > {}", bin_name, root.join("out.txt").display());
+    let signals = root.join("signals.txt");
+    let mut run_cmd =
+        format!("{} > {}", bin_name, root.join("out.txt").display());
+    if cfg!(target_os = "linux") {
+        run_cmd.push_str("; cat /proc/self/status > ");
+        run_cmd.push_str(&signals.to_string_lossy());
+    }
     shell::enter_ephemeral_shell(
         &[pkg_name.to_string()],
         Some(run_cmd),
@@ -184,4 +184,20 @@ repos:
     );
     let content = fs::read_to_string(out_file).expect("unwrap failed");
     assert_eq!(content.trim(), "hello");
+
+    // The program reacts to a closed terminal and to Ctrl-C as if Zoi had not
+    // run it.
+    if cfg!(target_os = "linux") {
+        let ignored = |status: &std::path::Path| {
+            let status = fs::read_to_string(status).expect("a status");
+            let ignored = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigIgn:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .expect("the ignored signals");
+            // SIGHUP and SIGINT.
+            ignored & 0b11
+        };
+        assert_eq!(ignored(&signals), ignored("/proc/self/status".as_ref()));
+    }
 }

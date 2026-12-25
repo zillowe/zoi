@@ -159,7 +159,11 @@ pub fn format_display_name(
 pub fn with_failure_hint(command: &str, err: anyhow::Error) -> anyhow::Error {
     let msg = err.to_string();
     let hint = failure_hint(&msg, command);
-    hint.map_or(err, |hint_text| anyhow!("{msg}\nHint: {hint_text}"))
+    match hint {
+        // With its causes: they say what actually failed.
+        Some(hint_text) => anyhow!("{err:#}\nHint: {hint_text}"),
+        None => err
+    }
 }
 
 /// Returns a user-friendly hint for a given error message and command.
@@ -221,6 +225,16 @@ mod tests {
     fn appends_failure_hint_for_disk_errors() {
         let err = anyhow!("Not enough disk space");
         let with_hint = with_failure_hint("install", err).to_string();
+        assert!(with_hint.contains("Hint:"));
+    }
+
+    /// The cause of a failure is shown with its hint.
+    #[test]
+    fn a_failure_hint_keeps_the_causes() {
+        let err =
+            anyhow!("connection refused").context("hash verification failed");
+        let with_hint = with_failure_hint("install", err).to_string();
+        assert!(with_hint.contains("connection refused"));
         assert!(with_hint.contains("Hint:"));
     }
 
