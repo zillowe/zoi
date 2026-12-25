@@ -32,7 +32,7 @@ use crate::pictures::Pictures;
 use crate::questions::Question;
 use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
-use crate::upkeep::{self, Upkeep};
+use crate::upkeep::{self, Place, Upkeep};
 use crate::zoi::{self, Knowledge, Said, Source, Stopper};
 use crate::{theme, timer};
 
@@ -339,7 +339,7 @@ pub struct SoftwareCenter {
     pub inside: Option<(String, Load<Inside>)>,
     /// How often that was read: only the last counts.
     opened: usize,
-    /// What the tabs of Maintenance show.
+    /// What the tabs of Maintenance and the System page show.
     pub upkeep: Upkeep,
     /// How often that was read: only the last counts.
     looks: usize,
@@ -744,11 +744,13 @@ impl SoftwareCenter {
         cx.notify();
     }
 
-    /// Reads what the open tab of Maintenance shows, keeping what is there
-    /// until that is here.
+    /// Reads what the open tab of Maintenance, or the System page, shows,
+    /// keeping what is there until that is here.
     pub fn look_after(&mut self, cx: &mut Context<Self>) {
-        let View::Maintenance(tab) = self.view else {
-            return;
+        let place = match self.view {
+            View::Maintenance(tab) => Place::Tab(tab),
+            View::System => Place::System,
+            _ => return
         };
         if !self.options.live {
             return;
@@ -756,8 +758,9 @@ impl SoftwareCenter {
         self.looks += 1;
         let looks = self.looks;
         cx.spawn(async move |this, cx| {
-            let found =
-                cx.background_spawn(async move { upkeep::read(tab) }).await;
+            let found = cx
+                .background_spawn(async move { upkeep::read(place) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.looks == looks
                     && let Some(found) = found
@@ -923,7 +926,7 @@ impl SoftwareCenter {
                 question.label().to_string(),
                 question.example().to_string(),
                 String::new(),
-                false
+                question.is_hidden()
             )],
             _ => Vec::new()
         };

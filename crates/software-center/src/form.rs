@@ -342,6 +342,36 @@ pub fn settings_of(changes: &[Change]) -> Value {
     Value::Object(all)
 }
 
+/// `changes` in lines, for people. A password, or anything else that is kept
+/// secret, is not among them.
+#[must_use]
+pub fn told(changes: &[Change]) -> Vec<String> {
+    let place = |path: &[String]| path.join(" > ");
+    changes
+        .iter()
+        .map(|change| match change {
+            Change::Set { path, value } => {
+                let hidden = path.iter().any(|key| key.contains("password"))
+                    || value.as_str().is_some_and(|text| {
+                        text.starts_with('$') || text.starts_with("ZOISEC")
+                    });
+                let shown = match value {
+                    Value::Null => "removed".to_string(),
+                    _ if hidden => "a new one".to_string(),
+                    Value::Object(_) => "added".to_string(),
+                    value => show(value)
+                };
+                format!("{}: {shown}", place(path))
+            }
+            Change::Unset { path } => format!("{}: removed", place(path)),
+            Change::AddPackage { package } => format!("packages: + {package}"),
+            Change::RemovePackage { package } => {
+                format!("packages: - {package}")
+            }
+        })
+        .collect()
+}
+
 /// Whether an evaluated `system.lua` or `home.lua` lists `package`.
 #[must_use]
 pub fn lists(config: &Value, package: &str) -> bool {

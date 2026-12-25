@@ -86,8 +86,8 @@ impl SoftwareCenter {
             Tab::Health => self.render_health(cx),
             Tab::Space => self.render_space(cx),
             Tab::Services => self.render_services(cx),
-            Tab::Snapshots => Self::render_snapshots(cx),
-            Tab::Startup => Self::render_startup(cx)
+            Tab::Snapshots => self.render_snapshots(cx),
+            Tab::Startup => self.render_startup(cx)
         };
         column()
             .child(page_title(

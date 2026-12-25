@@ -4,12 +4,13 @@ use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, px};
 use napled::prelude::Spinner;
 use zoi_core::types::Scope;
 
-use crate::app::{Dialog, SoftwareCenter};
-use crate::model::{Action, Purpose, Task, scope_name};
+use crate::app::SoftwareCenter;
+use crate::model::{Purpose, Task, scope_name};
+use crate::pages::chores::Press;
 use crate::pages::setup::setting;
 use crate::theme;
 use crate::upkeep::{Kept, Space, Unused};
-use crate::widgets::{Look, button, column, heading, list, row, size, text};
+use crate::widgets::{column, heading, list, row, size, text};
 
 /// Something that can be deleted.
 struct Row {
@@ -21,15 +22,6 @@ struct Row {
     buttons: Vec<(&'static str, &'static str, Press)>
 }
 
-/// What a button does.
-#[derive(Clone)]
-enum Press {
-    /// Shows what a command prints.
-    Show(Task),
-    /// Asks first.
-    Ask(Box<Dialog>)
-}
-
 /// Asks whether to run `args` in `scope`.
 fn ask(
     title: &str,
@@ -39,12 +31,12 @@ fn ask(
     args: &[&str],
     scope: Scope
 ) -> Press {
-    Press::Ask(Box::new(Dialog::Confirm {
-        title: title.to_string(),
+    Press::ask(
+        title.to_string(),
         text,
-        yes: yes.to_string(),
-        action: Action::Run(Task::new(doing, args, scope, Purpose::Change))
-    }))
+        yes,
+        Task::new(doing, args, scope, Purpose::Change)
+    )
 }
 
 /// The packages of `scope` that nothing needs.
@@ -134,7 +126,7 @@ fn kept_row(kept: Kept, scope: Scope) -> Row {
         buttons.push((
             "cache",
             "Show",
-            Press::Show(Task::new(
+            Press::Run(Task::new(
                 "Your downloads",
                 &["cache", "list"],
                 scope,
@@ -205,7 +197,7 @@ fn left_rows(space: &Space) -> Vec<Row> {
             (
                 "store-system",
                 "Look",
-                Press::Show(Task::new(
+                Press::Run(Task::new(
                     "Left over on this PC",
                     &["cache", "clear", "--store", "--dry-run"],
                     Scope::System,
@@ -232,6 +224,7 @@ fn left_rows(space: &Space) -> Vec<Row> {
 impl SoftwareCenter {
     /// A heading, a line, and what can be deleted.
     fn space_group(
+        &self,
         title: &str,
         about: String,
         rows: Vec<Row>,
@@ -240,25 +233,20 @@ impl SoftwareCenter {
         let rows: Vec<AnyElement> = rows
             .into_iter()
             .map(|line| {
-                let buttons =
-                    line.buttons.into_iter().map(|(id, label, press)| {
-                        button(id, label, Look::Open)
-                            .aria_label(format!(
-                                "{title}, {}: {label}",
-                                line.title
-                            ))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| match press.clone() {
-                                    Press::Show(task) => {
-                                        this.start(Action::Run(task), cx);
-                                    }
-                                    Press::Ask(dialog) => {
-                                        this.open_dialog(*dialog, window, cx);
-                                    }
-                                }
-                            ))
-                    });
-                let buttons: Vec<_> = buttons.collect();
+                let what = format!("{title}, {}", line.title);
+                let buttons: Vec<_> = line
+                    .buttons
+                    .into_iter()
+                    .map(|(id, label, press)| {
+                        self.press_button(
+                            id.to_string(),
+                            label,
+                            &what,
+                            press,
+                            cx
+                        )
+                    })
+                    .collect();
                 setting(
                     line.title,
                     &line.about,
@@ -315,19 +303,21 @@ impl SoftwareCenter {
         };
         column()
             .gap(px(26.))
-            .child(Self::space_group("Packages nothing needs", about, rows, cx))
-            .child(Self::space_group(
-                "Kept to be quicker",
-                "Downloads, to install a package again without the network, \
-                 and lists and manuals."
-                    .to_string(),
-                vec![
-                    kept_row(space.mine, Scope::User),
-                    kept_row(space.everyones, Scope::System),
-                ],
-                cx
-            ))
-            .child(Self::space_group(
+            .child(self.space_group("Packages nothing needs", about, rows, cx))
+            .child(
+                self.space_group(
+                    "Kept to be quicker",
+                    "Downloads, to install a package again without the \
+                     network, and lists and manuals."
+                        .to_string(),
+                    vec![
+                        kept_row(space.mine, Scope::User),
+                        kept_row(space.everyones, Scope::System),
+                    ],
+                    cx
+                )
+            )
+            .child(self.space_group(
                 "Left over from stopped installs",
                 "Folders of packages that were never finished.".to_string(),
                 left_rows(space),

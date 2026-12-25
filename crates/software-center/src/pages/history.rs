@@ -37,6 +37,13 @@ fn when(time: &str, zone: &TimeZone, today: Date) -> String {
     }
 }
 
+/// `time` as people say it now.
+#[must_use]
+pub fn said(time: Timestamp) -> String {
+    let now = ZonedDateTime::now();
+    when(&time.to_string(), now.time_zone(), now.date())
+}
+
 impl SoftwareCenter {
     /// A row: when, what, where, and undoing it.
     fn change_row(

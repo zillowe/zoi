@@ -966,18 +966,7 @@ pub fn describe<S: BuildHasher>(
 /// The snapshots in `dir` by the transactions they were taken before.
 fn snapshots(dir: &Path) -> HashMap<String, u32> {
     let mut found = HashMap::new();
-    for path in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Some(info) = fs::read_to_string(path.path().join("info.json"))
-            .ok()
-            .and_then(|text| {
-                serde_json::from_str::<zoi_system::snapshot::SnapshotInfo>(
-                    &text
-                )
-                .ok()
-            })
-        else {
-            continue;
-        };
+    for info in crate::upkeep::snapshots(dir) {
         // One change can make several transactions: the snapshot is from
         // before the first.
         if let Some(first) = info.transactions.first() {

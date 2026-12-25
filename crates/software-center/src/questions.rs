@@ -23,8 +23,12 @@ pub enum Question {
     Provider,
     /// What a new snapshot is for.
     Snapshot,
-    /// A generation to go back to.
-    Generation
+    /// The files to bring back from the snapshot with this number.
+    Files(u32),
+    /// The files whose changes since that snapshot are shown.
+    Changed(u32),
+    /// Something `system.lua` is to have only encrypted.
+    Secret
 }
 
 impl Question {
@@ -40,7 +44,9 @@ impl Question {
             Self::Owner => "Which package has a file?",
             Self::Provider => "Which package has a command?",
             Self::Snapshot => "Take a snapshot",
-            Self::Generation => "Go back to a generation"
+            Self::Files(_) => "Bring files back",
+            Self::Changed(_) => "See what changed in files",
+            Self::Secret => "Encrypt a secret"
         }
     }
 
@@ -71,9 +77,19 @@ impl Question {
                 "The system as it is now, to go back to. Your own files are \
                  not in it."
             }
-            Self::Generation => {
-                "Every change to the system since then is undone. The list of \
-                 generations has their numbers."
+            Self::Files(_) => {
+                "A file or folder of the system. What is there now is replaced \
+                 by what the snapshot has, for good. What the snapshot does \
+                 not have stays. An installed package may not work with older \
+                 files of its own: go back to the whole snapshot then."
+            }
+            Self::Changed(_) => {
+                "A file or folder of the system, to see its lines from then \
+                 and from now."
+            }
+            Self::Secret => {
+                "Such as a password a service needs. You get a text for \
+                 system.lua that only this computer can read."
             }
         }
     }
@@ -89,7 +105,8 @@ impl Question {
             Self::Owner => "File",
             Self::Provider => "Command",
             Self::Snapshot => "What it is for",
-            Self::Generation => "Number"
+            Self::Files(_) | Self::Changed(_) => "File or folder",
+            Self::Secret => "Secret"
         }
     }
 
@@ -104,7 +121,8 @@ impl Question {
             Self::Owner => "/usr/bin/git",
             Self::Provider => "ffmpeg",
             Self::Snapshot => "Before trying something",
-            Self::Generation => "12"
+            Self::Files(_) | Self::Changed(_) => "/etc/ssh",
+            Self::Secret => ""
         }
     }
 
@@ -118,8 +136,16 @@ impl Question {
             Self::RemoveExtension => "Remove",
             Self::Owner | Self::Provider => "Look",
             Self::Snapshot => "Take it",
-            Self::Generation => "Go back"
+            Self::Files(_) => "Replace them",
+            Self::Changed(_) => "Show",
+            Self::Secret => "Encrypt"
         }
+    }
+
+    /// Whether the answer is hidden while it is typed.
+    #[must_use]
+    pub fn is_hidden(self) -> bool {
+        self == Self::Secret
     }
 
     /// Whether other software is on offer after it.
@@ -140,6 +166,20 @@ impl Question {
     ///
     /// Returns what is wrong with it.
     pub fn task(self, answer: &str) -> Result<Task, String> {
+        if self == Self::Secret {
+            // Any text is one. It is read, and never an argument.
+            if answer.is_empty() {
+                return Err("Fill in the line.".to_string());
+            }
+            let mut task = Task::new(
+                "The encrypted secret",
+                &["system", "secret", "encrypt"],
+                Scope::System,
+                Purpose::Show
+            );
+            task.input = Some(answer.to_string());
+            return Ok(task);
+        }
         let answer = answer.trim();
         if answer.is_empty() {
             return Err("Fill in the line.".to_string());
@@ -223,15 +263,25 @@ impl Question {
                 "Taking a snapshot".to_string(),
                 &["system", "snapshot", "create", "--description", answer]
             ),
-            Self::Generation => {
-                if answer.parse::<u32>().is_err() {
-                    return Err("This is a number.".to_string());
-                }
-                system(
-                    format!("Going back to generation {answer}"),
-                    &["system", "rollback", answer]
-                )
+            Self::Files(_) | Self::Changed(_) if !answer.starts_with('/') => {
+                Err("The whole path is needed, such as /etc/ssh.".to_string())
             }
+            Self::Files(_) if answer.trim_matches('/').is_empty() => {
+                Err("To bring everything back, go back to the snapshot."
+                    .to_string())
+            }
+            Self::Files(number) => system(
+                format!("Bringing {answer} back"),
+                &["system", "snapshot", "restore", &number.to_string(), answer]
+            ),
+            Self::Changed(number) => Ok(Task::new(
+                format!("{answer} since the snapshot"),
+                &["system", "snapshot", "diff", &number.to_string(), answer],
+                Scope::System,
+                Purpose::Show
+            )),
+            // It is taken as it is, above.
+            Self::Secret => Err("Fill in the line.".to_string())
         }
     }
 }
@@ -251,7 +301,8 @@ mod tests {
             Question::Owner,
             Question::Provider,
             Question::Snapshot,
-            Question::Generation
+            Question::Files(1),
+            Question::Changed(1)
         ] {
             assert!(question.task("--yes").is_err(), "{question:?}");
             assert!(question.task("  ").is_err(), "{question:?}");
@@ -261,7 +312,19 @@ mod tests {
     #[test]
     fn answers_are_checked() {
         assert!(Question::Registry.task("http://example.org/a.git").is_err());
-        assert!(Question::Generation.task("twelve").is_err());
+        for path in ["etc/ssh", "/", "//"] {
+            assert!(Question::Files(1).task(path).is_err(), "{path}");
+        }
+        let task = Question::Files(41).task(" /etc/ssh ").expect("a path");
+        assert_eq!(
+            task.args,
+            ["system", "snapshot", "restore", "41", "/etc/ssh"]
+        );
+        // A secret is not among the arguments, which others can see.
+        let task = Question::Secret.task("-a b ").expect("a secret");
+        assert_eq!(task.args, ["system", "secret", "encrypt"]);
+        assert_eq!(task.input.as_deref(), Some("-a b "));
+        assert!(Question::Secret.task("").is_err());
         assert!(Question::Key.task("1234 5678").is_err());
         assert!(Question::AddExtension.task("@main/x").is_ok());
         for elsewhere in ["https://example.org/x.pkg.lua", "./x", "x.pkg.lua"] {

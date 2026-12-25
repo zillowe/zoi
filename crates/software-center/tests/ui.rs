@@ -1260,6 +1260,153 @@ fn security_updates_are_told_of(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_snapshot_is_looked_after(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Snapshots);
+    opened.click(cx, tab("snapshots", "0"));
+    for (id, asks, how) in [
+        ("keep-snapshot-41", false, "pin"),
+        ("changed-41", false, "status"),
+        ("delete-41", true, "delete")
+    ] {
+        assert_eq!(
+            told(&opened, cx, id, asks),
+            (
+                ["system", "snapshot", how, "41"].map(String::from).to_vec(),
+                Scope::System
+            )
+        );
+    }
+    opened.click(cx, "back-to-41");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [Action::GoBack { number: 41 }]);
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+
+    // Which files are asked for.
+    opened.click(cx, "files-41");
+    opened.window(cx, |window, cx| window.input("/etc/ssh", cx));
+    opened.press(cx, "enter");
+    assert_eq!(
+        arguments(&opened, cx),
+        ["system", "snapshot", "restore", "41", "/etc/ssh"]
+    );
+    opened.update(cx, |c, _, cx| {
+        c.finish(Ok(Vec::new()), cx);
+        let snapshots = c.upkeep.snapshots.as_mut().expect("they were read");
+        snapshots.running = Some(41);
+        cx.notify();
+    });
+    // The system cannot be changed while it runs from it.
+    assert!(!shows(&opened, cx, "delete-41".into()));
+    assert!(!shows(&opened, cx, "files-41".into()));
+    assert!(shows(&opened, cx, "back-to-41".into()));
+    opened.update(cx, |c, _, cx| {
+        c.upkeep.snapshots = Some(upkeep::Snapshots {
+            hidden: true,
+            ..upkeep::Snapshots::default()
+        });
+        cx.notify();
+    });
+    assert!(shows(&opened, cx, "snapshots-list".into()));
+}
+
+#[gpui_kit::test]
+fn what_the_computer_starts_with_is_chosen(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        testing::manage(c);
+        c.go(View::Maintenance(maintenance::Tab::Startup), cx);
+    });
+    for (id, asks, args) in [
+        (
+            "once-6.18.1-1",
+            true,
+            &["system", "boot", "once", "6.18.1-1"][..]
+        ),
+        (
+            "prune-6.18.1-1",
+            true,
+            &["system", "kernel", "prune", "6.18.1-1"]
+        ),
+        ("live-patches", false, &["system", "livepatch", "disable"]),
+        ("secure-boot", false, &["system", "secure-boot", "status"]),
+        ("secure-boot-sign", true, &["system", "secure-boot", "sign"]),
+        ("boot", true, &["system", "boot", "regenerate"])
+    ] {
+        let (told, scope) = told(&opened, cx, id, asks);
+        assert_eq!(told, args);
+        assert_eq!(scope, Scope::System);
+    }
+    assert!(!shows(&opened, cx, "prune-6.18.2-1".into()), "it runs");
+    assert!(!shows(&opened, cx, "live-load".into()), "it is in use");
+    // On most computers only root can look into /boot.
+    opened.update(cx, |c, _, cx| {
+        c.upkeep.startup = Some(upkeep::Startup::default());
+        cx.notify();
+    });
+    assert!(shows(&opened, cx, "kernels".into()));
+    assert!(!shows(&opened, cx, "live-patches".into()));
+    assert!(!shows(&opened, cx, "secure-boot".into()));
+}
+
+#[gpui_kit::test]
+fn an_earlier_state_is_gone_back_to(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    // Without the password: they can be read by everyone.
+    opened.update(cx, |c, _, cx| {
+        testing::manage(c);
+        c.go(View::System, cx);
+    });
+    for at in ["2", "1", "0"] {
+        opened.click(cx, tab("states", at));
+    }
+    for (id, asks, args) in [
+        ("state-back-8", true, &["system", "rollback", "8"][..]),
+        (
+            "state-snapshot-8",
+            true,
+            &["system", "rollback", "--snapshot", "8"]
+        ),
+        ("state-diff-8", false, &["system", "diff", "8"]),
+        ("keep-state-8", false, &["system", "pin", "8"]),
+        ("keep-state-3", false, &["system", "unpin", "3"])
+    ] {
+        let (told, scope) = told(&opened, cx, id, asks);
+        assert_eq!(told, args);
+        assert_eq!(scope, Scope::System);
+    }
+    assert!(!shows(&opened, cx, "state-back-9".into()), "it is now");
+    assert!(!shows(&opened, cx, "state-snapshot-3".into()));
+}
+
+#[gpui_kit::test]
+fn changes_are_reviewed_without_passwords(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        testing::manage(c);
+        c.machine = Some(testing::system_lua());
+        c.go(View::System, cx);
+        for (path, value) in [
+            (path(&["system", "hostname"]), "studio"),
+            (path(&["users", "ada", "password"]), "$y$j9T$secret")
+        ] {
+            c.set_now(Target::Machine, &path, Some(value.into()), cx);
+        }
+    });
+    opened.click(cx, "review-system");
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    let Some(Dialog::Output { log, .. }) = dialog else {
+        panic!("{dialog:?}");
+    };
+    assert_eq!(
+        log,
+        [
+            "system > hostname: studio",
+            "users > ada > password: a new one"
+        ]
+    );
+}
+
+#[gpui_kit::test]
 fn sources_have_keys_and_extensions(cx: &mut TestAppContext) {
     let opened = open(cx);
     opened.click(cx, "place-sources");

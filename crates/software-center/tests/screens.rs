@@ -628,6 +628,22 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     };
     let open = [("alternatives", "0"), ("services-system", "2")];
     shots.shot_after("19b-maintenance-services", wide, services, &open, true);
+    let open = [("snapshots", "0")];
+    let snapshots = |c: &mut SoftwareCenter,
+                     _: &mut Window,
+                     cx: &mut Context<SoftwareCenter>| {
+        c.go(View::Maintenance(maintenance::Tab::Snapshots), cx);
+    };
+    shots.shot_after("19c-maintenance-snapshots", wide, snapshots, &open, true);
+    let states = |c: &mut SoftwareCenter,
+                  _: &mut Window,
+                  cx: &mut Context<SoftwareCenter>| {
+        testing::manage(c);
+        c.machine = Some(testing::system_lua());
+        c.go(View::System, cx);
+    };
+    let open = [("states", "1")];
+    shots.shot_after("16b-system-states", wide, states, &open, true);
     shots.shot("22-terminal", wide, |c, _, cx| {
         c.go(View::Terminal, cx);
     });

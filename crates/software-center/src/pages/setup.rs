@@ -10,7 +10,7 @@ use napled::prelude::Switch;
 use serde_json::Value;
 
 use crate::app::{Dialog, SoftwareCenter, View};
-use crate::form::{Field, Group, Takes, Target};
+use crate::form::{self, Field, Group, Takes, Target};
 use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, link, list, panel, pill, row, text
@@ -357,6 +357,23 @@ impl SoftwareCenter {
                             )
                             .truncate()
                         )
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("review-{id}")),
+                            "Review",
+                            Look::Plain
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let changes = this.drafts.changes(target);
+                                let dialog = Dialog::Output {
+                                    title: "Not carried out yet".to_string(),
+                                    log: form::told(&changes)
+                                };
+                                this.open_dialog(dialog, window, cx);
+                            }
+                        ))
                     )
                     .child(
                         button(

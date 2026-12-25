@@ -36,8 +36,18 @@ Zoi keeps on the disk, and deletes packages nothing needs, downloads, and what
 stopped installs left. Services starts, stops and blocks the services of
 installed packages, says whether they start with the computer, shows their
 logs, and chooses which program is used for a command that several packages
-have. Snapshots is there where
-snapshots of the system are taken, and Startup on ZoiOS. Sources has the
+have. Snapshots, where snapshots of the system are taken, goes back to one,
+keeps or deletes it, shows what changed since, and brings single files back.
+Startup, on ZoiOS, has the kernels, Secure Boot and the fixes of the running
+kernel, and starts the computer with another kernel once.
+
+On ZoiOS, System shows what */etc/zoi/system.lua* declares. Changes made there
+wait until they are applied, and can be reviewed before. It also applies what
+was changed in the file itself, after showing what that would do, encrypts
+secrets for the file, and goes back to the system as it was after an earlier
+time the file was applied.
+
+Sources has the
 registries, the keys that are trusted and the extensions of Zoi.
 
 What needs a terminal, such as making packages, projects or running a registry,

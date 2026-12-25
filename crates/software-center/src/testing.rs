@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use zoi_core::alternatives::{Alternative, AlternativeStatus};
 use zoi_core::service::{AtBoot, State};
 use zoi_core::types::Scope;
+use zoi_system::kernel::KernelStatus;
+use zoi_system::secure_boot::SecureBootState;
 
 use crate::app::{Load, Options, SoftwareCenter};
 use crate::catalogue::Catalogue;
@@ -16,7 +18,10 @@ use crate::machine::Personal;
 use crate::model::{
     Category, Change, Installed, Kind, Launch, Picture, Shot, Software, Update
 };
-use crate::upkeep::{Kept, Left, Service, Space, Unused, Upkeep};
+use crate::upkeep::{
+    Earlier, Kept, Left, Live, Service, Snapshots, Space, Startup, Unused,
+    Upkeep
+};
 use crate::zoi::{Knowledge, Source};
 
 /// The registry the software comes from.
@@ -347,8 +352,94 @@ pub fn upkeep() -> Upkeep {
                 ..service("avahi-daemon.service", "Finds devices", "avahi")
             },
             service("sshd.service", "Signing in from elsewhere", "openssh"),
-        ]))
+        ])),
+        snapshots: Some(snapshots()),
+        startup: Some(startup()),
+        states: Some(Load::Ready(states()))
     }
+}
+
+/// Copies of the system.
+fn snapshots() -> Snapshots {
+    let all = json!([
+        {
+            "number": 41, "created_at": "2026-05-19T14:20:00Z",
+            "kind": "pre", "description": "installing GIMP",
+            "kernel": "6.18.2-1"
+        },
+        {
+            "number": 40, "created_at": "2026-05-15T18:40:00Z",
+            "kind": "pre", "description": "updating 23 packages",
+            "kernel": "6.18.1-1", "important": true
+        },
+        {
+            "number": 12, "created_at": "2026-01-02T08:00:00Z",
+            "kind": "manual", "description": "After installing",
+            "kernel": "6.17.9-1", "pinned": true
+        }
+    ]);
+    Snapshots {
+        all: serde_json::from_value(all).unwrap_or_default(),
+        running: None,
+        hidden: false
+    }
+}
+
+/// What the computer starts with.
+fn startup() -> Startup {
+    let kernel = |version: &str, running, installed| KernelStatus {
+        version: version.to_string(),
+        running,
+        installed,
+        modules: true,
+        size: 92_000_000
+    };
+    Startup {
+        kernels: vec![
+            kernel("6.18.2-1", true, true),
+            kernel("6.18.1-1", false, false),
+        ],
+        secure_boot: SecureBootState::Enabled,
+        live: Some(Live {
+            off: false,
+            used: true,
+            fixes: vec!["CVE-2026-1234 A crafted packet".to_string()],
+            restart: Vec::new()
+        }),
+        restart: true
+    }
+}
+
+/// The system after each time `system.lua` was applied.
+fn states() -> Vec<Earlier> {
+    let state = |id, time: &str| Earlier {
+        id,
+        time: time.parse().unwrap_or_default(),
+        packages: ["core/linux", "main/kate", "main/gimp", "main/dolphin"]
+            .map(|name| format!("#{REGISTRY}@{name}"))
+            .to_vec(),
+        now: false,
+        is_before: true,
+        kept: false,
+        undone: false,
+        cannot_start: false,
+        in_snapshot: false
+    };
+    vec![
+        Earlier {
+            now: true,
+            is_before: false,
+            ..state(9, "2026-05-19T14:20:00Z")
+        },
+        Earlier {
+            in_snapshot: true,
+            ..state(8, "2026-05-02T10:00:00Z")
+        },
+        Earlier {
+            kept: true,
+            ..state(3, "2026-01-02T08:00:00Z")
+        },
+    ]
 }
 
 /// A command that two packages have.

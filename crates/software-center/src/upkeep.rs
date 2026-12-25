@@ -1,14 +1,21 @@
-//! What the tabs of Maintenance show: what takes up the disk and what runs in
-//! the background. It takes a moment to find out, so it is read when a tab is
-//! opened, and again after every change.
+//! What the tabs of Maintenance and the System page show: what takes up the
+//! disk, what runs in the background, the copies and earlier states of the
+//! system, and what the computer starts with. None of it needs the
+//! administrator. It takes a moment to find out, so it is read when its page
+//! is opened, and again after every change.
 
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
+use jiff::Timestamp;
 use serde_json::Value;
 use zoi_core::service::{AtBoot, State};
 use zoi_core::types::Scope;
+use zoi_system::generation::{Generation, GenerationManager};
+use zoi_system::kernel::{self, KernelStatus};
+use zoi_system::secure_boot::{self, SecureBootState};
+use zoi_system::snapshot::{self, BtrfsLayout, SnapshotInfo};
 
 use crate::app::Load;
 use crate::inside::{self, Linked};
@@ -21,7 +28,22 @@ pub struct Upkeep {
     /// What takes up the disk.
     pub space: Option<Space>,
     /// The services of installed packages.
-    pub services: Option<Load<Vec<Service>>>
+    pub services: Option<Load<Vec<Service>>>,
+    /// The copies of the system.
+    pub snapshots: Option<Snapshots>,
+    /// What the computer starts with.
+    pub startup: Option<Startup>,
+    /// The earlier states of the system, the latest first.
+    pub states: Option<Load<Vec<Earlier>>>
+}
+
+/// Where something is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// A tab of Maintenance.
+    Tab(Tab),
+    /// The System page.
+    System
 }
 
 /// What was read for one tab.
@@ -30,7 +52,13 @@ pub enum Found {
     /// What takes up the disk.
     Space(Space),
     /// The services, or why they cannot be told.
-    Services(Load<Vec<Service>>)
+    Services(Load<Vec<Service>>),
+    /// The copies of the system.
+    Snapshots(Snapshots),
+    /// What the computer starts with.
+    Startup(Startup),
+    /// The earlier states, or why they cannot be told.
+    States(Load<Vec<Earlier>>)
 }
 
 impl Upkeep {
@@ -38,21 +66,37 @@ impl Upkeep {
     pub fn take(&mut self, found: Found) {
         match found {
             Found::Space(space) => self.space = Some(space),
-            Found::Services(services) => self.services = Some(services)
+            Found::Services(services) => self.services = Some(services),
+            Found::Snapshots(snapshots) => self.snapshots = Some(snapshots),
+            Found::Startup(startup) => self.startup = Some(startup),
+            Found::States(states) => self.states = Some(states)
         }
     }
 }
 
-/// Reads what `tab` shows; nothing for a tab that needs nothing.
+/// Reads what `place` shows; nothing for one that needs nothing.
 #[must_use]
-pub fn read(tab: Tab) -> Option<Found> {
-    match tab {
-        Tab::Space => Some(Found::Space(space())),
-        Tab::Services => Some(Found::Services(match services() {
-            Ok(services) => Load::Ready(services),
-            Err(e) => Load::Failed(format!("{e:#}"))
-        })),
-        Tab::Health | Tab::Snapshots | Tab::Startup => None
+pub fn read(place: Place) -> Option<Found> {
+    Some(match place {
+        Place::Tab(Tab::Health) => return None,
+        Place::Tab(Tab::Space) => Found::Space(space()),
+        Place::Tab(Tab::Services) => Found::Services(load(services())),
+        Place::Tab(Tab::Snapshots) => Found::Snapshots(Snapshots {
+            all: snapshots(Path::new(snapshot::SNAPSHOTS_DIR)),
+            running: BtrfsLayout::detect()
+                .and_then(|layout| layout.booted_snapshot()),
+            hidden: fs::read_dir(snapshot::SNAPSHOTS_DIR).is_err()
+        }),
+        Place::Tab(Tab::Startup) => Found::Startup(startup()),
+        Place::System => Found::States(load(states()))
+    })
+}
+
+/// What was read, or why it could not be.
+fn load<T>(read: Result<T>) -> Load<T> {
+    match read {
+        Ok(value) => Load::Ready(value),
+        Err(e) => Load::Failed(format!("{e:#}"))
     }
 }
 
@@ -272,9 +316,240 @@ fn listed(printed: &str) -> Result<Vec<Service>> {
     Ok(services)
 }
 
+// MARK: snapshots
+
+/// The copies of the system.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshots {
+    /// All of them, the latest first.
+    pub all: Vec<SnapshotInfo>,
+    /// The one the computer was started from, if it was.
+    pub running: Option<u32>,
+    /// Whether only the administrator can see which there are.
+    pub hidden: bool
+}
+
+/// The snapshots in `dir`, the latest first.
+#[must_use]
+pub fn snapshots(dir: &Path) -> Vec<SnapshotInfo> {
+    let mut all: Vec<SnapshotInfo> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let text = fs::read_to_string(entry.path().join("info.json"));
+            serde_json::from_str(&text.ok()?).ok()
+        })
+        .collect();
+    all.sort_by_key(|one| std::cmp::Reverse(one.number));
+    all
+}
+
+// MARK: states
+
+/// Where the records of the system's states are.
+const STATES: &str = "/var/lib/zoi/generations";
+
+/// The system as it was after `system.lua` was applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is told on the page, and they come in every mix"
+)]
+pub struct Earlier {
+    /// Its number.
+    pub id: u32,
+    /// Since when.
+    pub time: Timestamp,
+    /// The packages it was about.
+    pub packages: Vec<String>,
+    /// Whether it is the one of now.
+    pub now: bool,
+    /// Whether the system can go back to it: it is older than that.
+    pub is_before: bool,
+    /// Whether it is kept when old ones are deleted.
+    pub kept: bool,
+    /// Whether going back undid it.
+    pub undone: bool,
+    /// Whether the startup files could not be made for it.
+    pub cannot_start: bool,
+    /// Whether a snapshot holds it.
+    pub in_snapshot: bool
+}
+
+/// Reads the states of the system.
+fn states() -> Result<Vec<Earlier>> {
+    let root = Path::new(STATES);
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    // Not `new`, which would make the directory.
+    let manager = GenerationManager {
+        root: root.to_path_buf()
+    };
+    let snapshots: Vec<u32> = snapshots(Path::new(snapshot::SNAPSHOTS_DIR))
+        .iter()
+        .map(|one| one.number)
+        .collect();
+    Ok(earlier(
+        manager.list_generations()?,
+        manager.get_current_generation_id()?,
+        &snapshots
+    ))
+}
+
+/// The states `all`, the latest first, where number `now` is the one of now
+/// and `snapshots` are there.
+fn earlier(
+    all: Vec<Generation>,
+    now: Option<u32>,
+    snapshots: &[u32]
+) -> Vec<Earlier> {
+    // A snapshot is taken before the next state is made.
+    let held: Vec<u32> = all
+        .iter()
+        .filter(|one| one.snapshot.is_some_and(|n| snapshots.contains(&n)))
+        .filter_map(|one| one.id.checked_sub(1))
+        .collect();
+    let mut states: Vec<Earlier> = all
+        .into_iter()
+        .map(|one| Earlier {
+            id: one.id,
+            time: one.created_at,
+            packages: one.packages,
+            now: now == Some(one.id),
+            is_before: now.is_some_and(|now| one.id < now),
+            kept: one.pinned,
+            undone: one.rolled_back,
+            cannot_start: one.boot_failed,
+            in_snapshot: held.contains(&one.id)
+        })
+        .collect();
+    states.sort_by_key(|one| std::cmp::Reverse(one.id));
+    states
+}
+
+// MARK: startup
+
+/// What the computer starts with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Startup {
+    /// The kernels, the newest first. None when only the administrator can
+    /// see them.
+    pub kernels: Vec<KernelStatus>,
+    /// The state of Secure Boot.
+    pub secure_boot: SecureBootState,
+    /// Fixing the running kernel, where it can be.
+    pub live: Option<Live>,
+    /// Whether an update counts only after a restart.
+    pub restart: bool
+}
+
+/// The live patch of the running kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Live {
+    /// Whether they are turned off.
+    pub off: bool,
+    /// Whether it is in use.
+    pub used: bool,
+    /// What it fixes: an identifier and a line for each.
+    pub fixes: Vec<String>,
+    /// What only a restart with a newer kernel fixes.
+    pub restart: Vec<String>
+}
+
+/// Reads what the computer starts with.
+fn startup() -> Startup {
+    let root = Path::new("/");
+    Startup {
+        kernels: kernel::kernel_status(root).unwrap_or_default(),
+        secure_boot: secure_boot::firmware_state(),
+        live: live(root),
+        restart: zoi_system::reboot::reboot_pending(root)
+    }
+}
+
+/// The live patch of the kernel that runs the system under `root`, when that
+/// kernel can be patched.
+#[cfg(target_os = "linux")]
+fn live(root: &Path) -> Option<Live> {
+    use zoi_system::livepatch::{self, Fix};
+
+    let status = livepatch::status(root).ok().filter(|s| s.supported)?;
+    let lines = |fixes: &[Fix]| -> Vec<String> {
+        fixes
+            .iter()
+            .map(|fix| format!("{} {}", fix.id, fix.summary).trim().to_string())
+            .collect()
+    };
+    let patch = status.available.as_ref();
+    Some(Live {
+        off: status.disabled,
+        used: status.active(),
+        fixes: patch.map(|p| lines(&p.fixes)).unwrap_or_default(),
+        restart: patch.map(|p| lines(&p.needs_reboot)).unwrap_or_default()
+    })
+}
+
+/// Only Linux has live patches.
+#[cfg(not(target_os = "linux"))]
+fn live(_: &Path) -> Option<Live> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn states_before_the_one_of_now_can_be_gone_back_to() {
+        let generation = |id: u32, snapshot: Option<u32>| -> Generation {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "created_at": "2026-05-19T14:20:00Z",
+                "packages": [], "snapshot": snapshot
+            }))
+            .expect("a record")
+        };
+        let all = vec![
+            generation(1, None),
+            generation(2, Some(40)),
+            generation(3, Some(41)),
+            generation(4, None),
+        ];
+        // Snapshot 40 was deleted, and going back undid number 4.
+        let states = earlier(all, Some(3), &[41]);
+        let told: Vec<_> = states
+            .iter()
+            .map(|one| (one.id, one.now, one.is_before, one.in_snapshot))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (4, false, false, false),
+                (3, true, false, false),
+                (2, false, true, true),
+                (1, false, true, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn snapshots_are_read_the_latest_first() {
+        let dir = tempfile::tempdir().expect("a directory");
+        for number in [2, 10, 9] {
+            let one = dir.path().join(number.to_string());
+            fs::create_dir(&one).expect("a directory");
+            let info = format!(
+                r#"{{"number": {number}, "kind": "manual", "description": "",
+                    "created_at": "2026-05-19T14:20:00Z"}}"#
+            );
+            fs::write(one.join("info.json"), info).expect("a record");
+        }
+        fs::create_dir(dir.path().join("11")).expect("a directory");
+        let numbers: Vec<u32> =
+            snapshots(dir.path()).iter().map(|one| one.number).collect();
+        assert_eq!(numbers, [10, 9, 2]);
+    }
 
     #[test]
     fn unused_packages_are_read() {
