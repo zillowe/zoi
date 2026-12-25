@@ -212,8 +212,8 @@ fn test_transaction_read_and_list() {
     assert!(listed.iter().all(|entry| entry.operation_count == 1));
 }
 
-/// The logs of earlier versions are moved aside, once, and are neither
-/// listed nor taken for interrupted transactions.
+/// The logs of earlier versions are neither listed nor taken for interrupted
+/// transactions, and are moved aside once something changes.
 #[test]
 fn old_transaction_logs_are_moved_aside() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -242,6 +242,18 @@ fn old_transaction_logs_are_moved_aside() {
 
     assert!(transaction::interrupted().expect("reads").is_empty());
     assert!(transaction::list_transactions().expect("lists").is_empty());
+    // Reading leaves them where they are, for the version that wrote them.
+    assert!(logs.iter().all(|log| log.is_file()));
+
+    let mut new = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut new,
+        TransactionOperation::Install {
+            manifest: Box::new(sample_manifest("alpha", vec!["/tmp/a"]))
+        }
+    )
+    .expect("record");
+    assert_eq!(transaction::interrupted().expect("reads").len(), 1);
     for (log, id) in logs.iter().zip(&ids) {
         assert!(!log.exists());
         assert!(log.with_extension("json.old").is_file());

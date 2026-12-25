@@ -164,6 +164,10 @@ pub fn begin() -> Result<types::Transaction> {
 /// `transaction`.
 fn record(transaction: &mut types::Transaction, event: Event) -> Result<()> {
     let path = get_transactions_dir()?.join(log_file_name(&transaction.id));
+    // Only once something changes: a dry run or a list leaves them alone.
+    if !path.exists() {
+        set_old_logs_aside()?;
+    }
     transaction_log::append(&path, transaction, &event)?;
     event.apply(transaction);
     Ok(())
@@ -259,7 +263,6 @@ fn pending_matches(
 ///
 /// Returns an error if the transaction directory cannot be read.
 pub fn interrupted() -> Result<Vec<types::Transaction>> {
-    set_old_logs_aside()?;
     let dir = get_transactions_dir()?;
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -1028,7 +1031,6 @@ pub fn get_last_transaction_id() -> Result<Option<String>> {
 /// Every transaction log file: unfinished ones in the transactions
 /// directory and committed ones in its `history/`.
 fn transaction_log_paths() -> Result<Vec<PathBuf>> {
-    set_old_logs_aside()?;
     let dir = get_transactions_dir()?;
     let mut paths = Vec::new();
     for dir in [dir.clone(), dir.join("history")] {
