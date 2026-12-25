@@ -335,7 +335,9 @@ bump *args:
 # scripts/distro-check/distro-check.sh with ARGS, e.g. `--root ./basetest`
 # (with --root, the C checks are compiled and run inside the root instead,
 # as root and with the root's compiler).
+# Its tests are `sh scripts/distro-check/test.sh`.
 # Check a Linux system against freedesktop.org, FHS 3.0 and POSIX.1-2024
+[positional-arguments]
 distro-check *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -350,7 +352,7 @@ distro-check *args:
     else
         echo "warning: could not build the C helper with $cc; C library checks are skipped" >&2
     fi
-    exec sh scripts/distro-check/distro-check.sh "${syscheck[@]}" --cc "$cc" {{ args }}
+    exec sh scripts/distro-check/distro-check.sh "${syscheck[@]}" --cc "$cc" "$@"
 
 # Print this help message
 help:

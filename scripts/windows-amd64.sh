@@ -24,11 +24,15 @@ fi
 rustup target add "$TARGET"
 
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+# shellcheck source=scripts/mingw-static.sh
+source "$(dirname "$0")/mingw-static.sh"
 
 if ! ZOI_COMMIT_HASH="$COMMIT" cargo build -p zoi-rs -p zoi-mini --target "$TARGET" --release; then
   echo -e "${RED}❌ Build failed for ${TARGET}${NC}"
   exit 1
 fi
+
+no_mingw_dlls "target/${TARGET}/release/zoi.exe" "target/${TARGET}/release/zoi-mini.exe"
 
 install -m 755 "target/${TARGET}/release/zoi.exe" "$OUTPUT_DIR/$NAME"
 install -m 755 "target/${TARGET}/release/zoi-mini.exe" "$OUTPUT_DIR/$MINI_NAME"

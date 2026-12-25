@@ -3,8 +3,8 @@
 # Builds the Software Center for a release, for Linux and macOS, into
 # scripts/release/software-center:
 #
-# - Linux: a .tar.zst with the program and its files under share/, a .deb and
-#   an .rpm (cargo-deb and cargo-generate-rpm), and an .AppImage.
+# - Linux: a .tar.zst with the program and its files under share/ and lib/, a
+#   .deb and an .rpm (cargo-deb and cargo-generate-rpm), and an .AppImage.
 # - macOS: a .zip with "Software Center.app".
 #
 # Usage: scripts/software-center.sh linux-amd64|linux-arm64|macos-amd64|macos-arm64
@@ -118,8 +118,12 @@ linux-*)
   install -Dm644 "$DATA/$ID.desktop" "$STAGE/share/applications/$ID.desktop"
   install -Dm644 "$DATA/$ID.metainfo.xml" "$STAGE/share/metainfo/$ID.metainfo.xml"
   install -Dm644 "$DATA/$ID.svg" "$STAGE/share/icons/hicolor/scalable/apps/$ID.svg"
+  # Its update notifications. Not in the AppImage, which is not installed.
+  UNITS="$STAGE/lib/systemd/user"
+  install -Dm644 -t "$UNITS" "$DATA"/systemd/zoi-software-center-notify.{service,timer}
+  install -Dm644 -t "$UNITS/timers.target.d" "$DATA/systemd/50-zoi-software-center.conf"
   ARCHIVE="$OUTPUT_DIR/${NAME}-${PLATFORM}.tar.zst"
-  tar -C "$STAGE" -cf - "$NAME" share | zstd -T0 -19 -q -f -o "$ARCHIVE"
+  tar -C "$STAGE" -cf - "$NAME" share lib | zstd -T0 -19 -q -f -o "$ARCHIVE"
   cargo deb -p "$NAME" --target "$TARGET" --no-build --no-strip --output "$OUTPUT_DIR/"
   cargo generate-rpm -p crates/software-center --target "$TARGET" --output "$OUTPUT_DIR/"
   case "$PLATFORM" in

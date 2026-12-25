@@ -352,15 +352,19 @@ echo -e "${CYAN}🔐 Generating sha512 checksums...${NC}"
 cat "$BIN_CHECKSUMS" >>"$CHECKSUM_FILE"
 rm -f "$BIN_CHECKSUMS"
 
+# The name of the source archive is what ties the signed list to its release:
+# `zoi upgrade` refuses a list without it, so a release must not go out like
+# that.
 if [ -n "${CI_COMMIT_TAG:-}" ]; then
     echo -e "${CYAN}🔐 Generating checksum for source archive ${CI_COMMIT_TAG}...${NC}"
     SOURCE_ARCHIVE_URL="https://gitlab.com/${GITLAB_PROJECT_PATH}/-/archive/${CI_COMMIT_TAG}/Zoi-${CI_COMMIT_TAG}.tar.gz"
     SOURCE_ARCHIVE_FILE=$(mktemp)
-    if curl --fail -sL -o "$SOURCE_ARCHIVE_FILE" "$SOURCE_ARCHIVE_URL"; then
+    if curl --fail -sL --retry 5 --retry-all-errors -o "$SOURCE_ARCHIVE_FILE" "$SOURCE_ARCHIVE_URL"; then
         append_source_archive_checksum sha512sum "$SOURCE_ARCHIVE_FILE" \
             "Zoi-${CI_COMMIT_TAG}.tar.gz" "$CHECKSUM_FILE"
     else
-        echo -e "${YELLOW}Could not download source archive. Skipping its checksum.${NC}"
+        echo -e "${RED}Error: could not download ${SOURCE_ARCHIVE_URL}.${NC}"
+        exit 1
     fi
     rm -f "$SOURCE_ARCHIVE_FILE"
 fi
@@ -377,11 +381,12 @@ if [ -n "${CI_COMMIT_TAG:-}" ]; then
     echo -e "${CYAN}🔐 Generating sha256 checksum for source archive ${CI_COMMIT_TAG}...${NC}"
     SOURCE_ARCHIVE_URL="https://gitlab.com/${GITLAB_PROJECT_PATH}/-/archive/${CI_COMMIT_TAG}/Zoi-${CI_COMMIT_TAG}.tar.gz"
     SOURCE_ARCHIVE_FILE=$(mktemp)
-    if curl --fail -sL -o "$SOURCE_ARCHIVE_FILE" "$SOURCE_ARCHIVE_URL"; then
+    if curl --fail -sL --retry 5 --retry-all-errors -o "$SOURCE_ARCHIVE_FILE" "$SOURCE_ARCHIVE_URL"; then
         append_source_archive_checksum sha256sum "$SOURCE_ARCHIVE_FILE" \
             "Zoi-${CI_COMMIT_TAG}.tar.gz" "$CHECKSUM_SHA256_FILE"
     else
-        echo -e "${YELLOW}Could not download source archive. Skipping its checksum.${NC}"
+        echo -e "${RED}Error: could not download ${SOURCE_ARCHIVE_URL}.${NC}"
+        exit 1
     fi
     rm -f "$SOURCE_ARCHIVE_FILE"
 fi
