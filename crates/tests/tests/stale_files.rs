@@ -1,10 +1,13 @@
 //! Removing the files an upgrade no longer installs.
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::fs;
 
 use tempfile::tempdir;
-use zoi::pkg::install::stale_files::remove_dropped;
+use zoi::pkg::install::stale_files::{
+    claim_files, claimant, claimed_from, remove_dropped
+};
 use zoi::pkg::{db, types};
 
 mod common;
@@ -50,7 +53,6 @@ fn manifest(version: &str, files: &[&str]) -> types::InstallManifest {
 /// An upgrade removes what the old build alone installed, and keeps aliases
 /// of new files (`usr/sbin` links to `bin`), files of other packages,
 /// changed configuration files, the directory layout and the package store.
-#[cfg(unix)]
 #[test]
 fn upgrade_removes_only_what_the_new_build_dropped() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -155,7 +157,6 @@ fn upgrade_removes_only_what_the_new_build_dropped() {
 }
 
 /// A first install, or files the new build still ships, remove nothing.
-#[cfg(unix)]
 #[test]
 fn nothing_dropped_removes_nothing() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -182,4 +183,52 @@ fn nothing_dropped_removes_nothing() {
         zoi::pkg::install::stale_files::DroppedFiles::default()
     );
     assert!(root.join("usr/bin/tool").exists());
+}
+
+/// A file that moves to another package of the same update stays, although
+/// the database does not know its new owner yet.
+#[test]
+fn a_file_another_package_is_installing_is_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().join("root");
+    ctx.set_env_var("HOME", tmp.path());
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path().join("db"));
+    common::TestContextGuard::set_sysroot(root.clone());
+    fs::create_dir_all(root.join("usr/bin")).expect("mkdir");
+    let [moved, dropped] =
+        ["moved", "dropped"].map(|name| root.join("usr/bin").join(name));
+    fs::write(&moved, "new owner's").expect("write");
+    fs::write(&dropped, "old").expect("write");
+
+    let claim = |name: &str, files: &[&std::path::Path]| {
+        claim_files(
+            claimant("local", "core", name, None, types::Scope::System),
+            files.iter().copied()
+        );
+    };
+    claim("other", &[&moved]);
+    // What the package itself installed before does not protect a file.
+    claim("tool", &[&dropped]);
+    let previous = manifest(
+        "1.0.0",
+        &["${usrroot}/usr/bin/moved", "${usrroot}/usr/bin/dropped"]
+    );
+    // What a process that installs the new build as root is told.
+    assert_eq!(
+        claimed_from(&previous),
+        [root.canonicalize().expect("root").join("usr/bin/moved")]
+    );
+
+    let conn = db::open_connection("local").expect("open db");
+    let result = remove_dropped(
+        &previous,
+        &manifest("2.0.0", &[]),
+        types::Scope::System,
+        &conn,
+        -1,
+        true
+    );
+    assert!(moved.exists(), "installed by another package");
+    assert_eq!(result.removed.first(), Some(&dropped));
 }

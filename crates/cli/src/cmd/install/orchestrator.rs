@@ -1,5 +1,6 @@
 //! High-level installation orchestration.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -8,6 +9,7 @@ use colored::Colorize;
 use indicatif::MultiProgress;
 use mlua::LuaSerdeExt;
 use serde_json::json;
+use zoi_core::progress::{self, Code, Phase};
 use zoi_core::types;
 use zoi_install::{
     installer, lockfile, pipeline, plan, preflight, resolver, util
@@ -17,6 +19,7 @@ use zoi_project as project;
 use zoi_resolver::local;
 use zoi_transaction as transaction;
 
+use super::Outcome;
 use crate::cmd::ux;
 use crate::utils as cli_utils;
 
@@ -118,44 +121,198 @@ impl InstalledIdentity {
     }
 }
 
+/// Whether the installed build `installed` is one that `spec` asks for: a
+/// version, a full version, a range, or a channel. `channels` is the
+/// recipe's `versions` map. A channel is satisfied by every version: that it
+/// has moved on since is an update, not a mismatch.
+fn satisfies_spec(
+    installed: &types::InstallManifest,
+    spec: &str,
+    channels: Option<&HashMap<String, String>>
+) -> bool {
+    let spec = spec.strip_prefix('@').unwrap_or(spec);
+    let with_epoch = format!("{}_{}", installed.epoch, installed.version);
+    channels.is_some_and(|channels| channels.contains_key(spec))
+        || installed.version == spec
+        || installed.store_version() == spec
+        || [installed.version.as_str(), with_epoch.as_str()]
+            .iter()
+            .any(|v| zoi_install::pubgrub::version_in_range(v, Some(spec)))
+}
+
+/// What the project asks for when none of the builds of `node` in
+/// `installed` satisfies it: the file that asks (`zoi.lua` before
+/// `zoi.lock`) and the version. `requested` are the packages of `zoi.lua`.
+/// `None` when the installed build is fine.
+fn unsatisfied_request(
+    installed: &[types::InstallManifest],
+    node: &resolver::InstallNode,
+    requested: &[String],
+    lock: &types::ZoiLockV2
+) -> Option<(&'static str, String)> {
+    let is_resolved = installed.iter().any(|m| {
+        m.epoch == node.pkg.epoch
+            && m.version == node.version
+            && m.revision == node.revision
+    });
+    let identity = InstalledIdentity::of(node);
+    let spec = requested
+        .iter()
+        .filter(|source| !is_resolved && identity.matches(source))
+        .filter_map(|source| {
+            zoi_resolver::resolve::parse_source_string(source)
+                .ok()?
+                .version_spec
+        })
+        .find(|spec| {
+            !installed
+                .iter()
+                .any(|m| satisfies_spec(m, spec, node.pkg.versions.as_ref()))
+        });
+    if let Some(spec) = spec {
+        return Some(("zoi.lua", spec));
+    }
+
+    let repo = node.pkg.repo.trim_start_matches('@');
+    let locked = lock.installed_packages.values().find(|locked| {
+        locked.name.eq_ignore_ascii_case(&node.pkg.name)
+            && locked
+                .repo
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(repo)
+            && locked.sub_package == node.sub_package
+    })?;
+    let is_locked = installed.iter().any(|m| {
+        m.epoch == locked.epoch
+            && m.version == locked.version
+            && (locked.revision.is_empty() || m.revision == locked.revision)
+    });
+    (!is_locked).then(|| {
+        (
+            "zoi.lock",
+            zoi_core::version::file_version(
+                locked.epoch,
+                &locked.version,
+                &locked.revision
+            )
+        )
+    })
+}
+
+/// The command that updates the package of `node` installed in `scope`.
+/// `zoi update` only looks in a project when it is told to.
+fn update_command(node: &resolver::InstallNode, scope: types::Scope) -> String {
+    if scope == types::Scope::Project {
+        format!("zoi update --scope project {}", node.pkg.name)
+    } else {
+        format!("zoi update {}", node.pkg.name)
+    }
+}
+
 /// Installs a prepared node, running its upgrade hooks (`pre_upgrade`,
 /// `post_upgrade`) around the install when it replaces an installed build
 /// (`--force`, or another version), as the docs promise; install hooks
 /// only run on a first install (see `installer::runs_install_hooks`).
 ///
+/// `record` puts what was done in the transaction log. It is called as soon
+/// as the new build is in place, also when a hook fails after that, so that
+/// rolling back undoes it.
+///
 /// # Errors
 ///
-/// Returns an error if a hook or the install fails.
+/// Returns an error if the installed packages cannot be read, or a hook, the
+/// install or `record` fails.
 fn install_with_upgrade_hooks(
     node: &resolver::InstallNode,
     prepared: &installer::PreparedNode,
     m: Option<&MultiProgress>,
     yes: bool,
-    verbose: bool
+    verbose: bool,
+    record: impl FnOnce(types::TransactionOperation) -> Result<()>
 ) -> Result<types::InstallManifest> {
     let pkg = &node.pkg;
-    let upgrade_hooks = pkg.hooks.as_ref().filter(|_| {
-        !pkg.install_private
-            && local::is_package_installed(
-                &pkg.name,
-                Some(&pkg.repo),
-                node.sub_package.as_deref(),
-                pkg.scope
-            )
-            .ok()
-            .flatten()
-            .is_some()
-    });
+    let installed = || {
+        local::is_package_installed(
+            &pkg.name,
+            Some(&pkg.repo),
+            node.sub_package.as_deref(),
+            pkg.scope
+        )
+    };
+    // Not knowing whether it was installed must stop the install: rolling
+    // it back would remove a package that was there before.
+    let previous = installed()?;
+    let upgrade_hooks = pkg
+        .hooks
+        .as_ref()
+        .filter(|_| !pkg.install_private && previous.is_some());
     if let Some(hooks) = upgrade_hooks {
         run_upgrade_hooks(hooks, zoi_hooks::HookType::PreUpgrade, pkg.scope)?;
     }
-    let manifest = installer::install_prepared_node(
+    let node = &keeping_direct(node, previous.as_ref());
+    let manifest = match installer::install_prepared_node(
         node, prepared, m, yes, true, true, verbose
-    )?;
+    ) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            // A post-install hook that fails leaves the package installed.
+            if let Ok(Some(now)) = installed()
+                && now.version == node.version
+                && now.revision == node.revision
+                && previous.as_ref().is_none_or(|old| {
+                    old.store_version() != now.store_version()
+                })
+            {
+                record(finished_operation(previous, now))?;
+            }
+            return Err(e);
+        }
+    };
+    if let Some(old) = &previous {
+        crate::cmd::post_transaction::restore_replaced_kernel(old);
+    }
+    record(finished_operation(previous, manifest.clone()))?;
     if let Some(hooks) = upgrade_hooks {
         run_upgrade_hooks(hooks, zoi_hooks::HookType::PostUpgrade, pkg.scope)?;
     }
     Ok(manifest)
+}
+
+/// `node`, installed over the build `previous`: reinstalled along with a
+/// package that needs it, a package the user asked for before stays one.
+///
+/// Decided before the install, as root's helper writes the manifest of a
+/// system package.
+fn keeping_direct<'n>(
+    node: &'n resolver::InstallNode,
+    previous: Option<&types::InstallManifest>
+) -> Cow<'n, resolver::InstallNode> {
+    let was_direct = previous
+        .is_some_and(|old| matches!(old.reason, types::InstallReason::Direct));
+    if !was_direct || matches!(node.reason, types::InstallReason::Direct) {
+        return Cow::Borrowed(node);
+    }
+    let mut node = node.clone();
+    node.reason = types::InstallReason::Direct;
+    Cow::Owned(node)
+}
+
+/// What the transaction log records for the installed `manifest`: an
+/// upgrade when it replaced the build `previous`, so that rolling back
+/// brings that one back instead of removing the package.
+fn finished_operation(
+    previous: Option<types::InstallManifest>,
+    manifest: types::InstallManifest
+) -> types::TransactionOperation {
+    match previous {
+        Some(old) => types::TransactionOperation::Upgrade {
+            old_manifest: Box::new(old),
+            new_manifest: Box::new(manifest)
+        },
+        None => types::TransactionOperation::Install {
+            manifest: Box::new(manifest)
+        }
+    }
 }
 
 /// Runs upgrade hooks, as root through `zoi helper` for a system package
@@ -178,6 +335,138 @@ fn run_upgrade_hooks(
     } else {
         zoi_hooks::run_hooks(hooks, hook_type, scope)
     }
+}
+
+/// Updates the installed packages in `kept` (used instead of installing
+/// their node of `graph`) that are too old for a package being installed,
+/// with `zoi update`, which also carries their configuration over.
+///
+/// # Errors
+///
+/// Returns an error, before anything changes, if one of them is not in a
+/// registry or its newest build is not the one needed, and if an update
+/// fails.
+fn update_outdated_dependencies(
+    graph: &resolver::DependencyGraph,
+    kept: &[(String, types::InstallManifest)],
+    options: &InstallOptions<'_>
+) -> Result<()> {
+    let outdated = resolver::outdated_dependencies(graph, kept);
+    if outdated.is_empty() {
+        return Ok(());
+    }
+    // `zoi update` installs the newest build, and a frozen install only
+    // what the lockfile names.
+    let cannot: Vec<String> = outdated
+        .iter()
+        .filter(|dep| {
+            options.frozen
+                || dep.installed.registry_handle == "local"
+                || !zoi_resolver::resolve::resolve_package_and_version(
+                    &installed_source(&dep.installed),
+                    None,
+                    true,
+                    options.yes
+                )
+                .is_ok_and(|(_, version, ..)| version == dep.resolved)
+        })
+        .map(ToString::to_string)
+        .collect();
+    if !cannot.is_empty() {
+        return Err(anyhow!(
+            "{}.\nInstall a version that fits first, or use --force to \
+             install the needed version over the installed one.",
+            cannot.join(";\n")
+        ));
+    }
+    println!(
+        "{} These installed packages are too old and are updated first:",
+        "::".bold().blue()
+    );
+    for dep in &outdated {
+        println!("  {dep}");
+    }
+    let mut updated: Vec<(types::Scope, String)> = Vec::new();
+    for dep in &outdated {
+        let target = (dep.installed.scope, installed_source(&dep.installed));
+        if updated.contains(&target) {
+            continue;
+        }
+        crate::cmd::update::run_scoped(
+            Some(target.0),
+            false,
+            std::slice::from_ref(&target.1),
+            options.yes,
+            options.dry_run,
+            options.explain,
+            false,
+            options.verbose,
+            false
+        )
+        .map_err(|e| anyhow!("could not update {}: {e}", dep.name()))?;
+        // An update the user declines is not an error to `zoi update`.
+        let still_old = !options.dry_run
+            && local::is_package_installed(
+                &dep.installed.name,
+                Some(&dep.installed.repo),
+                dep.installed.sub_package.as_deref(),
+                dep.installed.scope
+            )?
+            .is_none_or(|now| {
+                now.version != dep.resolved
+                    || now.store_version() == dep.installed.store_version()
+            });
+        if still_old {
+            return Err(anyhow!("{dep}, and it was not updated."));
+        }
+        updated.push(target);
+    }
+    Ok(())
+}
+
+/// Prints the `--plan-json` plan of an install with nothing to do: no
+/// packages, and how many of the requested ones are installed already
+/// (`skipped`). Returns [`Outcome::Planned`].
+///
+/// # Errors
+///
+/// Returns an error if the plan cannot be written.
+pub(crate) fn emit_empty_plan(
+    scope: types::Scope,
+    frozen: bool,
+    retry: u32,
+    skipped: usize
+) -> Result<Outcome> {
+    ux::emit_plan_json_v1(
+        "install",
+        empty_plan(scope, frozen, retry, skipped)
+    )?;
+    Ok(Outcome::Planned)
+}
+
+/// The plan [`emit_empty_plan`] prints, with the fields of every install
+/// plan.
+fn empty_plan(
+    scope: types::Scope,
+    frozen: bool,
+    retry: u32,
+    skipped: usize
+) -> serde_json::Value {
+    json!({
+        "dry_run": true,
+        "frozen": frozen,
+        "retry_attempts": retry,
+        "scope": format!("{scope:?}"),
+        "totals": {
+            "direct_packages": 0,
+            "dependencies": 0,
+            "download_bytes": 0,
+            "installed_bytes": 0,
+            "skipped_existing": skipped,
+        },
+        "packages": [],
+        "non_zoi_dependencies": [],
+    })
 }
 
 /// Records the requested packages in the project's `zoi.lua` for `--save`.
@@ -228,6 +517,43 @@ fn save_requested_to_zoi_lua(to_save: &[String]) {
             to_save.join(", ").dimmed()
         );
     }
+}
+
+/// Installs the dependencies `deps` through their own package managers
+/// (`native:`, `npm:`, ...).
+///
+/// # Errors
+///
+/// Returns an error if a dependency cannot be read or installed.
+fn install_external_dependencies(
+    deps: &[String],
+    scope: types::Scope,
+    yes: bool,
+    all_optional: bool
+) -> Result<()> {
+    if deps.is_empty() {
+        return Ok(());
+    }
+    println!(
+        "\n{} Installing external dependencies...",
+        "::".bold().blue()
+    );
+    let m = MultiProgress::new();
+    let processed = Mutex::new(HashSet::new());
+    let mut installed = Vec::new();
+    for dep in deps {
+        crate::pkg::install::dep_install::install_dependency(
+            &crate::pkg::dependencies::parse_dependency_string(dep)?,
+            "install",
+            scope,
+            yes,
+            all_optional,
+            &processed,
+            &mut installed,
+            Some(&m)
+        )?;
+    }
+    Ok(())
 }
 
 /// Keeps only the external dependencies still required after pruning
@@ -688,7 +1014,11 @@ impl<'a> Orchestrator<'a> {
     ///
     /// Panics if any of the internal mutexes (failed packages, prepared nodes,
     /// etc.) are poisoned.
-    pub fn run(&self, sources: &[String], repo: Option<String>) -> Result<()> {
+    pub fn run(
+        &self,
+        sources: &[String],
+        repo: Option<String>
+    ) -> Result<Outcome> {
         let options = &self.options;
         if options.plan_json && !options.dry_run {
             return Err(anyhow!("--plan-json requires --dry-run"));
@@ -706,7 +1036,7 @@ impl<'a> Orchestrator<'a> {
             if let Some(pm) = options.plugin_manager
                 && pm.trigger_project_install_hook()?
             {
-                return Ok(());
+                return Ok(Outcome::Installed);
             }
             return Err(anyhow!(
                 "No packages specified for installation, and there is no \
@@ -787,6 +1117,7 @@ impl<'a> Orchestrator<'a> {
         let mut sources_to_process: Vec<String> = sources.to_vec();
         let mut is_project_install = false;
         let mut frozen_packages = None;
+        let mut missing_imports = Vec::new();
         let mut _repo_workspace = None;
         let mut project_config = options.project_config.clone();
 
@@ -796,16 +1127,25 @@ impl<'a> Orchestrator<'a> {
                 &lockfile,
                 std::path::Path::new("zoi.lua")
             )?;
-            project::imports::materialize_locked(
-                &lockfile,
-                std::path::Path::new(".")
-            )?;
-            let locked_packages = project::lockfile::locked_packages(&lockfile);
+            let mut locked_packages =
+                project::lockfile::locked_packages(&lockfile);
+            if options.dry_run {
+                missing_imports = project::imports::retain_present_locked(
+                    &lockfile,
+                    std::path::Path::new("."),
+                    &mut locked_packages
+                )?;
+            } else {
+                project::imports::materialize_locked(
+                    &lockfile,
+                    std::path::Path::new(".")
+                )?;
+            }
             sources_to_process = locked_packages
                 .iter()
                 .map(|entry| entry.source.clone())
                 .collect();
-            if sources_to_process.is_empty() {
+            if sources_to_process.is_empty() && missing_imports.is_empty() {
                 return Err(anyhow!(
                     "zoi.lock is empty. Cannot continue with --frozen."
                 ));
@@ -843,18 +1183,21 @@ impl<'a> Orchestrator<'a> {
                     );
                 }
             }
-            if !options.dry_run {
-                config.apply_registries(std::path::Path::new("."))?;
+            config.apply_registries()?;
+            if options.dry_run {
+                missing_imports = project::imports::resolve_present(
+                    &mut config,
+                    std::path::Path::new(".")
+                )?;
+            } else {
                 project::lockfile::record_project_config(
                     &config,
                     std::path::Path::new(config_file)
                 )?;
-            }
-            let resolved_imports = project::imports::resolve(
-                &mut config,
-                std::path::Path::new(".")
-            )?;
-            if !options.dry_run {
+                let resolved_imports = project::imports::resolve(
+                    &mut config,
+                    std::path::Path::new(".")
+                )?;
                 project::lockfile::record_imports(&resolved_imports)?;
             }
             sources_to_process.clone_from(&config.pkgs);
@@ -863,6 +1206,20 @@ impl<'a> Orchestrator<'a> {
             }
             project_config = Some(config);
             is_project_install = true;
+        }
+
+        for import in &missing_imports {
+            eprintln!(
+                "{}: import '{import}' is not in .zoi/imports{}. A dry run \
+                 does not clone it, so the packages that need it are left out \
+                 of the plan.",
+                "Note".yellow().bold(),
+                if options.frozen {
+                    " at the commit zoi.lock pins"
+                } else {
+                    ""
+                }
+            );
         }
 
         if let Some(repo_spec) = repo {
@@ -886,20 +1243,30 @@ impl<'a> Orchestrator<'a> {
                 );
             }
             sources_to_process = workspace.sources().to_vec();
-            for source in &sources_to_process {
-                crate::pkg::repo_install::print_prepared_source(source);
+            if !options.plan_json {
+                for source in &sources_to_process {
+                    crate::pkg::repo_install::print_prepared_source(source);
+                }
             }
             _repo_workspace = Some(workspace);
         }
 
         if sources_to_process.is_empty() {
-            if is_project_install && !options.plan_json {
+            if options.plan_json {
+                return emit_empty_plan(
+                    scope_override.unwrap_or_default(),
+                    options.frozen,
+                    options.retry,
+                    0
+                );
+            }
+            if is_project_install && missing_imports.is_empty() {
                 println!(
                     "{} zoi.lua declares no packages. Nothing to install.",
                     "::".bold().blue()
                 );
             }
-            return Ok(());
+            return Ok(Outcome::NothingToDo);
         }
 
         if options.purl {
@@ -918,7 +1285,7 @@ impl<'a> Orchestrator<'a> {
             sources_to_process = resolved_purls;
         }
 
-        let config = zoi_core::config::read_config().unwrap_or_default();
+        let config = zoi_core::config::read_config()?;
         let jobs = config.jobs.unwrap_or(3);
         rayon::ThreadPoolBuilder::new()
             .num_threads(jobs)
@@ -970,10 +1337,22 @@ impl<'a> Orchestrator<'a> {
                 )?
             };
 
-        let config = zoi_core::config::read_config().unwrap_or_default();
+        let config = zoi_core::config::read_config()?;
         let mut skipped_existing_count = 0usize;
         if !options.force {
             let mut to_remove = Vec::new();
+            // What is installed for each package in `to_remove`.
+            let mut kept: Vec<(String, types::InstallManifest)> = Vec::new();
+            // A plain project install keeps what is installed, and says so
+            // when the project asks for something else.
+            let project_lock = if is_project_install
+                && !options.frozen
+                && !options.plan_json
+            {
+                Some(project::lockfile::read_zoi_lock()?)
+            } else {
+                None
+            };
             for (pkg_id, node) in &graph.nodes {
                 // The request is built directly from the node instead of
                 // round-tripping through a source string because parsing
@@ -997,19 +1376,20 @@ impl<'a> Orchestrator<'a> {
                     && let Some(allowed) = &node.pkg.scopes
                     && !allowed.contains(&target_scope)
                 {
-                    let mut found = false;
+                    let mut found = None;
                     for scope in allowed {
-                        if !local::find_installed_manifests_matching(
+                        found = local::find_installed_manifests_matching(
                             &request_base,
                             *scope
                         )?
-                        .is_empty()
-                        {
-                            found = true;
+                        .into_iter()
+                        .next();
+                        if found.is_some() {
                             break;
                         }
                     }
-                    if found {
+                    if let Some(manifest) = found {
+                        kept.push((pkg_id.clone(), manifest));
                         to_remove.push(pkg_id.clone());
                         continue;
                     }
@@ -1082,7 +1462,11 @@ impl<'a> Orchestrator<'a> {
                 // file with another version is how such a package is
                 // upgraded (or downgraded).
                 let is_local = node.registry_handle == "local";
-                if is_direct && is_local && !already_at_target {
+                // A frozen install brings the project to the locked builds,
+                // so another build does not count as installed.
+                if (options.frozen || (is_direct && is_local))
+                    && !already_at_target
+                {
                     if !options.plan_json {
                         let current = installed
                             .first()
@@ -1103,9 +1487,47 @@ impl<'a> Orchestrator<'a> {
                     }
                     continue;
                 }
+                let mismatch = project_lock.as_ref().and_then(|lock| {
+                    unsatisfied_request(
+                        &installed,
+                        node,
+                        &sources_to_process,
+                        lock
+                    )
+                });
                 // Only the packages the user asked for are reported: an
                 // installed dependency being reused is the expected case.
-                if !options.plan_json && is_direct {
+                if let Some((file, wanted)) = mismatch {
+                    let current = installed
+                        .first()
+                        .map(types::InstallManifest::store_version)
+                        .unwrap_or_default();
+                    eprintln!(
+                        "{} '{}' is installed at {}, but {} asks for {}.",
+                        "Warning:".yellow().bold(),
+                        display_name.cyan(),
+                        current.yellow(),
+                        file,
+                        wanted.green()
+                    );
+                    let update = update_command(node, target_scope);
+                    // `--frozen` installs into the project only.
+                    if target_scope == types::Scope::Project {
+                        eprintln!(
+                            "   {} Run '{}' to install the version in \
+                             zoi.lock, or '{}' to update it.",
+                            "Hint:".bold().blue(),
+                            "zoi install --frozen".italic(),
+                            update.italic()
+                        );
+                    } else {
+                        eprintln!(
+                            "   {} Run '{}' to update it.",
+                            "Hint:".bold().blue(),
+                            update.italic()
+                        );
+                    }
+                } else if !options.plan_json && is_direct {
                     if already_at_target {
                         let full_spec =
                             format!("{}@{}", display_name, node.version);
@@ -1154,11 +1576,17 @@ impl<'a> Orchestrator<'a> {
                         println!(
                             "   {} To update it, run: {}",
                             "Hint:".bold().blue(),
-                            format!("zoi update {}", node.pkg.name).italic()
+                            update_command(node, target_scope).italic()
                         );
                     }
                 }
+                if let Some(manifest) = installed.into_iter().next() {
+                    kept.push((pkg_id.clone(), manifest));
+                }
                 to_remove.push(pkg_id.clone());
+            }
+            if !options.plan_json {
+                update_outdated_dependencies(&graph, &kept, options)?;
             }
             skipped_existing_count = to_remove.len();
 
@@ -1224,6 +1652,8 @@ impl<'a> Orchestrator<'a> {
                 }
             }
         }
+        // The checks from here to the download each list what is installed.
+        let kept_manifests = local::keep_manifests();
         // New builds that drop a library installed packages were linked
         // against would leave those unable to start: say so now.
         let breaks = zoi_install::abi_check::planned_breaks(&graph);
@@ -1232,6 +1662,26 @@ impl<'a> Orchestrator<'a> {
                 "{} These changes break installed packages:\n{}",
                 "Warning:".yellow().bold(),
                 zoi_install::abi_check::describe(&breaks).trim_end()
+            );
+        }
+        // Neither may a new build be one that an installed package does not
+        // accept. `--force` and a lockfile ask for exactly these builds.
+        let broken = zoi_install::requirements::broken_requirements(
+            &graph.nodes,
+            &local::get_installed_packages()?
+        );
+        if !broken.is_empty() {
+            let reasons = zoi_install::requirements::describe(&broken);
+            if !options.force && !options.frozen {
+                return Err(Code::Dependencies.mark(anyhow!(
+                    "{reasons}.\nUpdate or remove the packages that need \
+                     something else first, or use --force to install this \
+                     anyway."
+                )));
+            }
+            eprintln!(
+                "{} Some installed packages may stop working:\n{reasons}.",
+                "Warning:".yellow().bold()
             );
         }
         // The ZoiOS-only libraries left that may be installed privately,
@@ -1258,6 +1708,14 @@ impl<'a> Orchestrator<'a> {
         }
 
         if graph.nodes.is_empty() && non_zoi_deps.is_empty() {
+            if options.plan_json {
+                return emit_empty_plan(
+                    scope_override.unwrap_or_default(),
+                    options.frozen,
+                    options.retry,
+                    skipped_existing_count
+                );
+            }
             println!("\nAll requested packages are already installed.");
 
             // `--save` is still meaningful here. Installing a package into a
@@ -1268,7 +1726,7 @@ impl<'a> Orchestrator<'a> {
             //     zoi install --save node@20 # now pin it into zoi.lua
             //
             // Returning early without saving would make that silently a no-op.
-            if options.save {
+            if options.save && !options.dry_run {
                 // Everything was skipped as already-installed, so every
                 // requested source counts as successfully present.
                 save_requested_to_zoi_lua(&sources_to_process);
@@ -1281,22 +1739,7 @@ impl<'a> Orchestrator<'a> {
                     scope_override
                 )?;
             }
-            return Ok(());
-        }
-
-        if !options.dry_run {
-            if let Some(pm) = options.plugin_manager {
-                pm.set_context(scope_override.unwrap_or_default())?;
-            }
-            for node in graph.nodes.values() {
-                if let Some(pm) = options.plugin_manager {
-                    let pkg_val = pm
-                        .lua
-                        .to_value(&node.pkg)
-                        .map_err(|e: mlua::Error| anyhow!(e.to_string()))?;
-                    pm.trigger_hook("on_pre_install", Some(&pkg_val))?;
-                }
-            }
+            return Ok(Outcome::NothingToDo);
         }
 
         let mut direct_packages = Vec::new();
@@ -1344,6 +1787,7 @@ impl<'a> Orchestrator<'a> {
             preflight::check_graph(&graph, options.yes, &m_for_conflict_check)?;
             let _ = m_for_conflict_check.clear();
         }
+        drop(kept_manifests);
 
         if !options.plan_json {
             println!("{} Checking available disk space...", "::".bold().blue());
@@ -1362,13 +1806,13 @@ impl<'a> Orchestrator<'a> {
             let missing =
                 zoi_install::plan::missing_offline(&graph.nodes, &install_plan);
             if !missing.is_empty() {
-                return Err(anyhow!(
+                return Err(Code::Offline.mark(anyhow!(
                     "Zoi is offline, and these packages are not available \
                      here (not in --archives, a --pkg-dir or the cache):\n  \
                      {}\nAdd them to the package set with 'zoi download \
                      --deps' on a machine that is online.",
                     missing.join("\n  ")
-                ));
+                )));
             }
         }
 
@@ -1385,19 +1829,19 @@ impl<'a> Orchestrator<'a> {
                 &install_plan
             );
             if !unoffered.is_empty() {
-                return Err(anyhow!(
+                return Err(Code::NotFound.mark(anyhow!(
                     "No such version: {}.\nAsk for a version the registry \
                      offers, or build this one on this machine with --build.",
                     unoffered.join(", ")
-                ));
+                )));
             }
-            return Err(anyhow!(
+            return Err(Code::NotPublished.mark(anyhow!(
                 "Not published yet: {}.\nThe registry has the new recipe, but \
                  its build has not been uploaded (it is usually still being \
                  built). Try again later, or build it on this machine with \
                  --build.",
                 unpublished.join(", ")
-            ));
+            )));
         }
 
         let mut total_download_size: u64 = 0;
@@ -1423,6 +1867,25 @@ impl<'a> Orchestrator<'a> {
                 _ => {}
             }
         }
+
+        // With --deps-only the direct packages are not installed.
+        let done: HashMap<String, plan::InstallAction> = install_plan
+            .iter()
+            .filter(|(id, _)| {
+                !options.deps_only
+                    || graph.nodes.get(*id).is_some_and(|node| {
+                        !matches!(node.reason, types::InstallReason::Direct)
+                    })
+            })
+            .map(|(id, action)| (id.clone(), action.clone()))
+            .collect();
+        let space = zoi_install::space::file_system_needs(
+            &[zoi_install::space::SpacePlan {
+                nodes: &graph.nodes,
+                actions: &done
+            }],
+            &local::get_installed_packages()?
+        )?;
 
         if options.plan_json {
             let mut packages = Vec::new();
@@ -1469,11 +1932,19 @@ impl<'a> Orchestrator<'a> {
                     "installed_bytes": total_installed_size,
                     "skipped_existing": skipped_existing_count,
                 },
+                "disk_space": space
+                    .iter()
+                    .map(|need| json!({
+                        "path": need.path,
+                        "required_bytes": need.required,
+                        "available_bytes": need.available,
+                    }))
+                    .collect::<Vec<_>>(),
                 "packages": packages,
                 "non_zoi_dependencies": non_zoi_deps,
             });
-            println!("{}", serde_json::to_string_pretty(&plan_data)?);
-            return Ok(());
+            ux::emit_plan_json_v1("install", plan_data)?;
+            return Ok(Outcome::Planned);
         }
 
         if options.dry_run {
@@ -1499,30 +1970,22 @@ impl<'a> Orchestrator<'a> {
                     names(&dependencies)
                 );
             }
+            zoi_install::space::print(&space);
             println!(
                 "\n{} Dry-run: nothing was installed.",
                 "::".bold().yellow()
             );
-            return Ok(());
+            return Ok(Outcome::Planned);
         }
+
+        zoi_install::space::check(&space)?;
 
         // --- Phase 4: Transactional Execution ---
         let install_path =
             local::get_store_base_dir(scope_override.unwrap_or_default())?;
         std::fs::create_dir_all(&install_path)?;
 
-        let available_space =
-            zoi_core::utils::available_space(&install_path).unwrap_or(u64::MAX);
-
-        if total_installed_size > available_space {
-            return Err(anyhow!(
-                "Not enough disk space. Required: {}, Available: {}",
-                zoi_core::utils::format_bytes(total_installed_size),
-                zoi_core::utils::format_bytes(available_space)
-            ));
-        }
-
-        let config = zoi_core::config::read_config().unwrap_or_default();
+        let config = zoi_core::config::read_config()?;
 
         println!(
             "\n{} Packages ({})",
@@ -1642,6 +2105,7 @@ impl<'a> Orchestrator<'a> {
                 zoi_core::utils::format_bytes(total_installed_size)
             );
         }
+        zoi_install::space::print(&space);
 
         if options.verbose {
             let preflight =
@@ -1741,44 +2205,24 @@ impl<'a> Orchestrator<'a> {
         }
 
         let yes = options.yes;
-        if !zoi_core::utils::ask_for_confirmation(
-            "\nProceed with installation?",
-            yes
-        ) {
-            return Ok(());
+        if !crate::utils::confirm_command("\nProceed with installation?", yes)?
+        {
+            return Ok(Outcome::Declined);
         }
 
-        // Pre-install external (non-zoi) dependencies through their own
-        // package managers, mirroring `update.rs`. Without this they would be
-        // listed in the plan but never installed, which is exactly what made
-        // `--deps-only` a silent no-op.
-        if !non_zoi_deps.is_empty() {
-            println!(
-                "\n{} Installing external dependencies...",
-                "::".bold().blue()
-            );
-            let m_ext = MultiProgress::new();
-            let processed_deps = Mutex::new(HashSet::new());
-            let mut installed_deps_ext = Vec::new();
-            for dep_str in &non_zoi_deps {
-                let dep =
-                    crate::pkg::dependencies::parse_dependency_string(dep_str)?;
-                crate::pkg::install::dep_install::install_dependency(
-                    &dep,
-                    "install",
-                    scope_override.unwrap_or_default(),
-                    yes,
-                    options.all_optional,
-                    &processed_deps,
-                    &mut installed_deps_ext,
-                    Some(&m_ext)
-                )?;
+        // Only now: a plugin's hook can change things, and the checks and
+        // the user have agreed.
+        if let Some(pm) = options.plugin_manager {
+            pm.set_context(scope_override.unwrap_or_default())?;
+            for node in graph.nodes.values() {
+                let pkg_val = pm
+                    .lua
+                    .to_value(&node.pkg)
+                    .map_err(|e: mlua::Error| anyhow!(e.to_string()))?;
+                pm.trigger_hook("on_pre_install", Some(&pkg_val))?;
             }
         }
 
-        // Ordering is checked before anything starts: a cycle fails here
-        // rather than in the middle of the install.
-        graph.toposort()?;
         // A snapshot of `/` before system packages change, when the
         // `snapshots` setting asks for one (held until the command ends).
         let _snapshot = graph
@@ -1800,6 +2244,8 @@ impl<'a> Orchestrator<'a> {
                     &format!("zoi install {}", names.join(" "))
                 )
             });
+        // Ctrl+C from here on undoes what was installed.
+        let _interrupts = crate::interrupt::start();
         let transaction = Mutex::new(transaction::begin()?);
         let transaction_id = transaction
             .lock()
@@ -1827,7 +2273,7 @@ impl<'a> Orchestrator<'a> {
                     })
             })
         {
-            crate::cmd::post_transaction::retain_kernels_before_upgrade();
+            crate::cmd::post_transaction::retain_kernels_before_upgrade()?;
         }
 
         let verbose = options.verbose;
@@ -1840,6 +2286,7 @@ impl<'a> Orchestrator<'a> {
         // trusting the cache, so a re-published upstream archive replaces
         // stale cached bytes.
         let force_redownload = options.force;
+        let all_optional = options.all_optional;
 
         // Every package goes download -> verify -> install as soon as it
         // and its dependencies are ready (see `zoi_install::pipeline`).
@@ -1847,6 +2294,7 @@ impl<'a> Orchestrator<'a> {
         // builds, local archives and installs run on the `jobs` threads.
         // With --deps-only the direct packages are neither downloaded nor
         // installed.
+        let order = graph.install_order();
         let mut tasks: Vec<pipeline::Task> = graph
             .nodes
             .iter()
@@ -1856,8 +2304,7 @@ impl<'a> Orchestrator<'a> {
             })
             .map(|(id, _)| pipeline::Task {
                 id: id.clone(),
-                deps: graph
-                    .adj
+                deps: order
                     .get(id)
                     .map(|deps| deps.iter().cloned().collect())
                     .unwrap_or_default(),
@@ -1872,12 +2319,13 @@ impl<'a> Orchestrator<'a> {
             })
             .collect();
         tasks.sort_by(|a, b| a.id.cmp(&b.id));
-        // The system is not changed before every archive verified; a user
-        // or project install overlaps downloads with installs.
-        let gate = if graph
-            .nodes
-            .values()
-            .any(|node| node.pkg.scope == types::Scope::System)
+        // The system is not changed before every archive verified, and
+        // neither are files outside the package store; other user and
+        // project installs overlap downloads with installs. Dependencies
+        // outside Zoi change the system too, so they wait for the checks.
+        let gate = if !non_zoi_deps.is_empty()
+            || zoi_install::file_conflicts::gate(graph.nodes.values())
+                == pipeline::Gate::VerifyFirst
         {
             pipeline::Gate::VerifyFirst
         } else {
@@ -1900,6 +2348,9 @@ impl<'a> Orchestrator<'a> {
             tasks.len(),
             if tasks.len() == 1 { "" } else { "s" }
         );
+        progress::plan(plan::progress_sizes(tasks.iter().filter_map(|task| {
+            Some((graph.nodes.get(&task.id)?, install_plan.get(&task.id)?))
+        })));
         let m = MultiProgress::new();
 
         let prepare = |pkg_id: &str| -> Result<installer::PreparedNode> {
@@ -1925,9 +2376,27 @@ impl<'a> Orchestrator<'a> {
             )
         };
         // Before anything is installed: the libraries this system would load
-        // must define every symbol version the downloaded packages need.
+        // must define every symbol version the downloaded packages need, and
+        // no file of somebody else may be in the way.
         let verify_all =
             |prepared: &[(&str, &installer::PreparedNode)]| -> Result<()> {
+                progress::phase(Phase::Verify);
+                zoi_install::file_conflicts::check_prepared(
+                    prepared.iter().filter_map(|(id, prepared)| {
+                        Some((graph.nodes.get(*id)?, *prepared))
+                    }),
+                    yes
+                )?;
+                // Nothing is in the way: now what other package managers
+                // provide, before the first package that needs it (and with
+                // --deps-only, where no package may follow). Before the
+                // library check, as it can bring libraries.
+                install_external_dependencies(
+                    &non_zoi_deps,
+                    scope_override.unwrap_or_default(),
+                    yes,
+                    all_optional
+                )?;
                 let prepared: HashMap<String, installer::PreparedNode> =
                     prepared
                         .iter()
@@ -1967,25 +2436,23 @@ impl<'a> Orchestrator<'a> {
                 &prepared,
                 Some(&m),
                 yes,
-                verbose
+                verbose,
+                |operation| {
+                    transaction::record_operation(
+                        &mut *transaction.lock().map_err(|e| {
+                            anyhow!("Transaction mutex poisoned: {e}")
+                        })?,
+                        operation
+                    )
+                    .map_err(|e| anyhow!("Transaction recording failed: {e}"))
+                }
             )?;
             let direct = matches!(node.reason, types::InstallReason::Direct);
             if direct {
                 installed_manifests
                     .lock()
                     .map_err(|e| anyhow!("Installed manifests poisoned: {e}"))?
-                    .push(manifest.clone());
-            }
-            transaction::record_operation(
-                &mut *transaction
-                    .lock()
-                    .map_err(|e| anyhow!("Transaction mutex poisoned: {e}"))?,
-                types::TransactionOperation::Install {
-                    manifest: Box::new(manifest)
-                }
-            )
-            .map_err(|e| anyhow!("Transaction recording failed: {e}"))?;
-            if direct {
+                    .push(manifest);
                 successfully_installed_sources
                     .lock()
                     .map_err(|e| anyhow!("Installed sources poisoned: {e}"))?
@@ -1997,14 +2464,22 @@ impl<'a> Orchestrator<'a> {
         // A failure other than a package's (the final verification, an
         // ordering that cannot work): rolled back like a failed package.
         let mut stage_error: Option<anyhow::Error> = None;
-        if let Err(failures) = pipeline::run(
+        // Written once, before the transaction is committed or rolled back.
+        let records = crate::pkg::recorder::Batch::open();
+        let installed = pipeline::run(
             &tasks,
             gate,
             pipeline::Workers::from_config(),
             prepare,
             verify_all,
             install
-        ) {
+        );
+        drop(records);
+        // Why the package failed, if it is the only one: the reason (and its
+        // exit code) then is that of the whole install.
+        let mut only_error: Option<anyhow::Error> = None;
+        if let Err(failures) = installed {
+            let alone = failures.len() == 1;
             for failure in failures {
                 let Some(node) =
                     failure.id.as_ref().and_then(|id| graph.nodes.get(id))
@@ -2016,7 +2491,11 @@ impl<'a> Orchestrator<'a> {
                     || node.pkg.name.clone(),
                     |sub| format!("{}:{sub}", node.pkg.name)
                 );
-                eprintln!("Error installing {label}: {:#}", failure.error);
+                if alone {
+                    only_error = Some(failure.error);
+                } else {
+                    eprintln!("Error installing {label}: {:#}", failure.error);
+                }
                 failed_packages
                     .lock()
                     .expect("Failed packages mutex poisoned")
@@ -2036,10 +2515,12 @@ impl<'a> Orchestrator<'a> {
             {
                 return Err(e.context("Installation failed"));
             }
-            return Err(anyhow!(
-                "Installation failed for: {}",
-                failed.join(", ")
-            ));
+            let message =
+                format!("Installation failed for: {}", failed.join(", "));
+            return Err(match only_error {
+                Some(e) => e.context(message),
+                None => anyhow!(message)
+            });
         }
 
         // Global hooks (font cache, ldconfig, ...), alternatives and, for a
@@ -2050,7 +2531,7 @@ impl<'a> Orchestrator<'a> {
             scope_override.unwrap_or_default()
         );
 
-        if let Err(e) = transaction::commit(&transaction_id) {
+        if let Err(e) = crate::cmd::post_transaction::commit(&transaction_id) {
             eprintln!("{} Failed to commit transaction: {e}", "Error:".red());
             problems.push(format!("the transaction was not committed: {e}"));
         }
@@ -2064,6 +2545,7 @@ impl<'a> Orchestrator<'a> {
         // its zoi.lock entry, so `zoi doctor` can tell when the host stops
         // providing them.
         if !host_provided.is_empty() {
+            let _records = crate::pkg::recorder::Batch::open();
             for manifest in &installed_manifests_vec {
                 let base = format!("@{}/{}", manifest.repo, manifest.name);
                 let key = manifest.sub_package.as_ref().map_or_else(
@@ -2136,7 +2618,7 @@ impl<'a> Orchestrator<'a> {
         }) {
             crate::utils::warn_bin_dir_not_in_path();
         }
-        Ok(())
+        Ok(Outcome::Installed)
     }
 }
 
@@ -2207,6 +2689,84 @@ mod tests {
             "installed_files": []
         }))
         .expect("test manifest should deserialize")
+    }
+
+    /// `zoi.lock` with `@core/zoi:installer` at `version`, revision 1.
+    fn lock_with_installer(version: &str) -> types::ZoiLockV2 {
+        let mut lock = types::ZoiLockV2::default();
+        lock.installed_packages.insert(
+            "@core/zoi:installer".to_string(),
+            types::LockPackageDetailV2 {
+                name: "zoi".to_string(),
+                sub_package: Some("installer".to_string()),
+                repo: "core".to_string(),
+                version: version.to_string(),
+                revision: "1".to_string(),
+                ..Default::default()
+            }
+        );
+        lock
+    }
+
+    /// What `zoi.lua` (with the package at `spec`) and `lock` ask for when
+    /// `@core/zoi:installer` 1.5.0 is installed and 2.0.0 is the newest.
+    fn asked(
+        spec: &str,
+        lock: &types::ZoiLockV2
+    ) -> Option<(&'static str, String)> {
+        let mut node = installer_node("2.0.0");
+        node.pkg.versions =
+            Some(HashMap::from([("2".to_string(), "2.0.0".to_string())]));
+        unsatisfied_request(
+            &[installed_zoi(Some("installer"), "1.5.0")],
+            &node,
+            &[
+                "@core/other@9".to_string(),
+                format!("@core/zoi:installer{spec}")
+            ],
+            lock
+        )
+    }
+
+    #[test]
+    fn an_installed_version_zoi_lua_allows_is_no_mismatch() {
+        let empty = types::ZoiLockV2::default();
+        for spec in ["", "@1.5.0", "@1.5.0-1", "@>=1.0", "@stable", "@2"] {
+            assert_eq!(asked(spec, &empty), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn an_installed_version_zoi_lua_excludes_is_a_mismatch() {
+        let empty = types::ZoiLockV2::default();
+        for spec in ["2.0.0", "1.4.0", ">=2.0"] {
+            assert_eq!(
+                asked(&format!("@{spec}"), &empty),
+                Some(("zoi.lua", spec.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn an_installed_version_other_than_the_locked_one_is_a_mismatch() {
+        assert_eq!(asked("", &lock_with_installer("1.5.0")), None);
+        let lock = lock_with_installer("1.4.0");
+        assert_eq!(asked("", &lock), Some(("zoi.lock", "1.4.0-1".to_string())));
+        // One warning per package: zoi.lua comes first.
+        assert_eq!(
+            asked("@2.0.0", &lock),
+            Some(("zoi.lua", "2.0.0".to_string()))
+        );
+    }
+
+    #[test]
+    fn the_update_command_names_the_project_scope() {
+        let node = installer_node("2.0.0");
+        assert_eq!(
+            update_command(&node, types::Scope::Project),
+            "zoi update --scope project zoi"
+        );
+        assert_eq!(update_command(&node, types::Scope::User), "zoi update zoi");
     }
 
     /// The sub-packages (as `sub@version`) that installing `node` leaves at
@@ -2399,5 +2959,99 @@ mod tests {
             );
             assert_eq!(kept, vec!["pacman:go".to_string()]);
         }
+    }
+
+    /// The installed package `foo` at `version`.
+    fn installed_foo(version: &str) -> types::InstallManifest {
+        types::InstallManifest {
+            name: "foo".to_string(),
+            version: version.to_string(),
+            epoch: 0,
+            revision: "1".to_string(),
+            sub_package: None,
+            repo: "core".to_string(),
+            repo_type: "official".to_string(),
+            registry_handle: "zoidberg".to_string(),
+            package_type: types::PackageType::Package,
+            description: String::new(),
+            reason: types::InstallReason::Direct,
+            scope: types::Scope::User,
+            bins: None,
+            alternatives: None,
+            conflicts: None,
+            replaces: None,
+            provides: None,
+            detected_deps: None,
+            backup: None,
+            installed_dependencies: Vec::new(),
+            dependencies_v2: None,
+            chosen_options: Vec::new(),
+            chosen_optionals: Vec::new(),
+            install_method: None,
+            platform: String::new(),
+            service: None,
+            installed_files: Vec::new(),
+            file_digests: None,
+            signature_verified: false,
+            installed_size: None,
+            sandbox: None,
+            completions: None
+        }
+    }
+
+    /// Root's helper writes what the node says, so it has to say it.
+    #[test]
+    fn a_reinstalled_package_the_user_asked_for_stays_direct() {
+        let dependency = types::InstallReason::Dependency {
+            parent: "#zoidberg@core/app@1.0".to_string()
+        };
+        let mut node = test_node(Vec::new());
+        node.reason = dependency.clone();
+        let mut old = installed_foo("1.0");
+        assert_eq!(
+            keeping_direct(&node, Some(&old)).reason,
+            types::InstallReason::Direct
+        );
+        assert_eq!(keeping_direct(&node, None).reason, dependency);
+        old.reason = dependency.clone();
+        assert_eq!(keeping_direct(&node, Some(&old)).reason, dependency);
+    }
+
+    /// Rolling back a package that was installed before has to bring it
+    /// back, also when the same version was installed again, not remove it.
+    #[test]
+    fn installing_over_a_package_is_recorded_as_an_upgrade() {
+        for old in ["1.0", "2.0"] {
+            let operation = finished_operation(
+                Some(installed_foo(old)),
+                installed_foo("2.0")
+            );
+            assert!(
+                matches!(
+                    &operation,
+                    types::TransactionOperation::Upgrade {
+                        old_manifest,
+                        new_manifest
+                    } if old_manifest.version == old
+                        && new_manifest.version == "2.0"
+                ),
+                "{old}"
+            );
+        }
+        assert!(matches!(
+            finished_operation(None, installed_foo("2.0")),
+            types::TransactionOperation::Install { .. }
+        ));
+    }
+
+    /// A plan with nothing to do has the fields of every other plan.
+    #[test]
+    fn an_empty_plan_has_every_field() {
+        let plan = empty_plan(types::Scope::User, false, 3, 2);
+        let packages =
+            plan.get("packages").and_then(serde_json::Value::as_array);
+        assert_eq!(packages.map(Vec::len), Some(0));
+        assert_eq!(plan.pointer("/totals/skipped_existing"), Some(&json!(2)));
+        assert_eq!(plan.get("scope"), Some(&json!("User")));
     }
 }

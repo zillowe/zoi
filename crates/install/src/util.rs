@@ -343,6 +343,24 @@ pub fn resolve_url_placeholders(
         .replace("{platform}", platform)
 }
 
+/// The `repo.yaml` of the registry `registry_handle`, if it can be read.
+///
+/// # Errors
+///
+/// Returns an error if the database root cannot be determined.
+pub fn registry_config(
+    registry_handle: &str
+) -> Result<Option<types::RepoConfig>> {
+    if zoi_core::utils::is_mini_mode() && registry_handle == "zoidberg" {
+        return Ok(zoi_resolver::mini_resolve::fetch_registry_config().ok());
+    }
+    // Where resolution finds the registry: on a sysroot that is still empty,
+    // the host's synced copy. The target's own (missing) one made every
+    // archive look unpublished.
+    let registry = zoi_resolver::resolve::registry_dir(registry_handle)?;
+    Ok(zoi_core::config::read_repo_config(&registry).ok())
+}
+
 /// Finds prebuilt info for a package in the registry.
 ///
 /// # Errors
@@ -357,17 +375,7 @@ pub fn find_registry_info_for_package(
 ) -> Result<Option<types::PrebuiltInfo>> {
     let platform = zoi_core::utils::get_platform()?;
 
-    let repo_config =
-        if zoi_core::utils::is_mini_mode() && registry_handle == "zoidberg" {
-            zoi_resolver::mini_resolve::fetch_registry_config().ok()
-        } else {
-            // Where resolution finds the registry: on a sysroot that is
-            // still empty, the host's synced copy. The target's own
-            // (missing) one made every archive look unpublished.
-            let repo_db_path =
-                zoi_resolver::resolve::registry_dir(registry_handle)?;
-            zoi_core::config::read_repo_config(&repo_db_path).ok()
-        };
+    let repo_config = registry_config(registry_handle)?;
 
     let version =
         zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision);
@@ -447,15 +455,29 @@ pub(crate) fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
 /// not published but the old one is. Builds move to the new names as they
 /// are rebuilt.
 ///
-/// Only a 404 counts as missing, so offline or on network errors the
-/// full-version names are kept.
+/// Only a 404 counts as missing, so on network errors the full-version names
+/// are kept. Offline, the archives here decide: `zoi download` saves one
+/// under the name it is published under.
 fn uses_legacy_name(
     info: &types::PrebuiltInfo,
     legacy: &types::PrebuiltInfo
 ) -> bool {
-    !zoi_core::offline::is_offline()
-        && archive_missing_cached(info)
-        && !archive_missing_cached(legacy)
+    if zoi_core::offline::is_offline() {
+        return only_legacy_is_here(info, legacy, crate::plan::file_is_here);
+    }
+    archive_missing_cached(info) && !archive_missing_cached(legacy)
+}
+
+/// Whether `available` has the archive of `legacy` and not that of `info`.
+fn only_legacy_is_here(
+    info: &types::PrebuiltInfo,
+    legacy: &types::PrebuiltInfo,
+    available: impl Fn(&str) -> bool
+) -> bool {
+    let here = |info: &types::PrebuiltInfo| {
+        get_filename_from_url(&info.final_url).is_some_and(&available)
+    };
+    !here(info) && here(legacy)
 }
 
 /// The archive URLs a registry link names for a package. `legacy` uses the
@@ -617,17 +639,7 @@ pub fn find_delta_info(
         &pkg.revision
     );
 
-    let repo_config =
-        if zoi_core::utils::is_mini_mode() && registry_handle == "zoidberg" {
-            zoi_resolver::mini_resolve::fetch_registry_config().ok()
-        } else {
-            // Where resolution finds the registry: on a sysroot that is
-            // still empty, the host's synced copy. The target's own
-            // (missing) one made every archive look unpublished.
-            let repo_db_path =
-                zoi_resolver::resolve::registry_dir(registry_handle)?;
-            zoi_core::config::read_repo_config(&repo_db_path).ok()
-        };
+    let repo_config = registry_config(registry_handle)?;
 
     if let Some(repo_config) = repo_config {
         let mut delta_links_to_try = Vec::new();
@@ -779,7 +791,8 @@ pub fn get_package_sizes(
     if let Ok(Some((db_down, db_inst))) = db::get_package_sizes_from_db(
         registry_handle,
         &pkg.name,
-        pkg.sub_package.as_deref()
+        pkg.sub_package.as_deref(),
+        &pkg.repo
     ) {
         return (db_down, db_inst);
     }
@@ -816,7 +829,7 @@ pub fn get_package_sizes(
 mod tests {
     use zoi_core::types;
 
-    use super::{archive_candidate_urls, info_from_link};
+    use super::{archive_candidate_urls, info_from_link, only_legacy_is_here};
 
     #[test]
     fn legacy_names_use_the_plain_version() {
@@ -861,6 +874,12 @@ mod tests {
             legacy.hash_url.as_deref(),
             Some("https://example.org/core.tool/1.2.0/tool-1.2.0.zpa.hash")
         );
+
+        // Offline, the file that is here decides, the new name first.
+        let old = "tool-1.2.0-linux-amd64.zpa";
+        assert!(only_legacy_is_here(&info, &legacy, |file| file == old));
+        assert!(!only_legacy_is_here(&info, &legacy, |_| true));
+        assert!(!only_legacy_is_here(&info, &legacy, |_| false));
     }
 
     #[test]

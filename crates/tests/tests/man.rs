@@ -134,9 +134,7 @@ fn test_man_resolution_by_provides() {
     fs::write(version_dir.join("man.md"), "# Manual Content")
         .expect("unwrap failed");
 
-    let latest_path = pkg_path.join("latest");
-    zoi::utils::symlink_file(&version_dir, &latest_path)
-        .expect("unwrap failed");
+    zoi_core::utils::link_latest(&pkg_path, "1.0.0").expect("unwrap failed");
 
     let (resolved_pkg, resolved_handle) =
         man::resolve_package_for_man(bin_name).expect("unwrap failed");
@@ -180,9 +178,7 @@ fn test_gather_local_manual_pages() {
         .expect("unwrap failed");
     fs::write(share_man.join("extra.md"), "# Extra").expect("unwrap failed");
 
-    let latest_path = pkg_path.join("latest");
-    zoi::utils::symlink_file(&version_dir, &latest_path)
-        .expect("unwrap failed");
+    zoi_core::utils::link_latest(&pkg_path, "1.0.0").expect("unwrap failed");
 
     let pages = man::gather_manual_pages(&pkg, Some(handle), false)
         .expect("unwrap failed");
@@ -262,9 +258,7 @@ fn test_man_run_raw() {
     fs::write(version_dir.join("man.md"), "# Manual Content")
         .expect("unwrap failed");
 
-    let latest_path = pkg_path.join("latest");
-    zoi::utils::symlink_file(&version_dir, &latest_path)
-        .expect("unwrap failed");
+    zoi_core::utils::link_latest(&pkg_path, "1.0.0").expect("unwrap failed");
 
     let res = man::run(pkg_name, false, true, None);
     assert!(res.is_ok(), "man run raw should succeed: {:?}", res.err());

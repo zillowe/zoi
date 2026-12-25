@@ -4,6 +4,8 @@
 use clap_complete::Shell;
 use zoi::cmd::complete::{filter, format_candidate, split_version};
 
+mod common;
+
 fn candidates() -> Vec<(String, String)> {
     [
         ("@core/zoi", "Package manager"),
@@ -74,4 +76,82 @@ fn an_at_after_the_package_completes_its_version() {
     assert_eq!(split_version("@core/rust"), None);
     assert_eq!(split_version("#zoidberg@core/rust"), None);
     assert_eq!(split_version("rust"), None);
+}
+
+/// Zoi's own completions go where the shells look, not into Zoi's
+/// directories.
+#[cfg(unix)]
+#[test]
+fn completions_are_installed_where_shells_read_them() {
+    use zoi::cli::SetupScope;
+    use zoi::cmd::shell::get_completion_path;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    ctx.set_env_var("XDG_DATA_HOME", "/data");
+    ctx.set_env_var("XDG_CONFIG_HOME", "/config");
+    for (shell, path) in [
+        (Shell::Bash, "/data/bash-completion/completions/zoi"),
+        (Shell::Fish, "/data/fish/vendor_completions.d/zoi.fish"),
+        (Shell::Elvish, "/config/elvish/lib/zoi.elv")
+    ] {
+        assert_eq!(
+            get_completion_path(shell, SetupScope::User).expect("path"),
+            std::path::Path::new(path)
+        );
+    }
+}
+
+/// Setting up PowerShell twice leaves the profile's own content first and
+/// one line loading the completions.
+#[test]
+fn a_powershell_profile_loads_the_completions_once() {
+    use zoi::cmd::shell::load_from_profile;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let profile = dir.path().join("profile.ps1");
+    let script = dir.path().join("it's").join("zoi.ps1");
+    std::fs::write(&profile, "Set-Alias ll ls").expect("profile");
+
+    assert!(load_from_profile(&profile, &script).expect("first setup"));
+    assert!(!load_from_profile(&profile, &script).expect("second setup"));
+
+    let content = std::fs::read_to_string(&profile).expect("profile");
+    assert!(content.starts_with("Set-Alias ll ls\n"));
+    assert_eq!(content.matches("zoi.ps1").count(), 1);
+    assert!(
+        content.contains("it''s"),
+        "quoted for PowerShell: {content}"
+    );
+}
+
+/// `zoi shell --remove` takes back what `zoi shell` did, and nothing else.
+#[cfg(unix)]
+#[test]
+fn removing_the_shell_setup_leaves_what_was_there_before() {
+    use zoi::cli::SetupScope;
+    use zoi::cmd::shell::{get_completion_path, remove, run};
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let home = tempfile::tempdir().expect("temp dir");
+    ctx.set_env_var("HOME", home.path());
+    ctx.remove_env_var("ZDOTDIR");
+    let profile = home.path().join(".zshrc");
+    let before = "alias ll='ls -l'\neval \"$(zoi shell --hook zsh)\"\n";
+    std::fs::write(&profile, before).expect("profile");
+    let script =
+        get_completion_path(Shell::Zsh, SetupScope::User).expect("path");
+    let content = || std::fs::read_to_string(&profile).expect("profile");
+
+    run(Shell::Zsh, SetupScope::User).expect("setup");
+    assert!(script.exists());
+    assert_ne!(content(), before);
+    remove(Shell::Zsh, SetupScope::User).expect("remove");
+    assert!(!script.exists());
+    assert_eq!(content(), before);
+    remove(Shell::Zsh, SetupScope::User).expect("nothing left to remove");
+
+    // Completions from elsewhere are not Zoi's to remove.
+    std::fs::write(&script, "#compdef zoi\n").expect("script");
+    remove(Shell::Zsh, SetupScope::User).expect("remove");
+    assert!(script.exists());
 }

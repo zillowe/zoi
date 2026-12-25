@@ -146,5 +146,6 @@ impl InstallArgs {
             self.keep_siblings,
             None
         )
+        .map(|_| ())
     }
 }

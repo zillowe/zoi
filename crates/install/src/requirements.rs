@@ -1,0 +1,242 @@
+//! What the installed packages need from the ones a transaction replaces.
+//!
+//! The solver knows what the packages it installs need. The installed
+//! packages that stay as they are have requirements too: a library may not
+//! be replaced with a version one of them does not accept. Their manifests
+//! record what they declared, so this needs no registry.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use zoi_core::types::InstallManifest;
+use zoi_deps::DepExpr;
+use zoi_resolver::resolve::{self, PackageRequest};
+
+use crate::pubgrub::{build_in_range, condition_holds, entry_expr};
+use crate::resolver::InstallNode;
+
+/// A requirement of an installed package that a new build does not meet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenRequirement {
+    /// The graph node ID of the new build.
+    pub node: String,
+    /// The package it is a build of, as `@repo/name[:sub]`.
+    pub package: String,
+    /// Its full version.
+    pub version: String,
+    /// The installed package that stays, as `@repo/name[:sub]`.
+    pub needed_by: String,
+    /// The dependency as that package declares it (`@core/lib@<2`).
+    pub needs: String
+}
+
+impl fmt::Display for BrokenRequirement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} needs {}, which {} {} is not",
+            self.needed_by, self.needs, self.package, self.version
+        )
+    }
+}
+
+/// `broken` for people, one per line.
+#[must_use]
+pub fn describe(broken: &[BrokenRequirement]) -> String {
+    let lines: Vec<String> = broken.iter().map(ToString::to_string).collect();
+    lines.join(";\n")
+}
+
+/// A package on the system, before or after the transaction.
+#[derive(Clone, Copy)]
+struct Build<'a> {
+    /// Its repository.
+    repo: &'a str,
+    /// Its name.
+    name: &'a str,
+    /// Its sub-package.
+    sub: Option<&'a str>,
+    /// Its epoch.
+    epoch: u32,
+    /// Its version, without epoch and revision.
+    version: &'a str
+}
+
+impl Build<'_> {
+    /// Whether `request` asks for this package, in whatever version.
+    fn is_asked_for(&self, request: &PackageRequest) -> bool {
+        request.name.eq_ignore_ascii_case(self.name)
+            && request.repo.as_deref().is_none_or(|repo| {
+                repo.trim_start_matches('@')
+                    .eq_ignore_ascii_case(self.repo.trim_start_matches('@'))
+            })
+            && request
+                .sub_package
+                .as_deref()
+                .filter(|sub| !sub.is_empty())
+                .is_none_or(|sub| {
+                    self.sub.is_some_and(|own| own.eq_ignore_ascii_case(sub))
+                })
+    }
+}
+
+/// The package a dependency term asks for, with its version. `None` when it
+/// is another manager's or does not ask for a version.
+fn versioned_request(term: &str) -> Option<(PackageRequest, String)> {
+    let dependency = zoi_deps::parse_dependency_string(term).ok()?;
+    if dependency.manager != "zoi" {
+        return None;
+    }
+    let mut request = resolve::parse_source_string(dependency.package).ok()?;
+    let version = dependency.version_str.or(request.version_spec.take())?;
+    Some((request, version))
+}
+
+/// Whether `builds` meet the dependency `expr`. A term about a package that
+/// is not among them is met: something else provides it. `present` are the
+/// keys of the installed packages, for conditions.
+fn is_met<S: std::hash::BuildHasher>(
+    expr: &DepExpr,
+    builds: &[Build<'_>],
+    present: &std::collections::HashSet<String, S>
+) -> bool {
+    let met = |expr: &DepExpr| is_met(expr, builds, present);
+    let branch = |chosen: Option<&DepExpr>| chosen.is_none_or(met);
+    match expr {
+        DepExpr::Term(term) => {
+            let Some((request, version)) = versioned_request(term) else {
+                return true;
+            };
+            let mut asked = builds
+                .iter()
+                .filter(|build| build.is_asked_for(&request))
+                .peekable();
+            asked.peek().is_none()
+                || asked.any(|build| {
+                    build_in_range(build.version, build.epoch, Some(&version))
+                })
+        }
+        DepExpr::Or(items) => items.iter().any(met),
+        DepExpr::And(items) | DepExpr::With(items) => items.iter().all(met),
+        DepExpr::If {
+            then,
+            condition,
+            otherwise
+        } => branch(if condition_holds(condition, present) {
+            Some(then.as_ref())
+        } else {
+            otherwise.as_deref()
+        }),
+        DepExpr::Unless {
+            then,
+            condition,
+            otherwise
+        } => branch(if condition_holds(condition, present) {
+            otherwise.as_deref()
+        } else {
+            Some(then.as_ref())
+        })
+    }
+}
+
+/// The requirements of packages in `installed` that are met now and would
+/// not be once `nodes` are installed over them.
+///
+/// Packages that `nodes` replace are left out: the solver looked after what
+/// their new builds need. So is a requirement that is not met now either.
+#[must_use]
+pub fn broken_requirements<S: std::hash::BuildHasher>(
+    nodes: &HashMap<String, InstallNode, S>,
+    installed: &[InstallManifest]
+) -> Vec<BrokenRequirement> {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    // Each new build that replaces an installed one, as it is afterwards.
+    let mut replaced: Vec<(&String, &InstallNode, Build<'_>)> = Vec::new();
+    let mut staying = Vec::new();
+    for manifest in installed {
+        let build = Build {
+            repo: &manifest.repo,
+            name: &manifest.name,
+            sub: manifest.sub_package.as_deref(),
+            epoch: manifest.epoch,
+            version: &manifest.version
+        };
+        before.push(build);
+        if let Some((id, node)) = nodes
+            .iter()
+            .find(|(_, node)| crate::abi_check::replaces(node, manifest))
+        {
+            let new = Build {
+                epoch: node.pkg.epoch,
+                version: &node.version,
+                ..build
+            };
+            after.push(new);
+            replaced.push((id, node, new));
+        } else {
+            after.push(build);
+            staying.push(manifest);
+        }
+    }
+    if replaced.is_empty() {
+        return Vec::new();
+    }
+
+    let present = crate::pubgrub::installed_keys();
+    let mut broken = Vec::new();
+    for manifest in staying {
+        let declared = manifest
+            .dependencies_v2
+            .iter()
+            .flat_map(|dependencies| &dependencies.runtime);
+        for entry in declared {
+            let Ok(expr) = entry_expr(entry) else {
+                continue;
+            };
+            if is_met(&expr, &after, &present)
+                || !is_met(&expr, &before, &present)
+            {
+                continue;
+            }
+            // The new builds it does not accept.
+            for (id, node, build) in &replaced {
+                let refused =
+                    expr.terms().into_iter().filter_map(versioned_request).any(
+                        |(request, version)| {
+                            build.is_asked_for(&request)
+                                && !build_in_range(
+                                    build.version,
+                                    build.epoch,
+                                    Some(&version)
+                                )
+                        }
+                    );
+                if refused {
+                    broken.push(BrokenRequirement {
+                        node: (*id).clone(),
+                        package: crate::compat::display_name(node),
+                        version: zoi_core::version::display_version(
+                            node.pkg.epoch,
+                            &node.version,
+                            &node.revision
+                        ),
+                        needed_by: crate::abi_check::manifest_name(manifest),
+                        needs: entry
+                            .strip_prefix("zoi:")
+                            .unwrap_or(entry)
+                            .to_string()
+                    });
+                }
+            }
+        }
+    }
+    broken.sort_by(|a, b| {
+        (&a.package, &a.needed_by, &a.needs).cmp(&(
+            &b.package,
+            &b.needed_by,
+            &b.needs
+        ))
+    });
+    broken
+}

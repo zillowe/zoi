@@ -32,7 +32,7 @@ pub struct PlannedBreak {
 }
 
 /// `@repo/name[:sub]` of an installed package.
-fn manifest_name(manifest: &InstallManifest) -> String {
+pub(crate) fn manifest_name(manifest: &InstallManifest) -> String {
     match &manifest.sub_package {
         Some(sub) => format!("@{}/{}:{sub}", manifest.repo, manifest.name),
         None => format!("@{}/{}", manifest.repo, manifest.name)
@@ -56,7 +56,7 @@ fn required_capabilities(
 }
 
 /// Whether `node` installs a new build of the package `manifest` records.
-fn replaces(node: &InstallNode, manifest: &InstallManifest) -> bool {
+pub(crate) fn replaces(node: &InstallNode, manifest: &InstallManifest) -> bool {
     node.pkg.name == manifest.name
         && node.pkg.repo == manifest.repo
         && node.sub_package == manifest.sub_package

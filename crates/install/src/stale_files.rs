@@ -8,9 +8,10 @@
 //! when `usr/sbin` links to `bin`), files another package owns, configuration
 //! files the user changed, the package store and non-empty directories.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use colored::Colorize;
 use rusqlite::Connection;
@@ -18,6 +19,88 @@ use zoi_core::{hash, types, utils};
 use zoi_db as db;
 
 use crate::pkg_install::real_location;
+
+/// The files this process installed, by the package they belong to (see
+/// [`claim_files`]).
+static CLAIMED: Mutex<Option<HashMap<String, HashSet<PathBuf>>>> =
+    Mutex::new(None);
+
+/// Names a package for [`claim_files`].
+#[must_use]
+pub fn claimant(
+    registry_handle: &str,
+    repo: &str,
+    name: &str,
+    sub_package: Option<&str>,
+    scope: types::Scope
+) -> String {
+    let sub = sub_package.unwrap_or_default();
+    format!("{scope:?} #{registry_handle}@{repo}/{name}:{sub}").to_lowercase()
+}
+
+/// Notes that `package` (see [`claimant`]) is about to install `files`, all
+/// it has outside the package store.
+///
+/// Packages are installed in parallel, and the file database learns about
+/// one only when it is done: a file that moved from one package to another
+/// would look unowned to [`remove_dropped`] until then, and be deleted.
+/// [`crate::file_conflicts::check_prepared`] claims the files of a whole
+/// transaction before its first package is installed.
+pub fn claim_files<'a>(
+    package: String,
+    files: impl IntoIterator<Item = &'a Path>
+) {
+    claim_real(package, files.into_iter().map(real_location).collect());
+}
+
+/// [`claim_files`] with the real places of the files (see [`real_location`]).
+pub(crate) fn claim_real(package: String, files: HashSet<PathBuf>) {
+    CLAIMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_default()
+        .insert(package, files);
+}
+
+/// The files the installed build `previous` has that other packages claimed
+/// (see [`claim_files`]). The process that installs its new build has to know
+/// them, if it is not this one.
+#[must_use]
+pub fn claimed_from(previous: &types::InstallManifest) -> Vec<PathBuf> {
+    let own_name = claimant_of(previous);
+    let claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let others: Vec<&HashSet<PathBuf>> = claimed
+        .iter()
+        .flatten()
+        .filter(|(package, _)| **package != own_name)
+        .map(|(_, files)| files)
+        .collect();
+    if others.is_empty() {
+        return Vec::new();
+    }
+    previous
+        .installed_files
+        .iter()
+        .filter(|tracked| !tracked.starts_with("${pkgstore}"))
+        .filter_map(|tracked| {
+            utils::expand_placeholders(tracked, Path::new(""), previous.scope)
+                .ok()
+        })
+        .map(|path| real_location(Path::new(&path)))
+        .filter(|path| others.iter().any(|files| files.contains(path)))
+        .collect()
+}
+
+/// [`claimant`] of the package `manifest` records.
+fn claimant_of(manifest: &types::InstallManifest) -> String {
+    claimant(
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        manifest.sub_package.as_deref(),
+        manifest.scope
+    )
+}
 
 /// What [`remove_dropped`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -45,8 +128,8 @@ fn in_package_store(
 ///
 /// A file stays when the new build installs the same file under another
 /// path, when the file database (`conn`, already holding the new build's
-/// rows for `package_id`) lists another owner, or when it is a configuration
-/// file
+/// rows for `package_id`) lists another owner, when another package installs
+/// it in this run ([`claim_files`]), or when it is a configuration file
 /// (`backup`) whose content no longer matches the digest recorded at install.
 /// Directories are removed only when that leaves them empty, deepest first;
 /// a symlink to a directory is never removed.
@@ -81,6 +164,22 @@ pub fn remove_dropped(
         .map(String::as_str)
         .collect();
 
+    let own_name = claimant(
+        &current.registry_handle,
+        &current.repo,
+        &current.name,
+        current.sub_package.as_deref(),
+        scope
+    );
+    // Held while files are removed: a package that claims one meanwhile
+    // writes it after that.
+    let claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let claimed_by_other = |path: &Path| {
+        claimed.iter().flatten().any(|(package, files)| {
+            *package != own_name && files.contains(path)
+        })
+    };
+
     let mut dirs = Vec::new();
     for tracked in &previous.installed_files {
         if still_installed.contains(tracked.as_str()) {
@@ -89,8 +188,10 @@ pub fn remove_dropped(
         let Some(path) = expand(tracked) else {
             continue;
         };
+        let real = real_location(&path);
         if in_package_store(tracked, &path, store.as_deref())
-            || current_real.contains(&real_location(&path))
+            || current_real.contains(&real)
+            || claimed_by_other(&real)
         {
             continue;
         }
@@ -126,6 +227,7 @@ pub fn remove_dropped(
             result.removed.push(path);
         }
     }
+    drop(claimed);
 
     // Deepest first, so a parent is empty once its children are gone.
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));

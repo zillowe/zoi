@@ -13,8 +13,12 @@ pub mod compat;
 pub mod create;
 /// Module for installing dependencies.
 pub mod dep_install;
+/// Files of other packages or the user that an install would overwrite.
+pub mod file_conflicts;
 /// Module for the main installer logic.
 pub mod installer;
+/// What an install changes, to undo it if it does not finish.
+pub mod journal;
 /// Module for managing lockfiles.
 pub mod lockfile;
 /// Module for package manifests.
@@ -35,12 +39,16 @@ pub mod private_lib;
 pub mod pubgrub;
 /// Falling back to a package's last published build in `--pure` sysroots.
 pub mod published;
+/// What the installed packages need from the ones a transaction replaces.
+pub mod requirements;
 /// Module for resolving dependencies.
 pub mod resolver;
 /// Module for managing services.
 pub mod service;
 /// Module for creating shims.
 pub mod shim;
+/// Checking that an install or update fits on the disk.
+pub mod space;
 /// Files an upgrade no longer installs.
 pub mod stale_files;
 /// Utility functions.

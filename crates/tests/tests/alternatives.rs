@@ -82,8 +82,7 @@ fn entry(
 /// Writes a manifest into the target's package store, mirroring the layout
 /// `zoi-resolver` produces: `<store>/<hash>-<name>/<version>/manifest.json`.
 fn install_into_store(root: &Path, manifest: &InstallManifest) {
-    let dir = root
-        .join("var/lib/zoi/pkgs/store")
+    let dir = zoi::alternatives::system_store_in(root)
         .join(format!(
             "0123456789abcdef0123456789abcdef-{}",
             manifest.name
@@ -99,8 +98,7 @@ fn install_into_store(root: &Path, manifest: &InstallManifest) {
 
 /// Removes a package's store directory, simulating an uninstall.
 fn remove_from_store(root: &Path, name: &str) {
-    let dir = root
-        .join("var/lib/zoi/pkgs/store")
+    let dir = zoi::alternatives::system_store_in(root)
         .join(format!("0123456789abcdef0123456789abcdef-{name}"));
     let _ = fs::remove_dir_all(dir);
 }
@@ -412,8 +410,7 @@ fn a_corrupt_manifest_does_not_panic() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let root = tmp.path();
 
-    let dir = root
-        .join("var/lib/zoi/pkgs/store")
+    let dir = zoi::alternatives::system_store_in(root)
         .join("0123456789abcdef0123456789abcdef-broken")
         .join("1.0.0");
     fs::create_dir_all(&dir).expect("mkdir");
@@ -441,8 +438,7 @@ fn a_missing_manifest_is_treated_as_not_installed() {
 
     // The manifest disappears without the index being updated, as can happen
     // after a crash. The alternative must not be left registered.
-    let dir = root
-        .join("var/lib/zoi/pkgs/store")
+    let dir = zoi::alternatives::system_store_in(root)
         .join("0123456789abcdef0123456789abcdef-gawk");
     fs::remove_dir_all(&dir).expect("remove");
 
@@ -556,4 +552,75 @@ fn a_package_without_the_field_deserialises_cleanly() {
 
     let manifest = manifest_with("gawk", vec![]);
     assert!(manifest.alternatives.is_none());
+}
+
+/// Recipes write paths as `${usrroot}/...`, and one package's mistake does
+/// not keep the others from registering.
+#[test]
+fn placeholders_are_resolved_and_a_bad_package_stops_no_other() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    make_binary(root, "/usr/bin/mawk");
+    install_into_store(
+        root,
+        &manifest_with("bad", vec![entry("sh", "bin/dash", "/bin/sh", 1)])
+    );
+    install_into_store(
+        root,
+        &manifest_with(
+            "mawk",
+            vec![entry(
+                "awk",
+                "${usrroot}/usr/bin/mawk",
+                "${usrroot}/usr/bin/awk",
+                50
+            )]
+        )
+    );
+
+    let err = zoi::alternatives::reconcile_in(
+        root,
+        &["bad".to_string(), "mawk".to_string()]
+    )
+    .expect_err("the bad package is reported");
+    assert!(err.to_string().contains("bad: "), "{err}");
+    assert!(
+        read_link(root, "/etc/alternatives/awk").ends_with("/usr/bin/mawk")
+    );
+    assert!(read_link(root, "/usr/bin/awk").ends_with("/etc/alternatives/awk"));
+
+    // Registered in the form it is compared in, so nothing is stale.
+    assert_eq!(
+        reconcile_in(root, &["mawk".to_string()]),
+        [] as [std::string::String; 0]
+    );
+}
+
+/// A package that stops using alternatives and ships the command itself
+/// keeps the file it just installed.
+#[test]
+fn a_file_that_replaced_the_link_is_kept() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    make_binary(root, "/usr/bin/gawk");
+    install_into_store(
+        root,
+        &manifest_with(
+            "gawk",
+            vec![entry("awk", "/usr/bin/gawk", "/usr/bin/awk", 100)]
+        )
+    );
+    reconcile_in(root, &["gawk".to_string()]);
+
+    let link = root.join("usr/bin/awk");
+    fs::remove_file(&link).expect("the link goes");
+    make_binary(root, "/usr/bin/awk");
+    install_into_store(root, &manifest_with("gawk", vec![]));
+    reconcile_in(root, &["gawk".to_string()]);
+
+    assert!(link.is_file() && !link.is_symlink());
+    assert_eq!(
+        zoi::alternatives::list_in(root).expect("list"),
+        [] as [zoi::alternatives::AlternativeGroup; 0]
+    );
 }

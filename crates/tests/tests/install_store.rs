@@ -8,16 +8,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tempfile::tempdir;
+use zoi_core::types::{self, InstallReason, Scope, ScopeMapping};
+#[cfg(unix)]
 use zoi_core::types::{
-    self, InstallReason, MappedDir, MappedFile, PoolFileEntry,
-    PooledZpaManifest, Scope, ScopeMapping, SubPackageMapping
+    MappedDir, MappedFile, PoolFileEntry, PooledZpaManifest, SubPackageMapping
 };
+#[cfg(unix)]
 use zoi_install::archive_trust;
 use zoi_resolver::local;
 
 mod common;
 
 /// Writes a tar + zstd archive holding the given regular-file entries.
+#[cfg(unix)]
 fn write_archive(path: &Path, entries: &[(&str, &[u8])]) {
     let file = fs::File::create(path).expect("create archive");
     let encoder = zstd::stream::write::Encoder::new(file, 0)
@@ -65,7 +68,8 @@ fn build_package(
     let mut prepare = String::new();
     let mut package = String::from("    zmkdir(\"${pkgstore}/share\")\n");
     for file in files {
-        writeln!(prepare, "    cmd(\"printf '{file}' > {file}\")")
+        let write = common::shell_write(&format!("'{file}'"), file);
+        writeln!(prepare, "    cmd([[{write}]])")
             .expect("writing to a String cannot fail");
         writeln!(
             package,
@@ -209,7 +213,8 @@ fn pooled_install_leaves_existing_dirs_alone_and_masks_modes() {
             mode: 0o4755,
             mtime: None,
             owner: None,
-            group: None
+            group: None,
+            capabilities: None
         }],
         symlinks: Vec::new(),
         dirs: vec![
@@ -548,7 +553,8 @@ fn system_installs_keep_setuid_and_sticky_bits() {
             mode: 0o4755,
             mtime: None,
             owner: None,
-            group: None
+            group: None,
+            capabilities: None
         }],
         symlinks: Vec::new(),
         dirs: vec![MappedDir {

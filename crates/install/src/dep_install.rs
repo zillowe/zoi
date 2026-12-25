@@ -349,7 +349,8 @@ fn install_aur_dependency(dep: &Dependency, yes: bool) -> Result<()> {
         makepkg_cmd.arg("--noconfirm");
     }
 
-    let install_status = makepkg_cmd.status()?;
+    let install_status =
+        zoi_core::process::outlive_hangup(&mut makepkg_cmd).status()?;
     if !install_status.success() {
         return Err(anyhow!("makepkg failed for {}", dep.package));
     }
@@ -438,6 +439,53 @@ fn enter_installation(package: &str) -> Result<InstallingGuard> {
     Ok(InstallingGuard)
 }
 
+/// The parent to give [`install_dependency`] for what is installed only to
+/// build a package. Nothing installed needs such a package afterwards, so it
+/// is recorded as a dependency without a dependent, which `zoi autoremove`
+/// offers to remove.
+pub const FOR_BUILD: &str = "unknown";
+
+/// Records the packages `graph` was resolved for as dependencies that
+/// nothing installed needs (see [`FOR_BUILD`]), not as asked for by the user.
+fn mark_for_build(graph: &mut crate::resolver::DependencyGraph) {
+    for node in graph.nodes.values_mut() {
+        if matches!(node.reason, types::InstallReason::Direct) {
+            node.reason = types::InstallReason::Dependency {
+                parent: FOR_BUILD.to_string()
+            };
+        }
+    }
+}
+
+/// The installed packages that are the dependency `name`, and the source it
+/// is installed from when there is none: its exact ID when others provide the
+/// name or several have it (see [`crate::resolver::exact_dependency`], also
+/// for `others`). An installed provider then counts as installed.
+///
+/// # Errors
+///
+/// Returns an error if `name` cannot be parsed or the store cannot be read.
+fn installed_or_exact(
+    name: String,
+    others: &[String],
+    scope: types::Scope,
+    yes: bool
+) -> Result<(String, Vec<types::InstallManifest>)> {
+    let request = resolve::parse_source_string(&name)?;
+    let installed = local::find_installed_manifests_matching(&request, scope)?;
+    if !installed.is_empty() {
+        return Ok((name, installed));
+    }
+    let exact =
+        crate::resolver::exact_dependency(&name, others, Some(scope), yes);
+    if exact == name {
+        return Ok((name, installed));
+    }
+    let request = resolve::parse_source_string(&exact)?;
+    let installed = local::find_installed_manifests_matching(&request, scope)?;
+    Ok((exact, installed))
+}
+
 /// Installs a Zoi-native dependency.
 fn install_zoi_dependency<S: std::hash::BuildHasher>(
     dep: &Dependency,
@@ -453,8 +501,8 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
     } else {
         dep.package.to_string()
     };
-    let req = resolve::parse_source_string(&zoi_dep_name)?;
-    let mut manifests = local::find_installed_manifests_matching(&req, scope)?;
+    let (zoi_dep_name, mut manifests) =
+        installed_or_exact(zoi_dep_name, &[], scope, yes)?;
     if let Some(manifest) = if manifests.len() == 1 {
         Some(manifests.remove(0))
     } else {
@@ -464,6 +512,9 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
             "Zoi package '{}' is already installed (version {}). Skipping.",
             dep.package, manifest.version
         );
+        if parent_id == FOR_BUILD {
+            return Ok(());
+        }
         let package_dir = local::get_package_dir(
             scope,
             &manifest.registry_handle,
@@ -477,7 +528,7 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
     println!("Not installed. Proceeding with zoi installation...");
     let _installing = enter_installation(dep.package)?;
 
-    let (graph, _) = match crate::resolver::resolve_dependency_graph(
+    let (mut graph, _) = match crate::resolver::resolve_dependency_graph(
         std::slice::from_ref(&zoi_dep_name),
         Some(scope),
         false,
@@ -497,6 +548,9 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
 
     if graph.nodes.is_empty() {
         return Ok(());
+    }
+    if parent_id == FOR_BUILD {
+        mark_for_build(&mut graph);
     }
 
     let install_plan =
@@ -537,6 +591,11 @@ pub fn install_zoi_dependencies(
     let processed = Mutex::new(HashSet::new());
     let mut installed_ids = Vec::new();
     let mut names = Vec::new();
+    let all: Vec<String> = deps
+        .iter()
+        .filter(|dep| dep.manager == "zoi")
+        .map(|dep| dep.package.to_string())
+        .collect();
     for dep in deps {
         if dep.manager != "zoi" {
             install_dependency(
@@ -555,9 +614,7 @@ pub fn install_zoi_dependencies(
             || dep.package.to_string(),
             |v| format!("{}@{v}", dep.package)
         );
-        let req = resolve::parse_source_string(&name)?;
-        let mut manifests =
-            local::find_installed_manifests_matching(&req, scope)?;
+        let (name, mut manifests) = installed_or_exact(name, &all, scope, yes)?;
         if manifests.len() == 1
             && let Some(manifest) = manifests.pop()
         {
@@ -679,7 +736,7 @@ fn install_graph(
     guard_builds: bool
 ) -> Result<usize> {
     let installed = local::get_installed_packages().unwrap_or_default();
-    let stages = graph.toposort()?;
+    let stages = graph.toposort();
 
     // As many at a time as `zoi install` runs (the `jobs` setting, 3 by
     // default), whichever command got here: rayon's default pool has a
@@ -739,7 +796,11 @@ fn install_graph(
     // package installed as soon as it and its dependencies are ready (see
     // `crate::pipeline`). Packages built from source are prepared when
     // they are installed, on this thread: building one installs its own
-    // dependencies, and the cycle check follows this thread.
+    // dependencies, and the cycle check follows this thread. So their files
+    // are not checked with the others (`file_conflicts::check_prepared`) but
+    // each before it is installed: they exist only once it is built, and
+    // building all of them first would install what they need, packages of
+    // this very graph among it, before anything was checked.
     let downloads = resolved
         .values()
         .filter(|(_, action)| {
@@ -769,12 +830,12 @@ fn install_graph(
     };
     let signed = std::sync::atomic::AtomicUsize::new(0);
 
+    let order = graph.install_order();
     let mut tasks: Vec<crate::pipeline::Task> = resolved
         .iter()
         .map(|(id, (_, action))| crate::pipeline::Task {
             id: id.clone(),
-            deps: graph
-                .adj
+            deps: order
                 .get(id)
                 .map(|deps| deps.iter().cloned().collect())
                 .unwrap_or_default(),
@@ -786,14 +847,8 @@ fn install_graph(
         })
         .collect();
     tasks.sort_by(|a, b| a.id.cmp(&b.id));
-    let gate = if resolved
-        .values()
-        .any(|(node, _)| node.pkg.scope == types::Scope::System)
-    {
-        crate::pipeline::Gate::VerifyFirst
-    } else {
-        crate::pipeline::Gate::Overlap
-    };
+    let gate =
+        crate::file_conflicts::gate(resolved.values().map(|(node, _)| node));
     let entry = |id: &str| {
         resolved
             .get(id)
@@ -820,7 +875,13 @@ fn install_graph(
             }
             Ok(Some(prepared))
         },
-        |_| Ok(()),
+        |prepared| {
+            let prepared = prepared.iter().filter_map(|(id, prepared)| {
+                let (node, _) = resolved.get(*id)?;
+                Some((node, prepared.as_ref()?))
+            });
+            crate::file_conflicts::check_prepared(prepared, yes)
+        },
         |id, prepared| {
             let (node, action) = entry(id)?;
             if let Some(bar) = &install_bar {
@@ -873,7 +934,50 @@ fn install_graph(
 mod tests {
     use std::time::Duration;
 
-    use super::human_duration;
+    use zoi_core::types;
+
+    use super::{human_duration, mark_for_build};
+    use crate::resolver::{DependencyGraph, InstallNode};
+
+    /// What is installed only for a build is not recorded as asked for, so
+    /// that it can be cleaned up.
+    #[test]
+    fn build_dependencies_are_recorded_as_dependencies() {
+        let node = |reason: types::InstallReason| InstallNode {
+            pkg: types::Package::default(),
+            version: "1.0".to_string(),
+            revision: "1".to_string(),
+            sub_package: None,
+            repo_type: String::new(),
+            description: String::new(),
+            reason,
+            source: String::new(),
+            registry_handle: "zoidberg".to_string(),
+            chosen_options: Vec::new(),
+            chosen_optionals: Vec::new(),
+            dependencies: Vec::new(),
+            git_sha: None
+        };
+        let mut graph = DependencyGraph::default();
+        graph
+            .nodes
+            .insert("cmake".into(), node(types::InstallReason::Direct));
+        graph.nodes.insert(
+            "zlib".into(),
+            node(types::InstallReason::Dependency {
+                parent: "cmake".to_string()
+            })
+        );
+        mark_for_build(&mut graph);
+        let parent = |id: &str| match graph.nodes.get(id).map(|n| &n.reason) {
+            Some(types::InstallReason::Dependency { parent }) => {
+                Some(parent.as_str())
+            }
+            _ => None
+        };
+        assert_eq!(parent("cmake"), Some(super::FOR_BUILD));
+        assert_eq!(parent("zlib"), Some("cmake"));
+    }
 
     #[test]
     fn durations_read_as_people_say_them() {

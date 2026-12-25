@@ -70,8 +70,17 @@ pub fn create_manifest(
         b.sort();
     }
 
-    let mut dependencies_v2 =
-        pkg.dependencies.clone().map(types::to_dependencies_v2);
+    // What this install needs: its sub-package's dependencies too, and only
+    // the options that were chosen.
+    let mut dependencies_v2 = pkg.dependencies.as_ref().map(|dependencies| {
+        dependencies.resolve(
+            &chosen_options,
+            &chosen_optionals,
+            sub_package.as_deref(),
+            false,
+            None
+        )
+    });
     if let Some(ref mut deps) = dependencies_v2 {
         deps.runtime.sort();
         for b in &mut deps.build {

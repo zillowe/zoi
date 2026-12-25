@@ -21,7 +21,7 @@ use zoi_sandbox as sandbox;
 /// or if execution of the binary fails.
 pub fn run_shim(
     bin_name: &str,
-    args: Vec<String>,
+    args: Vec<std::ffi::OsString>,
     plugin_manager: Option<&PluginManager>,
     auto_install: Option<&dyn Fn(&str, &str) -> Result<()>>
 ) -> Result<()> {
@@ -35,12 +35,10 @@ pub fn run_shim(
             && sandbox.enabled
         {
             use std::os::unix::process::CommandExt;
-            let mut cmd = sandbox::wrap_command(
-                &bin_path,
-                &args,
-                &sandbox,
-                &version_dir
-            )?;
+            let mut cmd =
+                sandbox::wrap_command(&bin_path, &[], &sandbox, &version_dir)?;
+            // The program comes last, so these are its arguments.
+            cmd.args(args);
             let err = cmd.exec();
             return Err(anyhow!(
                 "Failed to execute sandboxed binary '{bin_name}': {err}"
@@ -100,7 +98,12 @@ fn owning_manifest(
         if !manifests.is_empty() {
             let rel = bin_path
                 .strip_prefix(dir)
-                .map(|r| format!("${{pkgstore}}/{}", r.to_string_lossy()))
+                .map(|r| {
+                    let r = zoi_core::utils::with_forward_slashes(
+                        &r.to_string_lossy()
+                    );
+                    format!("${{pkgstore}}/{r}")
+                })
                 .unwrap_or_default();
             let index = manifests
                 .iter()
@@ -469,9 +472,14 @@ fn store_version_matches(dir_name: &str, spec: &str) -> bool {
 /// Only executable files count: packages also ship files named after their
 /// commands that are not programs, such as bash completions.
 fn find_bin_in_dir(dir: &std::path::Path, bin_name: &str) -> Option<PathBuf> {
-    let bin_path = dir.join("bin").join(bin_name);
-    if zoi_core::utils::is_executable_file(&bin_path) {
-        return Some(bin_path);
+    // The program directories first: a package with a system layout in its
+    // store has them under `usr`, and walking its tree would take time on
+    // every start and could find a private `usr/lib/foo/foo` first.
+    for programs in ["bin", "usr/bin", "usr/local/bin", "sbin", "usr/sbin"] {
+        let bin_path = dir.join(programs).join(bin_name);
+        if zoi_core::utils::is_executable_file(&bin_path) {
+            return Some(bin_path);
+        }
     }
 
     WalkDir::new(dir)
@@ -499,7 +507,33 @@ pub fn create_shim(link_path: &std::path::Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::find_bin_in_dir;
     use super::{find_tool_versions_version_from, store_version_matches};
+
+    /// A program in `usr/bin` is found before a file of the same name in a
+    /// private directory.
+    #[cfg(unix)]
+    #[test]
+    fn programs_are_looked_for_in_program_directories_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for path in ["usr/aaa/foo", "usr/lib/foo/foo", "usr/bin/foo"] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent"))
+                .expect("mkdir");
+            std::fs::write(&path, "#!/bin/sh\n").expect("write");
+            std::fs::set_permissions(
+                &path,
+                std::fs::Permissions::from_mode(0o755)
+            )
+            .expect("chmod");
+        }
+        assert_eq!(
+            find_bin_in_dir(dir.path(), "foo"),
+            Some(dir.path().join("usr/bin/foo"))
+        );
+    }
 
     /// Ranges and partial versions select the installed builds they accept,
     /// and nothing else: `20` is not `200`, `^20` is not `21`.

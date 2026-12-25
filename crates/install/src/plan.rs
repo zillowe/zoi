@@ -30,6 +30,29 @@ pub enum InstallAction {
     BuildAndInstall
 }
 
+/// The packages `items` installs as [`zoi_core::progress`] names them, with
+/// the bytes to download for each. An archive several of them are installed
+/// from counts once.
+pub fn progress_sizes<'a>(
+    items: impl IntoIterator<Item = (&'a InstallNode, &'a InstallAction)>
+) -> Vec<(String, u64)> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .map(|(node, action)| {
+            let size = match action {
+                InstallAction::DownloadAndInstall(details)
+                    if seen.insert(details.info.final_url.as_str()) =>
+                {
+                    details.download_size
+                }
+                _ => 0
+            };
+            (node.progress_name(), size)
+        })
+        .collect()
+}
+
 /// Creates an execution plan for installing the resolved dependency graph.
 ///
 /// This function decides the Install Action for each package:
@@ -175,11 +198,21 @@ pub fn missing_offline<S: std::hash::BuildHasher>(
     nodes: &HashMap<String, InstallNode, S>,
     plan: &HashMap<String, InstallAction, S>
 ) -> Vec<String> {
-    let cache = zoi_core::cache::get_archive_cache_root().ok();
-    missing_offline_with(nodes, plan, |file| {
-        zoi_core::pkgdir::find_in_pkg_dirs(file).is_some()
-            || cache.as_ref().is_some_and(|c| c.join(file).is_file())
-    })
+    missing_offline_with(nodes, plan, file_is_here)
+}
+
+/// Whether the archive `file` is in a pkg-dir or the archive cache.
+pub(crate) fn file_is_here(file: &str) -> bool {
+    zoi_core::pkgdir::find_in_pkg_dirs(file).is_some()
+        || zoi_core::cache::get_archive_cache_root()
+            .is_ok_and(|cache| cache.join(file).is_file())
+}
+
+/// Whether the archive `details` downloads is in a pkg-dir or the archive
+/// cache already.
+#[must_use]
+pub fn archive_is_here(details: &PrebuiltDetails) -> bool {
+    archive_file_name(details).is_some_and(file_is_here)
 }
 
 #[cfg(test)]

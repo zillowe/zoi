@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::MultiProgress;
 use rayon::prelude::*;
+use zoi_core::progress::Code;
 use zoi_core::{types, utils};
 use zoi_db as db;
 
@@ -93,7 +94,12 @@ pub fn get_conflicts(
                     "Package '{this}' conflicts with installed package '{}'.",
                     display_name(&p.name, p.sub_package.as_deref())
                 ));
-            } else if is_plain_name(entry) && utils::command_exists(entry) {
+            } else if is_plain_name(entry)
+                // The commands of this system say nothing about a target
+                // in another root.
+                && zoi_core::sysroot::get_sysroot().is_none()
+                && utils::command_exists(entry)
+            {
                 conflict_messages.push(format!(
                     "Package '{this}' conflicts with existing command \
                      '{entry}' on your system."
@@ -149,6 +155,144 @@ pub fn get_conflicts(
     Ok(conflict_messages)
 }
 
+/// Whether one of the `conflicts` entries `entries` names `pkg` with
+/// sub-package `sub`.
+fn declares_conflict(
+    entries: Option<&[String]>,
+    pkg: &types::Package,
+    sub: Option<&str>
+) -> bool {
+    entries
+        .unwrap_or_default()
+        .iter()
+        .any(|entry| conflict_entry_matches(entry, &pkg.repo, &pkg.name, sub))
+}
+
+/// The conflicts `packages` declare (`conflicts`, either way) that `--yes`
+/// does not agree to, a line each: with an installed package, and with each
+/// other.
+///
+/// Left out are an installed build that one of `packages` takes the place of,
+/// a package that the new one `replaces`, and two packages that
+/// are both installed already although they conflict: the user agreed to that
+/// before, and installing another build of one changes nothing about it.
+fn declared_conflicts(
+    packages: &[(&types::Package, Option<&str>)],
+    installed: &[types::InstallManifest]
+) -> BTreeSet<String> {
+    let build_of = |pkg: &types::Package, sub: Option<&str>| {
+        installed.iter().find(|p| {
+            p.scope == pkg.scope
+                && p.repo == pkg.repo
+                && p.name == pkg.name
+                && p.sub_package.as_deref() == sub
+        })
+    };
+    let in_conflict = |a: &types::InstallManifest,
+                       b: &types::InstallManifest| {
+        let names = |from: &types::InstallManifest,
+                     to: &types::InstallManifest| {
+            from.conflicts.iter().flatten().any(|entry| {
+                conflict_entry_matches(
+                    entry,
+                    &to.repo,
+                    &to.name,
+                    to.sub_package.as_deref()
+                )
+            })
+        };
+        names(a, b) || names(b, a)
+    };
+    let mut lines = BTreeSet::new();
+    for (i, (pkg, sub)) in packages.iter().enumerate() {
+        let this = display_name(&pkg.name, *sub);
+        let replaced =
+            crate::pkg_install::replaced_manifests(pkg, *sub, pkg.scope);
+        let old = build_of(pkg, *sub);
+        for other in installed {
+            let other_sub = other.sub_package.as_deref();
+            let gets_new_build = packages.iter().any(|(new, new_sub)| {
+                new.scope == other.scope
+                    && new.repo == other.repo
+                    && new.name == other.name
+                    && *new_sub == other_sub
+            });
+            if gets_new_build
+                || (other.name == pkg.name && other_sub == *sub)
+                || replaced.iter().any(|r| {
+                    r.scope == other.scope
+                        && r.repo == other.repo
+                        && r.name == other.name
+                        && r.sub_package == other.sub_package
+                })
+                || old.is_some_and(|old| in_conflict(old, other))
+            {
+                continue;
+            }
+            let named = pkg.conflicts.iter().flatten().any(|entry| {
+                conflict_entry_matches(
+                    entry,
+                    &other.repo,
+                    &other.name,
+                    other_sub
+                )
+            });
+            if named || declares_conflict(other.conflicts.as_deref(), pkg, *sub)
+            {
+                let other = display_name(&other.name, other_sub);
+                lines.insert(format!(
+                    "'{this}' conflicts with the installed package '{other}' \
+                     (remove it first: zoi uninstall {other})"
+                ));
+            }
+        }
+        for (other, other_sub) in packages.iter().skip(i + 1) {
+            if (other.name == pkg.name && other.repo == pkg.repo)
+                || !(declares_conflict(
+                    pkg.conflicts.as_deref(),
+                    other,
+                    *other_sub
+                ) || declares_conflict(
+                    other.conflicts.as_deref(),
+                    pkg,
+                    *sub
+                ))
+                || old
+                    .zip(build_of(other, *other_sub))
+                    .is_some_and(|(old, other)| in_conflict(old, other))
+            {
+                continue;
+            }
+            lines.insert(format!(
+                "'{this}' conflicts with '{}', which is being installed too",
+                display_name(&other.name, *other_sub)
+            ));
+        }
+    }
+    lines
+}
+
+/// Fails if `packages` declare conflicts `--yes` does not agree to (see
+/// [`declared_conflicts`]).
+///
+/// # Errors
+///
+/// Returns an error naming the packages, and what to do.
+fn refuse_declared_conflicts(
+    packages: &[(&types::Package, Option<&str>)],
+    installed: &[types::InstallManifest]
+) -> Result<()> {
+    let declared = declared_conflicts(packages, installed);
+    if declared.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "Package conflict, which --yes does not agree to:\n- {}\nKeep only \
+         one of them, or run this without --yes to be asked.",
+        declared.into_iter().collect::<Vec<_>>().join("\n- ")
+    ))
+}
+
 /// Checks the packages of one transaction against each other: a package
 /// whose `conflicts` names another one being installed, or two packages
 /// shipping the same program (`bins`). Sub-packages of the same package are
@@ -167,14 +311,9 @@ pub fn get_transaction_conflicts(
             }
             let a_name = display_name(&a.name, *a_sub);
             let b_name = display_name(&b.name, *b_sub);
-            let names = |from: &types::Package, to: &types::Package, sub| {
-                from.conflicts.as_ref().is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        conflict_entry_matches(entry, &to.repo, &to.name, sub)
-                    })
-                })
-            };
-            if names(a, b, *b_sub) || names(b, a, *a_sub) {
+            if declares_conflict(a.conflicts.as_deref(), b, *b_sub)
+                || declares_conflict(b.conflicts.as_deref(), a, *a_sub)
+            {
                 messages.push(format!(
                     "Packages '{a_name}' and '{b_name}' conflict and are both \
                      being installed."
@@ -365,6 +504,9 @@ pub fn check_zoios_compliance_for(
 /// Checks for conflicts between packages to be installed (each with the
 /// sub-package being installed, if any) and existing ones.
 ///
+/// `yes` does not agree to a declared conflict (see [`declared_conflicts`]):
+/// that is an error.
+///
 /// # Errors
 ///
 /// Returns an error if the user aborts the operation after being warned about
@@ -374,15 +516,42 @@ pub fn check_for_conflicts(
     yes: bool
 ) -> Result<()> {
     let installed_packages = zoi_resolver::local::get_installed_packages()?;
-    let mut all_conflict_messages = HashSet::new();
-
-    for (pkg, sub) in packages_to_install {
-        let conflicts = get_conflicts(pkg, *sub, &installed_packages)?;
-        all_conflict_messages.extend(conflicts);
+    if yes {
+        refuse_declared_conflicts(packages_to_install, &installed_packages)?;
     }
-    all_conflict_messages
-        .extend(get_transaction_conflicts(packages_to_install));
+    confirm_conflicts(packages_to_install, &installed_packages, yes)
+}
 
+/// The conflicts of `packages` with each other and with `installed`.
+///
+/// # Errors
+///
+/// Returns an error if a conflict check fails.
+fn collect_conflicts(
+    packages: &[(&types::Package, Option<&str>)],
+    installed: &[types::InstallManifest]
+) -> Result<BTreeSet<String>> {
+    let mut conflicts = BTreeSet::new();
+    for (pkg, sub) in packages {
+        conflicts.extend(get_conflicts(pkg, *sub, installed)?);
+    }
+    conflicts.extend(get_transaction_conflicts(packages));
+    Ok(conflicts)
+}
+
+/// Reports the conflicts of `packages` with each other and with `installed`,
+/// and asks whether to go on. `yes` agrees: what it must not agree to is
+/// refused before (see [`refuse_declared_conflicts`]).
+///
+/// # Errors
+///
+/// Returns an error if the user declines.
+fn confirm_conflicts(
+    packages: &[(&types::Package, Option<&str>)],
+    installed: &[types::InstallManifest],
+    yes: bool
+) -> Result<()> {
+    let all_conflict_messages = collect_conflicts(packages, installed)?;
     if !all_conflict_messages.is_empty() {
         println!("\n{}", "Conflict Detected:".red().bold());
         for msg in &all_conflict_messages {
@@ -397,6 +566,198 @@ pub fn check_for_conflicts(
     }
 
     Ok(())
+}
+
+/// The installed packages that no package of `graphs` replaces with a new
+/// build: the ones still there, as they are, once all of `graphs` are
+/// installed.
+fn untouched_packages(
+    graphs: &[&crate::resolver::DependencyGraph],
+    installed: Vec<types::InstallManifest>
+) -> Vec<types::InstallManifest> {
+    let replaced: BTreeSet<(types::Scope, &str, &str, Option<&str>)> = graphs
+        .iter()
+        .flat_map(|graph| graph.nodes.values())
+        .map(|node| {
+            (
+                node.pkg.scope,
+                node.pkg.repo.as_str(),
+                node.pkg.name.as_str(),
+                node.sub_package.as_deref()
+            )
+        })
+        .collect();
+    installed
+        .into_iter()
+        .filter(|p| {
+            !replaced.contains(&(
+                p.scope,
+                p.repo.as_str(),
+                p.name.as_str(),
+                p.sub_package.as_deref()
+            ))
+        })
+        .collect()
+}
+
+/// The conflicts of the new builds in `graphs`, which are all installed by
+/// one update, with each other and with the installed packages the update
+/// leaves alone. What the old build of an updated package had does not
+/// count: a program may move from one package to another.
+///
+/// # Errors
+///
+/// Returns an error if installed packages cannot be retrieved.
+pub fn upgrade_conflicts(
+    graphs: &[&crate::resolver::DependencyGraph]
+) -> Result<Vec<String>> {
+    let untouched = untouched_packages(
+        graphs,
+        zoi_resolver::local::get_installed_packages()?
+    );
+    let conflicts = collect_conflicts(&packages_of(graphs), &untouched)?;
+    Ok(conflicts.into_iter().collect())
+}
+
+/// Every package of `graphs` with its sub-package, for the conflict checks.
+fn packages_of<'a>(
+    graphs: &[&'a crate::resolver::DependencyGraph]
+) -> Vec<(&'a types::Package, Option<&'a str>)> {
+    graphs
+        .iter()
+        .flat_map(|graph| graph.nodes.values())
+        .map(|n| (&n.pkg, n.sub_package.as_deref()))
+        .collect()
+}
+
+/// The conflicts between two of `packages`, which one update installs, that
+/// their builds in `installed` do not have already.
+fn new_conflicts(
+    packages: &[(&types::Package, Option<&str>)],
+    installed: &[types::InstallManifest]
+) -> BTreeSet<String> {
+    let before: Vec<(types::Package, Option<&str>)> = packages
+        .iter()
+        .filter_map(|(pkg, sub)| {
+            let old = installed.iter().find(|p| {
+                p.scope == pkg.scope
+                    && p.repo == pkg.repo
+                    && p.name == pkg.name
+                    && p.sub_package.as_deref() == *sub
+            })?;
+            Some((
+                types::Package {
+                    name: old.name.clone(),
+                    repo: old.repo.clone(),
+                    conflicts: old.conflicts.clone(),
+                    bins: old.bins.clone(),
+                    ..Default::default()
+                },
+                *sub
+            ))
+        })
+        .collect();
+    let before: Vec<(&types::Package, Option<&str>)> =
+        before.iter().map(|(pkg, sub)| (pkg, *sub)).collect();
+    let known: HashSet<String> =
+        get_transaction_conflicts(&before).into_iter().collect();
+    get_transaction_conflicts(packages)
+        .into_iter()
+        .filter(|message| !known.contains(message))
+        .collect()
+}
+
+/// The conflict checks of [`check_graph`] for an update that installs
+/// several graphs, together: package conflicts (see [`upgrade_conflicts`])
+/// and file conflicts, each asked about once for the whole update. Files
+/// that move between two packages of the update are not conflicts.
+///
+/// `yes` does not agree to a conflict that is new with the update, between
+/// two packages of it or a declared one with another installed package: that
+/// is an error.
+///
+/// # Errors
+///
+/// Returns an error if the user declines, or if installed packages cannot be
+/// retrieved.
+pub fn check_upgrade_conflicts(
+    graphs: &[&crate::resolver::DependencyGraph],
+    yes: bool,
+    m: &MultiProgress
+) -> Result<()> {
+    let installed = zoi_resolver::local::get_installed_packages()?;
+    let nodes: Vec<&InstallNode> = graphs
+        .iter()
+        .flat_map(|graph| graph.nodes.values())
+        .collect();
+    let moving = replaced_files(&nodes, &installed);
+    if yes {
+        let new = new_conflicts(&packages_of(graphs), &installed);
+        if !new.is_empty() {
+            return Err(anyhow!(
+                "Packages of this update conflict with each other, which \
+                 --yes does not agree to:\n- {}\nRemove one of them, or run \
+                 this without --yes to be asked.",
+                new.into_iter().collect::<Vec<_>>().join("\n- ")
+            ));
+        }
+        refuse_declared_conflicts(&packages_of(graphs), &installed)?;
+    }
+    confirm_conflicts(
+        &packages_of(graphs),
+        &untouched_packages(graphs, installed.clone()),
+        yes
+    )?;
+    confirm_file_conflicts(&nodes, &installed, &moving, yes, m)
+}
+
+/// The files of the old builds of `nodes`, as absolute paths.
+fn replaced_files(
+    nodes: &[&InstallNode],
+    installed: &[types::InstallManifest]
+) -> HashSet<String> {
+    let names: BTreeSet<(types::Scope, &str, &str, Option<&str>)> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node.pkg.scope,
+                node.pkg.repo.as_str(),
+                node.pkg.name.as_str(),
+                node.sub_package.as_deref()
+            )
+        })
+        .collect();
+    installed
+        .iter()
+        .filter(|p| {
+            names.contains(&(
+                p.scope,
+                p.repo.as_str(),
+                p.name.as_str(),
+                p.sub_package.as_deref()
+            ))
+        })
+        .flat_map(expanded_files)
+        .collect()
+}
+
+/// The files `manifest` records, as absolute paths.
+fn expanded_files(manifest: &types::InstallManifest) -> Vec<String> {
+    let version_dir = zoi_resolver::local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    )
+    .unwrap_or_default();
+    manifest
+        .installed_files
+        .iter()
+        .filter_map(|file| {
+            utils::expand_placeholders(file, &version_dir, manifest.scope).ok()
+        })
+        .collect()
 }
 
 /// Every check an installation makes before downloading: conflicts with
@@ -419,10 +780,10 @@ pub fn check_graph(
         .values()
         .map(|n| (&n.pkg, n.sub_package.as_deref()))
         .collect();
-    check_for_conflicts(&packages, yes)?;
+    check_for_conflicts(&packages, yes).map_err(|e| Code::Conflict.mark(e))?;
     check_refusals(graph)?;
     check_for_vulnerabilities(graph, yes)?;
-    check_file_conflicts(graph, yes, m)
+    check_file_conflicts(graph, yes, m).map_err(|e| Code::FileConflict.mark(e))
 }
 
 /// The checks of [`check_graph`] that refuse a graph outright, without a
@@ -813,7 +1174,9 @@ pub fn check_for_vulnerabilities(
     Ok(())
 }
 
-/// Performs pre-emptive conflict detection against the filesystem.
+/// Performs pre-emptive conflict detection against the filesystem, from the
+/// published file lists, to ask before anything is downloaded. With `yes`
+/// nothing is asked; [`crate::file_conflicts::check_prepared`] decides then.
 ///
 /// # Errors
 ///
@@ -829,9 +1192,32 @@ pub fn check_file_conflicts(
     m: &MultiProgress
 ) -> Result<()> {
     let installed_packages = zoi_resolver::local::get_installed_packages()?;
+    let nodes: Vec<&InstallNode> = graph.nodes.values().collect();
+    confirm_file_conflicts(&nodes, &installed_packages, &HashSet::new(), yes, m)
+}
+
+/// [`check_file_conflicts`] for `nodes`, with the packages in
+/// `installed_packages` installed. The files in `moving` (absolute paths)
+/// are free to take.
+///
+/// # Errors
+///
+/// Returns an error if the user declines to overwrite the files.
+fn confirm_file_conflicts(
+    nodes: &[&InstallNode],
+    installed_packages: &[types::InstallManifest],
+    moving: &HashSet<String>,
+    yes: bool,
+    m: &MultiProgress
+) -> Result<()> {
+    // The list has no contents, so it cannot tell a file that would be lost
+    // from an identical one. Once the archives are here
+    // `file_conflicts::check_prepared` can, and refuses with `yes`.
+    if yes {
+        return Ok(());
+    }
     let all_conflicts = Mutex::new(HashSet::new());
 
-    let nodes: Vec<&InstallNode> = graph.nodes.values().collect();
     nodes.par_iter().try_for_each(|node| {
         let sub_package_to_check = node.sub_package.as_deref();
 
@@ -866,26 +1252,7 @@ pub fn check_file_conflicts(
                         )
                     })
             })
-            .flat_map(|p| {
-                p.installed_files
-                    .iter()
-                    .filter_map(|f| {
-                        zoi_core::utils::expand_placeholders(
-                            f,
-                            &zoi_resolver::local::get_package_version_dir(
-                                p.scope,
-                                &p.registry_handle,
-                                &p.repo,
-                                &p.name,
-                                &p.store_version()
-                            )
-                            .unwrap_or_default(),
-                            p.scope
-                        )
-                        .ok()
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(expanded_files)
             .collect();
 
         let mut conflicts_for_this_pkg = Vec::new();
@@ -935,7 +1302,10 @@ pub fn check_file_conflicts(
         }
 
         for conflict in conflicts_for_this_pkg {
-            if !owned_files.contains(&conflict) {
+            if !owned_files.contains(&conflict)
+                && !moving.contains(&conflict)
+                && !zoi_core::overwrite::allows(Path::new(&conflict))
+            {
                 all_conflicts
                     .lock()
                     .expect("Failed to lock all_conflicts Mutex")
@@ -961,7 +1331,7 @@ pub fn check_file_conflicts(
         if !utils::ask_for_confirmation(
             "\nDo you want to overwrite these files and continue with the \
              installation?",
-            yes
+            false
         ) {
             return Err(anyhow!(
                 "Operation aborted by user due to file conflicts."

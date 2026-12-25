@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use zoi_core::progress::{self, Code, Phase, State};
 use zoi_core::{cache, config, pgp, pkgdir, recorder, types, utils};
 use zoi_db as db;
 use zoi_hooks as hooks;
 use zoi_resolver::local;
 
+use crate::pkg_install::Placed;
 use crate::resolver::InstallNode;
 use crate::{manifest, plan, prebuilt, util};
 
@@ -117,6 +119,24 @@ pub fn download_and_cache_archive(
     verbose: bool,
     force_redownload: bool
 ) -> Result<(PathBuf, bool)> {
+    let package = node.progress_name();
+    let _working = progress::Working::on_package(&package);
+    fetch_archive(node, details, pb, verbose, force_redownload)
+        .map_err(|e| Code::Verification.mark(e))
+}
+
+/// Does the work of [`download_and_cache_archive`].
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+fn fetch_archive(
+    node: &InstallNode,
+    details: &plan::PrebuiltDetails,
+    pb: Option<&ProgressBar>,
+    verbose: bool,
+    force_redownload: bool
+) -> Result<(PathBuf, bool)> {
     let config = config::read_config()?;
     let signature_policy = config
         .policy
@@ -178,11 +198,13 @@ pub fn download_and_cache_archive(
     // verified during delta application).
     let mut delta_applied = false;
 
+    // Offline there is nothing to fetch it from again.
+    let force_redownload = force_redownload
+        && !(zoi_core::offline::is_offline() && cached_archive_path.exists());
     if force_redownload {
-        // Discard anything cached so the archive below is fetched fresh.
-        // A stale cached archive is exactly what `--force` must not reuse.
-        fs::remove_file(&cached_archive_path).ok();
-        fs::remove_file(&cached_sig_path).ok();
+        // The archive below is fetched fresh, not resumed. The cached one is
+        // only replaced once the new one is there: it can be the last copy
+        // of a build the registry no longer has.
         fs::remove_file(
             archive_cache_root.join(format!("{archive_filename}.part"))
         )
@@ -209,7 +231,6 @@ pub fn download_and_cache_archive(
     // archive invalidates any cached detached signature: cache names carry
     // no revision, so that `.sig` may belong to an earlier build.
     let download_full = || -> Result<PathBuf> {
-        fs::remove_file(&cached_sig_path).ok();
         let part_path =
             archive_cache_root.join(format!("{archive_filename}.part"));
 
@@ -241,11 +262,14 @@ pub fn download_and_cache_archive(
             let (url, error) = last_error.ok_or_else(|| {
                 anyhow!("archive download failed but no error recorded")
             })?;
-            return Err(anyhow!(
+            let code = Code::of(&error).unwrap_or(Code::Download);
+            return Err(code.mark(anyhow!(
                 "Failed to download package archive from {url}: {error}"
-            ));
+            )));
         }
 
+        fs::remove_file(&cached_sig_path).ok();
+        fs::remove_file(checksum_note(&cached_archive_path)).ok();
         fs::rename(&part_path, &cached_archive_path)?;
         Ok(cached_archive_path.clone())
     };
@@ -270,10 +294,10 @@ pub fn download_and_cache_archive(
         cached_archive_path.clone()
     } else {
         if zoi_core::offline::is_offline() {
-            return Err(anyhow!(
+            return Err(Code::Offline.mark(anyhow!(
                 "Archive not found in cache and cannot download: Zoi is in \
                  offline mode. Missing: {archive_filename}"
-            ));
+            )));
         }
 
         // Delta fast-path: try to fetch and apply `.zdelta` patches
@@ -318,7 +342,17 @@ pub fn download_and_cache_archive(
         if delta_applied {
             cached_archive_path.clone()
         } else {
-            download_full()?
+            match download_full() {
+                Err(e) if force_redownload && cached_archive_path.exists() => {
+                    report(format!(
+                        "{} {e:#}. Using the cached archive.",
+                        "Warning:".yellow()
+                    ));
+                    from_cache = true;
+                    cached_archive_path.clone()
+                }
+                downloaded => downloaded?
+            }
         }
     };
 
@@ -326,19 +360,11 @@ pub fn download_and_cache_archive(
     // verification inside `apply_zpa_delta`, and their tar+zstd byte
     // stream will differ from the original, so skip the whole-archive
     // checksum for them.
-    // The `.hash` `zoi sync` cached for this archive. Online the published
-    // one is fetched (it is current even if the archive was rebuilt since);
-    // offline the cached one is all there is.
-    let synced_hash = || {
-        db::get_package_hash_from_db(
-            &node.registry_handle,
-            &node.pkg.name,
-            node.sub_package.as_deref(),
-            &node.pkg.repo
-        )
-        .unwrap_or(None)
-        .filter(|hash| !hash.is_empty())
-    };
+    // The checksum known here for this build. Online the published one is
+    // fetched (it is current even if the archive was rebuilt since); offline
+    // this is all there is.
+    let noted = from_cache.then(|| noted_checksum(&archive_path)).flatten();
+    let synced_hash = || indexed_hash(node).or_else(|| noted.clone());
     let expected_hash = match &details.info.hash_url {
         Some(_) if delta_applied => None,
         Some(_) if zoi_core::offline::is_offline() => {
@@ -349,39 +375,39 @@ pub fn download_and_cache_archive(
                 // signature check below mandatory.
                 None if has_pgp_identifiers => None,
                 None => {
-                    return Err(anyhow!(
-                        "Cannot verify {archive_filename} ({}) offline: its \
-                         checksum was not cached by 'zoi sync' and registry \
-                         '{}' has no trusted keys to check its signature. Run \
-                         'zoi sync' while online first.",
-                        node.pkg.name,
-                        node.registry_handle
-                    ));
+                    return Err(unverifiable_offline(node, archive_filename));
                 }
             }
         }
-        Some(hash_url) => Some(
+        Some(hash_url) => {
             match util::get_expected_hash(hash_url, Some(archive_filename)) {
-                Ok(hash) => hash,
-                Err(error) => synced_hash().ok_or_else(|| {
-                    anyhow!(
-                        "Unable to obtain the required checksum for '{}': \
-                         {error}",
-                        node.pkg.name
-                    )
-                })?
+                Ok(hash) => Some(hash),
+                Err(error) => match synced_hash() {
+                    Some(hash) => Some(hash),
+                    // A cached build the registry no longer has: as offline.
+                    None if from_cache && has_pgp_identifiers => None,
+                    None => {
+                        return Err(anyhow!(
+                            "Unable to obtain the required checksum for '{}': \
+                             {error}",
+                            node.pkg.name
+                        ));
+                    }
+                }
             }
-        ),
+        }
         None => None
     };
     if let (Some(hash_url), Some(hash)) =
         (&details.info.hash_url, expected_hash)
     {
+        let mut hash = hash;
         // A cached archive is checked silently first: one that is stale
         // (see below) is expected after a revision bump and only gets a
         // one-line note, not the full mismatch report.
         let matches = if from_cache {
-            let ok = util::file_hash_matches(&archive_path, &hash)?;
+            let ok = util::file_hash_matches(&archive_path, &hash)?
+                || is_rebuild_of(&archive_path, &hash);
             if ok && !is_quiet() {
                 report(format!(
                     "{} Hash verified: {} ({})",
@@ -407,8 +433,10 @@ pub fn download_and_cache_archive(
             // from scratch.
             if zoi_core::offline::is_offline() {
                 return Err(anyhow!(
-                    "Hash verification failed for {archive_filename} ({})",
-                    node.pkg.name
+                    "Hash verification failed for {archive_filename} ({}): it \
+                     is not the archive published as version {}",
+                    node.pkg.name,
+                    node.store_version()
                 ));
             }
             report(format!(
@@ -428,7 +456,6 @@ pub fn download_and_cache_archive(
             // old. Each attempt therefore fetches the hash again as well, and
             // the later attempts wait a little for the upload to finish.
             let retry_delays_secs: [u64; 3] = [0, 3, 10];
-            let mut hash = hash;
             let mut verified = false;
             for (attempt, delay) in retry_delays_secs.into_iter().enumerate() {
                 if delay > 0 {
@@ -475,6 +502,20 @@ pub fn download_and_cache_archive(
                 ));
             }
         }
+        // For later, when the registry has moved on to another version and
+        // there is no connection to ask it for this one's checksum.
+        if archive_path == cached_archive_path
+            && let Err(e) = fs::write(
+                checksum_note(&archive_path),
+                format!("{}\n", hash.trim().to_lowercase())
+            )
+            && verbose
+        {
+            println!(
+                "{} could not note the checksum of {archive_filename}: {e}",
+                "Warning:".yellow()
+            );
+        }
     }
 
     validate_signature_requirements(
@@ -502,7 +543,7 @@ pub fn download_and_cache_archive(
             )
             .map(|verified| verified.is_some())
         } else {
-            try_verify_embedded_signature(&archive_path, trusted_certs)
+            try_verify_embedded_signature(node, &archive_path, trusted_certs)
         };
         match result {
             Ok(true) => {
@@ -538,6 +579,27 @@ pub fn download_and_cache_archive(
     }
 
     if delta_applied {
+        // The next use of the cached archive checks it against the published
+        // hash, which a rebuild cannot have.
+        let published = details
+            .info
+            .hash_url
+            .as_ref()
+            .and_then(|url| {
+                util::get_expected_hash(url, Some(archive_filename)).ok()
+            })
+            .filter(|hash| !hash.is_empty())
+            .or_else(synced_hash);
+        if let Some(published) = published
+            && let Err(e) = record_rebuild(&archive_path, &published)
+            && verbose
+        {
+            println!(
+                "{} could not note that {archive_filename} was rebuilt from a \
+                 delta: {e}",
+                "Warning:".yellow()
+            );
+        }
         // Detached `.sig` sidecars sign the publisher's original bytes, which
         // the rebuilt tar+zstd stream differs from by design, so for a
         // delta-rebuilt archive only the embedded signature can vouch for
@@ -572,9 +634,11 @@ pub fn download_and_cache_archive(
         } else {
             if zoi_core::offline::is_offline() {
                 return Err(anyhow!(
-                    "Signature of {archive_filename} not found next to it or \
-                     in the cache, and Zoi is offline: put {sig_filename} \
-                     beside the archive."
+                    "Signature of {archive_filename} (version {} of '{}') not \
+                     found in it, next to it or in the cache, and Zoi is \
+                     offline: put {sig_filename} beside the archive.",
+                    node.store_version(),
+                    node.pkg.name
                 ));
             }
             let temp_dir =
@@ -600,9 +664,10 @@ pub fn download_and_cache_archive(
                 let (url, error) = last_error.ok_or_else(|| {
                     anyhow!("signature download failed but no error recorded")
                 })?;
-                return Err(anyhow!(
+                let code = Code::of(&error).unwrap_or(Code::Download);
+                return Err(code.mark(anyhow!(
                     "Failed to download signature from {url}: {error}"
-                ));
+                )));
             }
             fs::copy(&temp_sig_path, &cached_sig_path)?;
             cached_sig_path.clone()
@@ -646,6 +711,23 @@ pub fn download_and_cache_archive(
                 " (signature enforcement)"
             }
         ));
+    }
+
+    // With an embedded signature this was checked above.
+    if !embedded_verified
+        && !is_source_bundle
+        && requires_identity(&node.registry_handle)?
+    {
+        crate::archive_trust::scan_archive(&archive_path)?
+            .manifest
+            .ok_or_else(|| anyhow!("the archive has no manifest"))
+            .and_then(|manifest| check_manifest_identity(node, &manifest))
+            .map_err(|e| {
+                anyhow!(
+                    "Refusing to install {archive_filename} ({}): {e}",
+                    node.pkg.name
+                )
+            })?;
     }
 
     if !signature_checked && !has_pgp_identifiers {
@@ -976,7 +1058,8 @@ fn try_delta_upgrade_sequence(
         && !identifiers.is_empty()
     {
         let trusted_certs = pgp::get_certs_by_name_or_fingerprint(identifiers)?;
-        match try_verify_embedded_signature(&current_base, trusted_certs) {
+        match try_verify_embedded_signature(node, &current_base, trusted_certs)
+        {
             Ok(true) => {}
             Ok(false) => {
                 if verbose {
@@ -1037,6 +1120,116 @@ pub fn sidecar_signature(archive: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The file with the published checksum the cached `archive` was checked
+/// against. The registry index only has that of the newest version.
+fn checksum_note(archive: &Path) -> PathBuf {
+    let mut name = archive.as_os_str().to_os_string();
+    name.push(".hash");
+    PathBuf::from(name)
+}
+
+/// The published checksum noted for the cached `archive`: when it was
+/// checked against it, or when it was rebuilt from a delta (see
+/// [`record_rebuild`]).
+fn noted_checksum(archive: &Path) -> Option<String> {
+    let line = |file: PathBuf, index: usize| {
+        let note = fs::read_to_string(file).ok()?;
+        let hash = note.lines().nth(index)?.trim().to_string();
+        (!hash.is_empty()).then_some(hash)
+    };
+    line(checksum_note(archive), 0).or_else(|| line(rebuild_note(archive), 1))
+}
+
+/// The checksum the registry index has for exactly the build `node`
+/// installs. It only has one per package, that of the version it lists, which
+/// says nothing about any other.
+fn indexed_hash(node: &InstallNode) -> Option<String> {
+    let sub = node.sub_package.as_deref();
+    let (handle, name, repo) =
+        (&node.registry_handle, &node.pkg.name, &node.pkg.repo);
+    let listed = db::get_indexed_full_version(handle, name, sub, repo)
+        .ok()
+        .flatten()?;
+    if listed != node.store_version() {
+        return None;
+    }
+    db::get_package_hash_from_db(handle, name, sub, repo)
+        .ok()
+        .flatten()
+        .filter(|hash| !hash.is_empty())
+}
+
+/// The error for a cached archive of `node` that nothing here can vouch for.
+fn unverifiable_offline(node: &InstallNode, file: &str) -> anyhow::Error {
+    let version = node.store_version();
+    let listed = db::get_indexed_full_version(
+        &node.registry_handle,
+        &node.pkg.name,
+        node.sub_package.as_deref(),
+        &node.pkg.repo
+    )
+    .ok()
+    .flatten()
+    .filter(|listed| *listed != version);
+    let (reason, advice) = match listed {
+        Some(listed) => (
+            format!(
+                "the synced index only has the checksum of version {listed}"
+            ),
+            "Install this version while online."
+        ),
+        None => (
+            "'zoi sync' did not cache it".to_string(),
+            "Run 'zoi sync' while online first."
+        )
+    };
+    anyhow!(
+        "Cannot verify {file} ({}) offline: the checksum of version {version} \
+         is not known here ({reason}), and registry '{}' has no trusted keys \
+         to check its signature. {advice}",
+        node.pkg.name,
+        node.registry_handle
+    )
+}
+
+/// The file noting that the cached `archive` was rebuilt from a delta.
+fn rebuild_note(archive: &Path) -> PathBuf {
+    let mut name = archive.as_os_str().to_os_string();
+    name.push(".rebuilt");
+    PathBuf::from(name)
+}
+
+/// Notes that the cached `archive` was rebuilt from a verified delta for the
+/// archive published with the hash `published`. Its own bytes differ (it is
+/// compressed anew), so its own digest is kept too.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read or the note not written.
+fn record_rebuild(archive: &Path, published: &str) -> Result<()> {
+    let own = zoi_core::hash::file_digest(archive)?;
+    fs::write(
+        rebuild_note(archive),
+        format!("{own}\n{}\n", published.trim().to_lowercase())
+    )?;
+    Ok(())
+}
+
+/// Whether the cached `archive` is, unchanged, the one rebuilt from a delta
+/// for the archive published with the hash `published` (see
+/// [`record_rebuild`]).
+fn is_rebuild_of(archive: &Path, published: &str) -> bool {
+    let Ok(note) = fs::read_to_string(rebuild_note(archive)) else {
+        return false;
+    };
+    let mut lines = note.lines();
+    let (Some(own), Some(of)) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    of.eq_ignore_ascii_case(published.trim())
+        && zoi_core::hash::file_digest(archive).is_ok_and(|now| now == own)
+}
+
 /// Attempts to verify an embedded `manifest.sig` entry inside a downloaded
 /// archive against the pooled `manifest.json` it signs (and, through the
 /// manifest's recorded digest, the bundled `.pkg.lua`).
@@ -1044,23 +1237,56 @@ pub fn sidecar_signature(archive: &Path) -> PathBuf {
 /// Entries are located with the same rules extraction uses (see
 /// [`crate::archive_trust`]): archives with duplicate or nested manifests or
 /// signatures are rejected rather than verified against one copy and
-/// installed from another.
+/// installed from another. A signed archive must also be the package and
+/// build of `node`.
 ///
 /// Returns `Ok(false)` when the archive carries no embedded signature pair,
 /// letting the caller fall back to the detached sidecar flow.
 ///
 /// # Errors
 ///
-/// Returns an error if the archive cannot be read, is ambiguous, or the
-/// signature does not verify.
+/// Returns an error if the archive cannot be read, is ambiguous, is another
+/// package or build, or the signature does not verify.
 fn try_verify_embedded_signature(
+    node: &InstallNode,
     archive_path: &Path,
     trusted_certs: Vec<pgp::sequoia_openpgp::Cert>
 ) -> Result<bool> {
-    crate::archive_trust::verify_embedded_manifest_signature(
+    crate::archive_trust::verify_signed_manifest(
         archive_path,
-        trusted_certs
+        trusted_certs,
+        |manifest| check_manifest_identity(node, manifest)
     )
+}
+
+/// Checks that the archive with the manifest `manifest` is the package and
+/// build `node` installs, and says so if its registry requires that.
+///
+/// # Errors
+///
+/// Returns an error if it is another one, or does not say.
+fn check_manifest_identity(node: &InstallNode, manifest: &[u8]) -> Result<()> {
+    if requires_identity(&node.registry_handle)? {
+        crate::archive_trust::require_identity(manifest)?;
+    }
+    crate::archive_trust::check_identity(
+        manifest,
+        &node.pkg.name,
+        node.sub_package.as_deref(),
+        &node.version,
+        &node.revision
+    )
+}
+
+/// Whether the registry `registry_handle` promises that its archives name
+/// their package (`require_package_identity` in its `repo.yaml`).
+///
+/// # Errors
+///
+/// Returns an error if the database root cannot be determined.
+fn requires_identity(registry_handle: &str) -> Result<bool> {
+    Ok(util::registry_config(registry_handle)?
+        .is_some_and(|config| config.require_package_identity))
 }
 
 /// The keys a configured registry's archives must be signed by: its
@@ -1187,6 +1413,48 @@ pub fn prepare_node(
     verbose: bool,
     force_redownload: bool
 ) -> Result<PreparedNode> {
+    progress::phase(Phase::Download);
+    told(node, State::Download, State::Ready, || {
+        prepare(node, action, m, build_type, verbose, force_redownload)
+    })
+}
+
+/// Runs `work` on `node`, telling [`zoi_core::progress`] that it is in the
+/// state `during`, and then `after` or failed.
+///
+/// # Errors
+///
+/// Returns the error of `work`.
+fn told<T>(
+    node: &InstallNode,
+    during: State,
+    after: State,
+    work: impl FnOnce() -> Result<T>
+) -> Result<T> {
+    let package = node.progress_name();
+    let version = node.store_version();
+    progress::package(&package, &version, during);
+    let result = work();
+    match &result {
+        Ok(_) => progress::package(&package, &version, after),
+        Err(e) => progress::package_failed(&package, &version, e)
+    }
+    result
+}
+
+/// Does the work of [`prepare_node`].
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+fn prepare(
+    node: &InstallNode,
+    action: &plan::InstallAction,
+    m: Option<&MultiProgress>,
+    build_type: Option<&str>,
+    verbose: bool,
+    force_redownload: bool
+) -> Result<PreparedNode> {
     let pkg = &node.pkg;
     let version = &node.version;
 
@@ -1229,8 +1497,8 @@ pub fn prepare_node(
         .signature_enforcement
         .is_some_and(|p| p.enable);
     if enforcement_enabled {
-        signature_verified =
-            check_enforced_signature(node, action, build_type)?;
+        signature_verified = check_enforced_signature(node, action, build_type)
+            .map_err(|e| Code::Verification.mark(e))?;
     }
     let (archive_path, install_method, is_build) = match action {
         plan::InstallAction::DownloadAndInstall(details) => {
@@ -1372,7 +1640,7 @@ fn check_enforced_signature(
                 )
                 .map(|signer| signer.is_some())
             } else {
-                try_verify_embedded_signature(archive_path, certs)
+                try_verify_embedded_signature(node, archive_path, certs)
             };
             match verified {
                 // A signed source bundle may be built: its recipe and
@@ -1432,7 +1700,7 @@ fn check_local_archive_signature(
             .filter(|keys| !keys.is_empty())
     {
         let certs = pgp::get_certs_by_name_or_fingerprint(&identifiers)?;
-        return match try_verify_embedded_signature(archive_path, certs) {
+        return match try_verify_embedded_signature(node, archive_path, certs) {
             Ok(true) => Ok(true),
             Ok(false) => {
                 let msg = format!(
@@ -1679,6 +1947,25 @@ pub fn install_prepared_node(
     link_bins: bool,
     _verbose: bool
 ) -> Result<types::InstallManifest> {
+    progress::phase(Phase::Change);
+    told(node, State::Install, State::Done, || {
+        install_prepared(node, prepared, m, yes, record, link_bins)
+    })
+}
+
+/// Does the work of [`install_prepared_node`].
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+fn install_prepared(
+    node: &InstallNode,
+    prepared: &PreparedNode,
+    m: Option<&MultiProgress>,
+    yes: bool,
+    record: bool,
+    link_bins: bool
+) -> Result<types::InstallManifest> {
     let pkg = &node.pkg;
     let version = &node.version;
     let handle = &node.registry_handle;
@@ -1745,10 +2032,14 @@ pub fn install_prepared_node(
     let needs_escalation =
         zoi_core::utils::system_scope_needs_escalation(pkg.scope);
 
-    // A first install enables a `run_at_load` service; an upgrade only
-    // restarts it.
-    let fresh_install = !pkg.install_private
-        && local::is_package_installed(
+    // The build being replaced, read before its manifest is: what it
+    // installed and the new build does not is removed afterwards, and so are
+    // services only it had. A first install enables a `run_at_load` service;
+    // an upgrade restarts it.
+    let replaced = if pkg.install_private {
+        None
+    } else {
+        local::is_package_installed(
             &pkg.name,
             Some(&pkg.repo),
             sub_package_to_install.as_deref(),
@@ -1756,7 +2047,8 @@ pub fn install_prepared_node(
         )
         .ok()
         .flatten()
-        .is_none();
+    };
+    let fresh_install = !pkg.install_private && replaced.is_none();
     // Install hooks run on a first install only (an upgrade runs the
     // upgrade hooks), and as root for a system package: the escalated
     // helper runs them then, around its own install.
@@ -1803,6 +2095,9 @@ pub fn install_prepared_node(
         if let Some(root) = zoi_core::sysroot::get_sysroot() {
             cmd.arg("--root").arg(root);
         }
+        for pattern in zoi_core::overwrite::patterns() {
+            cmd.arg("--overwrite").arg(pattern);
+        }
         cmd.arg("helper").arg("elevate-install-node");
         cmd.arg("--node-json").arg(temp_path);
         cmd.arg("--archive").arg(archive_path);
@@ -1813,6 +2108,21 @@ pub fn install_prepared_node(
         if link_bins {
             cmd.arg("--link-bins");
         }
+        if crate::file_conflicts::take_settled(archive_path) {
+            cmd.arg("--files-checked");
+        }
+        // Files that move to other packages of this transaction, which the
+        // helper would remove with the old build.
+        let claimed = replaced
+            .as_ref()
+            .map(crate::stale_files::claimed_from)
+            .unwrap_or_default();
+        let mut claimed_file = tempfile::NamedTempFile::new()?;
+        if !claimed.is_empty() {
+            serde_json::to_writer(&mut claimed_file, &claimed)?;
+            claimed_file.flush()?;
+            cmd.arg("--claimed-json").arg(claimed_file.path());
+        }
 
         // The progress bars stay hidden while it runs: their redraws would
         // hide the escalator's password prompt and garble its output.
@@ -1822,7 +2132,7 @@ pub fn install_prepared_node(
             None => run()
         }
         .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
-        if !status.success() {
+        if !zoi_core::process::helper_succeeded(status) {
             return Err(anyhow!("Escalated installation failed."));
         }
 
@@ -1849,24 +2159,14 @@ pub fn install_prepared_node(
             pb.set_message(format!("Installing {}...", label.cyan()));
         }
 
-        // The build being replaced, read before its manifest is: what it
-        // installed and the new build does not is removed afterwards.
-        let previous_manifest = if pkg.install_private {
-            None
-        } else {
-            local::is_package_installed(
-                &pkg.name,
-                Some(&pkg.repo),
-                sub_package_to_install.as_deref(),
-                pkg.scope
-            )
-            .ok()
-            .flatten()
-        };
-        let (installed_files, file_digests) = if pkg.install_private {
+        let Placed {
+            files: installed_files,
+            digests: file_digests,
+            mut journal
+        } = if pkg.install_private {
             crate::private_lib::install(archive_path, node)?
         } else {
-            let installed = crate::pkg_install::run(
+            let placed = crate::pkg_install::place(
                 archive_path,
                 Some(pkg.scope),
                 &node.registry_handle,
@@ -1892,24 +2192,8 @@ pub fn install_prepared_node(
                     pkg.name
                 );
             }
-            installed
+            placed
         };
-
-        // The resolver's reason only names one parent (for display); a
-        // dependency shared by several parents, or one installed during an
-        // earlier transaction, is linked from each dependent's side by
-        // `link_dependents` below. The placeholder parent used when no
-        // parent is known must never be recorded as a dependent, or it would
-        // pin the package forever.
-        if let types::InstallReason::Dependency { ref parent } = node.reason
-            && parent != "unknown"
-        {
-            let package_dir = local::get_package_dir(
-                pkg.scope, handle, &pkg.repo, &pkg.name
-            )?;
-            local::add_dependent(&package_dir, parent)?;
-        }
-        link_dependents(node)?;
 
         let mut install_manifest = manifest::create_manifest(
             pkg,
@@ -1943,8 +2227,27 @@ pub fn install_prepared_node(
         if record {
             local::write_manifest(&install_manifest)?;
             persist_package_source(&install_manifest, Path::new(&node.source))?;
+        }
+        // With the manifest the package is installed. Until here an error, a
+        // crash or a power loss undoes it.
+        journal.commit();
+
+        // The resolver's reason only names one parent (for display); a
+        // dependency shared by several parents, or one installed during an
+        // earlier transaction, is linked from each dependent's side by
+        // `link_dependents` below. The placeholder parent used when no
+        // parent is known must never be recorded as a dependent, or it would
+        // pin the package forever.
+        if let types::InstallReason::Dependency { ref parent } = node.reason
+            && parent != "unknown"
+        {
+            local::add_dependent(&package_dir, parent)?;
+        }
+        link_dependents(node)?;
+
+        if record {
             crate::stale_files::remove_dropped_after_install(
-                previous_manifest.as_ref(),
+                replaced.as_ref(),
                 &install_manifest,
                 is_quiet() || step_pb.is_some() || main_pb.is_some()
             );
@@ -1960,20 +2263,14 @@ pub fn install_prepared_node(
     }
 
     if record {
-        if let Ok(conn) = db::open_connection("local")
-            && let Ok(pkg_id) = db::update_package(
+        if let Ok(conn) = db::open_connection("local") {
+            let _ = db::record_installed_package(
                 &conn,
                 pkg,
                 handle,
-                Some(pkg.scope),
+                pkg.scope,
                 sub_package_to_install.as_deref(),
-                Some(&node.reason)
-            )
-        {
-            let _ = db::clear_package_files(&conn, pkg_id);
-            let _ = db::index_package_files(
-                &conn,
-                pkg_id,
+                &node.reason,
                 &install_manifest.installed_files
             );
         }
@@ -2012,16 +2309,23 @@ pub fn install_prepared_node(
     }
 
     // Services start after the hooks, which may create what they need.
-    if record && !pkg.install_private && install_manifest.service.is_some() {
+    let has_service = install_manifest.service.is_some()
+        || replaced.as_ref().is_some_and(|old| old.service.is_some());
+    if record && !pkg.install_private && has_service {
         if let Some(pb) = &step_pb {
             pb.set_message("Setting up services...");
         }
         let setup = || {
             if needs_escalation {
-                activate_services_escalated(&install_manifest, fresh_install);
+                activate_services_escalated(
+                    &install_manifest,
+                    replaced.as_ref(),
+                    fresh_install
+                );
             } else {
                 crate::service::activate_or_warn(
                     &install_manifest,
+                    replaced.as_ref(),
                     fresh_install
                 );
             }
@@ -2049,12 +2353,17 @@ pub fn install_prepared_node(
 /// Sets up a system package's services as root, through
 /// `zoi helper activate-services`, when this process is not root. A failure
 /// is a warning: the package is installed either way.
-fn activate_services_escalated(manifest: &types::InstallManifest, fresh: bool) {
+fn activate_services_escalated(
+    manifest: &types::InstallManifest,
+    previous: Option<&types::InstallManifest>,
+    fresh: bool
+) {
     let run = || -> Result<()> {
         let escalator = zoi_core::utils::get_privilege_escalator()
             .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
         let mut temp_file = tempfile::NamedTempFile::new()?;
         temp_file.write_all(serde_json::to_string(manifest)?.as_bytes())?;
+        let mut previous_file = tempfile::NamedTempFile::new()?;
         let mut cmd = std::process::Command::new(escalator);
         cmd.arg(std::env::current_exe()?);
         if let Some(root) = zoi_core::sysroot::get_sysroot() {
@@ -2064,10 +2373,15 @@ fn activate_services_escalated(manifest: &types::InstallManifest, fresh: bool) {
             .arg("activate-services")
             .arg("--manifest-json")
             .arg(temp_file.path());
+        if let Some(previous) = previous {
+            previous_file
+                .write_all(serde_json::to_string(previous)?.as_bytes())?;
+            cmd.arg("--previous-json").arg(previous_file.path());
+        }
         if fresh {
             cmd.arg("--fresh");
         }
-        if cmd.status()?.success() {
+        if zoi_core::process::helper_succeeded(cmd.status()?) {
             Ok(())
         } else {
             Err(anyhow!("the helper failed"))
@@ -2110,9 +2424,24 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        persist_rebuilt_archive, sidecar_signature,
-        validate_signature_requirements
+        is_rebuild_of, persist_rebuilt_archive, record_rebuild,
+        sidecar_signature, validate_signature_requirements
     };
+
+    /// A rebuilt archive is known by its note until either it or the
+    /// published archive changes.
+    #[test]
+    fn a_rebuilt_archive_is_accepted_for_the_published_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("a-2-1.zpa");
+        std::fs::write(&archive, "rebuilt").expect("write");
+        assert!(!is_rebuild_of(&archive, "abc"));
+        record_rebuild(&archive, "ABC\n").expect("note");
+        assert!(is_rebuild_of(&archive, "abc"));
+        assert!(!is_rebuild_of(&archive, "def"));
+        std::fs::write(&archive, "changed").expect("write");
+        assert!(!is_rebuild_of(&archive, "abc"));
+    }
 
     #[test]
     fn a_detached_signature_sits_next_to_its_archive() {

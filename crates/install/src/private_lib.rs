@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use zoi_core::types;
 
+use crate::journal::Journal;
+use crate::pkg_install::Placed;
+
 /// The private library directory's name, under a root's `usr/lib`.
 pub const PRIVATE_DIR_NAME: &str = "zoi-private";
 
@@ -143,7 +146,8 @@ pub(crate) fn subs_for(
 
 /// Installs the shared libraries of the archive at `archive` (the build of
 /// `node`) privately, for `node.pkg.scope`. Returns the installed files as
-/// the install manifest records them, and their content digests.
+/// the install manifest records them, and their content digests. They are
+/// removed again unless the returned journal is committed.
 ///
 /// Only the archive's system-scope mapping is read: a `ZoiOS` library only
 /// has one. Every library is checked against its digest before it is
@@ -157,10 +161,11 @@ pub(crate) fn subs_for(
 pub fn install(
     archive: &Path,
     node: &crate::resolver::InstallNode
-) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+) -> Result<Placed> {
     let scope = node.pkg.scope;
     let (manifest, pool) = zoi_package::delta::read_manifest_and_pool(archive)?;
     let dir = private_dir(scope)?;
+    let mut journal = Journal::open(scope)?;
     fs::create_dir_all(&dir)?;
 
     let mut installed = Vec::new();
@@ -189,6 +194,7 @@ pub fn install(
                 sonames.insert(soname);
             }
             let path = dir.join(name);
+            journal.before_write(&path)?;
             // Replaced, never written through: it may be a link.
             let _ = fs::remove_file(&path);
             fs::write(&path, data)?;
@@ -214,6 +220,7 @@ pub fn install(
                 continue;
             }
             let path = dir.join(name);
+            journal.before_write(&path)?;
             let _ = fs::remove_file(&path);
             #[cfg(unix)]
             std::os::unix::fs::symlink(target, &path)?;
@@ -230,7 +237,11 @@ pub fn install(
     }
     installed.sort();
     installed.dedup();
-    Ok((installed, digests))
+    Ok(Placed {
+        files: installed,
+        digests,
+        journal
+    })
 }
 
 /// Links `usr/lib/zoi-private` in the store directory `version_dir` of a
