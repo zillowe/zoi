@@ -9,6 +9,7 @@ use gpui_kit::{
     ObjectFit, ParentElement, Role, SharedString, StatefulInteractiveElement,
     Styled, TestSupportExt as _, Toggled, Window, div, img, px, relative
 };
+use napled::prelude::{RadioGroup, RadioItem};
 use serde_json::Value;
 use zoi_core::types::Scope;
 
@@ -63,78 +64,47 @@ fn line(name: IconName, good: bool, content: String) -> Div {
 }
 
 impl SoftwareCenter {
-    /// One place to install to.
-    fn scope_choice(
+    /// Where to install to: one of `offered`, of which `chosen` is.
+    fn scope_choices(
         &self,
-        scope: Scope,
+        offered: Vec<Scope>,
         chosen: Scope,
         cx: &mut Context<Self>
-    ) -> AnyElement {
-        let on = scope == chosen;
-        let (id, name, title, about) = if scope == Scope::System {
-            (
-                "to-system",
-                IconName::Users,
-                "For everyone on this PC",
-                if self.options.snapshots {
-                    "Part of the system, and in its snapshots. Asks for your \
-                     password."
-                } else {
-                    "Part of the system. Asks for your password."
-                }
-            )
-        } else {
-            (
-                "to-user",
-                IconName::User,
-                "Only for me",
-                "Goes in your home folder. No password needed."
-            )
-        };
-        row()
-            .id(id)
-            .role(Role::RadioButton)
-            .aria_label(title)
-            .aria_description(about)
-            .aria_toggled(if on { Toggled::True } else { Toggled::False })
-            .gap(px(13.))
-            .px(px(14.))
-            .py(px(12.))
-            .mb(px(9.))
-            .rounded(px(10.))
-            .border(px(1.5))
-            .cursor_pointer()
-            .tab_index(0)
-            .focus_visible(|s| s.border_color(theme::link()))
-            .when(on, |r| {
-                r.border_color(theme::primary()).bg(theme::tint(0.12))
-            })
-            .when(!on, |r| {
-                r.border_color(theme::border())
-                    .hover(|s| s.border_color(theme::ring_off()))
-            })
-            .child(radio(on))
-            .child(icon(name, 18., theme::secondary_foreground()))
-            .child(
-                column()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        text(title, 15., theme::strong())
-                            .font_weight(theme::medium())
+    ) -> RadioGroup {
+        let choice = |scope: &Scope| {
+            if *scope == Scope::System {
+                RadioItem::new("For everyone on this PC")
+                    .icon(IconName::Users)
+                    .description(if self.options.snapshots {
+                        "Part of the system, and in its snapshots. Asks for \
+                         your password."
+                    } else {
+                        "Part of the system. Asks for your password."
+                    })
+            } else {
+                RadioItem::new("Only for me")
+                    .icon(IconName::User)
+                    .description(
+                        "Goes in your home folder. No password needed."
                     )
-                    .child(text(about, 13.5, theme::muted_foreground()))
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(Dialog::Install { scope: chosen, .. }) =
-                    &mut this.dialog
+            }
+        };
+        offered
+            .iter()
+            .map(choice)
+            .fold(RadioGroup::new("scope"), RadioGroup::item)
+            .aria_label("Where to install it")
+            .cards()
+            .selected(offered.iter().position(|scope| *scope == chosen))
+            .on_change(cx.listener(move |this, at: &usize, _, cx| {
+                if let Some(Dialog::Install { scope, .. }) = &mut this.dialog
+                    && let Some(picked) = offered.get(*at)
                 {
-                    *chosen = scope;
+                    *scope = *picked;
                 }
                 cx.notify();
             }))
-            .test_support()
-            .into_any_element()
+            .mb(px(12.))
     }
 
     /// Installing `software` in `scope`.
@@ -197,12 +167,9 @@ impl SoftwareCenter {
                             ))
                     )
             )
-            .children(
-                offered
-                    .iter()
-                    .map(|s| self.scope_choice(*s, scope, cx))
-                    .collect::<Vec<_>>()
-            )
+            .when(!offered.is_empty(), |sheet| {
+                sheet.child(self.scope_choices(offered, scope, cx))
+            })
             .children(space.map(|s| line(IconName::Download, false, s)))
             .child(line(
                 IconName::ShieldCheck,
@@ -230,15 +197,13 @@ impl SoftwareCenter {
                             .min_w_0()
                             .truncate()
                     )
-                    .child(
-                        link("copy", "Copy")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(
-                                    ClipboardItem::new_string(copied.clone())
-                                );
-                            }))
-                            .test_support()
-                    )
+                    .child(link("copy", "Copy").on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                copied.clone()
+                            ));
+                        }
+                    )))
             )
             .child(
                 buttons()

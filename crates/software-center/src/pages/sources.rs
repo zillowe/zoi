@@ -3,10 +3,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, TestSupportExt as _, px
-};
+use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, px};
 use zoi_core::types::Scope;
 
 use crate::app::{Dialog, SoftwareCenter, View};
@@ -63,8 +60,8 @@ impl SoftwareCenter {
                 let handle = source.handle.clone();
                 let name = source.name.clone();
                 let remove = (!source.main).then(|| {
-                    link(format!("drop-{handle}"), "Remove")
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                    link(format!("drop-{handle}"), "Remove").on_click(
+                        cx.listener(move |this, _, window, cx| {
                             this.open_dialog(
                                 Dialog::Confirm {
                                     title: format!("Stop using {name}?"),
@@ -82,8 +79,8 @@ impl SoftwareCenter {
                                 window,
                                 cx
                             );
-                        }))
-                        .test_support()
+                        })
+                    )
                 });
                 panel()
                     .p(px(18.))

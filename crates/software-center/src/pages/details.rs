@@ -357,7 +357,7 @@ impl SoftwareCenter {
             .gap(px(14.))
             .py(px(8.))
             .border_b_1()
-            .border_color(theme::outline(0.07))
+            .border_color(theme::hairline())
             .child(text(label, 14., theme::muted_foreground()).flex_shrink_0())
             .child(div().min_w_0().truncate().child(value))
             .into_any_element()
@@ -383,7 +383,6 @@ impl SoftwareCenter {
                         cx.open_url(&url);
                     }
                 }))
-                .test_support()
                 .into_any_element()
         };
         let mut facts =
@@ -467,13 +466,11 @@ impl SoftwareCenter {
         Some(
             row()
                 .mt(px(16.))
-                .child(
-                    link("tree", "What it needs")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start(Action::Run(task.clone()), cx);
-                        }))
-                        .test_support()
-                )
+                .child(link("tree", "What it needs").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.start(Action::Run(task.clone()), cx);
+                    }
+                )))
                 .into_any_element()
         )
     }
@@ -529,7 +526,7 @@ impl SoftwareCenter {
                     .rounded_full()
                     .text_size(px(13.5))
                     .cursor_pointer()
-                    .hover(|s| s.border_color(theme::ink(0.16)))
+                    .hover(|s| s.border_color(theme::muted_foreground()))
                     .tab_index(0)
                     .focus_visible(|s| s.border_color(theme::link()))
                     .child(category.title())

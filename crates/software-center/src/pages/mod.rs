@@ -35,7 +35,8 @@ use crate::form::Target;
 use crate::model::{Kind, Software};
 use crate::theme;
 use crate::widgets::{
-    self, Look, button, column, heading, icon, icon_button, link, row, text
+    self, Look, button, column, heading, icon, icon_button, row, short_link,
+    text
 };
 
 /// The sidebar's width.
@@ -195,7 +196,7 @@ impl SoftwareCenter {
             .gap(px(3.))
             .bg(theme::card())
             .border_r_1()
-            .border_color(theme::outline(0.06))
+            .border_color(theme::hairline())
             .child(self.render_brand())
             .child(self.place(
                 "place-discover",
@@ -356,16 +357,16 @@ impl SoftwareCenter {
                         )
                         .when(can_cancel, |r| {
                             r.child(
-                                link("job-cancel", "Cancel")
-                                    .text_size(px(12.5))
-                                    .aria_label(SharedString::from(format!(
-                                        "Cancel: {}",
-                                        job.title
-                                    )))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                short_link(
+                                    "job-cancel",
+                                    "Cancel",
+                                    format!("Cancel: {}", job.title)
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.cancel(cx);
-                                    }))
-                                    .test_support()
+                                    })
+                                )
                             )
                         })
                 )
@@ -640,7 +641,7 @@ impl SoftwareCenter {
             .h(px(74.))
             .px(px(13.))
             .cursor_pointer()
-            .hover(|s| s.border_color(theme::ink(0.16)))
+            .hover(|s| s.border_color(theme::muted_foreground()))
             .tab_index(0)
             .focus_visible(|s| s.border_color(theme::link()))
             .child(self.icon_of(software, 44., cx))

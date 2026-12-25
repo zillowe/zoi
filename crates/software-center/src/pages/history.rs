@@ -92,7 +92,7 @@ impl SoftwareCenter {
                     .bg(if latest {
                         theme::primary()
                     } else {
-                        theme::ring_off()
+                        theme::palette().control_border
                     })
             )
             .child(

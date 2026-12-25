@@ -8,6 +8,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
     Window, div, px
 };
+use napled::prelude::Toggle;
 use zoi_core::types::Scope;
 
 use crate::app::{PAGE, SoftwareCenter, View};
@@ -15,7 +16,9 @@ use crate::catalogue::{Filter, List, Order};
 use crate::model::{Kind, Software};
 use crate::pages::{empty, loading, page_title};
 use crate::theme;
-use crate::widgets::{Look, button, column, grid, icon, list, pill, row, text};
+use crate::widgets::{
+    Look, button, column, grid, icon, list, pill, pills, row, text
+};
 
 /// Where `software` can go, or is.
 fn place_of(software: &Software) -> (IconName, &'static str) {
@@ -125,14 +128,14 @@ impl SoftwareCenter {
         label: &'static str,
         filter: Filter,
         cx: &mut Context<Self>
-    ) -> AnyElement {
-        pill(id, label, self.filter == filter)
-            .on_click(cx.listener(move |this, _, _, cx| {
+    ) -> Toggle {
+        pill(id, label, self.filter == filter).on_change(cx.listener(
+            move |this, _: &bool, _, cx| {
                 this.filter = filter;
                 this.shown = PAGE;
                 cx.notify();
-            }))
-            .into_any_element()
+            }
+        ))
     }
 
     /// The choices above a list.
@@ -148,35 +151,32 @@ impl SoftwareCenter {
             .flex_wrap()
             .mb(px(16.))
             .when(kinds, |r| {
-                r.child(self.filter_pill(
-                    "kind-all",
-                    "Everything",
-                    of(None),
-                    cx
-                ))
-                .child(self.filter_pill(
-                    "kind-app",
-                    "Apps",
-                    of(Some(Kind::App)),
-                    cx
-                ))
-                .child(self.filter_pill(
-                    "kind-tool",
-                    "Terminal tools",
-                    of(Some(Kind::Tool)),
-                    cx
-                ))
-                .child(self.filter_pill(
-                    "kind-library",
-                    "Libraries",
-                    of(Some(Kind::Library)),
-                    cx
-                ))
+                r.child(pills([
+                    self.filter_pill("kind-all", "Everything", of(None), cx),
+                    self.filter_pill(
+                        "kind-app",
+                        "Apps",
+                        of(Some(Kind::App)),
+                        cx
+                    ),
+                    self.filter_pill(
+                        "kind-tool",
+                        "Terminal tools",
+                        of(Some(Kind::Tool)),
+                        cx
+                    ),
+                    self.filter_pill(
+                        "kind-library",
+                        "Libraries",
+                        of(Some(Kind::Library)),
+                        cx
+                    )
+                ]))
                 .child(div().flex_1())
             })
-            .child(pill("user-scope", "No password needed", user).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.filter.user_scope = !this.filter.user_scope;
+            .child(pill("user-scope", "No password needed", user).on_change(
+                cx.listener(|this, on: &bool, _, cx| {
+                    this.filter.user_scope = *on;
                     this.shown = PAGE;
                     cx.notify();
                 })

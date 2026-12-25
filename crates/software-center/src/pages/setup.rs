@@ -13,7 +13,7 @@ use crate::app::{Dialog, SoftwareCenter, View};
 use crate::form::{self, Field, Group, Takes, Target};
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, link, list, panel, pill, row, text
+    Look, button, column, heading, link, list, panel, pill, pills, row, text
 };
 
 /// The most packages listed.
@@ -93,7 +93,7 @@ impl SoftwareCenter {
                     .into_any_element()
             }
             Takes::Choice(choices) if choices.len() <= PILLS => {
-                let pills: Vec<_> = choices
+                let all: Vec<_> = choices
                     .iter()
                     .enumerate()
                     .map(|(index, (value, title))| {
@@ -106,18 +106,14 @@ impl SoftwareCenter {
                             title.clone(),
                             on
                         )
-                        .on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        .on_change(cx.listener(
+                            move |this, _: &bool, _, cx| {
                                 this.set_now(target, &path, value.clone(), cx);
                             }
                         ))
                     })
                     .collect();
-                row()
-                    .gap(px(6.))
-                    .flex_shrink_0()
-                    .children(pills)
-                    .into_any_element()
+                pills(all).into_any_element()
             }
             takes => {
                 let shown = match takes {
@@ -167,7 +163,6 @@ impl SoftwareCenter {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_now(target, &path, None, cx);
                     }))
-                    .test_support()
             });
         setting(
             &field.title,
@@ -204,10 +199,11 @@ impl SoftwareCenter {
                         )),
                         "Remove"
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_now(target, &path, None, cx);
-                    }))
-                    .test_support()
+                    .on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.set_now(target, &path, None, cx);
+                        }
+                    ))
                 });
                 let add = group.adds.map(|(block, label)| {
                     button(
@@ -346,7 +342,7 @@ impl SoftwareCenter {
                     .px(px(crate::pages::MARGIN))
                     .py(px(11.))
                     .border_t_1()
-                    .border_color(theme::outline(0.08))
+                    .border_color(theme::hairline())
                     .bg(theme::popover())
                     .child(
                         div().flex_1().min_w_0().child(

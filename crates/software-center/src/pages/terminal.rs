@@ -4,15 +4,14 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
-    TestSupportExt as _, px
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, px
 };
 
 use crate::app::{SoftwareCenter, View};
 use crate::pages::page_title;
 use crate::theme;
 use crate::widgets::{
-    column, heading, icon, link, panel, row, terminal_note, text
+    column, heading, icon, link, panel, row, short_link, terminal_note, text
 };
 
 /// The guide to making packages.
@@ -175,7 +174,6 @@ impl Topic {
 pub fn to_terminal(cx: &mut Context<SoftwareCenter>) -> AnyElement {
     link("in-the-terminal", "What Zoi does in the terminal only")
         .on_click(cx.listener(|this, _, _, cx| this.go(View::Terminal, cx)))
-        .test_support()
         .into_any_element()
 }
 
@@ -198,7 +196,6 @@ impl SoftwareCenter {
                             link("guide", "Open the guide")
                                 .mt(px(4.))
                                 .on_click(|_, _, cx| cx.open_url(GUIDE))
-                                .test_support()
                         )
                     })
             });
@@ -251,12 +248,16 @@ impl SoftwareCenter {
                     )
                 )
                 .child(
-                    link("terminal-hint", "Show")
-                        .aria_label("Show what Zoi does in the terminal only")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    short_link(
+                        "terminal-hint",
+                        "Show",
+                        "Show what Zoi does in the terminal only"
+                    )
+                    .on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.go(View::Terminal, cx);
-                        }))
-                        .test_support()
+                        }
+                    ))
                 )
                 .into_any_element()
         })

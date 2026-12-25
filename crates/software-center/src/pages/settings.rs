@@ -11,7 +11,7 @@ use crate::pages::page_title;
 use crate::pages::setup::setting;
 use crate::pages::terminal::{Topic, to_terminal};
 use crate::settings::Appearance;
-use crate::widgets::{column, heading, list, pill, row, text};
+use crate::widgets::{column, heading, list, pill, pills, row, text};
 use crate::{machine, theme};
 
 /// What Zoi noted when it stopped by a mistake of its own.
@@ -34,53 +34,53 @@ impl SoftwareCenter {
             ("theme-night", "Night", Appearance::Night)
         ]
         .map(|(id, label, value)| {
-            pill(id, label, self.settings.appearance == value)
-                .on_click(cx.listener(move |this, _, window, cx| {
+            pill(id, label, self.settings.appearance == value).on_change(
+                cx.listener(move |this, _: &bool, window, cx| {
                     this.change_settings(
                         |settings| settings.appearance = value,
                         window,
                         cx
                     );
-                }))
-                .into_any_element()
+                })
+            )
         });
         let scope = [
             ("scope-user", "Only for me", Scope::User),
             ("scope-system", "For everyone", Scope::System)
         ]
         .map(|(id, label, value)| {
-            pill(id, label, self.settings.scope == value)
-                .on_click(cx.listener(move |this, _, window, cx| {
+            pill(id, label, self.settings.scope == value).on_change(
+                cx.listener(move |this, _: &bool, window, cx| {
                     this.change_settings(
                         |settings| settings.scope = value,
                         window,
                         cx
                     );
-                }))
-                .into_any_element()
+                })
+            )
         });
         let notify = [
             ("notify-daily", "Once a day", true),
             ("notify-never", "Never", false)
         ]
         .map(|(id, label, value)| {
-            pill(id, label, self.notifies == Some(value))
-                .on_click(cx.listener(move |this, _, _, cx| {
+            pill(id, label, self.notifies == Some(value)).on_change(
+                cx.listener(move |this, _: &bool, _, cx| {
                     this.set_notifies(value, cx);
-                }))
-                .into_any_element()
+                })
+            )
         });
         let mut own = vec![
             setting(
                 "Appearance",
                 "Night is pure black, for OLED screens.",
-                row().gap(px(6.)).children(appearance).into_any_element()
+                pills(appearance).into_any_element()
             ),
             setting(
                 "Where software goes",
                 "Chosen first when a package can go to either. You can still \
                  change it each time.",
-                row().gap(px(6.)).children(scope).into_any_element()
+                pills(scope).into_any_element()
             ),
         ];
         // Only where it can be changed.
@@ -88,7 +88,7 @@ impl SoftwareCenter {
             own.push(setting(
                 "Tell me about updates",
                 "With a notification, security fixes first.",
-                row().gap(px(6.)).children(notify).into_any_element()
+                pills(notify).into_any_element()
             ));
         }
         let everyone = self.for_everyone;
@@ -109,8 +109,8 @@ impl SoftwareCenter {
             ("config-everyone", "For everyone", true)
         ]
         .map(|(id, label, value)| {
-            pill(id, label, everyone == value).on_click(cx.listener(
-                move |this, _, _, cx| {
+            pill(id, label, everyone == value).on_change(cx.listener(
+                move |this, _: &bool, _, cx| {
                     this.for_everyone = value;
                     cx.notify();
                 }
@@ -125,7 +125,7 @@ impl SoftwareCenter {
                     .mt(px(30.))
                     .mb(px(4.))
                     .child(heading("Zoi", 22.).flex_1())
-                    .children(whose)
+                    .child(pills(whose))
             )
             .child(
                 text(

@@ -179,7 +179,7 @@ fn installing_asks_where_first(cx: &mut TestAppContext) {
     opened.click(cx, "install");
     assert_eq!(opened.actions(cx), [] as [Action; 0]);
 
-    opened.click(cx, "to-system");
+    opened.click(cx, tab("scope", "1"));
     opened.click(cx, "confirm");
     assert_eq!(
         opened.actions(cx),
@@ -585,7 +585,7 @@ fn installs_are_declared_on_a_managed_system(cx: &mut TestAppContext) {
         c.go(View::Details(source("main/okular")), cx);
     });
     opened.click(cx, "install");
-    opened.click(cx, "to-system");
+    opened.click(cx, tab("scope", "1"));
     opened.click(cx, "confirm");
     assert_eq!(
         opened.actions(cx),

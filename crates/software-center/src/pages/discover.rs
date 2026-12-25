@@ -166,7 +166,7 @@ impl SoftwareCenter {
                     .rounded(px(10.))
                     .text_size(px(13.5))
                     .cursor_pointer()
-                    .hover(|s| s.border_color(theme::ink(0.16)))
+                    .hover(|s| s.border_color(theme::muted_foreground()))
                     .tab_index(0)
                     .focus_visible(|s| s.border_color(theme::link()))
                     .child(well(
@@ -214,10 +214,11 @@ impl SoftwareCenter {
                                     SharedString::from(format!("all-{title}")),
                                     "See all"
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.go(View::Browse(kind), cx);
-                                }))
-                                .test_support()
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.go(View::Browse(kind), cx);
+                                    })
+                                )
                             )
                         })
                 )

@@ -8,14 +8,19 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Div, ElementId, Hsla, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Toggled, div, img, px
+    AnyElement, Div, ElementId, Hsla, IntoElement, ObjectFit, ParentElement,
+    Pixels, SharedString, Styled, div, img, px
 };
-use napled::prelude::{Alert, AlertVariant, Button, CommandSnippet, Size};
+use napled::prelude::{
+    Alert, AlertVariant, Button, ButtonVariant, CommandSnippet, IconWell,
+    ItemGroup, Link, Size, Toggle, ToggleGroup
+};
 
 use crate::model::{Category, Kind, Software};
 use crate::theme;
+
+/// The corners of cards and lists.
+const CORNER: Pixels = px(12.);
 
 /// An icon of `size` pixels in `color`.
 pub fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
@@ -106,45 +111,42 @@ pub fn icon_button(
 }
 
 /// A link.
-pub fn link(
+pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Link {
+    Link::new(id, label).text_size(px(14.))
+}
+
+/// A link that screen readers read as `says`, where its text is too short
+/// to be understood without what is around it.
+pub fn short_link(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>
-) -> Stateful<Div> {
-    let label = label.into();
-    div()
-        .id(id)
-        .role(Role::Link)
-        .aria_label(label.clone())
-        .flex_shrink_0()
-        .text_size(px(14.))
-        .text_color(theme::link())
-        .cursor_pointer()
-        .hover(gpui_kit::Styled::underline)
-        .tab_index(0)
-        .focus_visible(gpui_kit::Styled::underline)
-        .child(label)
+    label: impl Into<SharedString>,
+    says: impl Into<SharedString>
+) -> Button {
+    Button::new(id)
+        .variant(ButtonVariant::Link)
+        .size(Size::Xs)
+        .label(label)
+        .aria_label(says)
+        .h(px(20.))
+        .px(px(0.))
 }
 
 /// A card.
 pub fn panel() -> Div {
     div()
         .bg(theme::card())
-        .rounded(px(12.))
+        .rounded(CORNER)
         .border_1()
-        .border_color(theme::outline(0.045))
+        .border_color(theme::hairline())
 }
 
 /// A list: rows between hairlines, in a card.
-pub fn list(rows: Vec<AnyElement>) -> Div {
-    panel().overflow_hidden().flex().flex_col().children(
-        rows.into_iter().enumerate().map(|(index, row)| {
-            div()
-                .when(index > 0, |r| {
-                    r.border_t_1().border_color(theme::ink(0.055))
-                })
-                .child(row)
-        })
-    )
+pub fn list(rows: Vec<AnyElement>) -> ItemGroup {
+    ItemGroup::new()
+        .lines()
+        .rounded(CORNER)
+        .overflow_hidden()
+        .children(rows)
 }
 
 /// `items` in `columns` columns of the same width.
@@ -198,23 +200,12 @@ pub fn category_icon(category: Category) -> IconName {
     }
 }
 
-/// An icon on a tint of `color`.
-pub fn well(name: IconName, size: f32, color: Hsla) -> Div {
-    let mut mark = color;
-    mark.l = if theme::is_dark() {
-        mark.l.max(0.72)
-    } else {
-        mark.l.min(0.42)
-    };
-    div()
+/// An icon on a tint of `color`, `size` pixels large.
+pub fn well(name: IconName, size: f32, color: Hsla) -> IconWell {
+    IconWell::new(name)
+        .color(color)
         .size(px(size))
-        .flex_shrink_0()
         .rounded(px((size * 0.24).max(8.)))
-        .bg(theme::alpha(color, 0.18))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon(name, size * 0.5, mark))
 }
 
 /// The icon of `software`: its own when `file` is here, else one for what
@@ -244,28 +235,38 @@ pub fn software_icon(
     }
 }
 
-/// A rounded choice among several (`Apps`, `Terminal tools`).
+/// A rounded filter (`Apps`, `Terminal tools`), or one of some [`pills`].
 pub fn pill(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     on: bool
-) -> Button {
-    Button::new(id)
+) -> Toggle {
+    Toggle::new(id)
         .label(label)
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .pressed(on)
+        .outline()
+        .px(px(14.))
         .rounded_full()
-        .when(!on, Button::secondary)
 }
 
-/// The ring of one of several choices.
+/// Pills that belong together: Tab goes to one of them, and the arrow keys
+/// from there to the others.
+pub fn pills(all: impl IntoIterator<Item = Toggle>) -> ToggleGroup {
+    all.into_iter()
+        .fold(ToggleGroup::new(), ToggleGroup::toggle)
+        .gap(px(6.))
+}
+
+/// The ring of one of several choices, for rows that do more than choose:
+/// in Napled's group the arrow keys choose at once.
 pub fn radio(on: bool) -> Div {
     div().size(px(18.)).flex_shrink_0().rounded_full().map(|r| {
         if on {
             r.border(px(5.))
-                .border_color(theme::primary())
+                .border_color(theme::palette().indicator)
                 .bg(theme::on_primary())
         } else {
-            r.border(px(2.)).border_color(theme::ring_off())
+            r.border_1().border_color(theme::palette().control_border)
         }
     })
 }

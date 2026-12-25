@@ -57,7 +57,7 @@ pub fn alpha(mut color: Hsla, alpha: f32) -> Hsla {
     color
 }
 
-/// Black on light, white on dark, at `opacity`: for hairlines and hovers.
+/// Black on light, white on dark, at `opacity`: for chips and hovers.
 pub fn ink(opacity: f32) -> Hsla {
     if is_dark() {
         gpui_kit::white().opacity(opacity)
@@ -90,14 +90,9 @@ pub fn hero_text(mode: ThemeMode) -> Hsla {
     }
 }
 
-/// The outline of cards and of the sidebar: a hairline of `opacity`, or in
-/// Night, where nothing else tells them from the window, Napled's border.
-pub fn outline(opacity: f32) -> Hsla {
-    if mode() == ThemeMode::Night {
-        palette().card_border
-    } else {
-        ink(opacity)
-    }
+/// The outline of cards and of the sidebar, and the lines between rows.
+pub fn hairline() -> Hsla {
+    palette().hairline
 }
 
 /// What a dialog covers.
@@ -145,11 +140,6 @@ pub fn muted_foreground() -> Hsla {
     palette().muted_foreground
 }
 
-/// Borders.
-pub fn border() -> Hsla {
-    palette().border
-}
-
 /// Links, and text on a tint of the primary colour.
 pub fn link() -> Hsla {
     palette().primary_text
@@ -173,11 +163,6 @@ pub fn error_text() -> Hsla {
 /// A command's background.
 pub fn code() -> Hsla {
     palette().muted
-}
-
-/// The ring of a choice not made.
-pub fn ring_off() -> Hsla {
-    muted_foreground().opacity(0.6)
 }
 
 /// The corner radius of controls.

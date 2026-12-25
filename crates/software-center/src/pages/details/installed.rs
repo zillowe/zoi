@@ -5,8 +5,8 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
-    TestSupportExt as _, div, px
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div,
+    px
 };
 use napled::prelude::{Accordion, AccordionItem, Spinner, Switch};
 use zoi_core::types::Scope;
@@ -447,7 +447,6 @@ impl SoftwareCenter {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.go(View::Details(source.clone()), cx);
                     }))
-                    .test_support()
                     .into_any_element()
             })
             .collect();
@@ -544,7 +543,6 @@ impl SoftwareCenter {
                                     cx
                                 );
                             }))
-                            .test_support()
                     )
             })
             .into_any_element()
@@ -624,7 +622,6 @@ impl SoftwareCenter {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_dialog(all.clone(), window, cx);
                         }))
-                        .test_support()
                 )
             })
             .into_any_element()
@@ -641,7 +638,6 @@ impl SoftwareCenter {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.go(View::Maintenance(Tab::Services), cx);
                     }))
-                    .test_support()
             )
             .into_any_element()
     }
