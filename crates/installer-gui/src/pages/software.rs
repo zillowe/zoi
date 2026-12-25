@@ -87,14 +87,20 @@ impl Installer {
     }
 
     /// Looks for offline package sets, in the background: it mounts volumes.
+    /// When that still goes on from an earlier visit of the page, this one
+    /// gets what it finds.
     fn look_for_sets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = &mut self.draft else { return };
         draft.looking = true;
+        if std::mem::replace(&mut self.looking_for_sets, true) {
+            return;
+        }
         let look = self.facts.offline.clone();
         let work = cx.background_executor().spawn(async move { look() });
         cx.spawn_in(window, async move |this, cx| {
             let found = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.looking_for_sets = false;
                 this.take_sets(found, window, cx);
             });
         })

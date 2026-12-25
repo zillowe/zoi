@@ -84,7 +84,7 @@ pub fn sync_renamed(path: &Path) {
 ///
 /// Inside the sysroot, links are read as the system installed there reads
 /// them: `/etc/x` in it is not the `/etc/x` of the running system.
-fn follow(path: &Path) -> PathBuf {
+pub(crate) fn follow(path: &Path) -> PathBuf {
     if let Some(root) = crate::sysroot::get_sysroot()
         && let Ok(inside) = path.strip_prefix(&root)
     {

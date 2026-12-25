@@ -248,6 +248,7 @@ Gives a program file capabilities: single rights of root, instead of all of them
 
 ```lua
 zcp("ping", "${usrroot}/usr/bin/ping")
+zcp("btop", "${usrroot}/usr/bin/btop")
 zsetcap("${usrroot}/usr/bin/ping", "cap_net_raw=ep")
 zsetcap("${usrroot}/usr/bin/btop", "cap_dac_read_search,cap_perfmon=ep")
 ```

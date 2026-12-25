@@ -930,7 +930,8 @@ zoi_access() {
     zoi_found=$(zoi_file "$1") || return 0
     zoi_dev=$("${grub_probe}" --target=device "$zoi_found" 2>/dev/null) || return 0
     [ -n "$zoi_dev" ] || return 0
-    prepare_grub_to_access_device_with_variable "${3:-root}" $zoi_dev | sed "s/^/$2/"
+    # Only Fedora's helpers can set another variable than root themselves.
+    prepare_grub_to_access_device $zoi_dev | sed -e "s/--set=root /--set=${3:-root} /" -e "s/^set root=/set ${3:-root}=/" -e "s/^/$2/"
     zoi_path=$(make_system_path_relative_to_its_root "$zoi_found")
     zoi_located=1
 }
@@ -1881,8 +1882,10 @@ impl Limine {
         self.partition_of(&self.config_path)
     }
 
-    /// The root (a host path) of the partition holding `path`.
+    /// The root (a host path) of the partition holding `path`, which may not
+    /// exist yet: a new system's `limine.conf` is still to be written.
     fn partition_of(&self, path: &Path) -> PathBuf {
+        let path = path.ancestors().find(|p| p.exists()).unwrap_or(path);
         let inside = path_on_its_filesystem_in(&self.root, path);
         let depth = inside
             .components()
@@ -3333,6 +3336,15 @@ mod tests {
         assert_eq!(read_limine_entries(&config), Vec::<BootEntry>::new());
     }
 
+    /// The first `limine.conf` of a system: without its partition, Limine is
+    /// not found there and stays unsigned.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn limines_partition_is_known_before_its_configuration_exists() {
+        let mgr = Limine::new(Path::new("/proc/none/limine.conf"), None);
+        assert_eq!(mgr.partition_root(), Path::new("/proc"));
+    }
+
     #[test]
     fn a_failed_enrollment_keeps_limines_configuration() {
         let dir = temp_dir();
@@ -4124,13 +4136,16 @@ mod tests {
 
     /// A stand-in for grub-mkconfig's helpers: the root filesystem is
     /// btrfs, / its `@` subvolume.
-    const FAKE_MKCONFIG_LIB: &str =
-        "grub_probe=zoi_fake_probe\nzoi_fake_probe() { echo /dev/vda2; \
-         }\nprepare_grub_to_access_device_with_variable() {\n\x20   var=$1; \
-         shift\n\x20   echo \"insmod part_gpt\"\n\x20   echo \"insmod \
-         btrfs\"\n\x20   echo \"search --no-floppy --fs-uuid --set=$var \
-         b7d0-$1\"\n}\nmake_system_path_relative_to_its_root() { echo \
-         \"/@$1\"; }\n";
+    const FAKE_MKCONFIG_LIB: &str = r#"grub_probe=zoi_fake_probe
+zoi_fake_probe() { echo /dev/vda2; }
+prepare_grub_to_access_device() {
+    echo "insmod part_gpt"
+    echo "insmod btrfs"
+    echo "set root='hd0,gpt2'"
+    echo "search --no-floppy --fs-uuid --set=root b7d0-$1"
+}
+make_system_path_relative_to_its_root() { echo "/@$1"; }
+"#;
 
     #[test]
     fn grub_finds_the_kernel_in_its_subvolume_and_honours_the_defaults() {
@@ -4196,10 +4211,11 @@ mod tests {
             "menuentry 'ZoiOS 6.12.1' --class gnu-linux --class gnu --class \
              os --class zoios $menuentry_id_option 'zoios-6.12.1' {{\n    \
              load_video\n    set gfxpayload=keep\n    insmod gzio\n    insmod \
-             part_gpt\n    insmod btrfs\n    search --no-floppy --fs-uuid \
-             --set=root b7d0-/dev/vda2\n    linux /@{boot}/vmlinuz-6.12.1 \
-             root=UUID=b7d0 rootflags=subvol=@ rw rd.luks=0 quiet splash\n    \
-             initrd /@{boot}/initramfs-6.12.1.img\n}}\n",
+             part_gpt\n    insmod btrfs\n    set root='hd0,gpt2'\n    search \
+             --no-floppy --fs-uuid --set=root b7d0-/dev/vda2\n    linux \
+             /@{boot}/vmlinuz-6.12.1 root=UUID=b7d0 rootflags=subvol=@ rw \
+             rd.luks=0 quiet splash\n    initrd \
+             /@{boot}/initramfs-6.12.1.img\n}}\n",
             boot = boot.display()
         );
         assert!(menu.contains(&kernel), "{menu}");
@@ -4219,7 +4235,8 @@ mod tests {
                 env.display()
             ))
             .expect("boot state");
-        assert!(menu.contains("--set=zoi_env_device"), "{menu}");
+        assert!(menu.contains("--set=zoi_env_device "), "{menu}");
+        assert!(menu.contains("\nset zoi_env_device='hd0,gpt2'"), "{menu}");
         assert!(state_at < menu.find("menuentry").expect("entries"));
         for line in [
             "save_env -f \"${zoi_grubenv}\" boot_success boot_indeterminate",

@@ -39,8 +39,19 @@ pub struct PluginManager {
     pub lua: Lua
 }
 
+/// The configuration of the project in the current directory, unless the user
+/// did not approve it or this process uses no projects.
+fn approved_project() -> Option<project::config::ProjectConfig> {
+    let approved = !zoi_core::project_trust::projects_ignored()
+        && zoi_core::project_trust::is_approved(std::path::Path::new("."))
+            .unwrap_or(false);
+    approved.then(|| project::config::load().ok()).flatten()
+}
+
 impl PluginManager {
     /// Initializes a new `PluginManager` and sets up the global Lua API.
+    /// `zoi.project` is the project in the current directory, if the user
+    /// approved it: any other's `zoi.lua` is not evaluated.
     ///
     /// This injects the entire `zoi.*` API surface into the Lua environment,
     /// enabling plugins to interact with the filesystem, HTTP, archives,
@@ -51,7 +62,7 @@ impl PluginManager {
     /// Returns an error if the Lua VM cannot be initialized or if the `zoi` API
     /// fails to be injected.
     pub fn new() -> Result<Self> {
-        let project = project::config::load().ok();
+        let project = approved_project();
         let lua = Lua::new();
         // Luau's own `require` would load files the plugin's trusted hash
         // does not cover.

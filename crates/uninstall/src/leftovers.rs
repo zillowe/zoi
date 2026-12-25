@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use zoi_core::types::Scope;
+use zoi_core::utils;
 use zoi_resolver::local;
 
 /// How long a directory in the system store must have been left alone. The
@@ -18,15 +19,23 @@ const SYSTEM_STORE_AGE: Duration = Duration::from_hours(24);
 ///
 /// The version `latest` points at is never one, and anything that cannot be
 /// read is left out, as is anything in the system store that changed within
-/// a day. Only meaningful while holding Zoi's lock, when no other Zoi
-/// process can be installing.
+/// a day. The store of a project that is reached through a link is left out as
+/// a whole: the link may have come with the checkout, and the directories it
+/// leads to are not Zoi's. Only meaningful while holding Zoi's lock, when no
+/// other Zoi process can be installing.
 ///
 /// # Errors
 ///
 /// Returns an error if the location of the store cannot be determined.
 pub fn find(scope: Scope) -> anyhow::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    for package_dir in real_dirs(&local::get_store_base_dir(scope)?) {
+    let store = local::get_store_base_dir(scope)?;
+    if scope == Scope::Project
+        && utils::has_link_below(&std::env::current_dir()?, &store)
+    {
+        return Ok(found);
+    }
+    for package_dir in real_dirs(&store) {
         // Zoi's own directories (`.zoi-private`) are not packages.
         if name_of(&package_dir).starts_with('.') {
             continue;

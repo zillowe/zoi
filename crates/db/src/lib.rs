@@ -131,6 +131,60 @@ fn open_path(db_path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Opens the database at `path` only to read it, and returns the connection
+/// with the version of its schema.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be read, or is not a database.
+fn open_to_read(path: &Path) -> Result<(Connection, i64)> {
+    let flags =
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let ready = |conn: Connection| -> Result<(Connection, i64)> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version = schema_version(&conn)?;
+        Ok((conn, version))
+    };
+    let error = match Connection::open_with_flags(path, flags)
+        .map_err(anyhow::Error::from)
+        .and_then(ready)
+    {
+        Ok(opened) => return Ok(opened),
+        Err(e) => e
+    };
+    // A database in WAL mode needs a `-shm` file even to be read, which only
+    // its owner (root, for the system's) can create. Without a `-wal` file
+    // nobody is writing and everything is in the database itself, so it can
+    // be read as a file that does not change.
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if !is_read_only(&error) || Path::new(&wal).exists() {
+        return Err(error);
+    }
+    let Some(name) = path.to_str() else {
+        return Err(error);
+    };
+    let name = name
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let conn = Connection::open_with_flags(
+        format!("file:{name}?immutable=1"),
+        flags | OpenFlags::SQLITE_OPEN_URI
+    )?;
+    ready(conn)
+}
+
+/// Whether `error` says that a database cannot be written to.
+fn is_read_only(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code)
+            == Some(rusqlite::ErrorCode::ReadOnly)
+    })
+}
+
 /// Copies the database at `from` to `to`, replacing what is there. The copy
 /// has the changes that are only in the journal of `from` yet, which a copy
 /// of the file alone would lose.
@@ -149,11 +203,7 @@ pub fn copy_database(from: &Path, to: &Path) -> Result<()> {
             _ => {}
         }
     }
-    let conn = Connection::open_with_flags(
-        from,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
-    )?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let (conn, _) = open_to_read(from)?;
     let target = to.to_str().ok_or_else(|| {
         anyhow!("{} is not a name a database can have", to.display())
     })?;
@@ -215,33 +265,20 @@ fn file_id(_path: &Path) -> Option<FileId> {
 
 /// Opens `path` read-only for queries, migrating it first (read-write) when
 /// its schema is out of date. Falls back to a read-write connection when a
-/// read-only one cannot be opened (a WAL database whose `-shm` file cannot
-/// be created read-only).
+/// read-only one cannot be opened.
 ///
 /// # Errors
 ///
 /// Returns an error if the database cannot be opened or migrated.
 fn open_read_only(path: &Path) -> Result<Connection> {
-    let open = || -> Result<Connection> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Ok(conn)
-    };
-    let current = open().and_then(|conn| {
-        let version = schema_version(&conn)?;
-        Ok((conn, version))
-    });
-    let conn = match current {
+    let conn = match open_to_read(path) {
         Ok((conn, version)) if version >= SCHEMA_VERSION => conn,
         Ok((conn, _)) => {
             drop(conn);
-            let writer = open_path(path)?;
-            setup_schema(&writer)?;
-            drop(writer);
-            open()?
+            // (Opening it to write already fails when it is not in WAL mode.)
+            let migrate = || setup_schema(&open_path(path)?);
+            migrate().map_err(|e| explain_read_only(e, path))?;
+            open_to_read(path)?.0
         }
         Err(_) => {
             let writer = open_path(path)?;
@@ -251,6 +288,20 @@ fn open_read_only(path: &Path) -> Result<Connection> {
     };
     conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)
+}
+
+/// Says what to do when `error` means that the database at `path`, made by
+/// an older Zoi, is not this user's to migrate: the system's registries are
+/// root's.
+fn explain_read_only(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    if !is_read_only(&error) {
+        return error;
+    }
+    error.context(format!(
+        "{} was made by an older version of Zoi, and only its owner can bring \
+         it up to date: run 'sudo zoi sync'",
+        path.display()
+    ))
 }
 
 /// A connection for read-only queries, from [`read_connection`]. Dropping

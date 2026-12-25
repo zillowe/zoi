@@ -506,6 +506,7 @@ impl SoftwareCenter {
     /// reads what is on offer again when there are new ones.
     fn fetch_catalogues(&self, cx: &mut Context<Self>) {
         let cache = self.options.cache.clone();
+        let round = self.round;
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
@@ -521,6 +522,12 @@ impl SoftwareCenter {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.round != round {
+                    // What was read again meanwhile is newer, but may not
+                    // have the new catalogues.
+                    this.reload(cx);
+                    return;
+                }
                 this.learn(knowledge);
                 this.history = Load::Ready(history);
                 cx.notify();
@@ -544,6 +551,10 @@ impl SoftwareCenter {
                 })
                 .await;
             let software = this.update(cx, |this, cx| {
+                if this.round != round {
+                    // Another reload began later and knows better.
+                    return None;
+                }
                 this.personal = personal;
                 match read {
                     Ok(knowledge) => this.learn(knowledge),
@@ -556,12 +567,10 @@ impl SoftwareCenter {
                 // Not before: the packages can be shown without them.
                 this.fetch_catalogues(cx);
                 cx.notify();
-                this.catalogue
-                    .ready()
-                    .map(|c| c.all().to_vec())
-                    .unwrap_or_default()
+                let known = this.catalogue.ready();
+                Some(known.map(|c| c.all().to_vec()).unwrap_or_default())
             });
-            let Ok(software) = software else {
+            let Ok(Some(software)) = software else {
                 return;
             };
             let software = Arc::new(software);
@@ -570,9 +579,12 @@ impl SoftwareCenter {
                 .background_spawn(async move { zoi::history(&named) })
                 .await;
             let latest = this.update(cx, |this, cx| {
-                this.history = Load::Ready(history);
-                cx.notify();
-                this.round == round
+                let latest = this.round == round;
+                if latest {
+                    this.history = Load::Ready(history);
+                    cx.notify();
+                }
+                latest
             });
             // Zoi takes a while to work the updates out. What was read again
             // meanwhile is newer.

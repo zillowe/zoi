@@ -510,6 +510,8 @@ impl Installer {
         };
         draft.disk.details = None;
         draft.disk.reading = true;
+        self.disk_read += 1;
+        let read = self.disk_read;
         cx.notify();
         let inspect = self.facts.inspect.clone();
         let asked = device.clone();
@@ -519,7 +521,10 @@ impl Installer {
         cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.take_details(&device, found, cx);
+                // The same disk may be read again since.
+                if this.disk_read == read {
+                    this.take_details(&device, found, cx);
+                }
             });
         })
         .detach();

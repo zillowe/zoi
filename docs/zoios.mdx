@@ -183,7 +183,7 @@ Manages the btrfs [snapshots](#snapshots) of `/`.
 - `rollback [<n>] [--force]`: make snapshot `n` the root at the next boot; without a number, the snapshot the system was booted into. The root it replaces is snapshotted first (roll back to that one to undo): reboot right after, as changes made before the reboot are lost. It is refused when `/boot` has no kernel whose modules are in the snapshot, or when the replaced root cannot be put in the boot menu; `--force` rolls back anyway.
 - `delete <n>`: delete one (not the one the system runs from).
 - `pin <n>` / `unpin <n>`: keep one from being pruned, or not.
-- `status <n> [--to <m>]`: the packages and files that changed since snapshot `n`, or from `n` to snapshot `m`. `+` is added, `-` removed, `~` changed (`type`, `contents`, `mode`, `owner`). Of an added or removed directory only the directory is listed. Since Zoi 1.40.0.
+- `status <n> [--to <m>]`: the packages and files that changed since snapshot `n`, or from `n` to snapshot `m`. `+` is added, `-` removed, `~` changed (`type`, `contents`, `mode`, `owner`, `attributes`: SELinux labels, ACLs and other extended attributes). Of an added or removed directory only the directory is listed. Since Zoi 1.40.0.
 - `diff <n> [--to <m>] [<path>...]`: the lines that changed, in text files of up to 1 MiB; everything else is only named. Since Zoi 1.40.0.
 - `restore <n> <path>...`: bring files, or all changed files in a directory, back from snapshot `n` without a rollback, with their owner, permissions, extended attributes and SELinux labels. It lists them and asks first (`-y` answers yes). Each file is replaced in one step. Files that are not in the snapshot stay, and so do the permissions of directories that are still there. Since Zoi 1.40.0.
 
@@ -336,7 +336,7 @@ What it does (with the default target, `/mnt`):
 7. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu). Its `pre_commands` run in the live system before anything is changed.
 8. On btrfs, takes a [snapshot](#snapshots) of the finished system (since Zoi 1.40.0).
 
-The **Secure Boot** step shows the firmware's state. In setup mode (its keys cleared in the firmware settings) it offers to make this machine's keys and enroll them, with Microsoft's (so graphics card option ROMs and Windows keep starting) or without; the system is then verified from the first boot (turn Secure Boot on in the firmware if it does not turn on by itself). With Secure Boot already on with the manufacturer's keys, the installer cannot sign for them: it can still make keys and sign the system, but the system only starts once Secure Boot is turned off, or the firmware is put in setup mode and `sbctl enroll-keys --microsoft` is run in the installed system. **AppArmor** is enforced by default on distributions that package it (the `apparmor` feature), with kernel lockdown when Secure Boot is on.
+The **Secure Boot** step shows the firmware's state. In setup mode (its keys cleared in the firmware settings) it offers to make this machine's keys and enroll them, with Microsoft's (so graphics card option ROMs and Windows keep starting) or without (`sbctl` refuses that, and the system starts with Secure Boot off, when it cannot tell whether an option ROM needs Microsoft's); the system is then verified from the first boot (turn Secure Boot on in the firmware if it does not turn on by itself). With Secure Boot already on with the manufacturer's keys, the installer cannot sign for them: it can still make keys and sign the system, but the system only starts once Secure Boot is turned off, or the firmware is put in setup mode and `sbctl enroll-keys --microsoft` is run in the installed system. **AppArmor** is enforced by default on distributions that package it (the `apparmor` feature), with kernel lockdown when Secure Boot is on.
 
 An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. When the distribution definition declares `tpm2` or `fido2` features, the disk can also be unlocked by the machine's TPM2 (sealed to PCR 7) or a FIDO2 key, enrolled with `systemd-cryptenroll`; the passphrase stays as a fallback. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, readable by root only and copied into the new system. It has the configuration's own commands by number only, as they may hold a password.
 
@@ -749,9 +749,9 @@ While less of the disk is free than [`snapshots_min_free`](/docs/zds/zoi/config)
 
 **After the installation.** Since Zoi 1.40.0, `zoios-installer` ends with a snapshot of the new system, "after installation", unless the snapshots are turned `off`. It is a manual one: delete it when you do not need it, or pin it to keep it for good. `zoi system snapshot diff <n> /etc` then shows what changed in `/etc` since. Its boot entry appears after the first start, and goes like every snapshot's once its kernel is no longer [kept](/docs/zds/zoi/config); the files in it can still be compared and restored.
 
-**What a rollback takes back.** Everything in `/` that is not a [subvolume of its own](#btrfs-subvolumes): besides the system also `/var/lib`, with the databases and Docker's containers there, and on systems installed before Zoi 1.40.0 also `/root`, `/srv`, Podman's containers and libvirt's disk images. What they stored since the snapshot is then only in the snapshot of the replaced root. [Give such data its own subvolume](#btrfs-subvolumes), or keep it in `/home`. Subvolumes inside `/`, as systemd makes for `/var/lib/machines`, are in no snapshot: a rollback moves them to the restored root as they are.
+**What a rollback takes back.** Everything in `/` that is not a [subvolume of its own](#btrfs-subvolumes): besides the system also `/var/lib`, with the databases and Docker's containers there, and on systems installed before Zoi 1.40.0 also `/root`, `/srv`, Podman's containers and libvirt's disk images. What they stored since the snapshot is then only in the snapshot of the replaced root. [Give such data its own subvolume](#btrfs-subvolumes), or keep it in `/home`. Subvolumes inside `/`, as systemd makes for `/var/lib/machines`, are in no snapshot: a rollback moves them to the restored root as they are. Until the reboot they are mounted where they were in the running system, so what uses them goes on.
 
-SELinux labels are part of a snapshot, and Zoi never changes them. The installer mounts `/.snapshots` with `nosuid,nodev` (since Zoi 1.40.0), so that no old program in one can be run as root.
+SELinux labels are part of a snapshot, and Zoi never changes them. The installer mounts `/.snapshots` with `nosuid,nodev` (since Zoi 1.40.0), so that an old set-user-ID program in one, such as a `sudo` with a hole that is fixed since, gives nobody root's rights.
 
 Nothing is snapshotted on another filesystem, without `/.snapshots`, or while Zoi works on another root (`--root`, `zoi system distro build`).
 
@@ -953,10 +953,12 @@ sudo "${ZOI_GRUB_EDITENV:-grub-editenv}" "$ZOI_GRUBENV" set next_entry=zoios-6.1
   the old kernel, its image and initramfs are copied to
   `/boot/zoi-retained/<version>/`, beside the other kernels where the bootloader
   reads them (the ESP or XBOOTLDR partition when `/boot` is one), and its module
-  tree is kept in `/var/lib/zoi/kernels` and put back at
-  `/usr/lib/modules/<version>` (marked `.zoi-retained`) once the upgrade is
-  done, so the kernel finds its modules from the first moment it boots. Each
-  one gets its own boot entry. Selecting an earlier kernel at the next boot is
+  tree is copied to `/var/lib/zoi/kernels`. The modules stay in
+  `/usr/lib/modules/<version>` during the upgrade, and the copy completes them
+  (marked `.zoi-retained`) once it is done, so the kernel finds its modules
+  whenever it boots. Each one gets its own boot entry. If the boot menu could
+  not be written afterwards (an error in `system.lua`, a missing signing key),
+  the kernel is not updated. Selecting an earlier kernel at the next boot is
   all that is needed to recover.
 
 How many are kept is controlled by the [`kernel_retention`](/docs/zds/zoi/config) setting, and defaults to three. A pruned kernel's files, restored module tree and boot entry go with it. The running kernel is never pruned, even when that keeps one more.
@@ -983,7 +985,7 @@ is made. It needs `dkms` and the headers of each kernel (`@core/linux:headers` f
   is not built, and none is with the file `/etc/dkms/no-autoinstall`.
 - The modules are installed in `/usr/lib/modules/<version>/updates/dkms`, which
   is searched before the kernel's own modules. Those stay in place.
-- When a build fails, Zoi warns, names the log
+- When a build or its installation fails, Zoi warns, names the log
   (`/var/lib/dkms/<name>/<version>/build/make.log`) and goes on: the kernel keeps
   the version built before, else its own module. It is tried again at the next
   kernel pipeline or with `sudo zoi system boot regenerate`.

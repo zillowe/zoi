@@ -1082,6 +1082,176 @@ fn status_exits_with_the_worst_state() {
     assert_eq!(code(&[&[State::Stopped], &[State::Unknown]]), 4);
 }
 
+/// A socket that listens does not hide that the service it starts failed.
+#[cfg(unix)]
+#[test]
+fn a_failed_service_of_a_socket_counts() {
+    let tmp = tempdir().expect("temp dir");
+    let dir = tmp.path();
+    let _ctx =
+        faked_manager(dir, "systemd", &["systemctl", "journalctl"], SYSTEMCTL);
+    show(
+        dir,
+        "zt-web.socket",
+        "ActiveState=active Triggers=zt-web.service"
+    );
+    let code = |state: &str| {
+        show(dir, "zt-web.service", &format!("ActiveState={state}"));
+        let names = ["zt-web.socket".to_string()];
+        zoi::cmd::service::status(&names, false, true).expect("status")
+    };
+    assert_eq!(code("inactive"), 0, "it waits to be needed");
+    assert_eq!(code("active"), 0);
+    assert_eq!(code("failed"), 3);
+}
+
+/// `OpenRC`'s commands only know the system's services, so `--user` must not
+/// reach them.
+#[test]
+fn openrc_has_no_services_of_a_user() {
+    let tmp = tempdir().expect("temp dir");
+    let _ctx = context(tmp.path(), "openrc");
+    write(tmp.path(), "etc/init.d/sshd", "#!/sbin/openrc-run\n");
+    assert_eq!(units("sshd", false, &[]).expect("the system's"), ["sshd"]);
+    let err = units("sshd", true, &[]).expect_err("not the user's");
+    assert!(err.to_string().contains("OpenRC"), "{err}");
+    assert!(zoi::pkg::service::list(true, true).is_err());
+
+    // Without --user nothing is wrong, also with a package of the user.
+    let service = types::Service {
+        run: Some("/usr/bin/agent".to_string()),
+        ..Default::default()
+    };
+    let agent = manifest("agent", types::Scope::User, service, vec![]);
+    let err = units("agent", false, std::slice::from_ref(&agent))
+        .expect_err("has none");
+    assert!(err.to_string().contains("OpenRC"), "{err}");
+    let err = units("nosuch", false, std::slice::from_ref(&agent))
+        .expect_err("unknown");
+    assert!(err.to_string().contains("no package or service"), "{err}");
+    local::write_manifest(&agent).expect("manifest");
+    let listed = zoi::pkg::service::list(false, false).expect("list");
+    assert!(listed.is_empty());
+}
+
+/// Following the log of one unit never ends, so the others of the same
+/// package would never be shown.
+#[cfg(unix)]
+#[test]
+fn only_one_log_is_followed() {
+    let tmp = tempdir().expect("temp dir");
+    let dir = tmp.path();
+    let _ctx = faked_manager(dir, "openrc", &["rc-status"], "");
+    let package = manifest(
+        "zt-pair",
+        types::Scope::System,
+        shipping("openrc", &["zt-one", "zt-two"]),
+        vec![
+            "${usrroot}/etc/init.d/zt-one".to_string(),
+            "${usrroot}/etc/init.d/zt-two".to_string(),
+        ]
+    );
+    let found = resolve_in("zt-pair", false, &[package]).expect("found");
+    let query = service::LogQuery {
+        follow: true,
+        ..Default::default()
+    };
+    let err = service::logs(&found.target, &[found.services], &query)
+        .expect_err("two logs");
+    assert!(err.to_string().contains("zt-one, zt-two"), "{err}");
+}
+
+/// `OpenRC`'s scripts, settings and their directories can be links in another
+/// root, too.
+#[cfg(unix)]
+#[test]
+fn openrc_links_of_another_root_stay_in_it() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().expect("temp dir");
+    let host = tmp.path().join("host");
+    let root = tmp.path().join("root");
+    let image = root.join(host.strip_prefix("/").expect("absolute"));
+    let _ctx = context(&root, "openrc");
+    let description = |name: &str| {
+        let target = Target::detect(false).expect("openrc");
+        service::all(&target)
+            .expect("list")
+            .into_iter()
+            .find(|status| status.unit == name)
+            .map(|status| (status.description, status.overrides.len()))
+    };
+    write(&host, "script", "description=\"Host\"\n");
+    write(&host, "conf", "description=\"Host settings\"\n");
+    write(&host, "scripts/two", "description=\"Host\"\n");
+    for dir in ["etc/init.d", "etc/conf.d"] {
+        fs::create_dir_all(root.join(dir)).expect("mkdir");
+    }
+    symlink(host.join("script"), root.join("etc/init.d/one")).expect("link");
+    symlink(host.join("conf"), root.join("etc/conf.d/one")).expect("link");
+    // The image has neither file, so nothing is known of the service.
+    assert_eq!(description("one"), Some((String::new(), 0)));
+
+    write(&image, "script", "description=\"Image\"\n");
+    assert_eq!(description("one"), Some(("Image".to_string(), 0)));
+    write(&image, "conf", "description=\"Image settings\"\n");
+    assert_eq!(description("one"), Some(("Image settings".to_string(), 1)));
+
+    // The whole directory is a link.
+    fs::remove_dir_all(root.join("etc/init.d")).expect("remove");
+    symlink(host.join("scripts"), root.join("etc/init.d")).expect("link");
+    assert_eq!(description("two"), None);
+    write(&image, "scripts/two", "description=\"Image\"\n");
+    assert_eq!(description("two"), Some(("Image".to_string(), 0)));
+}
+
+/// Links in another root lead to its files, not to those of the running
+/// system at the same path.
+#[cfg(unix)]
+#[test]
+fn links_of_another_root_stay_in_it() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().expect("temp dir");
+    let host = tmp.path().join("host");
+    let root = tmp.path().join("root");
+    let image = root.join(host.strip_prefix("/").expect("absolute"));
+    let _ctx = context(&root, "systemd");
+    for (at, description, install) in [
+        (&host, "Host", "[Install]\nWantedBy=multi-user.target\n"),
+        (&image, "Image", "")
+    ] {
+        let text = format!("[Unit]\nDescription={description}\n{install}");
+        write(at, "one.service", &text);
+        write(at, "units/two.service", &text);
+    }
+    // A link to a file, and one to a directory of units.
+    let units = root.join("usr/lib/systemd/system");
+    fs::create_dir_all(&units).expect("mkdir");
+    symlink(host.join("one.service"), units.join("one.service")).expect("link");
+    let local = root.join("usr/local/lib/systemd");
+    fs::create_dir_all(&local).expect("mkdir");
+    symlink(host.join("units"), local.join("system")).expect("link");
+
+    let target = Target::detect(false).expect("systemd");
+    let all = service::all(&target).expect("list");
+    for name in ["one.service", "two.service"] {
+        let status = all.iter().find(|s| s.unit == name).expect(name);
+        assert_eq!(status.description, "Image", "{name}");
+        assert_eq!(status.enabled, AtBoot::OnDemand, "{name}");
+    }
+    let mut package = manifest(
+        "one",
+        types::Scope::System,
+        types::Service::default(),
+        vec![unit_path("one.service")]
+    );
+    package.service = None;
+    let shipped = service::shipped_units(&package, &target);
+    assert_eq!(shipped.len(), 1);
+    assert!(shipped.iter().all(|unit| !unit.enableable), "{shipped:?}");
+}
+
 /// On `ZoiOS` a change `system.lua` says otherwise about does not last.
 #[test]
 fn a_change_against_system_lua_is_pointed_out() {

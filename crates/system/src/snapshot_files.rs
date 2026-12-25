@@ -6,11 +6,12 @@
 //! mounted in one of the two roots is left out. No symbolic link is followed,
 //! as one in a snapshot leads into the running system.
 
-use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -19,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use nix::fcntl::{OFlag, open, openat, renameat};
 use nix::libc;
 use nix::sys::stat::{Mode, fstat, mkdirat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+use nix::unistd::{UnlinkatFlags, fsync, syncfs, unlinkat};
 
 /// Zoi's own records: files in here belong together, so one alone is not
 /// restored.
@@ -35,8 +36,9 @@ pub enum Difference {
     Added,
     /// Only the first root has it.
     Removed,
-    /// Both have it, but not the same: `type`, `contents`, `mode` and
-    /// `owner` say in what.
+    /// Both have it, but not the same: `type`, `contents`, `mode`, `owner`
+    /// and `attributes` (extended ones: `SELinux` labels, ACLs, file
+    /// capabilities) say in what.
     Changed(Vec<&'static str>)
 }
 
@@ -163,6 +165,77 @@ fn same_bytes(old: &Path, new: &Path) -> Result<bool> {
     }
 }
 
+/// Calls `read` with a buffer until what it returns the length of fits, first
+/// with none to learn that. `None` when there is nothing to read: the
+/// filesystem has no extended attributes, or it went meanwhile.
+fn read_attribute(
+    path: &Path,
+    read: impl Fn(*mut u8, usize) -> isize
+) -> Result<Option<Vec<u8>>> {
+    use nix::errno::Errno;
+
+    loop {
+        let result =
+            Errno::result(read(std::ptr::null_mut(), 0)).and_then(|length| {
+                let mut value = vec![0; usize::try_from(length).unwrap_or(0)];
+                if value.is_empty() {
+                    return Ok(value);
+                }
+                let length =
+                    Errno::result(read(value.as_mut_ptr(), value.len()))?;
+                value.truncate(usize::try_from(length).unwrap_or(0));
+                Ok(value)
+            });
+        match result {
+            Ok(value) => return Ok(Some(value)),
+            // It grew meanwhile.
+            Err(Errno::ERANGE) => {}
+            Err(Errno::ENODATA | Errno::ENOTSUP | Errno::ENOENT) => {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read the attributes of {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// The extended attributes of what is at `path`, not following a link.
+fn attributes(path: &Path) -> Result<BTreeMap<CString, Vec<u8>>> {
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    let names = read_attribute(path, |buffer, size| {
+        // SAFETY: The path ends with a NUL, and `buffer` has `size` bytes.
+        unsafe { libc::llistxattr(c_path.as_ptr(), buffer.cast(), size) }
+    })?;
+    let mut found = BTreeMap::new();
+    for name in names.unwrap_or_default().split(|byte| *byte == 0) {
+        if name.is_empty() {
+            continue;
+        }
+        let name = CString::new(name)?;
+        let value = read_attribute(path, |buffer, size| {
+            // SAFETY: As above; the name ends with a NUL, too.
+            unsafe {
+                libc::lgetxattr(
+                    c_path.as_ptr(),
+                    name.as_ptr(),
+                    buffer.cast(),
+                    size
+                )
+            }
+        })?;
+        if let Some(value) = value {
+            found.insert(name, value);
+        }
+    }
+    Ok(found)
+}
+
 /// In what the things at `old` and `new` differ.
 fn differences(
     (old, old_meta): (&Path, &Metadata),
@@ -197,6 +270,9 @@ fn differences(
     }
     if (old_meta.uid(), old_meta.gid()) != (new_meta.uid(), new_meta.gid()) {
         found.push("owner");
+    }
+    if attributes(old)? != attributes(new)? {
+        found.push("attributes");
     }
     Ok(found)
 }
@@ -401,7 +477,8 @@ pub fn restore(snapshot: &Path, live: &Path, change: &Change) -> Result<()> {
 }
 
 /// Copies `name` from the directory `from` into `work` in the directory
-/// `to`, renames it to its place in `to` and removes `work`.
+/// `to`, renames it to its place in `to` and removes `work`. All of it is on
+/// the disk then.
 fn copy_and_place(
     from: &OwnedFd,
     to: &OwnedFd,
@@ -429,9 +506,13 @@ fn copy_and_place(
     }
     if fs::symlink_metadata(&copy)?.is_file() {
         open_file(&copy)?.get_ref().sync_all()?;
+    } else {
+        // A directory may have many files in it.
+        syncfs(&work_dir)?;
     }
     renameat(&work_dir, name, to, name)?;
     unlinkat(to, work, UnlinkatFlags::RemoveDir)?;
+    fsync(to).context("It is in its place, but may not last a power cut")?;
     Ok(())
 }
 
@@ -649,6 +730,57 @@ mod tests {
         assert_eq!(
             fixture.changes(&[]).expect("compare"),
             [change("/etc/mine", Difference::Added)]
+        );
+    }
+
+    /// Gives `path` the extended attribute `user.test`; whether its
+    /// filesystem has such.
+    fn set_attribute(path: &Path, value: &str) -> bool {
+        let path =
+            CString::new(path.as_os_str().as_bytes()).expect("no NUL in it");
+        // SAFETY: Both strings end with a NUL, and the length is the value's.
+        let result = unsafe {
+            libc::lsetxattr(
+                path.as_ptr(),
+                c"user.test".as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0
+            )
+        };
+        result == 0
+    }
+
+    /// `SELinux` labels and ACLs are such attributes.
+    #[test]
+    fn a_changed_attribute_is_found_and_restored() {
+        let fixture = Fixture::new();
+        for name in ["other", "gone", "same"] {
+            fixture.in_snapshot(&format!("etc/{name}"), "x");
+            fixture.in_live(&format!("etc/{name}"), "x");
+            let old = fixture.old().join("etc").join(name);
+            if !set_attribute(&old, "before") {
+                eprintln!("skipped: no extended attributes here");
+                return;
+            }
+        }
+        let live = fixture.new_root().join("etc");
+        assert!(set_attribute(&live.join("other"), "after"));
+        assert!(set_attribute(&live.join("same"), "before"));
+        let changed = || Difference::Changed(vec!["attributes"]);
+        assert_eq!(
+            fixture.changes(&[]).expect("compare"),
+            [
+                change("/etc/gone", changed()),
+                change("/etc/other", changed())
+            ]
+        );
+        fixture.restore("/etc").expect("restore");
+        assert_eq!(fixture.changes(&[]).expect("compare"), []);
+        let attributes = attributes(&live.join("gone")).expect("read");
+        assert_eq!(
+            attributes.get(c"user.test").map(Vec::as_slice),
+            Some(b"before".as_slice())
         );
     }
 

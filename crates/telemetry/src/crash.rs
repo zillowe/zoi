@@ -192,7 +192,7 @@ fn frames_to_json(frames: &[ParsedFrame]) -> serde_json::Value {
         .map(|frame| {
             serde_json::json!({
                 "function": frame.function,
-                "filename": frame.filename,
+                "filename": frame.filename.as_deref().map(super::redact::redact),
                 "lineno": frame.lineno,
                 "colno": frame.colno,
                 "in_app": frame.function.contains("zoi"),
@@ -404,6 +404,19 @@ mod tests {
         assert_eq!(first.colno, Some(5));
         assert_eq!(second.function, "zoi_cli::cli::run");
         assert_eq!(second.lineno, Some(900));
+    }
+
+    #[test]
+    fn frames_do_not_name_the_home() {
+        let home = std::env::home_dir().expect("home");
+        let file = home.join("src/zoi/main.rs");
+        let frames = stack_frames(&format!(
+            "   0: zoi::main\n             at {}:1:2\n",
+            file.display()
+        ));
+        let text = frames.to_string();
+        assert!(text.contains("main.rs"), "{text}");
+        assert!(text.contains("\"~"), "{text}");
     }
 
     #[test]

@@ -131,6 +131,10 @@ format:
         - "Cargo.lock"
         - "crates/**/*"
         - ".gitlab-ci.yml"
+        # What the Windows tests are built and run with.
+        - ".config/nextest.toml"
+        - "scripts/mingw-static.sh"
+        - "scripts/one-test-program.sh"
     - if: $CI_COMMIT_BRANCH
       changes: *code_changes
 

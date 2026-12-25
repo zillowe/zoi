@@ -123,14 +123,57 @@ fn in_package_store(
         || store.is_some_and(|store| expanded.starts_with(store))
 }
 
+/// Where the module trees of the kernels that are kept are copied to before an
+/// update, relative to the system root (`zoi_system::kernel`'s
+/// `RETENTION_DIR`): `<version>/modules`.
+const KEPT_MODULES: &str = "var/lib/zoi/kernels";
+
+/// Whether the file at `real` (see [`real_location`]) is a module of a kernel
+/// that is kept: deleted here, it would be missing until the end of the
+/// transaction puts it back, and a computer that starts meanwhile would have
+/// that kernel without its drivers. Not when the new build, with its files at
+/// `current`, has the same kernel.
+fn is_kept_module(real: &Path, current: &HashSet<PathBuf>) -> bool {
+    let root =
+        zoi_core::sysroot::get_sysroot().unwrap_or_else(|| PathBuf::from("/"));
+    let root = fs::canonicalize(&root).unwrap_or(root);
+    let Ok(inside) = real.strip_prefix(&root) else {
+        return false;
+    };
+    let modules = Path::new("usr/lib/modules");
+    let mut parts = inside
+        .strip_prefix(modules)
+        .unwrap_or(Path::new(""))
+        .components();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let file = parts.as_path();
+    // These say that a package's kernel is installed.
+    if file.as_os_str().is_empty()
+        || [Path::new("pkgbase"), Path::new("vmlinuz")].contains(&file)
+    {
+        return false;
+    }
+    let copy = root
+        .join(KEPT_MODULES)
+        .join(version)
+        .join("modules")
+        .join(file);
+    let tree = root.join(modules).join(version);
+    copy.symlink_metadata().is_ok_and(|meta| !meta.is_dir())
+        && !current.iter().any(|file| file.starts_with(&tree))
+}
+
 /// Removes the files `previous` (the manifest of the build being replaced)
 /// installed and `current` (the new build's) does not, in `scope`.
 ///
 /// A file stays when the new build installs the same file under another
 /// path, when the file database (`conn`, already holding the new build's
 /// rows for `package_id`) lists another owner, when another package installs
-/// it in this run ([`claim_files`]), or when it is a configuration file
-/// (`backup`) whose content no longer matches the digest recorded at install.
+/// it in this run ([`claim_files`]), when it is a module of a kernel that is
+/// kept, or when it is a configuration file (`backup`) whose content no longer
+/// matches the digest recorded at install.
 /// Directories are removed only when that leaves them empty, deepest first;
 /// a symlink to a directory is never removed.
 pub fn remove_dropped(
@@ -192,6 +235,8 @@ pub fn remove_dropped(
         if in_package_store(tracked, &path, store.as_deref())
             || current_real.contains(&real)
             || claimed_by_other(&real)
+            || (scope == types::Scope::System
+                && is_kept_module(&real, &current_real))
         {
             continue;
         }

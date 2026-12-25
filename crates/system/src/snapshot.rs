@@ -1662,7 +1662,7 @@ impl<'a> SnapshotManager<'a> {
                 }
                 let deleted = self
                     .move_nested(&name, main_name(&name))
-                    .and_then(|stuck| {
+                    .and_then(|(_, stuck)| {
                         if stuck.is_empty() {
                             return self.delete_subvolume(&path);
                         }
@@ -1684,12 +1684,16 @@ impl<'a> SnapshotManager<'a> {
 
     /// Moves the subvolumes inside the root subvolume `from` to the same
     /// place in `to`, as snapshots leave them out: a snapshot has an empty
-    /// directory there. Returns those that could not be moved.
+    /// directory there. Returns those moved, and those that could not be.
     ///
     /// # Errors
     ///
     /// Returns an error if they cannot be listed.
-    fn move_nested(&self, from: &str, to: &str) -> Result<Vec<String>> {
+    fn move_nested(
+        &self,
+        from: &str,
+        to: &str
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let old_root = self.top_mount.join(from);
         let new_root = self.top_mount.join(to);
         let listed = run_checked(
@@ -1707,11 +1711,52 @@ impl<'a> SnapshotManager<'a> {
             .lines()
             .filter_map(|line| line.split_once(" path "))
             .filter_map(|(_, path)| path.strip_prefix(prefix.as_str()))
-            .filter(|path| {
-                !move_subvolume(&old_root.join(path), &new_root, path)
-            })
             .map(str::to_string)
-            .collect())
+            .partition(|path| {
+                move_subvolume(&old_root.join(path), &new_root, path)
+            }))
+    }
+
+    /// Mounts the subvolumes `moved` from the running root, now called `old`,
+    /// to the new root `main` where they were: what uses them goes on until
+    /// the reboot, and what it writes is in the restored system. Returns what
+    /// could not be, in words.
+    ///
+    /// They are not moved after the reboot instead, as the services of the
+    /// restored system would start before that, with empty directories.
+    fn mount_moved(
+        &self,
+        old: &str,
+        main: &str,
+        moved: &[String]
+    ) -> Vec<String> {
+        let mut notes = Vec::new();
+        for path in moved {
+            let mounted = fs::create_dir(self.top_mount.join(old).join(path))
+                .map_err(anyhow::Error::from)
+                .and_then(|()| {
+                    run_checked(
+                        self.runner,
+                        "mount",
+                        &[
+                            "-t".into(),
+                            "btrfs".into(),
+                            "-o".into(),
+                            format!("subvol=/{main}/{path}"),
+                            self.layout.device.clone(),
+                            arg(&self.root.join(path))
+                        ]
+                    )
+                });
+            if let Err(e) = mounted {
+                notes.push(format!(
+                    "/{path} is in the restored root already and could not be \
+                     mounted in the running one ({e:#}): it is empty until \
+                     the reboot"
+                ));
+            }
+        }
+        notes
     }
 
     /// Whether the filesystem's default subvolume (mounted when no
@@ -1896,12 +1941,18 @@ impl<'a> SnapshotManager<'a> {
 
         // The new root is in place; what fails from here on is told.
         match self.move_nested(&old, main) {
-            Ok(stuck) if stuck.is_empty() => {}
-            Ok(stuck) => notes.push(format!(
-                "the subvolume(s) {} are not in snapshot {number}; they stay \
-                 in {old}",
-                stuck.join(", ")
-            )),
+            Ok((moved, stuck)) => {
+                if self.layout.root_subvolume == main {
+                    notes.extend(self.mount_moved(&old, main, &moved));
+                }
+                if !stuck.is_empty() {
+                    notes.push(format!(
+                        "the subvolume(s) {} are not in snapshot {number}; \
+                         they stay in {old}",
+                        stuck.join(", ")
+                    ));
+                }
+            }
             Err(e) => notes.push(format!(
                 "could not look for subvolumes in the replaced root: {e:#}"
             ))
@@ -3651,6 +3702,14 @@ mod tests {
 
         let outcome = manager.rollback(1, "", false).expect("rollback");
         assert!(fixture.top("@/var/lib/machines/disk").exists());
+        // The running system still has it.
+        assert!(fixture.top("@.zoi-old-2/var/lib/machines").is_dir());
+        let mount = format!(
+            "mount -t btrfs -o subvol=/@/var/lib/machines {} {}",
+            manager.layout.device,
+            root.join("var/lib/machines").display()
+        );
+        assert!(runner.position("exchange") < runner.position(&mount));
         assert!(
             outcome.notes.iter().any(|n| n.contains("srv/new")),
             "{:?}",
@@ -3664,6 +3723,46 @@ mod tests {
         manager.cleanup_pending().expect("cleanup");
         assert!(fixture.top("@/srv/new/data").exists());
         assert!(!fixture.top("@.zoi-old-2").exists());
+    }
+
+    /// In a booted snapshot, nothing uses those of the replaced root.
+    #[test]
+    fn moved_subvolumes_are_only_mounted_in_their_running_root() {
+        for (root, mounted, notes) in
+            [("@", true, 1), ("@snapshots/1/snapshot", false, 0)]
+        {
+            let fixture = Fixture::new();
+            let runner = FakeRunner {
+                nested: vec!["var/lib/machines".into()],
+                ..FakeRunner::failing("mount -t btrfs -o subvol=/@/")
+            };
+            let machines = fixture.top("@/var/lib/machines");
+            fs::create_dir_all(&machines).expect("mkdir");
+            fs::write(machines.join("disk"), "x").expect("write");
+            let running = fixture.dir.path().join("root/var/lib/machines");
+            fs::create_dir_all(running).expect("mkdir");
+            fixture
+                .manager(&runner, "@")
+                .create(SnapshotKind::Pre, "x")
+                .expect("create");
+            let outcome = fixture
+                .manager(&runner, root)
+                .rollback(1, "root=UUID=1 rootflags=subvol=@", false)
+                .expect("a mount that fails is only told");
+            assert!(fixture.top("@/var/lib/machines/disk").exists());
+            let tried = runner
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.contains("subvol=/@/var/lib/machines"));
+            assert_eq!(tried, mounted, "{root}");
+            let told = outcome
+                .notes
+                .iter()
+                .filter(|note| note.contains("/var/lib/machines"))
+                .count();
+            assert_eq!(told, notes, "{:?}", outcome.notes);
+        }
     }
 
     #[test]

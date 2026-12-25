@@ -1968,17 +1968,18 @@ check_icon_themes() {
     [ -n "$DIRS" ] || return 0
     bad=""
     set +f
-    for theme in "$ROOT$DIRS"/*/index.theme; do
+    for theme in "$ROOT$DIRS"/*; do
         set -f
-        [ -f "$theme" ] || continue
-        dir=${theme%/index.theme}
-        name=${dir##*/}
+        name=${theme##*/}
+        # Not through links as the running system would follow them.
+        exists -f "$DIRS/$name/index.theme" || continue
+        theme=$ROOT$RESOLVED
         if ! grep -q '^\[Icon Theme\]' "$theme" 2>/dev/null; then
             bad="$bad$name (no [Icon Theme] group)$NL"
             continue
         fi
         # Themes with only mouse pointers have no Directories.
-        if [ ! -d "$dir/cursors" ] && [ "$name" != default ]; then
+        if ! exists -d "$DIRS/$name/cursors" && [ "$name" != default ]; then
             for key in Name Directories; do
                 grep -q "^${key}[[:space:]]*=" "$theme" || bad="$bad$name (no $key)$NL"
             done
@@ -2914,9 +2915,9 @@ check_utilities() {
 compile_syscheck() {
     for s_std in c17 c11 c99; do
         # shellcheck disable=SC2086 # CC may carry flags
-        $1 "-std=$s_std" -O2 -o "$3" "$2" -ldl 2>/dev/null && return 0
+        $1 "-std=$s_std" -O2 -pthread -o "$3" "$2" -ldl 2>/dev/null && return 0
         # shellcheck disable=SC2086
-        $1 "-std=$s_std" -O2 -o "$3" "$2" 2>/dev/null && return 0
+        $1 "-std=$s_std" -O2 -pthread -o "$3" "$2" 2>/dev/null && return 0
     done
     return 1
 }
@@ -2955,7 +2956,7 @@ run_syscheck() {
         printf 'INFO\tskipped\tC library checks skipped: the root has no compiler (install @core/base:dev into it)\n'
         return 0
     fi
-    if chroot "$ROOT" "$s_cc" -std=c99 -O2 -o "$ROOT_TMP_IN/syscheck" \
+    if chroot "$ROOT" "$s_cc" -std=c99 -O2 -pthread -o "$ROOT_TMP_IN/syscheck" \
         "$ROOT_TMP_IN/syscheck.c" -ldl >/dev/null 2>&1; then
         chroot "$ROOT" "$ROOT_TMP_IN/syscheck"
         return
@@ -3169,9 +3170,13 @@ library_dirs() {
 }
 
 list_names() {
-    # Only names are wanted, and libraries have no newlines in theirs.
-    # shellcheck disable=SC2012
-    ls -a "$ROOT$1" 2>/dev/null | sed 's/^/L /'
+    # A link to a file that is gone is no library.
+    set +f
+    for l_file in "$ROOT$1"/*; do
+        [ ! -L "$l_file" ] || exists -e "$1/${l_file##*/}" || continue
+        printf 'L %s\n' "${l_file##*/}"
+    done
+    set -f
 }
 
 elf_files() {
@@ -3640,8 +3645,9 @@ check_runtime() {
 # sections, the second the results.
 # shellcheck disable=SC2016
 AWK_OUTPUT='
+# ("&&": awks differ in what backslashes in a replacement mean.)
 function quote(s) {
-    gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s)
+    gsub(/\\/, "&&", s); gsub(/"/, "\\\"", s)
     return "\"" s "\""
 }
 # Bytes that are not UTF-8 become "?", as JSON must be UTF-8.
@@ -3714,7 +3720,7 @@ END {
         print "TAP version 14"
         print "1.." n
         for (i = 1; i <= n; i++) {
-            line = text[i]; gsub(/\\/, "\\\\", line); gsub(/#/, "\\#", line)
+            line = text[i]; gsub(/\\/, "&&", line); gsub(/#/, "\\#", line)
             bad = level[i] == "FAIL" || level[i] == "WARN"
             line = (bad ? "not ok " : "ok ") i " - " id[i] ": " line
             # A TODO test may fail without failing the run.

@@ -1530,3 +1530,250 @@ fn an_update_from_copied_registries_is_the_one_that_was_prepared() {
     #[cfg(unix)]
     assert!(kept.join("local.db").is_symlink());
 }
+
+/// Runs `zoi update -y` for the package `name`, in no particular scope.
+fn update_one(name: &str) -> anyhow::Result<()> {
+    let names = [format!("@core/{name}")];
+    cmd::update::run(false, &names, true, false, false, false, false, false)
+}
+
+/// Pins `name` to 1.0.0 as root, for the packages of the system.
+fn pin_as_root(name: &str) {
+    let state = zoi_core::utils::get_system_state_dir();
+    fs::create_dir_all(&state).expect("state directory");
+    fs::write(
+        state.join("pinned.json"),
+        format!(
+            r#"[{{"source": "{name}", "version": "1.0.0", "kind": "keep"}}]"#
+        )
+    )
+    .expect("pin");
+}
+
+/// Root's pin holds the system's copy, also when the update names the package
+/// but no scope. A user's own copy is not held by it.
+#[test]
+fn a_named_update_respects_the_pins_of_root() {
+    let fixture = Fixture::new(true);
+    fixture.publish_update("lib");
+    pin_as_root("lib");
+
+    fixture.installed("lib", "1.0.0", Scope::System);
+    update_one("lib").expect("it is skipped");
+    let system = build_of("lib", Scope::System).expect("installed");
+    assert_eq!(system.version, "1.0.0");
+    assert_eq!(transaction::list_transactions().expect("logs").len(), 0);
+
+    uninstall_from_system("lib");
+    fixture.installed("lib", "1.0.0", Scope::User);
+    update_one("lib").expect("update");
+    assert_eq!(version_of("lib").as_deref(), Some("2.0.0"));
+}
+
+/// Takes the system's copy of `name` out of the store.
+fn uninstall_from_system(name: &str) {
+    let dir = local::get_package_dir(Scope::System, REGISTRY, "core", name)
+        .expect("package directory");
+    fs::remove_dir_all(dir).expect("remove");
+}
+
+/// What a system package needs may be pinned by root as well.
+#[test]
+fn a_dependency_in_the_system_respects_the_pins_of_root() {
+    let fixture = Fixture::new(true);
+    fixture.publish_update("lib");
+    fixture.publish_with_deps("app", &["zoi:@core/lib@>=2"]);
+    pin_as_root("lib");
+    let resolve = |scope: Scope| {
+        zoi_install::resolver::resolve_dependency_graph(
+            &["@core/app".to_string()],
+            Some(scope),
+            false,
+            true,
+            false,
+            None,
+            true,
+            None
+        )
+    };
+    resolve(Scope::User).expect("the user has no pin");
+    let Err(error) = resolve(Scope::System) else {
+        panic!("lib is pinned to another version");
+    };
+    assert!(format!("{error:#}").contains("lib"), "{error:#}");
+}
+
+/// A build installs what it needs before the update begins. When the update
+/// stops there, that is removed again; and it is not even started when an
+/// archive is missing.
+#[test]
+fn build_dependencies_go_when_an_update_cannot_be_prepared() {
+    let fixture = Fixture::new(true);
+    fixture.publish_update("tool");
+    fixture.publish(
+        "built",
+        "2.0.0",
+        "types = { \"source\" }, zpa = false",
+        &[]
+    );
+    let recipe = fixture
+        .tmp
+        .path()
+        .join("db")
+        .join(REGISTRY)
+        .join("core/built/built.pkg.lua");
+    let mut content = fs::read_to_string(&recipe).expect("recipe");
+    content.push_str(
+        "dependencies({ build = { required = { \"zoi:@core/tool\" } } \
+         })\nfunction prepare() error(\"it does not build\") end\n"
+    );
+    fs::write(&recipe, content).expect("recipe");
+    fixture.installed("built", "1.0.0", Scope::User);
+
+    // The first only says how many packages failed.
+    let updates: [(fn() -> anyhow::Result<()>, &str); 2] = [
+        (|| update_one("built"), "failed to update"),
+        (update_all, "Build failed for package 'built'")
+    ];
+    for (update, reason) in updates {
+        let error = update().expect_err("it does not build");
+        let error = format!("{error:#}");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(version_of("tool"), None);
+        assert_eq!(version_of("built").as_deref(), Some("1.0.0"));
+    }
+
+    fixture.publish("missing", "2.0.0", "", &[]);
+    fixture.installed("missing", "1.0.0", Scope::User);
+    let error = format!("{:#}", update_all().expect_err("no archive"));
+    assert!(error.contains("missing"), "{error}");
+    assert!(!error.contains("Build failed"), "{error}");
+    assert_eq!(version_of("tool"), None);
+}
+
+/// An installed dependency that is too old is only updated once the install
+/// that needs it passed its checks, and goes back when the install fails.
+#[test]
+fn a_dependency_is_not_updated_for_an_install_that_does_not_happen() {
+    let fixture = Fixture::new(true);
+    let needs = ["zoi:@core/lib@>=2"];
+    fixture.publish_update("lib");
+    fixture.publish("other", "1.0.0", "", &[]);
+    fixture.installed("lib", "1.0.0", Scope::User);
+    fixture.installed("other", "1.0.0", Scope::User);
+
+    // It conflicts with a package that is installed.
+    let conflicts = r#"conflicts = { "other" }"#;
+    fixture.publish("clash", "2.0.0", conflicts, &needs);
+    let archive = Fixture::cache_archive("clash", "2.0.0");
+    Fixture::publish_hash("clash", &checksum(&archive));
+    let error = format!("{:#}", install(&["@core/clash"]).expect_err("no"));
+    assert!(error.contains("'clash' conflicts with"), "{error}");
+    assert_eq!(version_of("lib").as_deref(), Some("1.0.0"));
+    assert_eq!(transaction::list_transactions().expect("logs").len(), 0);
+
+    // The user says no.
+    fixture.publish_with_deps("app", &needs);
+    let outcome = install_with(&["@core/app"], false, None).expect("asked");
+    assert_eq!(outcome, cmd::install::Outcome::Declined);
+    assert_eq!(version_of("lib").as_deref(), Some("1.0.0"));
+
+    // Its archive is not the published one.
+    Fixture::publish_hash("app", &"0".repeat(128));
+    install(&["@core/app"]).expect_err("another checksum");
+    assert_eq!(version_of("app"), None);
+    assert_eq!(version_of("lib").as_deref(), Some("1.0.0"));
+
+    fixture.publish_with_deps("app", &needs);
+    install(&["@core/app"]).expect("install");
+    assert_eq!(version_of("app").as_deref(), Some("2.0.0"));
+    assert_eq!(version_of("lib").as_deref(), Some("2.0.0"));
+}
+
+/// An optional dependency that was chosen comes back with the package, or
+/// the undo does not begin.
+#[test]
+fn undoing_a_removal_restores_the_optional_dependency_that_was_chosen() {
+    let fixture = Fixture::new(true);
+    fixture.publish("app", "2.0.0", "", &[]);
+    let recipe = fixture
+        .tmp
+        .path()
+        .join("db")
+        .join(REGISTRY)
+        .join("core/app/app.pkg.lua");
+    let mut content = fs::read_to_string(&recipe).expect("recipe");
+    content.push_str(
+        "dependencies({ runtime = { optional = { \"zoi:@core/extra:more \
+         tools\" } } })\n"
+    );
+    fs::write(&recipe, content).expect("recipe");
+    let archive = Fixture::cache_archive("app", "2.0.0");
+    Fixture::publish_hash("app", &checksum(&archive));
+
+    let mut app = fixture.installed("app", "2.0.0", Scope::User);
+    app.installed_dependencies =
+        vec![format!("zoi:#{REGISTRY}@core/extra@2.0.0")];
+    app.chosen_optionals = vec!["zoi:@core/extra:more tools".to_string()];
+    // Not in the store any more, so it comes from its archive.
+    let dir = local::get_package_dir(Scope::User, REGISTRY, "core", "app")
+        .expect("package directory");
+    fs::remove_dir_all(dir).expect("remove");
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(app)
+        }
+    )
+    .expect("record");
+    transaction::commit(&tx.id).expect("commit");
+
+    transaction::rollback(&tx.id).expect_err("extra cannot come back");
+    assert_eq!(version_of("app"), None, "nothing was changed");
+
+    fixture.publish_update("extra");
+    transaction::rollback(&tx.id).expect("undone");
+    assert_eq!(version_of("app").as_deref(), Some("2.0.0"));
+    let extra = build_of("extra", Scope::User).expect("installed too");
+    assert!(
+        matches!(extra.reason, types::InstallReason::Dependency { .. }),
+        "{:?}",
+        extra.reason
+    );
+}
+
+/// A package of another registry that is installed does not count as the
+/// one of the same name here: the provider that was asked for is taken.
+#[test]
+fn an_installed_provider_is_one_of_the_same_registry() {
+    let fixture = Fixture::new(true);
+    let provides = r#"provides = { "virtual" }"#;
+    fixture.publish("alpha", "2.0.0", provides, &[]);
+    fixture.publish("beta", "2.0.0", provides, &[]);
+    fixture.publish("app", "2.0.0", "", &["zoi:virtual"]);
+    let has_beta = || {
+        let sources = ["@core/app", "@core/alpha"].map(ToString::to_string);
+        let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+            &sources,
+            Some(Scope::User),
+            false,
+            true,
+            false,
+            None,
+            true,
+            None
+        )
+        .expect("resolved");
+        assert!(graph.nodes.values().any(|node| node.pkg.name == "alpha"));
+        graph.nodes.values().any(|node| node.pkg.name == "beta")
+    };
+    let mut beta = fixture.installed("beta", "1.0.0", Scope::User);
+    assert!(has_beta(), "the installed provider goes first");
+    let dir = local::get_package_dir(Scope::User, REGISTRY, "core", "beta")
+        .expect("package directory");
+    fs::remove_dir_all(dir).expect("remove");
+    beta.registry_handle = "elsewhere".to_string();
+    local::write_manifest(&beta).expect("write manifest");
+    assert!(!has_beta(), "it is another registry's");
+}

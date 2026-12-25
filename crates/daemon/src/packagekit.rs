@@ -2213,26 +2213,47 @@ fn do_update(
 /// every update.
 ///
 /// The registries are copied first, and the updates resolved with the copy
-/// now and at that boot: a sync in between changes nothing about them.
+/// now and at that boot: a sync in between changes nothing about them. One
+/// update is prepared at a time, as there is one place for the copy.
 fn do_prepare_offline(ids: &[String], reporter: &Reporter) -> Result<()> {
     use zoi_system::offline;
 
+    /// Held while an update is prepared.
+    static PREPARING: Mutex<()> = Mutex::new(());
+
     let sources = update_sources(ids);
     validate_package_names(&sources)?;
+    reporter.set_status(status::WAIT);
+    let _preparing = wait_for(&PREPARING, || reporter.cancel_requested())
+        .ok_or_else(cancelled)?;
     reporter.set_status(status::DOWNLOAD);
     for id in ids {
         reporter.touch(id, info::DOWNLOADING);
     }
     let root = std::path::Path::new("/");
     let registries = offline::new_registries(root)?;
-    let copied = zoi_core::utils::get_db_root()
-        .and_then(|synced| zoi_sync::copy_registries(&synced, &registries));
-    if let Err(e) = copied {
-        // A full disk is not to stay full of them.
-        let _ = offline::new_registries(root);
-        return Err(e.context("Failed to copy the registries for the update"));
-    }
-    let updates = update_candidates();
+    let copied = copy_what_was_read(
+        || {
+            // A sync is a process of its own.
+            zoi_core::utils::invalidate_run_caches();
+            update_candidates()
+        },
+        || {
+            let registries = offline::new_registries(root)?;
+            let synced = zoi_core::utils::get_db_root()?;
+            zoi_sync::copy_registries(&synced, &registries)
+        }
+    );
+    let updates = match copied {
+        Ok(updates) => updates,
+        Err(e) => {
+            // A full disk is not to stay full of them.
+            let _ = offline::new_registries(root);
+            return Err(
+                e.context("Failed to copy the registries for the update")
+            );
+        }
+    };
     let all = names_every_update(ids, &updates);
     // Everything is downloaded even for a few ids: what they need comes
     // along, and the cache keeps the rest for later.
@@ -2277,6 +2298,51 @@ fn do_prepare_offline(ids: &[String], reporter: &Reporter) -> Result<()> {
     )?;
     offline_changed();
     Ok(())
+}
+
+/// Locks `mutex` once nobody else has it. `None` when `cancelled` says so
+/// before that.
+fn wait_for(
+    mutex: &Mutex<()>,
+    cancelled: impl Fn() -> bool
+) -> Option<std::sync::MutexGuard<'_, ()>> {
+    use std::sync::TryLockError;
+
+    loop {
+        if cancelled() {
+            return None;
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            // It guards files, which are made anew.
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Copies something with `copy` and returns what `read` finds in it, which
+/// reads the original: when that changed meanwhile, both are done again.
+///
+/// # Errors
+///
+/// Returns an error if copying fails, or the original keeps changing.
+fn copy_what_was_read<T: PartialEq>(
+    mut read: impl FnMut() -> T,
+    mut copy: impl FnMut() -> Result<()>
+) -> Result<T> {
+    let mut before = read();
+    for _ in 0..5 {
+        copy()?;
+        let after = read();
+        if after == before {
+            return Ok(after);
+        }
+        before = after;
+    }
+    anyhow::bail!("They keep changing; try again after the sync")
 }
 
 /// Whether `ids` are all of `updates` ([`update_candidates`]) that can be
@@ -5053,6 +5119,61 @@ mod tests {
         assert!(names_every_update(&[], &updates));
         assert!(names_every_update(&[git, vim.clone()], &updates));
         assert!(!names_every_update(&[vim], &updates));
+    }
+
+    /// A sync may end between copying the registries and reading them.
+    #[test]
+    fn what_is_read_is_what_was_copied() {
+        use std::cell::Cell;
+
+        for syncs in 0..4 {
+            let live = Cell::new(1);
+            let left = Cell::new(syncs);
+            let copied = Cell::new(0);
+            let read = copy_what_was_read(
+                || live.get(),
+                || {
+                    copied.set(live.get());
+                    if left.get() > 0 {
+                        left.set(left.get() - 1);
+                        live.set(live.get() + 1);
+                    }
+                    Ok(())
+                }
+            )
+            .expect("it settles");
+            assert_eq!(read, copied.get(), "after {syncs} syncs");
+            assert_eq!(read, 1 + syncs);
+        }
+        let live = Cell::new(0);
+        let endless = copy_what_was_read(
+            || live.get(),
+            || {
+                live.set(live.get() + 1);
+                Ok(())
+            }
+        );
+        assert!(endless.is_err());
+    }
+
+    #[test]
+    fn one_waits_for_the_other_unless_cancelled() {
+        let mutex = Mutex::new(());
+        let first = wait_for(&mutex, || false).expect("free");
+        assert!(wait_for(&mutex, || true).is_none());
+        std::thread::scope(|scope| {
+            let (tell, told) = std::sync::mpsc::channel();
+            let mutex = &mutex;
+            scope.spawn(move || {
+                let _second = wait_for(mutex, || false).expect("in turn");
+                tell.send(()).expect("told");
+            });
+            let early =
+                told.recv_timeout(std::time::Duration::from_millis(250));
+            assert!(early.is_err());
+            drop(first);
+            told.recv().expect("it went on");
+        });
     }
 
     #[test]

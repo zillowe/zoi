@@ -11,8 +11,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use super::status::{AtBoot, LogLine, LogQuery, State, UnitStatus};
+use super::systemd::{in_target, read_unit};
 use super::{Action, Target, Unit, logfile, remove_unit_links, run};
-use crate::sysroot;
+use crate::atomic;
 
 /// Where the services' scripts are.
 const SCRIPTS: &str = "/etc/init.d";
@@ -28,7 +29,7 @@ const SYSTEM_LOGS: &[&str] = &["/var/log/messages", "/var/log/syslog"];
 
 /// The path of a service's script.
 fn script(name: &str) -> PathBuf {
-    sysroot::apply_sysroot(Path::new(SCRIPTS).join(name))
+    in_target(PathBuf::from(SCRIPTS)).join(name)
 }
 
 /// The name of the service a package file is the script of, if it is one.
@@ -37,15 +38,23 @@ pub(super) fn unit_of_file(file: &str) -> Option<&str> {
     (dir == "${usrroot}/etc/init.d" && is_script_name(name)).then_some(name)
 }
 
-/// Whether a file of this name in the scripts' directory is a service, not
-/// a library such as `functions.sh`.
+/// Whether a file of this name in the scripts' directory is a service, as
+/// `OpenRC` sees it: hidden files are none, and neither are libraries such as
+/// `functions.sh`. Other names may have dots (`net.eth0`).
 fn is_script_name(name: &str) -> bool {
-    !name.contains('.') && !name.is_empty()
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.strip_suffix(".sh").is_none()
+}
+
+/// The path of a service's settings.
+fn settings(name: &str) -> PathBuf {
+    in_target(PathBuf::from(SETTINGS)).join(name)
 }
 
 /// The names of all services.
 pub(super) fn names() -> BTreeSet<String> {
-    fs::read_dir(sysroot::apply_sysroot(SCRIPTS))
+    fs::read_dir(in_target(PathBuf::from(SCRIPTS)))
         .into_iter()
         .flatten()
         .flatten()
@@ -63,7 +72,7 @@ pub(super) fn find(name: &str) -> Option<String> {
 
 /// Whether a runlevel starts the service.
 fn is_enabled(name: &str) -> bool {
-    fs::read_dir(sysroot::apply_sysroot(RUNLEVELS))
+    fs::read_dir(in_target(PathBuf::from(RUNLEVELS)))
         .into_iter()
         .flatten()
         .flatten()
@@ -127,12 +136,12 @@ fn assigned(text: &str, variable: &str, name: &str) -> Vec<String> {
     found
 }
 
-/// The text of a service's script and settings, the settings last.
+/// The text of a service's script and settings, the settings last. In
+/// another root, links lead to its files, not to those of the running system.
 fn definition(name: &str) -> String {
-    let settings = sysroot::apply_sysroot(Path::new(SETTINGS).join(name));
-    [script(name), settings]
+    [script(name), settings(name)]
         .iter()
-        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|path| read_unit(path).ok())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -195,9 +204,8 @@ pub(super) fn statuses(
             } else {
                 AtBoot::Disabled
             };
-            let settings =
-                sysroot::apply_sysroot(Path::new(SETTINGS).join(name));
-            if settings.is_file() {
+            let settings = settings(name);
+            if atomic::follow(&settings).is_file() {
                 status.overrides.push(settings);
             }
             if let Some((now, detail)) = known.get(name) {
@@ -247,14 +255,14 @@ pub(super) fn set_enabled(
     let name = &unit.name;
     if !target.live {
         if !enable {
-            let dir = sysroot::apply_sysroot(RUNLEVELS);
+            let dir = in_target(PathBuf::from(RUNLEVELS));
             remove_unit_links(&dir, name, |_| true)?;
             return Ok(());
         }
         if is_enabled(name) {
             return Ok(());
         }
-        let dir = sysroot::apply_sysroot(RUNLEVELS).join("default");
+        let dir = in_target(PathBuf::from(RUNLEVELS)).join("default");
         fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(
@@ -348,7 +356,7 @@ pub(super) fn drop_unit(target: &Target, unit: &Unit) -> Result<bool> {
             unit.name
         );
     }
-    let dir = sysroot::apply_sysroot(RUNLEVELS);
+    let dir = in_target(PathBuf::from(RUNLEVELS));
     remove_unit_links(&dir, &unit.name, |_| true)
 }
 
@@ -456,7 +464,12 @@ mod tests {
     #[test]
     fn only_scripts_are_services() {
         assert_eq!(unit_of_file("${usrroot}/etc/init.d/sshd"), Some("sshd"));
+        assert_eq!(
+            unit_of_file("${usrroot}/etc/init.d/net.eth0"),
+            Some("net.eth0")
+        );
         assert_eq!(unit_of_file("${usrroot}/etc/init.d/functions.sh"), None);
+        assert_eq!(unit_of_file("${usrroot}/etc/init.d/.keep"), None);
         assert_eq!(unit_of_file("${usrroot}/etc/conf.d/sshd"), None);
     }
 }

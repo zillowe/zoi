@@ -6,6 +6,8 @@ use std::path::Path;
 use anyhow::Result;
 use zoi::pkg::types::SandboxConfig;
 
+mod common;
+
 fn bwrap_exists() -> bool {
     std::process::Command::new("bwrap")
         .arg("--version")
@@ -154,5 +156,35 @@ fn test_sandbox_env_passthrough() -> Result<()> {
         std::env::remove_var("ZOI_TEST_PASSTHROUGH_ENV");
     }
 
+    Ok(())
+}
+
+/// The address of the session's bus is not handed on: it may be one that a
+/// program with the network can reach.
+#[test]
+fn test_sandbox_hides_the_session_bus() -> Result<()> {
+    if !bwrap_exists() {
+        println!("Skipping test: bwrap not installed");
+        return Ok(());
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    ctx.set_env_var("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=/tmp/dbus-x");
+    ctx.set_env_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=/tmp/dbus-y");
+    let config = SandboxConfig {
+        enabled: true,
+        system: true,
+        network: true,
+        ..Default::default()
+    };
+    let output = zoi::pkg::sandbox::wrap_command(
+        Path::new("/usr/bin/env"),
+        &[],
+        &config,
+        Path::new("/opt")
+    )?
+    .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("PATH="), "{stdout}");
+    assert!(!stdout.contains("DBUS_"), "{stdout}");
     Ok(())
 }

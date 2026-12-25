@@ -752,7 +752,7 @@ struct ProviderOrder<'a> {
     with: &'a [PackageRequest],
     /// The registry's repositories, in its own order.
     repos: Vec<String>,
-    /// The repository and name of each installed package.
+    /// The repository and name of each package installed from this registry.
     installed: HashSet<(String, String)>
 }
 
@@ -766,9 +766,15 @@ impl<'a> ProviderOrder<'a> {
         registry_path: &Path,
         searched: &[String]
     ) -> Self {
-        let installed = crate::local::get_installed_packages_with_type()
+        let installed = crate::local::get_installed_packages()
             .unwrap_or_default()
             .into_iter()
+            // Another registry may have a package of the same name.
+            .filter(|p| {
+                handle.is_none_or(|handle| {
+                    p.registry_handle.eq_ignore_ascii_case(handle)
+                })
+            })
             .map(|p| (p.repo.to_lowercase(), p.name.to_lowercase()))
             .collect();
         Self {

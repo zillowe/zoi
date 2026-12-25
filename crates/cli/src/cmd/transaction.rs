@@ -305,11 +305,11 @@ fn say_how_to_resolve(tx: &types::Transaction) {
     let place = transaction::other_project(tx)
         .filter(|directory| directory.is_dir())
         .map_or_else(String::new, |directory| {
-            format!(" in {}", directory.display())
+            format!(" Run it in {}.", directory.display())
         });
     eprintln!(
-        "  Undo it with `zoi transaction undo {}`{place}, or keep its changes \
-         with `zoi transaction commit {}`.",
+        "  Undo it with `zoi transaction undo {}`, or keep its changes with \
+         `zoi transaction commit {}`.{place}",
         tx.id, tx.id
     );
 }
@@ -432,7 +432,8 @@ pub fn recover_interrupted() {
 
 /// Brings the lockfiles up to date with what `tx` changed: they are written
 /// at the end of a transaction (see [`recorder::Batch`]), so one that was
-/// killed left them as they were before it.
+/// killed left them as they were before it. Its project, if it changed one's
+/// packages, is the one in the current directory.
 ///
 /// # Errors
 ///
@@ -454,9 +455,10 @@ fn complete_records(tx: &types::Transaction) -> Result<()> {
             manifest.scope
         )?;
         let Some(installed) = installed else {
-            // The transaction can be another project's than the one this
-            // runs in, whose record is not to be touched.
-            if manifest.scope != types::Scope::Project {
+            // A log that does not say which project it is about may be
+            // another one's, whose record is not to be touched.
+            if manifest.scope != types::Scope::Project || tx.directory.is_some()
+            {
                 recorder::remove_package_from_record(manifest)?;
             }
             continue;
@@ -528,23 +530,31 @@ fn keep(id: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if the transaction log cannot be read or moved, that
-/// package cannot be put back or removed, or the packages the transaction
-/// changed cannot be recorded.
+/// Returns an error if the transaction log cannot be read or moved, it is
+/// about the project in another directory, that package cannot be put back or
+/// removed, or the packages the transaction changed cannot be recorded.
 pub fn commit(id: &str) -> Result<()> {
     let tx = transaction::read_transaction(id)?;
     if !transaction::interrupted()?.iter().any(|t| t.id == tx.id) {
         println!("Transaction {id} is already finished.");
         return Ok(());
     }
-    // Of a project that was deleted there is only the log left.
-    let is_gone = transaction::other_project(&tx)
-        .is_some_and(|directory| !directory.is_dir());
-    if is_gone {
-        transaction::commit(id)?;
-    } else {
-        let _interrupts = crate::interrupt::start_change();
-        keep(id)?;
+    match transaction::other_project(&tx) {
+        // Its packages and its record are not found from here, and what is
+        // here is not to be taken for them.
+        Some(directory) if directory.is_dir() => {
+            return Err(anyhow::anyhow!(
+                "Transaction {id} changed the packages of the project in {}. \
+                 Run this command there.",
+                directory.display()
+            ));
+        }
+        // Of a project that was deleted there is only the log left.
+        Some(_) => transaction::commit(id)?,
+        None => {
+            let _interrupts = crate::interrupt::start_change();
+            keep(id)?;
+        }
     }
     println!("Transaction {id} kept as it is.");
     Ok(())

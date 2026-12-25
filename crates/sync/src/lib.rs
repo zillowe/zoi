@@ -560,6 +560,11 @@ fn index_recipe(
     fingerprint_input.extend_from_slice(ctx.platform.as_bytes());
     // Another Zoi may know recipe fields this one does not, or the reverse.
     fingerprint_input.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    // Where the archives and what is published about them are: a registry
+    // that begins to publish their checksums changes no recipe.
+    if let Some(link) = main_link(ctx) {
+        fingerprint_input.extend(serde_json::to_vec(link).unwrap_or_default());
+    }
     // A changed index entry (an archive published since) is used at once.
     if let Some((index, entry)) = published {
         fingerprint_input.push(u8::from(index.packages_usable));
@@ -868,11 +873,7 @@ fn lookup_archive(
 /// The URL template of the archives' `.deps`: the registry's `deps`, else
 /// its `files` with `.files` replaced by `.deps`.
 fn deps_template(ctx: &IndexContext) -> Option<String> {
-    let link = ctx
-        .repo_config?
-        .pkg
-        .iter()
-        .find(|p| p.link_type == "main")?;
+    let link = main_link(ctx)?;
     link.deps.clone().or_else(|| {
         link.files
             .as_ref()?
@@ -881,16 +882,17 @@ fn deps_template(ctx: &IndexContext) -> Option<String> {
     })
 }
 
+/// The main archive link of the registry's `repo.yaml`.
+fn main_link<'a>(ctx: &'a IndexContext) -> Option<&'a types::PkgLink> {
+    ctx.repo_config?.pkg.iter().find(|p| p.link_type == "main")
+}
+
 /// The `repo.yaml` URL template `pick` selects from the main archive link.
 fn archive_template<'a>(
     ctx: &'a IndexContext,
     pick: impl Fn(&'a types::PkgLink) -> Option<&'a String>
 ) -> Option<&'a String> {
-    ctx.repo_config?
-        .pkg
-        .iter()
-        .find(|p| p.link_type == "main")
-        .and_then(pick)
+    main_link(ctx).and_then(pick)
 }
 
 /// Fetches a text file published next to the package's archive (`.files`,
@@ -4300,6 +4302,22 @@ mod tests {
         std::fs::write(tree.join("core/a/ZSA-1.sec.yaml"), "id: [")
             .expect("advisory");
         assert_eq!(refresh(), 0, "an advisory that cannot be read");
+        std::fs::remove_file(tree.join("core/a/ZSA-1.sec.yaml"))
+            .expect("remove");
+        assert_eq!(refresh(), i64::MAX);
+
+        // The recipe is the same, but its archive has a checksum to look up
+        // from now on. Nobody answers here, so that is to be tried again.
+        let link = "http://127.0.0.1:1/{name}.zpa";
+        std::fs::write(
+            tree.join("repo.yaml"),
+            format!(
+                "name: r\ndescription: test\npkg:\n  - type: main\n    url: \
+                 \"{link}\"\n    hash: \"{link}.hash\"\n"
+            )
+        )
+        .expect("repo.yaml");
+        assert_eq!(refresh(), 0, "the checksum is missing");
     }
 
     #[test]

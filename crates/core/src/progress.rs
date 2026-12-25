@@ -398,7 +398,7 @@ impl Reporter {
             return;
         };
         text.push(b'\n');
-        if write_all(file, &text).is_err() {
+        if write_all(file, &text, READER_PATIENCE).is_err() {
             self.file = None;
         }
     }
@@ -556,17 +556,40 @@ impl Reporter {
     }
 }
 
+/// How long a reader may take nothing before Zoi goes on without telling it
+/// anything more.
+const READER_PATIENCE: Duration = Duration::from_secs(30);
+
 /// Writes `text` to `file`, also when its other end made it one that does not
 /// wait.
 ///
 /// # Errors
 ///
-/// Returns an error when nobody reads it.
-fn write_all(file: &mut File, mut text: &[u8]) -> std::io::Result<()> {
+/// Returns an error when nobody reads it, or its reader takes nothing for
+/// `patience`: a reader that hangs must not stop a change halfway.
+fn write_all(
+    file: &mut File,
+    mut text: &[u8],
+    patience: Duration
+) -> std::io::Result<()> {
+    /// A pipe that is ready takes this much without waiting (`PIPE_BUF`, at
+    /// its smallest).
+    const PIECE: usize = 512;
+
+    let mut last = Instant::now();
     while !text.is_empty() {
-        match file.write(text) {
+        if last.elapsed() > patience {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        if !takes_more(file)? {
+            continue;
+        }
+        match file.write(text.get(..PIECE).unwrap_or(text)) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(count) => text = text.get(count..).unwrap_or_default(),
+            Ok(count) => {
+                text = text.get(count..).unwrap_or_default();
+                last = Instant::now();
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -575,6 +598,30 @@ fn write_all(file: &mut File, mut text: &[u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Waits a moment for `file` to take more, and returns whether it does. When
+/// its reader has left, it does: writing then gives the error.
+#[cfg(unix)]
+fn takes_more(file: &File) -> std::io::Result<bool> {
+    use std::os::fd::AsFd as _;
+
+    use nix::errno::Errno;
+    use nix::poll::{PollFd, PollFlags, poll};
+
+    let mut files = [PollFd::new(file.as_fd(), PollFlags::POLLOUT)];
+    match poll(&mut files, 100_u16) {
+        Ok(count) => Ok(count > 0),
+        Err(Errno::EINTR) => Ok(false),
+        Err(e) => Err(e.into())
+    }
+}
+
+/// Files are always ready here.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn takes_more(_file: &File) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 /// Does `tell` with the reporter, when there is one.
@@ -1116,6 +1163,22 @@ mod tests {
         let (stdout, _) = run(file.as_os_str());
         assert!(stdout.contains("for people"), "{stdout}");
         whole(&std::fs::read_to_string(&file).expect("the progress"));
+    }
+
+    /// A reader that does not read, on a pipe that would wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_that_hangs_is_given_up() {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let mut writer = File::from(std::os::fd::OwnedFd::from(writer));
+        let error = write_all(
+            &mut writer,
+            &vec![b'x'; 4 << 20],
+            Duration::from_millis(200)
+        )
+        .expect_err("nobody reads");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        drop(reader);
     }
 
     /// Rust programs ignore `SIGPIPE`, so a reader that left is an error.

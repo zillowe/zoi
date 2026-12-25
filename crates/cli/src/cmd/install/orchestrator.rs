@@ -337,23 +337,150 @@ fn run_upgrade_hooks(
     }
 }
 
-/// Updates the installed packages in `kept` (used instead of installing
-/// their node of `graph`) that are too old for a package being installed,
-/// with `zoi update`, which also carries their configuration over.
+/// An installed package that is updated before an install, because of what
+/// is installed.
+struct FirstUpdate {
+    /// The build that is installed now.
+    installed: types::InstallManifest,
+    /// Its scope.
+    scope: types::Scope,
+    /// Why it has to be updated, for one a new package cannot use as it is:
+    /// the message, and the version it needs. `None` for a sub-package that
+    /// only follows its siblings.
+    needed: Option<(String, String)>
+}
+
+impl FirstUpdate {
+    /// Whether `manifest` is this package, as installed.
+    fn is_of(&self, manifest: &types::InstallManifest) -> bool {
+        self.scope == manifest.scope && same_package(&self.installed, manifest)
+    }
+
+    /// Updates it with `zoi update`, which also carries its configuration
+    /// over.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the update fails or, when it is needed, is
+    /// declined.
+    fn run(&self, options: &InstallOptions<'_>) -> Result<()> {
+        let updated = crate::cmd::update::run_scoped(
+            Some(self.scope),
+            false,
+            std::slice::from_ref(&installed_source(&self.installed)),
+            options.yes,
+            options.dry_run,
+            options.explain,
+            false,
+            options.verbose,
+            false
+        );
+        let label = installed_label(&self.installed);
+        let Some((reason, version)) = &self.needed else {
+            return updated.map_err(|e| {
+                anyhow!(
+                    "could not update '{label}' to the build being installed: \
+                     {e}. To install without updating it, use --keep-siblings."
+                )
+            });
+        };
+        updated.map_err(|e| {
+            anyhow!("could not update @{}/{label}: {e}", self.installed.repo)
+        })?;
+        // An update the user declines is not an error to `zoi update`.
+        let still_old = !options.dry_run
+            && local::is_package_installed(
+                &self.installed.name,
+                Some(&self.installed.repo),
+                self.installed.sub_package.as_deref(),
+                self.scope
+            )?
+            .is_none_or(|now| {
+                now.version != *version
+                    || now.store_version() == self.installed.store_version()
+            });
+        if still_old {
+            return Err(anyhow!("{reason}, and it was not updated."));
+        }
+        Ok(())
+    }
+}
+
+/// The updates that were made before an install. Dropped without
+/// [`FirstUpdates::keep`], they are undone: nothing was installed that needs
+/// them.
+#[derive(Default)]
+struct FirstUpdates {
+    /// Their transactions, the oldest first.
+    transactions: Vec<String>
+}
+
+impl FirstUpdates {
+    /// Makes `updates`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an update fails.
+    fn make(
+        updates: &[FirstUpdate],
+        options: &InstallOptions<'_>
+    ) -> Result<Self> {
+        let mut made = Self::default();
+        if updates.is_empty() {
+            return Ok(made);
+        }
+        let logs = || -> Result<HashSet<String>> {
+            Ok(transaction::list_transactions()?
+                .into_iter()
+                .map(|transaction| transaction.id)
+                .collect())
+        };
+        let before = logs()?;
+        let result = updates.iter().try_for_each(|update| update.run(options));
+        made.transactions = logs()?.difference(&before).cloned().collect();
+        // The IDs sort by the time they were made.
+        made.transactions.sort_unstable();
+        result.map(|()| made)
+    }
+
+    /// Keeps them: the install is done.
+    fn keep(mut self) {
+        self.transactions.clear();
+    }
+}
+
+impl Drop for FirstUpdates {
+    fn drop(&mut self) {
+        for id in self.transactions.iter().rev() {
+            if let Err(e) = crate::cmd::post_transaction::rollback(id) {
+                eprintln!(
+                    "{} An update made for this install could not be undone: \
+                     {e:#}\n   Run 'zoi transaction undo {id}' to try again.",
+                    "Warning:".yellow().bold()
+                );
+                // An older one may need what this one left.
+                return;
+            }
+        }
+    }
+}
+
+/// The installed packages in `kept` (used instead of installing their node
+/// of `graph`) that are too old for a package being installed, and are to be
+/// updated first.
 ///
 /// # Errors
 ///
-/// Returns an error, before anything changes, if one of them is not in a
-/// registry or its newest build is not the one needed, and if an update
-/// fails.
-fn update_outdated_dependencies(
+/// Returns an error if one of them is not in a registry or its newest build
+/// is not the one needed.
+fn outdated_dependencies(
     graph: &resolver::DependencyGraph,
     kept: &[(String, types::InstallManifest)],
     options: &InstallOptions<'_>
-) -> Result<()> {
+) -> Result<Vec<FirstUpdate>> {
     let outdated = resolver::outdated_dependencies(graph, kept);
     if outdated.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // `zoi update` installs the newest build, and a frozen install only
     // what the lockfile names.
@@ -386,42 +513,17 @@ fn update_outdated_dependencies(
     for dep in &outdated {
         println!("  {dep}");
     }
-    let mut updated: Vec<(types::Scope, String)> = Vec::new();
+    let mut updates: Vec<FirstUpdate> = Vec::new();
     for dep in &outdated {
-        let target = (dep.installed.scope, installed_source(&dep.installed));
-        if updated.contains(&target) {
-            continue;
-        }
-        crate::cmd::update::run_scoped(
-            Some(target.0),
-            false,
-            std::slice::from_ref(&target.1),
-            options.yes,
-            options.dry_run,
-            options.explain,
-            false,
-            options.verbose,
-            false
-        )
-        .map_err(|e| anyhow!("could not update {}: {e}", dep.name()))?;
-        // An update the user declines is not an error to `zoi update`.
-        let still_old = !options.dry_run
-            && local::is_package_installed(
-                &dep.installed.name,
-                Some(&dep.installed.repo),
-                dep.installed.sub_package.as_deref(),
-                dep.installed.scope
-            )?
-            .is_none_or(|now| {
-                now.version != dep.resolved
-                    || now.store_version() == dep.installed.store_version()
+        if !updates.iter().any(|update| update.is_of(&dep.installed)) {
+            updates.push(FirstUpdate {
+                installed: dep.installed.clone(),
+                scope: dep.installed.scope,
+                needed: Some((dep.to_string(), dep.resolved.clone()))
             });
-        if still_old {
-            return Err(anyhow!("{dep}, and it was not updated."));
         }
-        updated.push(target);
     }
-    Ok(())
+    Ok(updates)
 }
 
 /// Prints the `--plan-json` plan of an install with nothing to do: no
@@ -796,10 +898,10 @@ fn graph_sibling_mismatches(
     Ok(found)
 }
 
-/// Brings installed sub-packages to the build of the sub-packages of the
-/// same package being installed, before they are installed: a sibling at
-/// an older build is updated (with `zoi update`, which takes all of the
-/// package's installed sub-packages along), so the package's sub-packages
+/// Which installed sub-packages are to be brought to the build of the
+/// sub-packages of the same package being installed, before those are: a
+/// sibling at an older build is updated (with `zoi update`, which takes all of
+/// the package's installed sub-packages along), so the package's sub-packages
 /// stay on one build, as Debian's and Fedora's split packages do with
 /// exact-version dependencies.
 ///
@@ -810,13 +912,12 @@ fn graph_sibling_mismatches(
 ///
 /// # Errors
 ///
-/// Returns an error if the installed packages cannot be read or a sibling
-/// fails to update.
-fn sync_sibling_builds(
+/// Returns an error if the installed packages cannot be read.
+fn outdated_siblings(
     graph: &resolver::DependencyGraph,
     scope_override: Option<types::Scope>,
     options: &InstallOptions<'_>
-) -> Result<()> {
+) -> Result<Vec<FirstUpdate>> {
     let mismatches = graph_sibling_mismatches(graph, scope_override)?;
     let mut to_update: Vec<(types::Scope, types::InstallManifest)> = Vec::new();
     for (scope, mismatch) in &mismatches {
@@ -886,7 +987,7 @@ fn sync_sibling_builds(
         }
     }
     if to_update.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     println!(
         "{} Sub-packages of a package come from the same build. Updating \
@@ -907,28 +1008,14 @@ fn sync_sibling_builds(
             mismatch.installing
         );
     }
-    for (scope, sibling) in &to_update {
-        let source = installed_source(sibling);
-        crate::cmd::update::run_scoped(
-            Some(*scope),
-            false,
-            std::slice::from_ref(&source),
-            options.yes,
-            options.dry_run,
-            options.explain,
-            false,
-            options.verbose,
-            false
-        )
-        .map_err(|e| {
-            anyhow!(
-                "could not update '{}' to the build being installed: {e}. To \
-                 install without updating it, use --keep-siblings.",
-                installed_label(sibling)
-            )
-        })?;
-    }
-    Ok(())
+    Ok(to_update
+        .into_iter()
+        .map(|(scope, installed)| FirstUpdate {
+            installed,
+            scope,
+            needed: None
+        })
+        .collect())
 }
 
 /// Creates the install plan, honouring each package's build settings from
@@ -1339,6 +1426,8 @@ impl<'a> Orchestrator<'a> {
 
         let config = zoi_core::config::read_config()?;
         let mut skipped_existing_count = 0usize;
+        // What has to be updated before anything is installed.
+        let mut first: Vec<FirstUpdate> = Vec::new();
         if !options.force {
             let mut to_remove = Vec::new();
             // What is installed for each package in `to_remove`.
@@ -1586,7 +1675,7 @@ impl<'a> Orchestrator<'a> {
                 to_remove.push(pkg_id.clone());
             }
             if !options.plan_json {
-                update_outdated_dependencies(&graph, &kept, options)?;
+                first = outdated_dependencies(&graph, &kept, options)?;
             }
             skipped_existing_count = to_remove.len();
 
@@ -1631,7 +1720,18 @@ impl<'a> Orchestrator<'a> {
         // A frozen install installs exactly the lockfile, and a plan only
         // describes this install.
         if !options.frozen && !options.plan_json {
-            sync_sibling_builds(&graph, scope_override, options)?;
+            for update in outdated_siblings(&graph, scope_override, options)? {
+                if !first.iter().any(|f| f.is_of(&update.installed)) {
+                    first.push(update);
+                }
+            }
+        }
+        // They change the system, so they wait for the checks and the
+        // question below. A dry run only shows them.
+        if options.dry_run {
+            for update in first.drain(..) {
+                update.run(options)?;
+            }
         }
 
         // On a system other than ZoiOS, ZoiOS-only dependencies the host
@@ -1666,9 +1766,12 @@ impl<'a> Orchestrator<'a> {
         }
         // Neither may a new build be one that an installed package does not
         // accept. `--force` and a lockfile ask for exactly these builds.
+        // What is updated first is not what will be there.
+        let mut staying = local::get_installed_packages()?;
+        staying.retain(|manifest| !first.iter().any(|f| f.is_of(manifest)));
         let broken = zoi_install::requirements::broken_requirements(
             &graph.nodes,
-            &local::get_installed_packages()?
+            &staying
         );
         if !broken.is_empty() {
             let reasons = zoi_install::requirements::describe(&broken);
@@ -2210,6 +2313,9 @@ impl<'a> Orchestrator<'a> {
             return Ok(Outcome::Declined);
         }
 
+        // Undone if the install fails.
+        let first = FirstUpdates::make(&first, options)?;
+
         // Only now: a plugin's hook can change things, and the checks and
         // the user have agreed.
         if let Some(pm) = options.plugin_manager {
@@ -2522,6 +2628,8 @@ impl<'a> Orchestrator<'a> {
                 None => anyhow!(message)
             });
         }
+
+        first.keep();
 
         // Global hooks (font cache, ldconfig, ...), alternatives and, for a
         // kernel installed system-wide, its initramfs and boot entry. The

@@ -129,38 +129,30 @@ Transaction logs are JSON Lines files (`<id>.jsonl`) in the user state directory
 
 ### Log Format
 
-A transaction log records the starting time and a sequential list of operations.
+Each line is one event: a JSON object with a single key that names it. Reading the lines in order gives the state of the transaction. Manifests are shortened here:
 
 ```json
-{
-  "id": "018e...-...",
-  "start_time": "2026-02-26T10:00:00Z",
-  "operations": [
-    {
-      "install": {
-        "manifest": {
-          "name": "hello",
-          "version": "1.0.0",
-          "repo": "community",
-          "registry_handle": "zoidberg",
-          "scope": "user",
-          "installed_files": [
-            "/home/user/.local/share/zoi/pkgs/store/.../1.0.0/bin/hello"
-          ]
-        }
-      }
-    }
-  ]
-}
+{"begin":{"id":"018e...-...","start_time":"2026-12-26T10:00:00Z","directory":"/home/user/app"}}
+{"pending":[{"action":"install","label":"@community/hello 1.0.0-1","store_dir":"/home/user/.zoi/pkgs/store/.../1.0.0-1"}]}
+{"operation":{"operation":{"install":{"manifest":{"name":"hello","version":"1.0.0","scope":"user"}}}}}
+{"inPlace":true}
 ```
+
+| Event | Meaning |
+| --- | --- |
+| `begin` | Always the first: the transaction's `id`, its `start_time` and the `directory` it began in. |
+| `pending` | The package operations now in progress, replacing the previous list. After an interruption, these are the ones to undo or finish. |
+| `operation` | A package operation finished: an `operation` (see below), and the `pending` ones that are left, if any. |
+| `inPlace` | Whether all packages are in place, so that only the steps after them are left. |
+| `failedSteps` | Steps after the packages that failed. |
 
 ### Operation Types
 
-The `operations` array contains one of three objects:
+The `operation` of an `operation` event is one of:
 
-1. **`install`**: Contains the `InstallManifest` of the newly installed package.
-2. **`uninstall`**: Contains the `InstallManifest` of the package that was removed.
-3. **`upgrade`**: Contains both `old_manifest` and `new_manifest`.
+1. **`install`**: The `manifest` (`InstallManifest`) of the newly installed package.
+2. **`uninstall`**: The `manifest` of the package that was removed.
+3. **`upgrade`**: Both the `old_manifest` and the `new_manifest`.
 
 ### Atomicity and Rollback
 

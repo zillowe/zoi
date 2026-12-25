@@ -114,3 +114,23 @@ fn a_damaged_database_is_replaced() {
     old.push(".old");
     assert_eq!(fs::read_to_string(old).expect("kept"), garbage);
 }
+
+/// A package whose manifest cannot be read would be missing from the new
+/// database, so the old one stays.
+#[test]
+fn a_damaged_manifest_leaves_the_database_as_it_is() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    let damaged = manifest("damaged");
+    local::write_manifest(&damaged).expect("write manifest");
+    record(&damaged, Scope::User);
+    let dir = local::get_package_dir(Scope::User, "testreg", "core", "damaged")
+        .expect("package directory");
+    fs::write(dir.join("1.0.0-1/manifest.json"), "{ \"name\": ")
+        .expect("damage");
+
+    let error = zoi::cmd::doctor::rebuild_db().expect_err("it is unreadable");
+    assert!(format!("{error:#}").contains("manifest.json"), "{error:#}");
+    assert_eq!(recorded(), [("damaged".to_string(), 2)]);
+}

@@ -19,10 +19,15 @@ use super::isolated::{CONTAINER_OUTPUT_DIR, IsolatedOutput};
 /// directory at the end, also when the build fails. (With a rootless Docker
 /// that is root in the container, the user outside.)
 ///
+/// The recipe's directory is mounted read-only and copied: as root, the
+/// recipe's own code could otherwise leave files in it on the host that
+/// belong to root, or run with its rights.
+///
 /// The Zoi that was started is used when it runs in the image, so both
 /// sides are the same version; otherwise the latest release is installed.
 const CONTAINER_SCRIPT: &str = r#"set -e
 trap 'chown -R "$(stat -c %u:%g /output)" /output' EXIT
+cp -a /zoi_src/. .
 if command -v pacman >/dev/null 2>&1; then
   pacman -Sy --noconfirm --needed base-devel git curl zstd gnupg ca-certificates sudo
 elif command -v apt-get >/dev/null 2>&1; then
@@ -187,8 +192,9 @@ fn docker_run_args(
             guest.display()
         ));
     };
-    for (host, guest) in &layout.rw {
-        bind(host, guest, "");
+    // Copied to the working directory by the script.
+    for (host, _) in &layout.rw {
+        bind(host, Path::new("/zoi_src"), ":ro");
     }
     for (host, guest) in &layout.ro {
         bind(host, guest, ":ro");
@@ -331,7 +337,9 @@ mod tests {
             args.windows(2)
                 .any(|w| matches!(w, [x, y] if x == a && y == b))
         };
-        assert!(has("-v", "/src/demo:/work"), "{args:?}");
+        // Root in the container must not write to the host's files.
+        assert!(has("-v", "/src/demo:/zoi_src:ro"), "{args:?}");
+        assert!(has("-w", "/work"), "{args:?}");
         assert!(has("-v", "/var/tmp/zoi-output-1:/output"), "{args:?}");
         assert!(has("-v", "/usr/bin/zoi:/zoi_bin/zoi:ro"), "{args:?}");
         // The package managers of the script need root.

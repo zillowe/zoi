@@ -1636,7 +1636,7 @@ mod tests {
             "would sign SystemdBoot's EFI files with \
              /var/lib/sbctl/keys/db/db.key",
             "bootctl install",
-            "--secureboot-private-key=/var/lib/sbctl/keys/db/db.key",
+            "would sign each with /var/lib/sbctl/keys/db/db.key",
             "--run 'sbctl enroll-keys --microsoft'",
             "cryptsetup luksAddKey --key-file=- '/dev/disk/by-uuid/<UUID of \
              /dev/vdz2>'",

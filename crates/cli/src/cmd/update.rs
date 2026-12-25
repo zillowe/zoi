@@ -1428,32 +1428,6 @@ fn run_update_single_logic(
                 }
             })?;
 
-    // `zoi pin` records the package's name: the request may be `@repo/name`,
-    // `name:sub` or another spelling of it. A lock that keeps a version or
-    // forbids the package leaves it alone; one that holds it to a range
-    // only when the new version is outside it.
-    let lock = pin::lock_for_scope(
-        &new_pkg.name,
-        scope.unwrap_or(types::Scope::User)
-    )?;
-    if let Some(lock) = lock
-        && (lock.kind != pin::LockKind::Range
-            || !lock.allows(&new_version, |v, req| {
-                install::pubgrub::build_in_range(v, new_pkg.epoch, Some(req))
-            }))
-    {
-        if plan_json {
-            plans.push(no_update_plan(package_name, dry_run, "pinned"));
-        } else {
-            println!(
-                "Package '{}' is {} (zoi pin). Skipping update.",
-                package_name.yellow(),
-                lock.describe()
-            );
-        }
-        return Ok(UpdateOutcome::Skipped);
-    }
-
     let request = resolve::parse_source_string(package_name)?;
     let search_scopes: &[types::Scope] = match scope {
         Some(types::Scope::User) => &[types::Scope::User],
@@ -1486,6 +1460,30 @@ fn run_update_single_logic(
             e
         }
     })?;
+
+    // `zoi pin` records the package's name: the request may be `@repo/name`,
+    // `name:sub` or another spelling of it. A lock that keeps a version or
+    // forbids the package leaves it alone; one that holds it to a range
+    // only when the new version is outside it. Root's locks hold the
+    // system's packages, so it depends on which one is updated.
+    let lock = pin::lock_for_scope(&new_pkg.name, old_manifest.scope)?;
+    if let Some(lock) = lock
+        && (lock.kind != pin::LockKind::Range
+            || !lock.allows(&new_version, |v, req| {
+                install::pubgrub::build_in_range(v, new_pkg.epoch, Some(req))
+            }))
+    {
+        if plan_json {
+            plans.push(no_update_plan(package_name, dry_run, "pinned"));
+        } else {
+            println!(
+                "Package '{}' is {} (zoi pin). Skipping update.",
+                package_name.yellow(),
+                lock.describe()
+            );
+        }
+        return Ok(UpdateOutcome::Skipped);
+    }
 
     // Only a newer build is an update: a registry that went back to an
     // older version or revision (or a lower epoch) is not one.
@@ -1899,9 +1897,16 @@ fn perform_transaction(
     }
     // Everything is there and checked before the first change.
     let work = [(graph, install_plan)];
+    let before = BeforeBuilds::note(install_plan.values())?;
     let prepared = prepare_upgrades(&work, verbose, &m)
-        .map_err(|e| Code::keep(&e, anyhow!("Update failed: {e:#}")))?;
-    check_files(&work, &prepared, yes)?;
+        .map_err(|e| Code::keep(&e, anyhow!("Update failed: {e:#}")))
+        .and_then(|prepared| {
+            check_files(&work, &prepared, yes).map(|()| prepared)
+        });
+    if let (Err(_), Some(before)) = (&prepared, before) {
+        before.restore();
+    }
+    let prepared = prepared?;
     let prepared = prepared.into_iter().next().unwrap_or_default();
 
     // A snapshot of `/` before system packages change, when the `snapshots`
@@ -3378,9 +3383,90 @@ fn check_upgrades(
     check_space(groups.iter().map(|group| &group.update))
 }
 
+/// Whether `action` builds a package here, which can install others first:
+/// those it needs only to be built.
+fn is_build(action: &install::plan::InstallAction) -> bool {
+    match action {
+        install::plan::InstallAction::DownloadAndInstall(_) => false,
+        install::plan::InstallAction::InstallFromArchive(path) => {
+            path.extension().is_some_and(|ext| ext == "zsa")
+        }
+        install::plan::InstallAction::BuildAndInstall => true
+    }
+}
+
+/// The packages that were installed before others are built, whose build
+/// dependencies are removed again when nothing comes of the update.
+struct BeforeBuilds(Vec<types::InstallManifest>);
+
+impl BeforeBuilds {
+    /// What is installed now, if one of `actions` builds a package.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the installed packages cannot be read.
+    fn note<'a>(
+        actions: impl IntoIterator<Item = &'a install::plan::InstallAction>
+    ) -> Result<Option<Self>> {
+        actions
+            .into_iter()
+            .any(is_build)
+            .then(|| local::get_installed_packages().map(Self))
+            .transpose()
+    }
+
+    /// Removes the packages that were installed since. One that replaced
+    /// another version stays, and is named, like one that cannot be removed.
+    fn restore(self) {
+        let installed = match local::get_installed_packages() {
+            Ok(installed) => installed,
+            Err(e) => {
+                eprintln!(
+                    "{} The packages installed for a build stay installed: \
+                     {e:#}",
+                    "Warning:".yellow().bold()
+                );
+                return;
+            }
+        };
+        for manifest in installed {
+            let before = self.0.iter().find(|old| {
+                same_package(old, &manifest)
+                    && old.sub_package == manifest.sub_package
+            });
+            if let Some(before) = before {
+                if !crate::pkg::uninstall::same_build(before, &manifest) {
+                    eprintln!(
+                        "{} {} was changed from {} to {} for a build, and \
+                         stays so.",
+                        "Warning:".yellow().bold(),
+                        manifest_label(&manifest),
+                        before.store_version(),
+                        manifest.store_version()
+                    );
+                }
+                continue;
+            }
+            if let Err(e) =
+                crate::pkg::uninstall::rollback_install(&manifest, true)
+            {
+                eprintln!(
+                    "{} {} was installed for a build and stays installed: \
+                     {e:#}",
+                    "Warning:".yellow().bold(),
+                    manifest_label(&manifest)
+                );
+            }
+        }
+    }
+}
+
 /// Downloads and verifies (or builds) every package of `groups` (a graph and
 /// its plan each), before any of them is installed. Returns them for each
 /// group, by graph node ID.
+///
+/// Nothing is built before everything else is there: a build installs what
+/// it needs (see [`BeforeBuilds`]).
 ///
 /// # Errors
 ///
@@ -3429,35 +3515,51 @@ fn prepare_upgrades(
     };
 
     let prepared = Mutex::new(vec![HashMap::new(); groups.len()]);
-    pipeline::run(
-        &tasks,
-        pipeline::Gate::PrepareOnly,
-        pipeline::Workers::from_config(),
-        |task| {
-            let (_, _, node, action) = item(task)?;
-            install::installer::prepare_node(
-                node,
-                action,
-                Some(m),
-                None,
-                verbose,
-                false
-            )
-        },
-        |_| Ok(()),
-        |task, node| {
-            let (index, id, ..) = item(task)?;
-            if let Some(group) = prepared
-                .lock()
-                .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                .get_mut(*index)
-            {
-                group.insert((*id).clone(), node);
+    let prepare = |tasks: &[pipeline::Task]| {
+        pipeline::run(
+            tasks,
+            pipeline::Gate::PrepareOnly,
+            pipeline::Workers::from_config(),
+            |task| {
+                let (_, _, node, action) = item(task)?;
+                install::installer::prepare_node(
+                    node,
+                    action,
+                    Some(m),
+                    None,
+                    verbose,
+                    false
+                )
+            },
+            |_| Ok(()),
+            |task, node| {
+                let (index, id, ..) = item(task)?;
+                if let Some(group) = prepared
+                    .lock()
+                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                    .get_mut(*index)
+                {
+                    group.insert((*id).clone(), node);
+                }
+                Ok(())
             }
+        )
+        .map(|_| ())
+    };
+    let (builds, others): (Vec<_>, Vec<_>) =
+        tasks.into_iter().partition(|task| {
+            items
+                .get(&task.id)
+                .is_some_and(|(_, _, _, action)| is_build(action))
+        });
+    let done = prepare(&others).and_then(|()| {
+        if builds.is_empty() {
             Ok(())
+        } else {
+            prepare(&builds)
         }
-    )
-    .map_err(|mut failures| {
+    });
+    done.map_err(|mut failures| {
         for failure in &mut failures {
             failure.id = failure.id.take().map(|id| {
                 id.split_once('/').map_or(id.clone(), |(_, id)| id.into())
@@ -3529,10 +3631,21 @@ fn apply_upgrades(
         .iter()
         .map(|group| (&group.update.graph, &group.update.plan))
         .collect();
-    let prepared = prepare_upgrades(&work, false, &m).map_err(|e| {
-        e.context("Not every package could be prepared; nothing was changed")
-    })?;
-    check_files(&work, &prepared, yes)?;
+    let before =
+        BeforeBuilds::note(work.iter().flat_map(|(_, plan)| plan.values()))?;
+    let prepared = prepare_upgrades(&work, false, &m)
+        .map_err(|e| {
+            e.context(
+                "Not every package could be prepared; nothing was changed"
+            )
+        })
+        .and_then(|prepared| {
+            check_files(&work, &prepared, yes).map(|()| prepared)
+        });
+    if let (Err(_), Some(before)) = (&prepared, before) {
+        before.restore();
+    }
+    let prepared = prepared?;
 
     // A snapshot of `/` before system packages change, when the `snapshots`
     // setting asks for one (held until the upgrade ends).

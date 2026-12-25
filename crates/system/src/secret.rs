@@ -92,14 +92,53 @@ fn read_key(path: &Path) -> Result<Option<[u8; 32]>> {
 
 /// Retrieves or generates the local master key for two-way encryption.
 fn get_master_key() -> Result<[u8; 32]> {
-    let key_path = master_key_path()?;
-    if let Some(key) = read_key(&key_path)? {
-        return Ok(key);
+    key_at(&master_key_path()?)
+}
+
+/// The master key at `path`, which is made when there is none. Of several
+/// processes making it at once, one wins and all use its key.
+fn key_at(path: &Path) -> Result<[u8; 32]> {
+    loop {
+        if let Some(key) = read_key(path)? {
+            return Ok(key);
+        }
+        let mut key = [0u8; 32];
+        rng().fill_bytes(&mut key);
+        if create_key(path, &key)? {
+            return Ok(key);
+        }
     }
-    let mut key = [0u8; 32];
-    rng().fill_bytes(&mut key);
-    zoi_core::atomic::write(&key_path, key, 0o600)?;
-    Ok(key)
+}
+
+/// Puts `key` at `path`, whole and for its owner only, unless there is a file
+/// already: what was encrypted with the key in it needs that one. Returns
+/// whether it did.
+fn create_key(path: &Path, key: &[u8]) -> Result<bool> {
+    use std::io::Write as _;
+
+    let failed = || format!("Failed to write {}", path.display());
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create {}", dir.display()))?;
+    // Readable by its owner only, and gone again if this fails.
+    let mut temp = tempfile::Builder::new()
+        .prefix(".zoi-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .with_context(failed)?;
+    temp.write_all(key).with_context(failed)?;
+    zoi_core::selinux::label_as(temp.path(), path);
+    temp.as_file().sync_all().with_context(failed)?;
+    match temp.into_temp_path().persist_noclobber(path) {
+        Ok(()) => {
+            zoi_core::atomic::sync_renamed(path);
+            Ok(true)
+        }
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(false)
+        }
+        Err(e) => Err(e.error).with_context(failed)
+    }
 }
 
 /// The keys a secret may be encrypted with. Decrypting never makes one: a
@@ -175,7 +214,14 @@ pub fn import_master_key(encoded_key: &str) -> Result<()> {
                 backup.display()
             );
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // One made meanwhile is kept like any other.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if create_key(&key_path, &key_bytes)? {
+                Ok(())
+            } else {
+                import_master_key(encoded_key)
+            };
+        }
         Err(e) => {
             return Err(e).with_context(|| {
                 format!("Failed to read {}", key_path.display())
@@ -251,4 +297,50 @@ pub fn decrypt_secret(input: &str) -> Result<String> {
 
     let plaintext = String::from_utf8(plaintext_bytes)?;
     Ok(plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_made_at_once_are_one_key() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("state/master.key");
+            let start = std::sync::Barrier::new(8);
+            let keys: Vec<[u8; 32]> = std::thread::scope(|scope| {
+                let made: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            key_at(&path).expect("a key")
+                        })
+                    })
+                    .collect();
+                made.into_iter()
+                    .map(|thread| thread.join().expect("no panic"))
+                    .collect()
+            });
+            let kept = read_key(&path).expect("read").expect("there is one");
+            assert!(keys.iter().all(|key| *key == kept));
+            let dir = path.parent().expect("parent");
+            assert_eq!(fs::read_dir(dir).expect("dir").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_key_is_never_replaced_by_a_new_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("master.key");
+        assert!(create_key(&path, &[1; 32]).expect("made"));
+        assert!(!create_key(&path, &[2; 32]).expect("there is one"));
+        assert_eq!(key_at(&path).expect("key"), [1; 32]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
 }

@@ -12,6 +12,7 @@ use colored::Colorize;
 
 use crate::cli::{Cli, SetupScope};
 use crate::cmd::ephemeral::{self, CompletionLink, Part};
+use crate::pkg::resolve::PackageRequest;
 use crate::pkg::{install, local, plugin, types};
 use crate::utils;
 
@@ -785,6 +786,9 @@ where
 /// The nodes of a graph in the order their programs are looked up: the
 /// packages asked for in `sources`, in that order, then the others by ID.
 /// The first package with a program of some name provides it.
+///
+/// A source without a repository means the package it was resolved to, not
+/// one of the same name that another source names with its repository.
 pub fn nodes_by_priority<'a, S>(
     nodes: &'a HashMap<String, install::resolver::InstallNode, S>,
     sources: &[String]
@@ -794,12 +798,25 @@ where
 {
     let requested: Vec<_> = sources
         .iter()
-        .map(|source| {
-            crate::pkg::resolve::parse_source_string(source)
-                .ok()
-                .map(|request| (request.name, request.sub_package))
-        })
+        .map(|source| crate::pkg::resolve::parse_source_string(source).ok())
         .collect();
+    let same = |asked: Option<&String>, is: &str| {
+        asked.is_none_or(|asked| asked.eq_ignore_ascii_case(is))
+    };
+    let asks_for = |request: &PackageRequest,
+                    node: &install::resolver::InstallNode| {
+        request.name.eq_ignore_ascii_case(&node.pkg.name)
+            && same(request.repo.as_ref(), &node.pkg.repo)
+            && same(request.handle.as_ref(), &node.registry_handle)
+            && (request.sub_package.is_none()
+                || request.sub_package == node.sub_package)
+    };
+    let is_named = |node: &install::resolver::InstallNode| {
+        requested
+            .iter()
+            .flatten()
+            .any(|request| request.repo.is_some() && asks_for(request, node))
+    };
     let position = |node: &install::resolver::InstallNode| {
         // A package asked for by a name it moved from matches no source.
         let unmatched = requested.len();
@@ -809,9 +826,14 @@ where
         requested
             .iter()
             .position(|request| {
-                request.as_ref().is_some_and(|(name, sub)| {
-                    name.eq_ignore_ascii_case(&node.pkg.name)
-                        && (sub.is_none() || *sub == node.sub_package)
+                request.as_ref().is_some_and(|request| {
+                    asks_for(request, node)
+                        && (request.repo.is_some()
+                            || !is_named(node)
+                            // Both sources mean this one.
+                            || !nodes.values().any(|other| {
+                                asks_for(request, other) && !is_named(other)
+                            }))
                 })
             })
             .unwrap_or(unmatched)

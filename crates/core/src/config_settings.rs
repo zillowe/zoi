@@ -382,8 +382,11 @@ pub fn change(
 /// cannot be written.
 pub(crate) fn write(path: &Path, map: Mapping) -> Result<()> {
     let value = Value::Mapping(map);
-    serde_yaml::from_value::<Config>(value.clone())
-        .context("the configuration would not be valid")?;
+    // As when reading it: a key without a value is not set.
+    serde_yaml::from_value::<Config>(crate::config::without_nulls(
+        value.clone()
+    ))
+    .context("the configuration would not be valid")?;
     crate::atomic::write(path, serde_yaml::to_string(&value)?, 0o644)?;
     crate::utils::invalidate_run_caches();
     Ok(())
@@ -657,6 +660,19 @@ mod tests {
         );
         assert_eq!(own_value(&path, jobs).expect("read"), Some(8.into()));
         assert_eq!(own_value(&path, denied).expect("read"), None);
+    }
+
+    /// `jobs:` without a value counts as not set, and does not keep another
+    /// setting from being saved.
+    #[test]
+    fn a_change_accepts_keys_without_a_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "jobs:\n").expect("write");
+        change(&path, &[(setting("snapshots"), Some("off".into()))])
+            .expect("a change");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("snapshots: off"), "{text}");
     }
 
     /// A link to a file kept elsewhere is not replaced by a file.

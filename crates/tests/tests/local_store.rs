@@ -498,3 +498,24 @@ fn an_unreadable_manifest_is_reported() {
     assert!(local::check_manifests().is_err());
     assert!(zoi::cmd::autoremove::run(true, false).is_err());
 }
+
+/// A package whose directory cannot be listed is not in the list of installed
+/// ones, so it is reported as well.
+#[test]
+fn an_unreadable_package_directory_is_reported() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    local::write_manifest(&sample_manifest("bad", "1.0.0")).expect("write");
+    local::check_manifests().expect("all can be read");
+
+    // Something that cannot be listed even as root.
+    let dir =
+        local::get_package_dir(types::Scope::User, "local", "core", "bad")
+            .expect("package dir");
+    let latest = dir.join("latest");
+    zoi_core::utils::remove_link(&latest).expect("unlink");
+    fs::write(&latest, "no directory").expect("write");
+    let error = local::check_manifests().expect_err("it cannot be listed");
+    assert!(error.to_string().contains("latest"), "{error}");
+}

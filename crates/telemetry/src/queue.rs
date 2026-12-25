@@ -66,9 +66,12 @@ pub struct QueuedEvent {
     pub event: String,
     /// Anonymous client ID (`distinct_id`).
     pub distinct_id: String,
-    /// The event's own UUID, the same on every attempt to deliver it.
+    /// The event's own UUID, the same on every attempt to deliver it. Not in
+    /// version 1.
+    #[serde(default)]
     pub uuid: String,
-    /// When it happened (RFC 3339).
+    /// When it happened (RFC 3339). Not in version 1.
+    #[serde(default)]
     pub timestamp: String,
     /// Event properties, exactly as the producer built them.
     pub props: serde_json::Map<String, serde_json::Value>
@@ -471,7 +474,44 @@ fn read_queued(path: &Path) -> Queued {
     let Ok(body) = fs::read_to_string(path) else {
         return Queued::Unreadable;
     };
-    serde_json::from_str(&body).map_or(Queued::Corrupt, Queued::Event)
+    let Ok(mut event) = serde_json::from_str::<QueuedEvent>(&body) else {
+        return Queued::Corrupt;
+    };
+    // Written by Zoi 1.39 or older. Saved before it is sent, so that another
+    // attempt has the same UUID.
+    if event.uuid.is_empty() || event.timestamp.is_empty() {
+        let written = fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or_else(|_| SystemTime::now());
+        event.version = QUEUE_FORMAT_VERSION;
+        event.uuid = crate::new_uuid();
+        event.timestamp = jiff::Timestamp::try_from(written)
+            .unwrap_or_else(|_| jiff::Timestamp::now())
+            .to_string();
+        if replace_queued(path, &event, written).is_err() {
+            return Queued::Unreadable;
+        }
+    }
+    Queued::Event(event)
+}
+
+/// Writes `event` over the queue file at `path`, which stays as old as it is
+/// (`written`).
+fn replace_queued(
+    path: &Path,
+    event: &QueuedEvent,
+    written: SystemTime
+) -> Result<(), Box<dyn Error>> {
+    let body = serde_json::to_string(event)?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, body)?;
+    zoi_core::utils::set_mode(&tmp, 0o600)?;
+    fs::File::options()
+        .write(true)
+        .open(&tmp)?
+        .set_modified(written)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// The queued events, oldest first.

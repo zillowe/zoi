@@ -13,7 +13,7 @@
  * compiler (`just distro-check` uses clang), with -ldl where dlsym() is not
  * in the C library itself (glibc before 2.34):
  *
- *     cc -std=c17 -O2 -o syscheck syscheck.c
+ *     cc -std=c17 -O2 -pthread -o syscheck syscheck.c -ldl
  *
  * For an unbooted root, distro-check.sh compiles it inside the root with the
  * root's own compiler, so the root's C library is the one that answers.

@@ -326,6 +326,32 @@ fn programs_are_looked_up_in_the_requested_order() {
     assert_eq!(order, ["zeta", "alpha", "dep-a", "dep-b"]);
 }
 
+/// Two packages of one name are in the order their repositories were given
+/// in.
+#[test]
+fn packages_of_one_name_keep_the_requested_order() {
+    let in_repo = |repo: &str| {
+        let mut node = node(None, "1");
+        node.pkg.repo = repo.to_string();
+        (repo.to_string(), node)
+    };
+    let nodes = HashMap::from([in_repo("community"), in_repo("core")]);
+    let order = |sources: [&str; 2]| {
+        let sources = sources.map(ToString::to_string);
+        nodes_by_priority(&nodes, &sources)
+            .into_iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>()
+    };
+    let core_first = ["core", "community"];
+    assert_eq!(order(["@core/tool", "@community/tool"]), core_first);
+    assert_eq!(order(["tool", "@community/tool"]), core_first);
+    assert_eq!(order(["#zoidberg@core/tool", "tool"]), core_first);
+    let community_first = ["community", "core"];
+    assert_eq!(order(["@community/tool", "@core/tool"]), community_first);
+    assert_eq!(order(["@community/tool", "tool"]), community_first);
+}
+
 /// A guard for a session that installs `tool`, with the package's files in
 /// place.
 fn session() -> EphemeralGuard {
@@ -515,6 +541,39 @@ fn stale_packages_are_not_used_again() {
             .count();
         assert_eq!(left, 0, "{change}");
     }
+}
+
+/// A package installed while signatures were not enforced is not used once
+/// they are, but one that met the rules is.
+#[test]
+fn a_kept_package_must_meet_the_signature_rules() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+    let enforce = |enable: bool| {
+        let mut config = types::Config::default();
+        config.policy.signature_enforcement =
+            Some(types::SignatureEnforcementPolicy {
+                enable,
+                trusted_keys: vec!["maintainer".to_string()],
+                ..Default::default()
+            });
+        zoi::pkg::config::write_user_config(&config).expect("config");
+    };
+    let installs = || {
+        let (guard, installs) = session_with(node(None, "1"), download());
+        drop(guard);
+        installs
+    };
+
+    enforce(false);
+    finish_a_session();
+    assert!(!installs());
+    enforce(true);
+    assert!(installs(), "nobody checked its signature");
+    finish_a_session();
+    assert!(!installs());
+    enforce(false);
+    assert!(!installs());
 }
 
 /// Packages built here, ones with hooks and ones with files outside their

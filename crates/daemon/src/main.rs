@@ -567,8 +567,13 @@ fn snapshot_locks<S>(
 /// Finishes a rollback to a snapshot at the first start of the restored
 /// system: its boot files are written and the old root is deleted. In the
 /// background, as making an initramfs takes a while.
+/// Ending the daemon waits for it.
 fn finish_rollback() {
-    std::thread::spawn(|| {
+    let Some(work) = ending::Work::start() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _work = work;
         let result = acquire_store_lock().and_then(|_lock| {
             zoi_system::snapshot::finish_rollback(
                 &zoi_system::snapshot::SystemRunner
@@ -631,6 +636,34 @@ fn status_message(gen_manager: &GenerationManager) -> String {
     lines.join("\n")
 }
 
+/// The generations a rollback from `current` to `target` undoes, newest
+/// first.
+///
+/// # Errors
+///
+/// Returns an error if the target is not there or was rolled back, or the
+/// record of one in between cannot be read: leaving it out would undo the
+/// others and keep its packages.
+fn generations_to_undo(
+    gen_manager: &GenerationManager,
+    target: u32,
+    current: u32
+) -> Result<Vec<zoi_system::generation::Generation>> {
+    if !gen_manager.root.join(target.to_string()).exists() {
+        anyhow::bail!("Generation {target} does not exist");
+    }
+    let mut gens = gen_manager.read_range(target, current)?;
+    if gens.first().is_some_and(|g| g.rolled_back) {
+        anyhow::bail!(
+            "Generation {target} was rolled back already; its packages are \
+             gone, so it cannot be returned to"
+        );
+    }
+    gens.retain(|g| g.id > target && !g.rolled_back);
+    gens.reverse();
+    Ok(gens)
+}
+
 /// Rolls the system back to an older generation.
 ///
 /// The transactions of every generation after the target (that has not been
@@ -648,9 +681,6 @@ fn rollback_generation(
 ) -> Result<Response> {
     let _lock = acquire_store_lock()?;
 
-    let mut gens = gen_manager.list_generations()?;
-    gens.sort_by_key(|g| g.id);
-
     let current_id = gen_manager.get_current_generation_id()?.unwrap_or(0);
 
     if target_id >= current_id {
@@ -659,26 +689,15 @@ fn rollback_generation(
              generation {current_id}"
         )));
     }
-    match gens.iter().find(|g| g.id == target_id) {
-        None => {
-            return Ok(Response::Error(format!(
-                "Generation {target_id} does not exist"
-            )));
-        }
-        Some(target) if target.rolled_back => {
-            return Ok(Response::Error(format!(
-                "Generation {target_id} was rolled back already; its packages \
-                 are gone, so it cannot be returned to"
-            )));
-        }
-        Some(_) => {}
-    }
-
-    let gens_to_rollback: Vec<_> = gens
-        .into_iter()
-        .filter(|g| g.id > target_id && g.id <= current_id && !g.rolled_back)
-        .rev()
-        .collect();
+    let gens_to_rollback =
+        match generations_to_undo(gen_manager, target_id, current_id) {
+            Ok(gens) => gens,
+            Err(e) => {
+                return Ok(Response::Error(format!(
+                    "{e:#}. {NOTHING_CHANGED}"
+                )));
+            }
+        };
 
     // A snapshot of `/` before the transactions are undone (on btrfs, as
     // the `snapshots` setting asks), held until the rollback ends.
@@ -1021,17 +1040,43 @@ mod tests {
             vec![
                 "kernel pipeline: no such module".to_string(),
                 "hook 'fonts' failed".to_string(),
+                format!(
+                    "{}: no space left",
+                    zoi::cmd::post_transaction::UNIT_PROBLEM
+                ),
             ]
         };
         let mut report = zoi_system::kernel::SyncReport::default();
         let mut problems = earlier();
         settle_boot(&mut problems, &report);
-        assert_eq!(problems, ["hook 'fonts' failed"]);
+        // It does not write the units.
+        assert_eq!(Some(problems.as_slice()), earlier().get(1..));
 
         report.errors.push("the menu is full".to_string());
         let mut problems = earlier();
         settle_boot(&mut problems, &report);
-        assert_eq!(problems.len(), 3);
+        assert_eq!(problems.len(), 4);
+    }
+
+    #[test]
+    fn a_rollback_knows_all_it_undoes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = GenerationManager::with_root(dir.path().join("gens"))
+            .expect("store");
+        for _ in 0..4 {
+            store.create_generation(Vec::new()).expect("create");
+        }
+        store.mark_rolled_back(3).expect("mark");
+        let ids = |target| {
+            generations_to_undo(&store, target, 4)
+                .map(|gens| gens.iter().map(|g| g.id).collect::<Vec<_>>())
+                .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(ids(1), Ok(vec![4, 2]));
+        assert!(ids(3).is_err_and(|e| e.contains("rolled back already")));
+        assert!(ids(9).is_err_and(|e| e.contains("does not exist")));
+        fs::write(store.root.join("2/generation.json"), "{").expect("damage");
+        assert!(ids(1).is_err_and(|e| e.contains("generation 2")));
     }
 
     #[test]

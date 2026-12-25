@@ -1,12 +1,13 @@
 //! Showing the end of plain log files, for the managers without a journal.
 
-use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::fs::{File, Metadata};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use super::printable;
 use super::status::{LogLine, LogQuery};
 
 /// How much of the end of a file is looked at.
@@ -24,40 +25,136 @@ pub(super) fn is_from(line: &str, tag: &str) -> bool {
     })
 }
 
-/// Reads what `path` holds from `offset` on; returns it and where it ends.
-fn read_from(path: &Path, offset: u64) -> Result<(String, u64)> {
-    let mut file = File::open(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    let read = file.read_to_end(&mut bytes)?;
-    Ok((
-        String::from_utf8_lossy(&bytes).into_owned(),
-        offset + read as u64
-    ))
+/// What tells a file apart from another one at the same path: its device and
+/// inode, elsewhere than on Unix when it was created.
+#[cfg(unix)]
+type Identity = (u64, u64);
+
+/// What tells a file apart from another one at the same path: when it was
+/// created. Windows gives a file the time of one that had its name seconds
+/// before; that one is only noticed when it is shorter.
+#[cfg(not(unix))]
+type Identity = Option<std::time::SystemTime>;
+
+/// The [`Identity`] of the file `metadata` is about.
+#[cfg(unix)]
+fn identity(metadata: &Metadata) -> Identity {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
 }
 
-/// The last lines of a file, those from `tag` if one is given, and where
-/// the file ends.
-fn last(
-    path: &Path,
-    count: usize,
-    tag: Option<&str>
-) -> Result<(Vec<String>, u64)> {
-    let size = std::fs::metadata(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?
-        .len();
-    let start = size.saturating_sub(MAX_READ);
-    let (text, end) = read_from(path, start)?;
-    let mut lines: Vec<String> = text
-        .lines()
-        // The first one is cut off when the file is longer.
-        .skip(usize::from(start > 0))
-        .filter(|line| tag.is_none_or(|tag| is_from(line, tag)))
-        .map(ToString::to_string)
-        .collect();
-    let skip = lines.len().saturating_sub(count);
-    Ok((lines.split_off(skip), end))
+/// The [`Identity`] of the file `metadata` is about.
+#[cfg(not(unix))]
+fn identity(metadata: &Metadata) -> Identity {
+    metadata.created().ok()
+}
+
+/// A log file that is read as it grows. It stays open: what a program still
+/// writes to it after it was rotated is read too, and its inode is not given
+/// to the file that takes its place.
+struct Followed<'a> {
+    /// Where it is.
+    path: &'a Path,
+    /// The file that was there last, if there was one.
+    file: Option<File>,
+    /// Up to where that one was read.
+    offset: u64
+}
+
+impl<'a> Followed<'a> {
+    /// The file at `path`, from its start. There may be none yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is one that cannot be opened.
+    fn open(path: &'a Path) -> Result<Self> {
+        let file = match File::open(path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to read {}", path.display())
+                });
+            }
+        };
+        Ok(Self {
+            path,
+            file,
+            offset: 0
+        })
+    }
+
+    /// Reads the open file from the offset to its end.
+    fn read(&mut self) -> Result<String> {
+        let Some(file) = &mut self.file else {
+            return Ok(String::new());
+        };
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).with_context(|| {
+            format!("Failed to read {}", self.path.display())
+        })?;
+        // A line still being written waits for the next round.
+        let whole = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        self.offset += whole as u64;
+        bytes.truncate(whole);
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The last `count` lines, those from `tag` if one is given. The file
+    /// is read up to its end then.
+    fn last(&mut self, count: usize, tag: Option<&str>) -> Result<Vec<String>> {
+        let Some(file) = &mut self.file else {
+            return Ok(Vec::new());
+        };
+        let start = file.metadata()?.len().saturating_sub(MAX_READ);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        let read = file.read_to_end(&mut bytes).with_context(|| {
+            format!("Failed to read {}", self.path.display())
+        })?;
+        self.offset = start + read as u64;
+        let mut lines: Vec<String> = String::from_utf8_lossy(&bytes)
+            .lines()
+            // The first one is cut off when the file is longer.
+            .skip(usize::from(start > 0))
+            .filter(|line| tag.is_none_or(|tag| is_from(line, tag)))
+            .map(ToString::to_string)
+            .collect();
+        let skip = lines.len().saturating_sub(count);
+        Ok(lines.split_off(skip))
+    }
+
+    /// The whole lines written since the last time, also when another file
+    /// took the place of the one read so far.
+    fn new_lines(&mut self) -> Result<Vec<String>> {
+        if let Some(file) = &self.file
+            && file.metadata()?.len() < self.offset
+        {
+            // Emptied, to be written anew.
+            self.offset = 0;
+        }
+        let mut text = self.read()?;
+        let known = match &self.file {
+            Some(file) => Some(identity(&file.metadata()?)),
+            None => None
+        };
+        // While there is none, the next one is still to come.
+        let there = std::fs::metadata(self.path).ok();
+        if there.is_some_and(|there| {
+            known != Some(identity(&there)) || there.len() < self.offset
+        }) {
+            let next = Self::open(self.path)?;
+            if next.file.is_some() {
+                *self = next;
+                text.push_str(&self.read()?);
+            }
+        }
+        Ok(text.lines().map(ToString::to_string).collect())
+    }
 }
 
 /// The last `count` lines of `files` together, or `None` if one of them
@@ -69,7 +166,7 @@ pub(super) fn last_lines(
 ) -> Option<Vec<String>> {
     let mut all = Vec::new();
     for file in files.iter().filter(|file| file.exists()) {
-        all.extend(last(file, count, tag).ok()?.0);
+        all.extend(Followed::open(file).ok()?.last(count, tag).ok()?);
     }
     let skip = all.len().saturating_sub(count);
     Some(all.split_off(skip))
@@ -87,14 +184,19 @@ pub(super) fn without_time(lines: Vec<String>) -> Vec<LogLine> {
         .collect()
 }
 
+/// One line as it is printed, as JSON if asked for. Anyone may have put it
+/// into the log, so it must not control the terminal.
+fn shown(line: &str, json: bool) -> String {
+    if json {
+        serde_json::json!({ "message": line }).to_string()
+    } else {
+        printable(line)
+    }
+}
+
 /// Prints one line, as JSON if asked for.
 fn print_line(line: &str, json: bool) -> Result<()> {
-    let mut out = std::io::stdout().lock();
-    if json {
-        writeln!(out, "{}", serde_json::json!({ "message": line }))?;
-    } else {
-        writeln!(out, "{line}")?;
-    }
+    writeln!(std::io::stdout().lock(), "{}", shown(line, json))?;
     Ok(())
 }
 
@@ -112,47 +214,26 @@ pub(super) fn show(
         );
     }
     let count = query.lines.unwrap_or(DEFAULT_LINES) as usize;
-    let mut ends = Vec::new();
-    for file in files {
-        if !file.exists() {
-            ends.push((file, 0));
-            continue;
+    let mut followed = Vec::new();
+    for path in files {
+        let mut file = Followed::open(path)?;
+        if file.file.is_some() && files.len() > 1 && !query.json {
+            println!("==> {} <==", path.display());
         }
-        if files.len() > 1 && !query.json {
-            println!("==> {} <==", file.display());
-        }
-        let (lines, end) = last(file, count, tag)?;
-        for line in &lines {
+        for line in &file.last(count, tag)? {
             print_line(line, query.json)?;
         }
-        ends.push((file, end));
+        followed.push(file);
     }
     if !query.follow {
         return Ok(());
     }
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        for (file, end) in &mut ends {
-            let Ok(meta) = std::fs::metadata(*file) else {
-                continue;
-            };
-            // Shorter than before: a new file took its place.
-            if meta.len() < *end {
-                *end = 0;
-            }
-            if meta.len() == *end {
-                continue;
-            }
-            let (text, _) = read_from(file, *end)?;
-            // A line still being written waits for the next round.
-            let whole = text.rfind('\n').map_or(0, |at| at + 1);
-            let Some(text) = text.get(..whole) else {
-                continue;
-            };
-            *end += whole as u64;
-            for line in text.lines() {
-                if tag.is_none_or(|tag| is_from(line, tag)) {
-                    print_line(line, query.json)?;
+        for file in &mut followed {
+            for line in file.new_lines()? {
+                if tag.is_none_or(|tag| is_from(&line, tag)) {
+                    print_line(&line, query.json)?;
                 }
             }
         }
@@ -180,5 +261,53 @@ mod tests {
         assert!(lines.iter().all(|line| !line.contains("other")));
         let lines = last_lines(&files, None, 1).expect("readable");
         assert_eq!(lines, ["Dec 25 10:00:02 host sshd: two"]);
+    }
+
+    #[test]
+    fn a_file_that_took_the_place_of_another_is_read_from_its_start() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = dir.path().join("log");
+        let append = |path: &Path, text: &str| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .expect("write");
+        };
+        append(&log, "one\ntwo\n");
+        let mut followed = Followed::open(&log).expect("open");
+        assert_eq!(followed.last(1, None).expect("read"), ["two"]);
+        let mut new = || followed.new_lines().expect("read");
+        assert_eq!(new(), Vec::<String>::new());
+
+        append(&log, "three\nfo");
+        assert_eq!(new(), ["three"], "the last line is not whole");
+        append(&log, "ur\n");
+
+        // Longer than the old one was, and the old one got a line more.
+        let old = dir.path().join("log.1");
+        std::fs::rename(&log, &old).expect("rotate");
+        assert_eq!(new(), ["four"], "there is no new file yet");
+        // Elsewhere a file made this soon looks like the one before.
+        if cfg!(unix) {
+            append(&old, "five\n");
+            append(&log, &"a new line\n".repeat(9));
+            let mut expected = vec!["five"];
+            expected.extend(["a new line"; 9]);
+            assert_eq!(new(), expected);
+        }
+
+        std::fs::write(&log, "again\n").expect("empty it");
+        assert_eq!(new(), ["again"]);
+    }
+
+    #[test]
+    fn a_log_cannot_control_the_terminal() {
+        let line = "user \u{1b}]52;c;ZXZpbA==\u{7}\u{9b}2J\tin";
+        assert_eq!(shown(line, false), "user ]52;c;ZXZpbA==2J\tin");
+        let json: serde_json::Value =
+            serde_json::from_str(&shown(line, true)).expect("json");
+        assert_eq!(json.get("message").and_then(|m| m.as_str()), Some(line));
     }
 }

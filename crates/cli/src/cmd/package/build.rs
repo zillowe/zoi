@@ -28,7 +28,7 @@ impl From<SignModeArg> for zoi_core::types::SignMode {
 }
 
 /// Arguments for the `package build` command.
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 pub struct BuildCommand {
     /// Path to the package file (e.g. path/to/name.pkg.lua)
     #[arg(required = true)]
@@ -179,7 +179,22 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
 
     let secrets = parse_secrets(&args.secret)?;
     if args.offline_build {
-        args.offline_build = can_build_offline(&args)?;
+        let (offline, online) = split_by_network(&args)?;
+        if offline.is_empty() {
+            args.offline_build = false;
+        } else if !online.is_empty() {
+            // The recipe says something else for some of the platforms.
+            let without = run(BuildCommand {
+                platform: offline,
+                ..args.clone()
+            });
+            let with = run(BuildCommand {
+                platform: online,
+                offline_build: false,
+                ..args
+            });
+            return without.and(with);
+        }
     }
 
     // A package distributed only as its package file (`zpa = false`) has no
@@ -373,14 +388,17 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     )
 }
 
-/// Whether the build `args` ask for with `--offline-build` can do without a
-/// network: not when the recipe says that it needs one.
+/// The platforms of the build `args` ask for with `--offline-build`: those
+/// that can do without a network, and those for which the recipe says that it
+/// needs one.
 ///
 /// # Errors
 ///
 /// Returns an error if the build does not run in a sandbox of Zoi's, or the
 /// recipe cannot be read.
-fn can_build_offline(args: &BuildCommand) -> Result<bool> {
+pub fn split_by_network(
+    args: &BuildCommand
+) -> Result<(Vec<String>, Vec<String>)> {
     if args.method == "docker" || !args.pure && args.method != "bwrap" {
         return Err(anyhow::anyhow!(
             "--offline-build needs a sandbox: add --pure or --method bwrap"
@@ -392,22 +410,34 @@ fn can_build_offline(args: &BuildCommand) -> Result<bool> {
             args.package_file.display()
         )
     })?;
-    let pkg = crate::pkg::lua::parser::parse_lua_package(
-        path,
-        args.version_override.as_deref(),
-        None,
-        true
+    let platforms = crate::pkg::package::build::platforms_to_build(
+        &args.package_file,
+        &args.platform,
+        &crate::pkg::utils::get_platform()?,
+        args.version_override.as_deref()
     )?;
-    if pkg.build_network == Some(true) {
-        println!(
-            "{} '{}' needs the network while it builds (build_network = \
-             true): building without --offline-build.",
-            "::".bold().yellow(),
-            pkg.name
-        );
-        return Ok(false);
+    let (mut offline, mut online) = (Vec::new(), Vec::new());
+    for platform in platforms {
+        let pkg = crate::pkg::lua::parser::parse_lua_package_for_platform(
+            path,
+            &platform,
+            args.version_override.as_deref(),
+            None,
+            true
+        )?;
+        if pkg.build_network == Some(true) {
+            println!(
+                "{} '{}' needs the network while it builds for {platform} \
+                 (build_network = true): building without --offline-build.",
+                "::".bold().yellow(),
+                pkg.name
+            );
+            online.push(platform);
+        } else {
+            offline.push(platform);
+        }
     }
-    Ok(true)
+    Ok((offline, online))
 }
 
 /// Bundles and builds a `.pkg.lua` for each of its platforms. Every platform

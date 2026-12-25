@@ -121,7 +121,9 @@ linux-*)
   # Its update notifications. Not in the AppImage, which is not installed.
   UNITS="$STAGE/lib/systemd/user"
   install -Dm644 -t "$UNITS" "$DATA"/systemd/zoi-software-center-notify.{service,timer}
-  install -Dm644 -t "$UNITS/timers.target.d" "$DATA/systemd/50-zoi-software-center.conf"
+  # Turns them on for every user where a distribution puts it in
+  # systemd/user/timers.target.d.
+  install -Dm644 -t "$STAGE/share/doc/zoi-software-center" "$DATA/systemd/50-zoi-software-center.conf"
   ARCHIVE="$OUTPUT_DIR/${NAME}-${PLATFORM}.tar.zst"
   tar -C "$STAGE" -cf - "$NAME" share lib | zstd -T0 -19 -q -f -o "$ARCHIVE"
   cargo deb -p "$NAME" --target "$TARGET" --no-build --no-strip --output "$OUTPUT_DIR/"

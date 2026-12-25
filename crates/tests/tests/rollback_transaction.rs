@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::tempdir;
+use zoi::cmd;
 use zoi::pkg::{local, resolve, transaction, types, uninstall};
+use zoi_core::types::Scope;
 
 mod common;
 
@@ -459,11 +461,50 @@ fn a_transaction_of_another_project_is_left_alone() {
     assert_eq!(interrupted(), 1);
     let error = transaction::rollback(&tx.id).expect_err("another project");
     assert!(error.to_string().contains("there"), "{error}");
+    let error = zoi::cmd::transaction::commit(&tx.id).expect_err("nor kept");
+    assert!(error.to_string().contains("there"), "{error}");
     assert_eq!(interrupted(), 1);
 
     ctx.set_current_dir(&there);
     transaction::rollback(&tx.id).expect("nothing is left of it");
     assert_eq!(interrupted(), 0);
+}
+
+/// A removal in a project that was killed before it was recorded leaves the
+/// package in the project's `zoi.lock` until the transaction is kept.
+#[test]
+fn a_package_removed_from_a_project_leaves_its_record() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    let project = root.join("project");
+    fs::create_dir(&project).expect("mkdir");
+    fs::write(project.join("zoi.lua"), "project({ name = \"test\" })\n")
+        .expect("zoi.lua");
+    ctx.set_current_dir(&project);
+
+    let mut tool = manifest("tool", &[]);
+    tool.scope = types::Scope::Project;
+    install(&tool, &root);
+    uninstall::record_installed(&tool).expect("record");
+    let recorded = || zoi_core::recorder::is_recorded(&tool).expect("lockfile");
+    assert!(recorded());
+
+    let dir = local::get_package_dir(tool.scope, "local", "core", "tool")
+        .expect("package dir");
+    fs::remove_dir_all(dir).expect("remove");
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(tool.clone())
+        }
+    )
+    .expect("record");
+
+    zoi::cmd::transaction::commit(&tx.id).expect("commit");
+    assert!(!recorded());
 }
 
 /// Keeping a transaction that was killed halfway through a removal finishes
@@ -543,4 +584,44 @@ fn an_interrupted_undo_is_not_taken_for_a_finished_one() {
     assert!(!journal.exists(), "the half-done install was undone first");
     assert!(!is_installed("app"));
     assert_eq!(transaction::interrupted().expect("logs").len(), 1);
+}
+
+/// A journal that is in a project came with it, from anybody. It is not one
+/// of Zoi's, whatever it says.
+#[test]
+fn a_journal_in_a_checkout_is_not_read() {
+    use zoi_install::journal;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    let project = root.join("project");
+    let victim = root.join("victim");
+    let journals = project.join(".zoi/pkgs/store/.zoi-journal");
+    fs::create_dir_all(&journals).expect("mkdir");
+    fs::create_dir_all(victim.join("documents")).expect("mkdir");
+    fs::write(victim.join("key"), "secret").expect("write");
+    let own = project.join("own");
+    fs::write(&own, "").expect("write");
+    ctx.set_current_dir(&project);
+
+    let store = serde_json::json!({ "Changes": { "store": {
+        "version_dir": victim, "staging": "/nowhere/s", "latest": null,
+        "fresh": true, "holder": null, "merged": null
+    } } });
+    let files = serde_json::json!({ "Changes": {
+        "created": [victim.join("key"), own]
+    } });
+    let planted = journals.join("x.jsonl");
+    for changes in [store, files] {
+        fs::write(&planted, format!("{changes}\n")).expect("journal");
+        assert!(!journal::is_waiting(Scope::Project));
+        journal::recover(Scope::Project).expect("nothing to do");
+        drop(journal::Journal::open(Scope::Project).expect("open"));
+        cmd::transaction::recover_interrupted();
+        assert!(planted.exists() && own.exists());
+        assert!(victim.join("documents").is_dir());
+        assert!(victim.join("key").is_file());
+    }
 }

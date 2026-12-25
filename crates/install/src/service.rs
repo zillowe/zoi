@@ -79,12 +79,23 @@ pub fn resolve_in(
     let mut reason = None;
     let managers: &[bool] = if user { &[true] } else { &[false, true] };
     for &own in managers {
-        let target = Target::detect(own)?;
         let packages: Vec<&InstallManifest> = named
             .iter()
             .copied()
             .filter(|m| user || own != (m.scope == Scope::System))
             .collect();
+        let target = match Target::detect(own) {
+            Ok(target) => target,
+            // Users have no services here, which only matters to a package
+            // installed for one.
+            Err(e) if own && !user => {
+                if !packages.is_empty() {
+                    reason = reason.or(Some(e));
+                }
+                continue;
+            }
+            Err(e) => return Err(e)
+        };
         match from_packages(name, &packages, &target) {
             Ok(Some(services)) => {
                 return Ok(Found {
@@ -426,12 +437,13 @@ pub fn list(user: bool, all: bool) -> Result<Vec<Listed>> {
             .collect());
     }
     let mut listed = list_packages(&installed, &target)?;
-    if !user {
+    // Not every manager has services of users.
+    if !user && let Ok(target) = Target::detect(true) {
         let own: Vec<InstallManifest> = installed
             .into_iter()
             .filter(|m| m.scope != Scope::System)
             .collect();
-        match list_packages(&own, &Target::detect(true)?) {
+        match list_packages(&own, &target) {
             Ok(services) => listed.extend(services),
             // Root, or a login without a session, has no such manager.
             Err(e) => eprintln!("Warning: your own services: {e:#}")

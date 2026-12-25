@@ -52,16 +52,15 @@ pub fn guest_path(root: &Path, host: &Path) -> PathBuf {
 pub use crate::secure_boot::SigningKey;
 
 /// The `ukify` arguments building the image of `version` from `kernel` and
-/// `initrd` with `cmdline` into `output` (all paths inside the system),
-/// signed with `signing` when given.
+/// `initrd` with `cmdline` into `output` (all paths inside the system). It is
+/// not signed: see [`sign_image`].
 #[must_use]
 pub fn ukify_args(
     kernel: &Path,
     initrd: &Path,
     cmdline: &str,
     version: &str,
-    output: &Path,
-    signing: Option<&SigningKey>
+    output: &Path
 ) -> Vec<String> {
     let mut args = vec![
         "build".to_string(),
@@ -73,18 +72,34 @@ pub fn ukify_args(
     if !cmdline.is_empty() {
         args.push(format!("--cmdline={cmdline}"));
     }
-    if let Some(signing) = signing {
-        args.push(format!(
-            "--secureboot-private-key={}",
-            signing.key.display()
-        ));
-        args.push(format!(
-            "--secureboot-certificate={}",
-            signing.cert.display()
-        ));
-    }
     args.push(format!("--output={}", output.display()));
     args
+}
+
+/// Signs the image just built at `image` (a host path under `root`) with
+/// `signing`, unless `ukify`'s own configuration made it do that.
+///
+/// `ukify` could sign as well, but only with sbsigntools without being told
+/// more: with `systemd-sbsign` it cannot tell whether the kernel in the image
+/// needs a signature, and `sbctl` it does not know. So the images are signed
+/// as every other boot file is.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be signed.
+pub(crate) fn sign_image(
+    root: &Path,
+    signing: Option<&SigningKey>,
+    image: &Path
+) -> Result<()> {
+    use crate::secure_boot::{Signature, file_signature, sign_file};
+
+    match signing {
+        Some(key) if file_signature(image) != Signature::Signed => {
+            sign_file(root, key, image, image)
+        }
+        _ => Ok(())
+    }
 }
 
 /// Builds the image of each of `kernels` (with `cmdline`) into `dir` (a
@@ -131,8 +146,7 @@ pub fn build_ukis(
             &guest_path(root, initrd),
             cmdline,
             &kernel.version,
-            &guest_path(root, &partial),
-            signing
+            &guest_path(root, &partial)
         );
         let inputs = crate::unchanged::image_inputs(
             root,
@@ -161,6 +175,9 @@ pub fn build_ukis(
             let _ = fs::remove_file(&partial);
             bail!("ukify failed for kernel {}", kernel.version);
         }
+        sign_image(root, signing, &partial).inspect_err(|_| {
+            let _ = fs::remove_file(&partial);
+        })?;
         let image = install_image(dir, &partial, &kernel.version, tries)?;
         crate::unchanged::record(
             root,
@@ -309,8 +326,7 @@ mod tests {
             &guest_path(
                 root,
                 Path::new("/mnt/boot/EFI/Linux/zoios-6.12.1.efi.new")
-            ),
-            None
+            )
         );
         assert_eq!(
             args,
@@ -323,21 +339,14 @@ mod tests {
                 "--output=/boot/EFI/Linux/zoios-6.12.1.efi.new"
             ]
         );
-        let signed = ukify_args(
+        let without = ukify_args(
             Path::new("/k"),
             Path::new("/i"),
             "",
             "1",
-            Path::new("/o"),
-            Some(&SigningKey {
-                key: "/etc/zoi/secure-boot/DB.key".into(),
-                cert: "/etc/zoi/secure-boot.crt".into()
-            })
+            Path::new("/o")
         );
-        assert!(!signed.iter().any(|a| a.starts_with("--cmdline")));
-        assert!(signed.contains(
-            &"--secureboot-private-key=/etc/zoi/secure-boot/DB.key".to_string()
-        ));
+        assert!(!without.iter().any(|a| a.starts_with("--cmdline")));
         assert_eq!(
             guest_path(Path::new("/"), Path::new("/boot/x")),
             Path::new("/boot/x")

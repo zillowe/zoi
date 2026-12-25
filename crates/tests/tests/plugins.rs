@@ -33,6 +33,31 @@ fn test_plugin_on_project_install_hook() {
     assert!(handled, "Hook should have returned true");
 }
 
+/// Plugins only see a project the user approved: the `zoi.lua` of any other
+/// is not run.
+#[test]
+fn test_plugins_do_not_run_unapproved_projects() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().canonicalize().expect("canonical temp dir");
+    ctx.set_env_var("HOME", root.join("home"));
+    fs::write(root.join("zoi.lua"), "project({ name = 'mine' })")
+        .expect("zoi.lua");
+    ctx.set_current_dir(&root);
+    let sees_project = || {
+        let plugins = plugin::PluginManager::new().expect("PluginManager");
+        plugins
+            .lua
+            .load("return zoi.project ~= nil and zoi.project.name == 'mine'")
+            .eval::<bool>()
+            .expect("lua")
+    };
+
+    assert!(!sees_project());
+    zoi::project::trust::approve(&root).expect("approve");
+    assert!(sees_project());
+}
+
 #[test]
 fn test_plugin_fs_symlink_api() {
     let tmp = tempdir().expect("Failed to create temp dir");

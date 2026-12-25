@@ -271,16 +271,14 @@ fn image_args(
     image: &SnapshotImage,
     kernel: &Path,
     initrd: &Path,
-    output: &Path,
-    signing: Option<&SigningKey>
+    output: &Path
 ) -> Vec<String> {
     let mut args = crate::uki::ukify_args(
         kernel,
         initrd,
         &image.cmdline,
         &image.kernel.version,
-        output,
-        signing
+        output
     );
     // systemd-boot takes the title and the place in the menu from here: below
     // every kernel, whatever the distribution's name.
@@ -320,11 +318,12 @@ pub(crate) fn write_image(
         image,
         &guest(&image.kernel.image),
         &guest(initrd),
-        &guest(&partial),
-        signing_key(boot)?.as_ref()
+        &guest(&partial)
     ));
+    let signing = signing_key(boot)?;
     let built = crate::kernel::run_in_root(root, &mut command).and_then(|ok| {
         if ok {
+            crate::uki::sign_image(root, signing.as_ref(), &partial)?;
             crate::kernel::place_file(&partial, &target)
         } else {
             bail!("ukify failed (is there room on the EFI partition?)")
@@ -692,8 +691,7 @@ mod tests {
             &image,
             Path::new("/boot/k"),
             Path::new("/boot/i"),
-            Path::new("/boot/efi/x"),
-            None
+            Path::new("/boot/efi/x")
         );
         for expected in [
             "--linux=/boot/k",

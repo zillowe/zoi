@@ -1198,7 +1198,7 @@ fn run_unpacked(
     let _package_dir_guard = RemoveIfEmpty(package_dir.clone());
 
     let staging_dir = tempfile::Builder::new()
-        .prefix(".tmp-install-")
+        .prefix(journal::STAGING_PREFIX)
         .tempdir_in(&package_dir)?;
 
     let mut installed_files: Vec<String> = Vec::new();
@@ -2253,7 +2253,7 @@ fn extract_pooled_zpa(
     let _package_dir_guard = RemoveIfEmpty(package_dir.clone());
 
     let staging_dir = tempfile::Builder::new()
-        .prefix(".tmp-install-")
+        .prefix(journal::STAGING_PREFIX)
         .tempdir_in(&package_dir)?;
 
     let mut installed_files: Vec<String> = Vec::new();
@@ -2889,7 +2889,9 @@ fn place_version_dir(
         }
     }
 
-    let holder = Builder::new().prefix(".tmp-previous-").tempdir_in(parent)?;
+    let holder = Builder::new()
+        .prefix(journal::HOLDER_PREFIX)
+        .tempdir_in(parent)?;
     let previous = holder.path().join(journal::PREVIOUS);
     change.holder = Some(holder.path().to_path_buf());
 

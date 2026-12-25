@@ -1092,6 +1092,11 @@ impl StagedLimine {
     /// Writes the configuration `text` to `config` and puts the executables
     /// for it in place.
     ///
+    /// Limine takes one configuration, and FAT cannot replace two files in
+    /// one step: a power cut between them makes it refuse to start. So all of
+    /// them are on the disk first, and only their names change then, one right
+    /// after the other.
+    ///
     /// # Errors
     ///
     /// Returns an error if a file cannot be replaced. The configuration is
@@ -1099,34 +1104,63 @@ impl StagedLimine {
     pub(crate) fn commit(self, config: &Path, text: &str) -> Result<()> {
         let before = fs::read(config).ok();
         let changed = before.as_deref() != Some(text.as_bytes());
+        let mut ready_config = config.as_os_str().to_owned();
+        ready_config.push(".zoi-new");
+        let ready_config = PathBuf::from(ready_config);
         if changed {
-            zoi_core::atomic::write(config, text, 0o644)?;
+            zoi_core::atomic::replace(&ready_config, text, 0o644)?;
         }
-        let mut placed = false;
+        let placed = self
+            .files
+            .iter()
+            .try_for_each(|file| crate::kernel::sync_file(&file.ready))
+            .and_then(|()| {
+                if changed {
+                    fs::rename(&ready_config, config).with_context(|| {
+                        format!("Failed to write {}", config.display())
+                    })?;
+                }
+                self.place(config, before.as_deref().filter(|_| changed))
+            });
+        if changed {
+            let _ = fs::remove_file(&ready_config);
+            zoi_core::atomic::sync_renamed(config);
+        }
         for file in &self.files {
-            if let Err(e) = crate::kernel::place_file(&file.ready, &file.binary)
+            zoi_core::atomic::sync_renamed(&file.binary);
+        }
+        placed?;
+        for file in &self.files {
+            crate::limine::record_current(&self.root, &file.pristine)?;
+            record_signed(&self.root, &self.key, &file.binary)?;
+        }
+        Ok(())
+    }
+
+    /// Gives the executables their names. When not even the first one can
+    /// be, `config` gets back what was in it `before`, if it was changed.
+    fn place(&self, config: &Path, before: Option<&[u8]>) -> Result<()> {
+        for (index, file) in self.files.iter().enumerate() {
+            let Err(e) = fs::rename(&file.ready, &file.binary) else {
+                continue;
+            };
+            if index == 0
+                && let Some(before) = before
             {
-                if changed && !placed {
-                    let restored = match &before {
-                        Some(old) => {
-                            zoi_core::atomic::write(config, old, 0o644)
-                        }
-                        None => fs::remove_file(config).map_err(Into::into)
-                    };
-                    restored.with_context(|| {
+                zoi_core::atomic::write(config, before, 0o644).with_context(
+                    || {
                         format!(
-                            "{e:#}, and {} could not be put back: Limine will \
+                            "{e}, and {} could not be put back: Limine will \
                              refuse it. Free space there and run 'sudo zoi \
                              system boot regenerate' before the next boot",
                             config.display()
                         )
-                    })?;
-                }
-                return Err(e);
+                    }
+                )?;
             }
-            placed = true;
-            crate::limine::record_current(&self.root, &file.pristine)?;
-            record_signed(&self.root, &self.key, &file.binary)?;
+            return Err(e).with_context(|| {
+                format!("Failed to install {}", file.binary.display())
+            });
         }
         Ok(())
     }

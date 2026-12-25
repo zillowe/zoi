@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
@@ -60,8 +60,43 @@ pub fn read_applied_state(root: &Path) -> AppliedState {
     load_applied_state(root).ok().flatten().unwrap_or_default()
 }
 
+/// Takes the file at `path`, which has password hashes in it, away from
+/// everybody but its owner. Zoi before 1.40.0 let every user read those it
+/// wrote, and replacing a file keeps its permissions. Does nothing when there
+/// is no such file.
+///
+/// # Errors
+///
+/// Returns an error if its permissions cannot be changed: only its owner and
+/// root can.
+pub(crate) fn make_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => meta.permissions().mode() & 0o7777,
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(e) => return Err(e)
+        };
+        if mode & 0o077 != 0 {
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(mode & 0o700)
+            )?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Reads the record of the last apply to the system under `root`, or `None`
-/// when there is none.
+/// when there is none. One that others can read is made private
+/// ([`make_private`]) when it can be.
 ///
 /// # Errors
 ///
@@ -70,7 +105,10 @@ pub fn read_applied_state(root: &Path) -> AppliedState {
 pub fn load_applied_state(
     root: &Path
 ) -> std::io::Result<Option<AppliedState>> {
-    match fs::read_to_string(root.join(APPLIED_STATE)) {
+    let path = root.join(APPLIED_STATE);
+    // Fails for anybody but root, who does it then.
+    let _ = make_private(&path);
+    match fs::read_to_string(&path) {
         Ok(content) => Ok(Some(serde_json::from_str(&content)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e)
@@ -85,6 +123,8 @@ pub fn load_applied_state(
 /// Returns an error if the file cannot be written.
 pub fn write_applied_state(root: &Path, state: &AppliedState) -> Result<()> {
     let path = root.join(APPLIED_STATE);
+    make_private(&path)
+        .with_context(|| format!("making {} private", path.display()))?;
     zoi_core::atomic::write(&path, serde_json::to_string_pretty(state)?, 0o600)
 }
 

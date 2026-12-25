@@ -2094,3 +2094,63 @@ fn a_partition_named_by_its_device_is_listed_once(cx: &mut TestAppContext) {
     });
     assert_eq!(roots, [root]);
 }
+
+/// Looking for package sets mounts volumes, always at the same places.
+#[gpui_kit::test]
+fn package_sets_are_looked_for_once_at_a_time(cx: &mut TestAppContext) {
+    let looks = Arc::new(Mutex::new(0));
+    let count = looks.clone();
+    let facts = Facts {
+        offline: Arc::new(move || {
+            *count.lock().expect("the count") += 1;
+            Vec::new()
+        }),
+        ..testing::facts()
+    };
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open(cx, options(false), facts, config, credentials);
+    let looks = || *looks.lock().expect("the count");
+    let visits = |cx: &mut TestAppContext, times: usize| {
+        // Without a pause: nothing is found before the last one.
+        opened.update(cx, |i, window, cx| {
+            for _ in 0..times {
+                i.open_page(Page::Source, window, cx);
+            }
+        });
+        // The page shown got it.
+        opened.read(cx, |i| {
+            assert!(i.draft.as_ref().is_some_and(|d| !d.looking));
+            assert!(!i.looking_for_sets);
+        });
+    };
+    visits(cx, 3);
+    assert_eq!(looks(), 1);
+    // Later, a stick may have been plugged in.
+    visits(cx, 1);
+    assert_eq!(looks(), 2);
+}
+
+#[gpui_kit::test]
+fn the_last_read_of_a_disk_counts(cx: &mut TestAppContext) {
+    let (config, credentials) = testing::complete(&distro());
+    let opened =
+        open(cx, options(false), testing::facts(), config, credentials);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    // Either may end first: by chance, so often enough for both.
+    for _ in 0..20 {
+        opened.update(cx, |i, _, cx| {
+            for name in ["old", "new"] {
+                i.facts.inspect = Arc::new(move |_| Err(name.to_string()));
+                i.read_details(cx);
+            }
+        });
+        opened.read(cx, |i| {
+            let disk = &i.draft.as_ref().expect("the page").disk;
+            let found = disk.details.as_ref().and_then(|d| d.as_ref().err());
+            assert_eq!(found.map(String::as_str), Some("new"));
+            assert!(!disk.reading);
+        });
+    }
+}

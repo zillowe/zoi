@@ -234,14 +234,34 @@ pub fn enroll_keys(
         }
     }
     if let Err(e) = in_target(runner, zoi, target, "sbctl", &args) {
-        runner.note(&format!("{e:#}"));
-        runner.note(&format!(
-            "the firmware did not take the Secure Boot keys. The new system \
-             starts with Secure Boot off; to turn it on, clear all keys in \
-             the firmware settings (setup mode) and run `sbctl {}` in it",
-            args.join(" ")
-        ));
+        tell_refused(runner, &e, &args, setup);
     }
+}
+
+/// Warns that the firmware did not take the keys, as `error` of `sbctl` with
+/// `args` says, and tells how to enroll them later. It is shown again when the
+/// installation is done.
+fn tell_refused(
+    runner: &mut Runner,
+    error: &anyhow::Error,
+    args: &[&str],
+    setup: Option<&SecureBootSetup>
+) {
+    let mut told = format!(
+        "the firmware did not take the Secure Boot keys ({error:#}). The new \
+         system starts with Secure Boot off; to turn it on, clear all keys in \
+         the firmware settings (setup mode) and run `sbctl {}` in it",
+        args.join(" ")
+    );
+    if setup.is_some_and(|s| !s.microsoft) {
+        told.push_str(
+            ". Without Microsoft's keys, sbctl only enrolls them when it can \
+             tell that no option ROM (of a graphics card, say) needs those: \
+             the machine might not start any more. Unless you are sure of \
+             that, run `sbctl enroll-keys --microsoft`"
+        );
+    }
+    runner.warn(&told);
 }
 
 /// The key file sealing the LUKS volumes to the TPM2 at the first boot
@@ -323,6 +343,29 @@ mod tests {
                 .describe(S::Enabled)
                 .contains("turn Secure Boot off")
         );
+    }
+
+    #[test]
+    fn keys_the_firmware_refuses_are_told_at_the_end() {
+        let args = ["enroll-keys"];
+        let error = anyhow::anyhow!("not in setup mode");
+        let mut runner = Runner::silent();
+        tell_refused(&mut runner, &error, &args, None);
+        let own = SecureBootSetup {
+            enroll: true,
+            microsoft: false
+        };
+        tell_refused(&mut runner, &error, &args, Some(&own));
+        let [usual, own] = runner.warnings() else {
+            panic!("one each: {:?}", runner.warnings());
+        };
+        for told in [usual, own] {
+            assert!(told.contains("(not in setup mode)"), "{told}");
+            assert!(told.contains("Secure Boot off"), "{told}");
+            assert!(told.contains("run `sbctl enroll-keys` in it"), "{told}");
+        }
+        assert!(!usual.contains("option ROM"), "{usual}");
+        assert!(own.contains("option ROM"), "{own}");
     }
 
     #[test]

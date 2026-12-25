@@ -5,8 +5,9 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use tar::{Builder, EntryType, Header};
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 use zstd::stream::write::Encoder;
 
@@ -18,9 +19,7 @@ pub(crate) struct PartialArchive {
     /// The archive's final path.
     output: PathBuf,
     /// The file being written.
-    partial: PathBuf,
-    /// Whether the file took its final name.
-    committed: bool
+    partial: NamedTempFile
 }
 
 impl PartialArchive {
@@ -28,7 +27,8 @@ impl PartialArchive {
     ///
     /// # Errors
     ///
-    /// Returns an error if `output` has no file name.
+    /// Returns an error if `output` has no file name or its directory cannot
+    /// be written to.
     pub(crate) fn create(output: &Path) -> Result<Self> {
         let name = output
             .file_name()
@@ -38,31 +38,31 @@ impl PartialArchive {
             .to_string_lossy();
         // Hidden, so that the next source bundle leaves out one that a
         // killed build left in the package's directory.
-        let partial = parent_dir(output)
-            .join(format!(".{name}.{}.part", std::process::id()));
+        // The name cannot be guessed: someone else who can write to this
+        // directory could have put a link there.
+        let partial = temporary_file(parent_dir(output), &name)
+            .with_context(|| format!("Could not write {}", output.display()))?;
         Ok(Self {
             output: output.to_path_buf(),
-            partial,
-            committed: false
+            partial
         })
     }
 
-    /// Creates the file and starts an archive in it. End it with
-    /// [`finish`].
+    /// Starts an archive in the file. End it with [`finish`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be created.
+    /// Returns an error if the file cannot be opened.
     pub(crate) fn builder(&self) -> Result<Builder<Encoder<'static, File>>> {
-        let file = File::create(&self.partial).map_err(|e| {
-            anyhow!("Could not write {}: {e}", self.partial.display())
+        let file = self.partial.reopen().with_context(|| {
+            format!("Could not write {}", self.partial.path().display())
         })?;
         Ok(Builder::new(Encoder::new(file, 0)?))
     }
 
     /// The file being written.
     pub(crate) fn path(&self) -> &Path {
-        &self.partial
+        self.partial.path()
     }
 
     /// Gives the finished archive its final name. A detached signature of an
@@ -71,22 +71,51 @@ impl PartialArchive {
     /// # Errors
     ///
     /// Returns an error if the file cannot be renamed.
-    pub(crate) fn commit(mut self) -> Result<()> {
+    pub(crate) fn commit(self) -> Result<()> {
         let mut signature = self.output.clone().into_os_string();
         signature.push(".sig");
         remove_stale(Path::new(&signature))?;
-        fs::rename(&self.partial, &self.output)?;
-        self.committed = true;
-        Ok(())
+        move_into_place(self.partial, &self.output)
     }
 }
 
-impl Drop for PartialArchive {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.partial);
-        }
+/// Creates a hidden file with a random name in `dir`, for what becomes the
+/// file `name`. It is removed when dropped.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be created.
+pub(crate) fn temporary_file(
+    dir: &Path,
+    name: &str
+) -> std::io::Result<NamedTempFile> {
+    let prefix = format!(".{name}.");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(".part");
+    // Like any other new file, where `tempfile` lets only the user read it.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.tempfile_in(dir)
+}
+
+/// Gives the finished file `partial` the name `target`, replacing what is
+/// there.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be renamed; it is removed then.
+pub(crate) fn move_into_place(
+    partial: NamedTempFile,
+    target: &Path
+) -> Result<()> {
+    // Not `persist`, which cannot rename to long paths on Windows.
+    let (file, path) = partial.keep()?;
+    drop(file);
+    if let Err(e) = fs::rename(&path, target) {
+        let _ = fs::remove_file(&path);
+        return Err(anyhow!("Could not write {}: {e}", target.display()));
     }
+    Ok(())
 }
 
 /// Ends an archive: writes the end of the tar and of the zstd stream, and

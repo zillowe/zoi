@@ -150,7 +150,7 @@ The scope of the operation in progress, as a string: `"user"`, `"system"` or `"p
 
 ### `zoi.project`
 
-If the current directory holds a `zoi.lua` file, this table is available (but not to what the shell hook runs):
+In a project the user approved with `zoi env allow` (the current directory holds its `zoi.lua`), this table is available (but not to what the shell hook runs):
 
 - `zoi.project.name` (string): The project name.
 - `zoi.project.packages` (list): A list of strings representing the packages required by the project.

@@ -2133,7 +2133,9 @@ fn save_changed_backups(
 /// Where the changed configuration file `path`, in the store directory
 /// `version_dir`, is saved: `<name>.zoisave` in `package_dir`. When several
 /// of the package's `backup_files` have that name, its directories are part
-/// of it (`etc-a-config.toml.zoisave`).
+/// of it (`etc-a-config.toml.zoisave`). When that is the name of another one
+/// too (`etc/a-b/x` and `etc/a/b/x`), a `-` that was in the path before is
+/// `%2D` (`etc-a%2Db-x.zoisave`).
 #[must_use]
 pub fn saved_config_path(
     backup_files: &[String],
@@ -2141,20 +2143,61 @@ pub fn saved_config_path(
     version_dir: &std::path::Path,
     path: &std::path::Path
 ) -> PathBuf {
-    let name = path.file_name().unwrap_or_default();
-    let same_name = backup_files
-        .iter()
-        .filter(|file| std::path::Path::new(file).file_name() == Some(name))
-        .count();
+    let short_name = |file: &std::path::Path| {
+        let name = file.file_name().unwrap_or_default();
+        let same_name = backup_files
+            .iter()
+            .filter(|file| std::path::Path::new(file).file_name() == Some(name))
+            .count();
+        if same_name > 1 {
+            joined_name(file, ToString::to_string)
+        } else {
+            name.to_string_lossy().into_owned()
+        }
+    };
     let saved = match path.strip_prefix(version_dir) {
-        Ok(relative) if same_name > 1 => relative
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("-"),
-        _ => name.to_string_lossy().into_owned()
+        Ok(relative) => {
+            let short = short_name(relative);
+            let is_taken = backup_files.iter().any(|file| {
+                let file = file.trim_start_matches("${pkgstore}");
+                let other: PathBuf = std::path::Path::new(file)
+                    .components()
+                    .filter(|part| {
+                        matches!(part, std::path::Component::Normal(_))
+                    })
+                    .collect();
+                // Files outside the store are saved elsewhere.
+                !file.starts_with("${")
+                    && other != relative
+                    && short_name(&other) == short
+            });
+            if is_taken {
+                joined_name(relative, |part| {
+                    part.replace('%', "%25").replace('-', "%2D")
+                })
+            } else {
+                short
+            }
+        }
+        Err(_) => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     };
     package_dir.join(format!("{saved}.zoisave"))
+}
+
+/// The parts of the path `file`, each changed by `change`, with `-` between
+/// them.
+fn joined_name(
+    file: &std::path::Path,
+    change: impl Fn(&str) -> String
+) -> String {
+    file.components()
+        .map(|part| change(&part.as_os_str().to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Whether the configuration file `path` (manifest entry `entry`) is still
@@ -2265,6 +2308,17 @@ fn files_of_other_packages(
         .collect()
 }
 
+/// Whether another package owns `file` as well: its manifest says so
+/// (`owned_by_others`), or the database does (`recorded`). The database may
+/// know the package that is removed and not the other one.
+fn is_shared(
+    file: &str,
+    owned_by_others: &HashSet<String>,
+    recorded: impl FnOnce() -> bool
+) -> bool {
+    owned_by_others.contains(file) || recorded()
+}
+
 /// Removes the files of the active version of an installed package (see
 /// [`remove_installed`]), up to and including its `post_remove` hook.
 fn remove_active_version(
@@ -2368,13 +2422,12 @@ fn remove_active_version(
             continue;
         };
 
-        let shared = match (db_conn.as_ref(), pkg_id) {
-            (Some(conn), Some(pkg_id)) => {
+        let shared = is_shared(file_path_str, &owned_by_others, || {
+            db_conn.as_ref().zip(pkg_id).is_some_and(|(conn, pkg_id)| {
                 db::has_other_owners(conn, file_path_str, pkg_id)
                     .unwrap_or(false)
-            }
-            _ => owned_by_others.contains(file_path_str)
-        };
+            })
+        });
         if shared {
             if !quiet {
                 println!(
@@ -2505,4 +2558,21 @@ fn store_manifest_paths(version_dir: &std::path::Path) -> Vec<PathBuf> {
             })
         })
         .collect()
+}
+
+/// Which files stay because of another package.
+#[cfg(test)]
+mod shared_file_tests {
+    use super::{HashSet, is_shared};
+
+    /// Root's database can know the package that is removed, and not the
+    /// other one with the file.
+    #[test]
+    fn a_manifest_counts_although_the_database_knows_nothing() {
+        let file = "${usrroot}/etc/shared.conf";
+        let owned = HashSet::from([file.to_string()]);
+        assert!(is_shared(file, &owned, || false));
+        assert!(is_shared(file, &HashSet::new(), || true));
+        assert!(!is_shared(file, &HashSet::new(), || false));
+    }
 }

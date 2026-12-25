@@ -15,7 +15,7 @@ use comfy_table::presets::UTF8_FULL;
 use serde::{Deserialize, Serialize};
 use zoi_core::service::{
     self as manager, Action, AtBoot, LogLine, LogQuery, Manager, Services,
-    State, Target, Unit, UnitStatus
+    State, Target, Unit, UnitStatus, printable
 };
 use zoi_core::utils;
 
@@ -456,7 +456,8 @@ struct Report {
 /// when one is not known.
 ///
 /// A name runs when one of its services does and none failed: a service
-/// its socket starts when it is needed does not count as stopped.
+/// its socket starts when it is needed does not count as stopped, but as
+/// failed if it did.
 #[must_use]
 pub fn exit_code(names: &[Vec<State>]) -> i32 {
     names
@@ -477,7 +478,11 @@ pub fn exit_code(names: &[Vec<State>]) -> i32 {
 }
 
 /// Shows the named services. Returns the code to exit with.
-fn status(names: &[String], user: bool, json: bool) -> Result<i32> {
+///
+/// # Errors
+///
+/// Returns an error if the service manager does not run or cannot be asked.
+pub fn status(names: &[String], user: bool, json: bool) -> Result<i32> {
     Target::detect(user)?.require_live()?;
     let mut reports = Vec::new();
     let mut states = Vec::new();
@@ -491,7 +496,6 @@ fn status(names: &[String], user: bool, json: bool) -> Result<i32> {
             }
         };
         let own = manager::statuses(&found.target, &found.services.units)?;
-        states.push(own.iter().map(|status| status.state).collect());
         // What a socket starts does the work, so it is shown too.
         let started: Vec<Unit> = own
             .iter()
@@ -504,6 +508,9 @@ fn status(names: &[String], user: bool, json: bool) -> Result<i32> {
             })
             .collect();
         let started = manager::statuses(&found.target, &started)?;
+        // One that failed counts, one that waits to be needed does not.
+        let failed = started.iter().filter(|s| s.state == State::Failed);
+        states.push(own.iter().chain(failed).map(|s| s.state).collect());
         for status in own.into_iter().chain(started) {
             let unit = Unit {
                 name: status.unit.clone(),
@@ -549,14 +556,6 @@ fn coloured(state: State) -> String {
         State::Starting | State::Stopping => label.yellow().to_string(),
         State::Stopped | State::Unknown => label.dimmed().to_string()
     }
-}
-
-/// Text from a service as a terminal can safely show it: without the
-/// characters that control one.
-fn printable(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\t')
-        .collect()
 }
 
 /// A time in seconds since 1970, in the local time zone.

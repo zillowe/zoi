@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use zoi_core::progress::Code;
+use zoi_core::utils::FileSystem;
 use zoi_core::{cache, sysroot, types, utils};
 use zoi_db as db;
 use zoi_resolver::local;
@@ -35,9 +36,8 @@ const SYSTEM_DIRS: [&str; 9] = [
 /// They are made after the install, so no package's size covers them.
 const BOOT_IMAGES: u64 = 32 * 1024 * 1024;
 
-/// Two directories whose free space differs by less than this are on one
-/// file system: other programs may write between two lookups. Device numbers
-/// would not tell, since btrfs subvolumes have one each but share the space.
+/// Two file systems that can share a pool do so when their free space
+/// differs by less than this: other programs may write between two lookups.
 const SAME_SPACE: u64 = 1024 * 1024;
 
 /// One resolved graph and what is done for each of its packages.
@@ -70,7 +70,8 @@ fn system_dir_of(path: &str) -> &'static str {
 }
 
 /// How many of a package's files go to each system directory, and how many
-/// it has in all, from its published file list (`data/[sub/]usrroot/...`).
+/// it has in all, from its published file list: `${usrroot}/...`, or
+/// `data/[sub/]usrroot/...` in the list of an old build.
 fn system_shares(
     files: &[String],
     sub: Option<&str>
@@ -80,14 +81,18 @@ fn system_shares(
     let mut shares = BTreeMap::new();
     let mut total = 0;
     for file in files {
-        let Some(rel) = file.strip_prefix(&prefix) else {
+        let in_root = if file.starts_with("${") {
+            file.strip_prefix("${usrroot}/")
+        } else if let Some(rel) = file.strip_prefix(&prefix) {
+            rel.strip_prefix("usrroot/")
+        } else {
             continue;
         };
-        if rel.ends_with('/') {
+        if file.ends_with('/') {
             continue;
         }
         total += 1;
-        if let Some(rel) = rel.strip_prefix("usrroot/") {
+        if let Some(rel) = in_root {
             *shares.entry(system_dir_of(&format!("/{rel}"))).or_insert(0) += 1;
         }
     }
@@ -141,15 +146,17 @@ impl std::fmt::Display for FileSystemNeed {
     }
 }
 
-/// Adds up `needs` for each file system, told apart by the space `free`
-/// reports for each directory. A directory whose space is unknown is left
-/// out.
+/// Adds up `needs` for each file system. `look` tells which one a directory
+/// is on and how much space is free there. A directory for which that is
+/// unknown is left out.
 fn by_file_system(
     needs: &BTreeMap<PathBuf, Need>,
-    free: impl Fn(&Path) -> Option<u64>
+    look: impl Fn(&Path) -> Option<(FileSystem, u64)>
 ) -> Vec<FileSystemNeed> {
-    /// Directories sharing one amount of free space.
+    /// Directories sharing their free space.
     struct Group<'a> {
+        /// The file system they are on.
+        on: FileSystem,
         /// The free space.
         free: u64,
         /// What all of them have to hold.
@@ -163,13 +170,16 @@ fn by_file_system(
         if bytes == 0 {
             continue;
         }
-        let Some(available) = free(path) else {
+        let Some((on, available)) = look(path) else {
             continue;
         };
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|g| g.free.abs_diff(available) < SAME_SPACE)
-        {
+        if let Some(group) = groups.iter_mut().find(|group| {
+            group.on.id == on.id
+                || (group.on.pooled
+                    && on.pooled
+                    && group.free.abs_diff(available) < SAME_SPACE)
+        }) {
+            group.free = group.free.min(available);
             group.need.added = group.need.added.saturating_add(need.added);
             group.need.largest_replaced =
                 group.need.largest_replaced.max(need.largest_replaced);
@@ -178,6 +188,7 @@ fn by_file_system(
             }
         } else {
             groups.push(Group {
+                on,
                 free: available,
                 need: *need,
                 main: (path.as_path(), bytes)
@@ -381,7 +392,11 @@ pub fn file_system_needs(
     installed: &[types::InstallManifest]
 ) -> Result<Vec<FileSystemNeed>> {
     Ok(by_file_system(&collect_needs(plans, installed)?, |path| {
-        utils::available_space(existing_dir(path)).ok()
+        let dir = existing_dir(path);
+        Some((
+            utils::file_system(dir).ok()?,
+            utils::available_space(dir).ok()?
+        ))
     }))
 }
 
@@ -408,11 +423,23 @@ mod tests {
             .collect()
     }
 
+    /// The file system `id`, which shares its space with no other one.
+    fn disk(id: &str) -> FileSystem {
+        FileSystem {
+            id: id.to_string(),
+            pooled: false
+        }
+    }
+
     /// A full `/boot` is found although everything else has room.
     #[test]
     fn each_file_system_is_checked() {
         let free = |path: &Path| {
-            Some(if path.starts_with("/boot") { 40 } else { 9000 } * MIB)
+            Some(if path.starts_with("/boot") {
+                (disk("boot"), 40 * MIB)
+            } else {
+                (disk("root"), 9000 * MIB)
+            })
         };
         let check_needs = |entries: &[(&str, u64)]| {
             check(&by_file_system(&needs(entries), free))
@@ -430,7 +457,7 @@ mod tests {
     fn directories_sharing_space_are_added_up() {
         let on_one = |usr: u64, var: u64| {
             by_file_system(&needs(&[("/usr", usr), ("/var", var)]), |_| {
-                Some(1000 * MIB)
+                Some((disk("root"), 1000 * MIB))
             })
         };
         assert!(check(&on_one(600, 600)).is_err());
@@ -444,6 +471,32 @@ mod tests {
                 available: 1000 * MIB
             }]
         );
+    }
+
+    /// Two disks with as much free space are still two, and one whose free
+    /// space changes between two lookups is still one. Only file systems of
+    /// a kind that shares space are told apart by it.
+    #[test]
+    fn file_systems_are_told_apart_by_what_they_are() {
+        let check_on = |look: &dyn Fn(&Path) -> (FileSystem, u64)| {
+            check(&by_file_system(
+                &needs(&[("/usr", 600), ("/var", 600)]),
+                |path| Some(look(path))
+            ))
+        };
+        let name = |path: &Path| path.display().to_string();
+        let free = |path: &Path| {
+            if path.starts_with("/var") { 700 } else { 1000 }
+        };
+        assert!(check_on(&|path| (disk(&name(path)), 1000 * MIB)).is_ok());
+        assert!(check_on(&|path| (disk("one"), free(path) * MIB)).is_err());
+
+        let pooled = |path: &Path| FileSystem {
+            id: name(path),
+            pooled: true
+        };
+        assert!(check_on(&|path| (pooled(path), 1000 * MIB)).is_err());
+        assert!(check_on(&|path| (pooled(path), free(path) * MIB)).is_ok());
     }
 
     /// Unknown free space never refuses an install.
@@ -472,6 +525,24 @@ mod tests {
         assert_eq!(shares.get("/usr"), Some(&2));
         assert_eq!(shares.get("/boot"), Some(&1));
         assert_eq!(shares.get("/"), Some(&1));
+
+        // As builds publish it now, for each sub-package on its own.
+        let files: Vec<String> = [
+            "${pkgstore}/bin/a",
+            "${usrhome}/.config/b",
+            "${usrroot}/boot/c",
+            "${usrroot}/usr/lib/d"
+        ]
+        .iter()
+        .map(|file| (*file).to_string())
+        .collect();
+        for sub in [None, Some("main")] {
+            let (shares, total) = system_shares(&files, sub);
+            assert_eq!(total, 4);
+            let expected = BTreeMap::from([("/boot", 1), ("/usr", 1)]);
+            assert_eq!(shares, expected);
+        }
+
         assert_eq!(portion(100, 2, 5), 40);
         assert_eq!(portion(100, 1, 0), 0);
     }

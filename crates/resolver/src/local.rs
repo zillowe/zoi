@@ -282,15 +282,31 @@ pub fn find_store_manifest(
     legacy.exists().then_some(legacy)
 }
 
+/// What is in the directory `dir`; nothing when it does not exist.
+///
+/// # Errors
+///
+/// Returns an error naming the directory if it cannot be read.
+fn read_dir_entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        entries => entries.and_then(Iterator::collect)
+    };
+    entries.map_err(|e| anyhow!("Could not read {}: {e}", dir.display()))
+}
+
 /// Lists store manifest paths inside a `latest/` directory, preferring JSON
 /// when both formats exist for the same manifest.
-fn manifest_paths_in_latest(latest: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(latest) else {
-        return Vec::new();
-    };
+///
+/// # Errors
+///
+/// Returns an error if the directory exists but cannot be read.
+fn manifest_paths_in_latest(latest: &Path) -> Result<Vec<PathBuf>> {
     let mut json_paths = Vec::new();
     let mut yaml_paths = Vec::new();
-    for entry in entries.flatten() {
+    for entry in read_dir_entries(latest)? {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -320,7 +336,7 @@ fn manifest_paths_in_latest(latest: &Path) -> Vec<PathBuf> {
         }
     }
     json_paths.sort();
-    json_paths
+    Ok(json_paths)
 }
 
 /// The sub-package a store manifest file name records: `Some(sub)` for
@@ -333,24 +349,31 @@ fn manifest_file_sub(path: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// The version directories of a package directory, newest build first.
+/// The version directories of a package directory, newest build first; none
+/// when it cannot be read.
 pub(crate) fn version_dirs_newest_first(package_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(package_dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            (name != "latest"
-                && name != "dependents"
-                && !name.starts_with('.')
-                && !path.is_symlink()
-                && path.is_dir())
-            .then_some((name, path))
-        })
-        .collect();
+    read_version_dirs(package_dir).unwrap_or_default()
+}
+
+/// The version directories of a package directory, newest build first.
+///
+/// # Errors
+///
+/// Returns an error if the directory exists but cannot be read.
+fn read_version_dirs(package_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read_dir_entries(package_dir)? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Links are not followed.
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir
+            && name != "latest"
+            && name != "dependents"
+            && !name.starts_with('.')
+        {
+            dirs.push((name, entry.path()));
+        }
+    }
     let full = |name: &str| {
         let (epoch, rest) = zoi_core::version::split_epoch(name);
         let (version, revision) = zoi_core::version::split_revision(rest);
@@ -366,7 +389,7 @@ pub(crate) fn version_dirs_newest_first(package_dir: &Path) -> Vec<PathBuf> {
         zoi_core::version::FullVersion::new(eb, &vb, &rb)
             .cmp(&zoi_core::version::FullVersion::new(ea, &va, &ra))
     });
-    dirs.into_iter().map(|(_, path)| path).collect()
+    Ok(dirs.into_iter().map(|(_, path)| path).collect())
 }
 
 /// The manifests of what is installed from one package directory.
@@ -380,22 +403,39 @@ pub(crate) fn version_dirs_newest_first(package_dir: &Path) -> Vec<PathBuf> {
 /// only installed sub-packages are found there; a whole package's
 /// `manifest.json` is only ever read from `latest`, as older builds kept
 /// for a rollback are not installed.
+///
+/// A directory that cannot be read counts as empty: see [`check_manifests`]
+/// for a caller that must not miss a package.
 #[must_use]
 pub fn installed_manifest_paths(package_dir: &Path) -> Vec<PathBuf> {
+    find_installed_manifests(package_dir, |read| Ok(read.unwrap_or_default()))
+        .unwrap_or_default()
+}
+
+/// [`installed_manifest_paths`], with `checked` deciding what becomes of a
+/// directory that cannot be read.
+///
+/// # Errors
+///
+/// Returns the error of `checked`.
+fn find_installed_manifests(
+    package_dir: &Path,
+    checked: impl Fn(Result<Vec<PathBuf>>) -> Result<Vec<PathBuf>>
+) -> Result<Vec<PathBuf>> {
     let latest = package_dir.join("latest");
-    let mut paths = manifest_paths_in_latest(&latest);
+    let mut paths = checked(manifest_paths_in_latest(&latest))?;
     let mut seen: std::collections::HashSet<String> = paths
         .iter()
         .filter_map(|path| manifest_file_sub(path))
         .collect();
     let latest_target = fs::canonicalize(&latest).ok();
-    for dir in version_dirs_newest_first(package_dir) {
+    for dir in checked(read_version_dirs(package_dir))? {
         if latest_target.is_some()
             && fs::canonicalize(&dir).ok() == latest_target
         {
             continue;
         }
-        for path in manifest_paths_in_latest(&dir) {
+        for path in checked(manifest_paths_in_latest(&dir))? {
             if let Some(sub) = manifest_file_sub(&path)
                 && seen.insert(sub)
             {
@@ -403,7 +443,7 @@ pub fn installed_manifest_paths(package_dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    paths
+    Ok(paths)
 }
 
 /// Returns a list of all installed packages across all scopes.
@@ -452,25 +492,34 @@ pub fn get_installed_packages() -> Result<Vec<InstallManifest>> {
 
 /// Makes sure that every installed manifest can be read, for a caller that
 /// must not miss one: [`get_installed_packages`] leaves out those that
-/// cannot.
+/// cannot, and packages whose directory cannot be read.
 ///
 /// # Errors
 ///
-/// Returns an error naming the first manifest that cannot be read.
+/// Returns an error naming the first manifest or directory that cannot be
+/// read.
 pub fn check_manifests() -> Result<()> {
     for scope in [Scope::User, Scope::System, Scope::Project] {
         let Ok(store_root) = get_store_base_dir(scope) else {
             continue;
         };
-        if !store_root.exists() {
-            continue;
-        }
-        for entry in fs::read_dir(store_root)? {
-            let dir = entry?.path();
-            if !dir.is_dir() {
+        for entry in read_dir_entries(&store_root)? {
+            let dir = entry.path();
+            let metadata = fs::metadata(&dir);
+            // A link that leads nowhere is no package.
+            if metadata
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
                 continue;
             }
-            for path in installed_manifest_paths(&dir) {
+            let is_dir = metadata
+                .map_err(|e| anyhow!("Could not read {}: {e}", dir.display()))?
+                .is_dir();
+            if !is_dir {
+                continue;
+            }
+            for path in find_installed_manifests(&dir, |read| read)? {
                 read_listed_manifest(&path)?;
             }
         }

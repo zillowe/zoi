@@ -723,6 +723,53 @@ fn configuration_files_with_the_same_name_are_all_saved() {
     }
 }
 
+/// The directories in the names of saved files are told apart from a `-` in
+/// a name.
+#[test]
+fn saved_configuration_files_never_share_a_name() {
+    let (_ctx, tmp) = isolated();
+    let files = [
+        "etc/a-b/c.toml",
+        "etc/a/b/c.toml",
+        "etc/a/b-c.toml",
+        "etc-a-b-c.toml",
+        "etc/d/c.toml"
+    ];
+    let extra = format!("backup = {{ \"{}\" }},", files.join("\", \""));
+    let placed: Vec<(String, String)> = files
+        .iter()
+        .map(|file| {
+            (format!("${{pkgstore}}/{file}"), format!("default {file}"))
+        })
+        .collect();
+    let placed: Vec<(&str, &str)> = placed
+        .iter()
+        .map(|(file, content)| (file.as_str(), content.as_str()))
+        .collect();
+    let archive = pooled_archive(tmp.path(), "names", &extra, &placed);
+    install(&archive, "names", &extra);
+    let dir = version_dir("names");
+    let package_dir = dir.parent().expect("parent").to_owned();
+    for file in files {
+        fs::write(dir.join(file), file).expect("edit");
+    }
+    uninstall("names");
+    let mut saved: Vec<String> = fs::read_dir(&package_dir)
+        .expect("package directory")
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".zoisave")
+        })
+        .map(|entry| fs::read_to_string(entry.path()).expect("saved"))
+        .collect();
+    saved.sort();
+    let mut files = files.map(ToString::to_string).to_vec();
+    files.sort();
+    assert_eq!(saved, files);
+    // One that nothing collides with keeps its plain name.
+    assert!(package_dir.join("etc-d-c.toml.zoisave").is_file());
+}
+
 /// A changed configuration file that cannot be saved is not deleted.
 #[test]
 fn an_unsaved_configuration_file_stops_the_uninstall() {
@@ -777,6 +824,51 @@ fn store_cleanup_takes_only_what_no_version_uses() {
     assert!(!orphan.exists() && !half.exists());
     assert!(is_installed("tidy"));
     assert!(dir_of("tidy", "1.0.0").exists());
+}
+
+/// A checkout can bring a link as its store. The directories it leads to are
+/// nobody's leftovers.
+#[cfg(unix)]
+#[test]
+fn store_cleanup_does_not_follow_a_link_in_a_project() {
+    use zoi_uninstall::leftovers;
+
+    let (mut ctx, tmp) = isolated();
+    let project = tmp.path().join("project");
+    let documents = tmp.path().join("victim/documents");
+    fs::create_dir_all(documents.join("work")).expect("mkdir");
+    fs::write(documents.join("work/thesis"), "").expect("write");
+    let store = project.join(".zoi/pkgs/store");
+    fs::create_dir_all(store.join("id-app/1.0.0-1")).expect("mkdir");
+    ctx.set_current_dir(&project);
+    assert_eq!(leftovers::find(Scope::Project).expect("find").len(), 1);
+
+    for link in [&store, &project.join(".zoi/pkgs"), &project.join(".zoi")] {
+        fs::remove_dir_all(project.join(".zoi")).expect("remove");
+        fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+        let victim = tmp.path().join("victim");
+        // Whatever part of the path is the link, it leads to `victim`.
+        let rest = store.strip_prefix(link).expect("below");
+        let target = tmp.path().join("target");
+        let _ = fs::remove_dir_all(&target);
+        let place = target.join(rest);
+        let link_target = if rest.as_os_str().is_empty() {
+            victim
+        } else {
+            fs::create_dir_all(place.parent().expect("parent")).expect("mkdir");
+            fs::create_dir_all(place.join("documents/work")).expect("mkdir");
+            target
+        };
+        std::os::unix::fs::symlink(link_target, link).expect("link");
+        assert_eq!(
+            leftovers::find(Scope::Project).expect("find"),
+            Vec::<PathBuf>::new(),
+            "{}",
+            link.display()
+        );
+        fs::remove_file(link).expect("remove the link");
+        fs::create_dir_all(project.join(".zoi")).expect("mkdir");
+    }
 }
 
 /// The root helper records the files of what it installs in its own

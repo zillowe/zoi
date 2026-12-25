@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zoi_core::utils;
@@ -83,7 +83,9 @@ impl GenerationManager {
     }
 
     /// Opens the generation store under an explicit root, creating it if
-    /// absent.
+    /// absent. As root, the saved configurations that every user can read, as
+    /// Zoi before 1.40.0 left them, are made private: they have password
+    /// hashes.
     ///
     /// # Errors
     ///
@@ -93,7 +95,34 @@ impl GenerationManager {
         if !root.exists() {
             fs::create_dir_all(&root)?;
         }
-        Ok(Self { root })
+        let manager = Self { root };
+        // For anybody else there is nothing to do about it.
+        let _ = manager.make_private();
+        Ok(manager)
+    }
+
+    /// Takes the saved configurations of all generations away from everybody
+    /// but root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the permissions of one cannot be changed; the
+    /// others are done all the same.
+    fn make_private(&self) -> Result<()> {
+        let mut result = Ok(());
+        for entry in fs::read_dir(&self.root)? {
+            let dir = entry?.path();
+            for file in [GENERATION_CONFIG, GENERATION_SOURCE] {
+                let path = dir.join(file);
+                if let Err(e) = crate::apply::make_private(&path) {
+                    result = Err(anyhow!(
+                        "every user can read the password hashes in {}: {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        result
     }
 
     /// Reads every recorded generation, oldest first. One whose record is
@@ -185,6 +214,9 @@ impl GenerationManager {
         transaction_ids: Vec<String>,
         config: Option<&crate::config::SystemConfig>
     ) -> Result<u32> {
+        if let Err(e) = self.make_private() {
+            eprintln!("Warning: {e:#}");
+        }
         let id = self.next_id()?;
         let gen_path = self.root.join(id.to_string());
         fs::create_dir_all(&gen_path)?;
@@ -253,6 +285,27 @@ impl GenerationManager {
         read_record(&meta_path)
     }
 
+    /// The generations from `first` to `last`, oldest first, for a rollback,
+    /// which has to know every one of them. ([`Self::list_generations`] is for
+    /// showing them.)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if one is not there any more or its record cannot be
+    /// read: what it changed is not known then.
+    pub fn read_range(&self, first: u32, last: u32) -> Result<Vec<Generation>> {
+        (first..=last)
+            .map(|id| {
+                self.read_generation(id).with_context(|| {
+                    format!(
+                        "What generation {id} changed is not known, as its \
+                         record cannot be read"
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// The configuration generation `id` applied, when it was saved (it is
     /// for every generation `zoi system apply` and
     /// `zoi system distro build` record).
@@ -317,20 +370,29 @@ impl GenerationManager {
     ///
     /// # Errors
     ///
-    /// Returns an error if the generations cannot be read, or the next
-    /// generation has no snapshot (or there is none).
+    /// Returns an error if the record of the generation, or of the one after
+    /// it, cannot be read, or the next generation has no snapshot (or there is
+    /// none). The snapshot of a later one holds something else.
     pub fn snapshot_after(&self, id: u32) -> Result<(u32, u32)> {
         self.read_generation(id)?;
-        self.list_generations()?
-            .into_iter()
-            .find(|g| g.id > id)
-            .and_then(|next| Some((next.snapshot?, next.id)))
-            .ok_or_else(|| {
-                anyhow!(
-                    "No snapshot holds generation {id}: none was taken before \
-                     the generation after it. See 'zoi system snapshot list'."
-                )
-            })
+        let none = || {
+            anyhow!(
+                "No snapshot holds generation {id}: none was taken before the \
+                 generation after it. See 'zoi system snapshot list'."
+            )
+        };
+        let next = id + 1;
+        if next == self.next_id()? {
+            return Err(none());
+        }
+        let generation = self.read_generation(next).with_context(|| {
+            format!(
+                "Which snapshot holds generation {id} is not known, as the \
+                 record of generation {next} cannot be read. See 'zoi system \
+                 snapshot list'"
+            )
+        })?;
+        Ok((generation.snapshot.ok_or_else(none)?, next))
     }
 
     /// Marks generation `id` as rolled back: its transactions are undone.

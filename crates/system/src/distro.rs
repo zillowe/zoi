@@ -65,6 +65,9 @@ pub fn install_system_lua(
         return Ok(());
     };
     let path = target.join("etc/zoi/system.lua");
+    if !dry_run {
+        crate::apply::make_private(&path)?;
+    }
     if fs::read_to_string(&path).is_ok_and(|existing| existing == *source) {
         return Ok(());
     }

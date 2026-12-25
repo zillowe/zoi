@@ -6,8 +6,9 @@
 //! installed kernel, with that kernel's headers, before the initramfs is
 //! made.
 //!
-//! - A new version is built before the old one is removed, so a build that
-//!   fails leaves the module that works.
+//! - A new version is built before the old one is removed, which is put back
+//!   when the new one cannot be installed: a failure leaves the module that
+//!   works.
 //! - The modules go into `updates/dkms` of the kernel's module tree, which
 //!   `depmod` prefers. `dkms` moves the kernel's own module of the same name
 //!   away; it is put back, as it is a file of the kernel's package and what is
@@ -44,6 +45,10 @@ const INPUTS_FILE: &str = ".zoi-inputs";
 
 /// `dkms`'s directory of the kernel's own modules it moved away.
 const ORIGINALS: &str = "original_module";
+
+/// Where the installed version is kept while another one replaces it,
+/// relative to the system root.
+const SET_ASIDE: &str = "var/lib/zoi/dkms-before";
 
 /// What `dkms` exits with when a module is not meant for a kernel.
 const NOT_FOR_KERNEL: i32 = 77;
@@ -328,6 +333,26 @@ fn build(
             return;
         }
     }
+    let there = || {
+        all_built(root).into_iter().find(|b| {
+            b.name == source.name
+                && b.version == source.version
+                && b.kernel == kernel
+        })
+    };
+    let active = same_kernel
+        .iter()
+        .find(|b| b.active && b.version != source.version);
+    let before = match active.map(|b| SetAside::new(root, b)).transpose() {
+        Ok(before) => before,
+        Err(e) => {
+            if let Some(built) = there() {
+                remove(root, &built, outcome);
+            }
+            outcome.warnings.push(failed(&format!("{e:#}")));
+            return;
+        }
+    };
     // The new one is there: the old one goes, or dkms looks for its source.
     for built in same_kernel.iter().filter(|b| b.version != source.version) {
         remove(root, built, outcome);
@@ -335,11 +360,7 @@ fn build(
     outcome.changed.insert(kernel.to_string());
     let installed = run("install", source, kernel);
     let originals = put_back_originals(root, &source.name, kernel, false);
-    let built = all_built(root).into_iter().find(|b| {
-        b.name == source.name
-            && b.version == source.version
-            && b.kernel == kernel
-    });
+    let built = there();
     let problem = match (&installed, &originals, &built) {
         (Ok(Some(0)), Ok(()), Some(built)) if is_installed(root, built) => {
             // Without a record it is built again the next time.
@@ -359,7 +380,116 @@ fn build(
     if let Some(built) = &built {
         remove(root, built, outcome);
     }
+    if let Some(before) = &before
+        && let Err(e) = before.put_back()
+    {
+        outcome.warnings.push(format!(
+            "the version of {} before could not be put back: {e:#}",
+            source.name
+        ));
+    }
     outcome.warnings.push(failed(&problem));
+}
+
+/// An installed version, kept until the one replacing it works. It is
+/// deleted when this is dropped.
+struct SetAside {
+    /// Where it is.
+    dir: PathBuf,
+    /// Its directories and files, and where they are in `dir`.
+    items: Vec<(PathBuf, PathBuf)>,
+    /// The link that says which version is installed, and its target.
+    link: (PathBuf, PathBuf)
+}
+
+impl SetAside {
+    /// Links (or copies) the installed `built`, its modules in the kernel's
+    /// tree and those of the kernel `dkms` moved away for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if that fails: nothing should replace it then.
+    fn new(root: &Path, built: &Built) -> Result<Self> {
+        let module = root.join(TREE).join(&built.name);
+        let link =
+            module.join(format!("kernel-{}-{}", built.kernel, built.arch));
+        let mut from = vec![
+            built.dir.clone(),
+            module.join(ORIGINALS).join(&built.kernel),
+        ];
+        for file in module_files(built) {
+            from.extend(installed_copies(root, built, &file));
+        }
+        let failed =
+            || format!("Failed to keep {} {}", built.name, built.version);
+        let target = fs::read_link(&link).with_context(failed)?;
+        let dir = root.join(SET_ASIDE);
+        // What an interrupted run left.
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).with_context(failed)?;
+        let mut kept = Self {
+            dir,
+            items: Vec::new(),
+            link: (link, target)
+        };
+        for (index, path) in from.into_iter().enumerate() {
+            let copy = kept.dir.join(index.to_string());
+            if path.is_dir() {
+                crate::kernel::link_tree(&path, &copy)
+            } else if path.is_file() {
+                fs::hard_link(&path, &copy)
+                    .or_else(|_| fs::copy(&path, &copy).map(|_| ()))
+            } else {
+                continue;
+            }
+            .with_context(failed)?;
+            kept.items.push((path, copy));
+        }
+        Ok(kept)
+    }
+
+    /// Puts all of it back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if something cannot be; the link is made last, so it
+    /// does not count as installed then.
+    fn put_back(&self) -> Result<()> {
+        for (path, copy) in &self.items {
+            let failed = || format!("Failed to restore {}", path.display());
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir).with_context(failed)?;
+            }
+            if copy.is_dir() {
+                if path.is_dir() {
+                    fs::remove_dir_all(path).with_context(failed)?;
+                }
+                crate::kernel::link_tree(copy, path).with_context(failed)?;
+            } else {
+                // Not ending in `.ko*`, which depmod would take for a module.
+                let partial = path.with_extension("zoi-new");
+                let _ = fs::remove_file(&partial);
+                fs::hard_link(copy, &partial)
+                    .or_else(|_| fs::copy(copy, &partial).map(|_| ()))
+                    .with_context(failed)?;
+                crate::kernel::place_file(&partial, path)?;
+            }
+        }
+        let (link, target) = &self.link;
+        let _ = fs::remove_file(link);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link)
+            .with_context(|| format!("Failed to restore {}", link.display()))?;
+        #[cfg(not(unix))]
+        let _ = target;
+        Ok(())
+    }
+}
+
+impl Drop for SetAside {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// What `kernel` has in place of the modules of `sources`, in words.
@@ -997,6 +1127,60 @@ mod tests {
         assert_eq!(read(root.path(), OWN).as_deref(), Some("own"));
         let old = root.path().join("var/lib/dkms/nouveau-dkms/3.1.1");
         assert!(old.symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_failed_install_puts_the_version_before_back() {
+        // It fails before it does something, or half way.
+        for half in [false, true] {
+            let root = system("3.1.1");
+            let root = root.path();
+            run(root, "", false);
+            fs::remove_dir_all(root.join("usr/src")).expect("old source");
+            add_source(root, "3.1.2");
+            let try_it = |fails: bool| {
+                sync_with(
+                    root,
+                    &["K".to_string()],
+                    "",
+                    None,
+                    true,
+                    &mut |action, source, kernel| {
+                        let fails = fails && action == "install";
+                        if !fails || half {
+                            dkms(root, action, source, kernel);
+                        }
+                        Ok(Some(if fails { 6 } else { 0 }))
+                    }
+                )
+            };
+            let outcome = try_it(true);
+            assert!(
+                outcome.warnings.iter().any(|w| w.contains("stays in use")),
+                "{outcome:?}"
+            );
+            assert!(outcome.changed.contains("K"), "it needs depmod");
+            assert_eq!(read(root, ADDED).as_deref(), Some("3.1.1"));
+            assert_eq!(read(root, OWN).as_deref(), Some("own"));
+            let built = all_built(root);
+            assert_eq!(built.len(), 1, "{built:?}");
+            assert!(
+                built
+                    .iter()
+                    .all(|b| { b.version == "3.1.1" && is_installed(root, b) })
+            );
+            assert!(!root.join(SET_ASIDE).exists());
+
+            // The next one works, and what it replaced goes for good.
+            let outcome = try_it(false);
+            assert!(outcome.warnings.is_empty(), "{outcome:?}");
+            assert_eq!(read(root, ADDED).as_deref(), Some("3.1.2"));
+            assert_eq!(all_built(root).len(), 1);
+            fs::remove_dir_all(root.join("usr/src")).expect("source");
+            run(root, "", false);
+            assert_eq!(read(root, OWN).as_deref(), Some("own"));
+            assert_eq!(directories(&root.join(TREE)), Vec::<String>::new());
+        }
     }
 
     #[test]

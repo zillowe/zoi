@@ -87,7 +87,7 @@ max_connections = 500
 ## Reinstalling and Removing
 
 - **Reinstalling the same version** replaces the package's version directory, but a configuration file in the store that you changed is kept, and the package's version is saved next to it as `.zoinew`, as for system files.
-- **Uninstalling** saves a configuration file you changed as `.zoisave`: next to the file for one outside the store (`/etc/my-app.conf.zoisave`), and in the package's store directory for one inside it (`<store>/<package>/my-app.conf.zoisave`; that directory is otherwise removed). A file still as the package installed it is removed without a copy, and a `.zoinew` left next to it goes too.
+- **Uninstalling** saves a configuration file you changed as `.zoisave`: next to the file for one outside the store (`/etc/my-app.conf.zoisave`), and in the package's store directory for one inside it (`<store>/<package>/my-app.conf.zoisave`; that directory is otherwise removed). If the package has several configuration files of that name in the store, the directories are part of the name (`etc-my-app-my.conf.zoisave`); should two of these names be the same, a `-` in the original path becomes `%2D`. A file still as the package installed it is removed without a copy, and a `.zoinew` left next to it goes too.
 
 ## Manual Restoration (Legacy Fallback)
 

@@ -558,6 +558,44 @@ fn test_posthog_events_are_queued_without_network() {
     assert_eq!(names, ["dau", "test"]);
 }
 
+/// Events queued by Zoi 1.39 have no UUID and time of their own. They get
+/// both, and keep them.
+#[test]
+fn test_events_of_an_older_version_are_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = zoi_core::utils::get_user_state_dir()
+        .expect("state")
+        .join("telemetry/queue");
+    std::fs::create_dir_all(&dir).expect("queue");
+    let path = dir.join("1-1-0.json");
+    std::fs::write(
+        &path,
+        r#"{"version":1,"event":"dau","distinct_id":"c","props":{}}"#
+    )
+    .expect("event");
+    let written = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .expect("time");
+
+    let ids: Vec<String> = [(), ()]
+        .into_iter()
+        .map(|()| {
+            let events = telemetry::queue::queued_events();
+            let event = events.first().expect("the event is kept");
+            assert_ne!(event.timestamp, "");
+            event.uuid.clone()
+        })
+        .collect();
+    assert!(ids.iter().all(|id| !id.is_empty()));
+    assert_eq!(ids.first(), ids.get(1), "each attempt sends the same");
+    let kept = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .expect("time");
+    assert_eq!(kept, written, "it stays as old as it is");
+}
+
 /// Minimal stub `PostHog` server: accepts `expected` connections and counts
 /// them. Each is answered the way the v1 capture endpoint does, marking every
 /// event in the batch `ok` by its `uuid` (the client only counts an event as

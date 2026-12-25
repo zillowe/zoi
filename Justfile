@@ -346,7 +346,7 @@ distro-check *args:
     mkdir -p "$out"
     syscheck=()
     # shellcheck disable=SC2086 # CFLAGS and LDFLAGS hold several flags
-    if $cc -std=c17 ${CFLAGS:--O2 -Wall -Wextra} ${LDFLAGS:-} \
+    if $cc -std=c17 ${CFLAGS:--O2 -Wall -Wextra} -pthread ${LDFLAGS:-} \
         -o "$out/syscheck" scripts/distro-check/syscheck.c; then
         syscheck=(--syscheck "$out/syscheck")
     else

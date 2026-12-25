@@ -12,7 +12,7 @@ mod common;
 
 #[test]
 fn registry_handles_are_validated() {
-    for ok in ["zoidberg", "my-registry", "reg_1.0", "A.b-C_d"] {
+    for ok in ["zoidberg", "my-registry", "reg_1.0", "A.b-C_d", "a.zoi"] {
         assert!(validate_registry_handle(ok).is_ok(), "{ok} should pass");
     }
     let long = "a".repeat(200);
@@ -27,6 +27,11 @@ fn registry_handles_are_validated() {
         "with space",
         "semi;colon",
         "nul\0",
+        // What a sync takes for leftovers of an earlier one.
+        ".zoi-zrepo1",
+        "tools.zoi-git",
+        "tools.zoi-old",
+        "tools.ZOI-old",
         long.as_str()
     ] {
         assert!(

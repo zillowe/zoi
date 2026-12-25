@@ -79,9 +79,15 @@ run_case() {
     # shellcheck disable=SC2086 # DC_SHELL may be two words
     $DC_SHELL "$DIR/distro-check.sh" --root "$c_root" --section "$c_section" \
         --json "$@" >"$c_root.out" 2>"$c_root.err" </dev/null
+    c_status=$?
     c_got=$(levels "$c_root.out")
+    case "$c_expected" in *FAIL*) c_wanted=1 ;; *) c_wanted=0 ;; esac
     if [ -s "$c_root.err" ]; then
         printf '%s\nit wrote to standard error: %s\n' "$c_name" "$(sed 3q "$c_root.err")"
+    elif [ "$(tail -n 1 "$c_root.out")" != "}" ]; then
+        printf '%s\nthe report is not complete\n' "$c_name"
+    elif [ "$c_status" != "$c_wanted" ]; then
+        printf '%s\nexit status %s, expected %s\n' "$c_name" "$c_status" "$c_wanted"
     elif [ "$c_got" != "$c_expected" ]; then
         printf '%s\nexpected: %s\ngot:      %s\n' "$c_name" "$c_expected" "$c_got"
     fi >"$c_root.result"
@@ -458,6 +464,10 @@ gives "a D-Bus service whose program is missing" desktop "WARN desktop.dbus-serv
 mkdir "$R/usr/share/icons/bad"
 printf '[Icon Theme]\nName=Bad\nDirectories=a\nInherits=nothing,hicolor\n' >"$R/usr/share/icons/bad/index.theme"
 gives "an icon theme without its parent" desktop "WARN desktop.icon-themes"
+mkdir "$R/usr/share/theme-files"
+printf '[Icon Theme]\nName=Linked\n' >"$R/usr/share/theme-files/index.theme"
+ln -s /usr/share/theme-files "$R/usr/share/icons/linked"
+gives "an icon theme behind an absolute link" desktop "WARN desktop.icon-themes"
 
 # --- accounts, configuration, locale and boot -------------------------------
 

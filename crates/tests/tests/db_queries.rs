@@ -462,3 +462,65 @@ fn package_sizes_are_those_of_the_repository() {
         );
     }
 }
+
+/// `sudo zoi sync` made the system's index, and only root can bring it up to
+/// date: the error says so, not only that the database is read-only.
+#[cfg(unix)]
+#[test]
+fn an_old_index_of_somebody_else_says_what_to_do() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let path = zoi_db::get_db_path("old").expect("path");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("db dir");
+    // As from before there was a schema version, and not in WAL mode.
+    let conn = rusqlite::Connection::open(&path).expect("database");
+    conn.execute_batch("CREATE TABLE old (id INTEGER)")
+        .expect("table");
+    drop(conn);
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o444))
+        .expect("read-only");
+    if std::fs::OpenOptions::new().append(true).open(&path).is_ok() {
+        println!("Skipping test: root may write every file");
+        return;
+    }
+
+    let error = zoi_db::find_capability_providers("old", "x")
+        .expect_err("it cannot be migrated");
+    assert!(format!("{error:#}").contains("sudo zoi sync"), "{error:#}");
+}
+
+/// Nor can anyone but root make the `-shm` file that the system's index
+/// needs to be read as usual: it is copied and read without one.
+#[cfg(unix)]
+#[test]
+fn an_index_of_somebody_else_can_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("a #1?%20 name");
+    std::fs::create_dir(&dir).expect("directory");
+    ctx.set_env_var("ZOI_DB_DIR", &dir);
+    // Made with the current schema, and in WAL mode.
+    drop(db::open_connection("theirs").expect("database"));
+    let path = dir.join("theirs.db");
+    let modes = |file, directory| {
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(file))
+            .expect("mode");
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(directory))
+            .expect("mode");
+    };
+    modes(0o444, 0o555);
+
+    let found = zoi_db::find_capability_providers("theirs", "x");
+    let copy = tmp.path().join("copy.db");
+    let copied = zoi_db::copy_database(&path, &copy);
+    modes(0o644, 0o755);
+
+    assert!(found.expect("it can be read").first().is_none());
+    copied.expect("it can be copied");
+    assert!(copy.is_file());
+}

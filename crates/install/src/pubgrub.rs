@@ -1087,12 +1087,16 @@ impl ZoiDependencyProvider {
 
         // A damaged file must not let pinned packages be upgraded. A system
         // without a home directory just has no pins.
-        let locks = match zoi_core::pin::get_pinned_packages() {
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(e.into());
-            }
-            locks => locks.unwrap_or_default()
+        let read = |locks: std::io::Result<Vec<_>>| match locks {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(e),
+            locks => Ok(locks.unwrap_or_default())
         };
+        let mut locks = read(zoi_core::pin::get_pinned_packages())?;
+        // Root's hold the system's packages for everyone. The user's own
+        // come first: the first one on a package counts.
+        if scope == Some(types::Scope::System) {
+            locks.extend(read(zoi_core::pin::get_system_pinned_packages())?);
+        }
 
         let in_transaction: Vec<resolve::PackageRequest> = root_deps
             .keys()

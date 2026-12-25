@@ -638,6 +638,7 @@ instead of a delta patch.
 *--rebuild-db*:: Instead, write your database of installed packages and
 their files anew from the package store. A damaged one is kept as
 *local.db.old*. Run it as root for the one used for system packages.
+Nothing is changed if an installed package's manifest cannot be read.
 
 *audit* [_OPTIONS_]::
   Audit installed packages for known security vulnerabilities.
@@ -961,7 +962,7 @@ completions for that shell.
   services acted on are always printed. Rights are asked for through sudo
   or doas. In a *--root*, a chroot or a container only *enable*, *disable*,
   *list* and *info* work. *--user*, with every subcommand, means your own
-  services instead of the system's.
+  services instead of the system's; OpenRC has none.
 
 *start*, *stop*, *restart* _NAME_...:: Start, stop or restart services.
 *reload* _NAME_...:: Make them read their configuration again; one that
@@ -970,10 +971,11 @@ cannot is restarted. *enable* _NAME_... [*--no-start*]:: Start them at boot
 [*--no-stop*]:: No longer start them at boot, and stop them unless
 *--no-stop* is given. *status* [_NAME_...] [*--json*]:: Show whether they
 run, with their last log lines; without a name, how many run and which
-failed. Exits with 0 when all named services run, 3 when one does not and
-4 when there is no such service. *logs*, *log* _NAME_... [*-f*]
+failed. Exits with 0 when all named services run, 3 when one does not (or
+when the service a socket starts failed) and 4 when there is no such service. *logs*, *log* _NAME_... [*-f*]
 [*-n* _N_] [*--since* _TIME_] [*-b*] [*--json*]:: Show what they logged,
-the last 100 lines by default; *-f* follows, *--since* takes *10m*, *today*
+the last 100 lines by default; *-f* follows (one
+service at a time on OpenRC and launchd), *--since* takes *10m*, *today*
 or a date, *-b* starts at the last boot. *list*, *ls* [*-a*] [*--failed*]
 [*--running*] [*--enabled*] [*--json*]:: List the services of installed
 packages, or with *--all* every one there is. *info* _NAME_...

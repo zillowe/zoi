@@ -2180,6 +2180,91 @@ pub fn is_admin() -> bool {
     }
 }
 
+/// The file system a path is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSystem {
+    /// The same for all paths on it, and for no path on another one.
+    pub id: String,
+    /// Whether it can share its free space with others that have another
+    /// `id` (ZFS datasets, APFS volumes), which nothing here tells.
+    pub pooled: bool
+}
+
+/// Which file system `path` is on. The subvolumes of a btrfs file system are
+/// one, although each has a device number of its own.
+///
+/// # Errors
+///
+/// Returns an error if the system cannot tell, for example because `path`
+/// does not exist.
+pub fn file_system(path: &Path) -> std::io::Result<FileSystem> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let device = fs::metadata(path)?.dev();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let pooled = {
+            use nix::sys::statfs;
+
+            /// The type of ZFS, which is not part of the kernel.
+            const ZFS: statfs::FsType = statfs::FsType(0x2fc1_2fc1);
+
+            let kind = statfs::statfs(path)?.filesystem_type();
+            if kind == statfs::BTRFS_SUPER_MAGIC {
+                // The upper half of the ID differs between subvolumes: it
+                // has the subvolume's number mixed in. The lower half is of
+                // the file system's UUID.
+                let id = nix::sys::statvfs::statvfs(path)?.filesystem_id();
+                return Ok(FileSystem {
+                    id: format!("btrfs {:08x}", id & 0xffff_ffff),
+                    pooled: false
+                });
+            }
+            kind == ZFS
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let pooled = cfg!(target_os = "macos");
+        Ok(FileSystem {
+            id: device.to_string(),
+            pooled
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+        let wide: Vec<u16> = fs::canonicalize(path)?
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // Where the volume is mounted: no longer than the path itself.
+        let mut root = vec![0; wide.len() + 1];
+        let size = u32::try_from(root.len()).unwrap_or(u32::MAX);
+        // SAFETY: `wide` ends with a zero, and `root` has room for `size`
+        // characters.
+        let done = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), size)
+        };
+        if done == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let root = String::from_utf16_lossy(&root);
+        Ok(FileSystem {
+            id: root.trim_end_matches('\0').to_lowercase(),
+            pooled: false
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// The bytes the current user can still write to the filesystem `path` is
 /// on.
 ///
@@ -2311,6 +2396,32 @@ pub fn is_effective_root() -> bool {
     }
 }
 
+/// Whether the user this process acts as owns the file `metadata` is about.
+/// Always `true` on non-Unix platforms.
+#[must_use]
+pub fn is_own_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.uid() == nix::unistd::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+/// Whether a directory below `root` on the way to `path`, or `path` itself,
+/// is a link. In a project such a link may have come with the checkout, and
+/// lead anywhere.
+#[must_use]
+pub fn has_link_below(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|dir| *dir != root)
+        .any(Path::is_symlink)
+}
+
 /// Checks that a path is safe to trust when running as root.
 ///
 /// The path (following symlinks) must be owned by UID 0 and must not be
@@ -2336,13 +2447,19 @@ pub fn is_root_owned_and_protected(path: &Path) -> bool {
 /// The maximum accepted length of a registry handle.
 pub const MAX_REGISTRY_HANDLE_LEN: usize = 128;
 
+/// What no registry handle may contain: next to the registries' directories
+/// a sync makes others with it in their name (`<handle>.zoi-old`), and it
+/// deletes those that an earlier one left.
+pub const RESERVED_IN_HANDLES: &str = ".zoi-";
+
 /// Validates a registry handle before it is used as a filesystem path
 /// component.
 ///
 /// Registry handles come from remote `repo.yaml` documents and project files,
 /// and are joined onto database directories, so they must be a single, plain
 /// path component: only ASCII letters, digits, `.`, `_` and `-`, not `.` or
-/// `..`, and at most [`MAX_REGISTRY_HANDLE_LEN`] characters.
+/// `..`, and at most [`MAX_REGISTRY_HANDLE_LEN`] characters. They may not
+/// contain [`RESERVED_IN_HANDLES`].
 ///
 /// # Errors
 ///
@@ -2371,6 +2488,12 @@ pub fn validate_registry_handle(handle: &str) -> Result<()> {
             "Invalid registry handle '{}': only ASCII letters, digits, '.', \
              '_' and '-' are allowed.",
             handle.escape_debug()
+        ));
+    }
+    if handle.to_ascii_lowercase().contains(RESERVED_IN_HANDLES) {
+        return Err(anyhow!(
+            "Invalid registry handle '{handle}': '{RESERVED_IN_HANDLES}' is \
+             what Zoi names its own files with while it syncs."
         ));
     }
     Ok(())
@@ -3034,6 +3157,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(available_space(dir.path()).expect("space") > 0);
         assert!(available_space(&dir.path().join("missing")).is_err());
+
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("directory");
+        assert_eq!(
+            file_system(dir.path()).expect("file system"),
+            file_system(&sub).expect("file system")
+        );
+        assert!(file_system(&dir.path().join("missing")).is_err());
     }
 
     #[test]

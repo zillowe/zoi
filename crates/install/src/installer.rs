@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use serde::{Deserialize, Serialize};
 use zoi_core::progress::{self, Code, Phase, State};
 use zoi_core::{cache, config, pgp, pkgdir, recorder, types, utils};
 use zoi_db as db;
@@ -1325,6 +1326,46 @@ fn trusted_identifiers(
         .filter(|p| p.enable)
         .map(|p| p.trusted_keys.clone())
         .or_else(|| registry_authorities(config, registry_handle))
+}
+
+/// Which signatures the archives of a registry need at some time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureRules {
+    /// Whether an archive without a signature is refused
+    /// (`policy.signature_enforcement`).
+    enforced: bool,
+    /// The keys a signature has to be by, sorted; none when no key is
+    /// trusted for the registry.
+    keys: Vec<String>
+}
+
+impl SignatureRules {
+    /// The rules for archives of the registry `registry_handle` now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration cannot be read.
+    pub fn current(registry_handle: &str) -> Result<Self> {
+        let config = config::read_config()?;
+        let mut keys =
+            trusted_identifiers(&config, registry_handle).unwrap_or_default();
+        keys.sort();
+        keys.dedup();
+        Ok(Self {
+            enforced: config
+                .policy
+                .signature_enforcement
+                .is_some_and(|policy| policy.enable),
+            keys
+        })
+    }
+
+    /// Whether an archive accepted under these rules is accepted under
+    /// `other` too, without looking at it again.
+    #[must_use]
+    pub fn satisfy(&self, other: &Self) -> bool {
+        self == other || *other == Self::default()
+    }
 }
 
 /// Ensures that an enforced signature policy has everything needed to verify

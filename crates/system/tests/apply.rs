@@ -180,6 +180,63 @@ fn records_with_password_hashes_are_private() {
     assert!(!recorded.allow_lockout, "it is for one apply");
 }
 
+/// Zoi before 1.40.0 let every user read them, and replacing a file keeps its
+/// permissions.
+#[test]
+fn records_of_an_older_version_become_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use zoi_system::apply::APPLIED_STATE;
+    use zoi_system::generation::GenerationManager;
+
+    let root = TempDir::new().expect("root");
+    let r = root.path();
+    let mode = |file: &str| {
+        fs::metadata(r.join(file)).expect(file).permissions().mode() & 0o777
+    };
+    let open = |file: &str| {
+        fs::set_permissions(r.join(file), fs::Permissions::from_mode(0o644))
+            .expect(file);
+    };
+    let mut config = config();
+    config.source = Some("system({})".to_string());
+    apply_configuration(r, &config, false);
+    install_system_lua(r, &config, false).expect("system.lua");
+    open(APPLIED_STATE);
+    // Reading it is enough.
+    let _ = read_applied_state(r);
+    assert_eq!(mode(APPLIED_STATE), 0o600);
+    open(APPLIED_STATE);
+    write_applied_state(r, &AppliedState::default()).expect("write");
+    assert_eq!(mode(APPLIED_STATE), 0o600);
+
+    // Also when it stays as it is.
+    open("etc/zoi/system.lua");
+    install_system_lua(r, &config, false).expect("the same");
+    assert_eq!(mode("etc/zoi/system.lua"), 0o600);
+
+    let store = r.join("generations");
+    let old = GenerationManager::with_root(store.clone()).expect("store");
+    old.record_generation(Vec::new(), Vec::new(), Some(&config))
+        .expect("record");
+    let files = ["generations/1/system.json", "generations/1/system.lua"];
+    for file in files {
+        open(file);
+    }
+    old.record_generation(Vec::new(), Vec::new(), Some(&config))
+        .expect("the next one");
+    for file in files {
+        assert_eq!(mode(file), 0o600, "{file}");
+        open(file);
+    }
+    GenerationManager::with_root(store).expect("store");
+    for file in files {
+        assert_eq!(mode(file), 0o600, "{file}");
+    }
+    // It has no password hashes, and everybody may list generations.
+    assert_eq!(mode("generations/1/generation.json"), 0o644);
+}
+
 /// Records that Zoi enabled `docker.service` on the system under `root`.
 fn docker_was_enabled(root: &std::path::Path) {
     let state = AppliedState {

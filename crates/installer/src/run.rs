@@ -136,7 +136,14 @@ impl Runner {
             // where its files come from, is nobody else's business.
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options.open(path).ok()
+            let log = options.open(path).ok()?;
+            // Also one that an older version left, which everybody may read.
+            #[cfg(unix)]
+            log.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+                0o600
+            ))
+            .ok()?;
+            Some(log)
         });
         Self {
             dry_run,
@@ -573,6 +580,24 @@ mod tests {
             .expect("log");
         assert!(!log.contains("hunter2"), "{log}");
         assert!(runner.run("false", &[]).is_err());
+    }
+
+    /// Its mode is only for a file that is made.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_is_there_becomes_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("install.log");
+        std::fs::write(&path, "before\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+        Runner::new(false, Some(dir.path())).log("private");
+        let mode = std::fs::metadata(&path).expect("log").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let log = std::fs::read_to_string(&path).expect("log");
+        assert_eq!(log, "before\nprivate\n");
     }
 
     /// A command of the configuration may hold a token.

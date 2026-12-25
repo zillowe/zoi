@@ -183,6 +183,25 @@ fn a_signed_policy_is_stored_and_in_force() {
     assert_eq!(denied(), ["second"]);
 }
 
+/// The policy that Zoi before 1.40 stored in the cache stays in force until
+/// a new one was fetched.
+#[test]
+fn the_policy_of_an_older_version_stays_in_force() {
+    let env = Env::new();
+    let old = zoi_core::utils::get_system_cache_dir().join("policy.cache.yaml");
+    std::fs::create_dir_all(old.parent().expect("parent")).expect("cache");
+    std::fs::write(&old, "denied_packages: [old]\n").expect("old policy");
+    assert_eq!(denied(), ["old"]);
+    sync_remote_policy().expect("only a warning: nothing is published");
+    assert_eq!(denied(), ["old"]);
+
+    env.publish("denied_packages: [new]\n", &env.key);
+    sync_remote_policy().expect("fetched");
+    assert_eq!(denied(), ["new"]);
+    assert!(stored().exists());
+    assert!(!old.exists());
+}
+
 #[test]
 fn a_policy_that_is_not_right_does_not_replace_the_one_in_force() {
     let env = Env::new();

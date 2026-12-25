@@ -27,7 +27,7 @@ static WAKE: OnceLock<(PipeReader, PipeWriter)> = OnceLock::new();
 /// as the signal handler reads them.
 static PIDS: [AtomicI32; 16] = [const { AtomicI32::new(0) }; 16];
 
-/// How many programs run.
+/// How many programs and other [`Work`] run.
 static RUNNING: Mutex<usize> = Mutex::new(0);
 
 /// Notified when one of them ended.
@@ -103,11 +103,40 @@ pub(crate) fn wait_for_client(listener: &UnixListener) -> bool {
     false
 }
 
+/// Something the daemon does not end in the middle of: it waits until this is
+/// dropped.
+pub(crate) struct Work(());
+
+impl Work {
+    /// Starts it, or returns `None` when the daemon is ending.
+    pub(crate) fn start() -> Option<Self> {
+        let mut running =
+            RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        if process::end_requested() {
+            return None;
+        }
+        *running += 1;
+        Some(Self(()))
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let mut running =
+            RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        *running = running.saturating_sub(1);
+        drop(running);
+        ENDED.notify_all();
+    }
+}
+
 /// A program that is told when the daemon ends, and waited for until this is
 /// dropped.
 pub(crate) struct Program {
     /// Where its process ID is, once it runs.
-    slot: Option<&'static AtomicI32>
+    slot: Option<&'static AtomicI32>,
+    /// What keeps the daemon waiting.
+    _work: Work
 }
 
 impl Program {
@@ -117,15 +146,12 @@ impl Program {
     ///
     /// Returns an error if it cannot be started, or the daemon is ending.
     pub(crate) fn start(cmd: &mut Command) -> std::io::Result<(Child, Self)> {
-        {
-            let mut running =
-                RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
-            if process::end_requested() {
-                return Err(std::io::Error::other("zoid is stopping"));
-            }
-            *running += 1;
-        }
-        let mut program = Self { slot: None };
+        let work = Work::start()
+            .ok_or_else(|| std::io::Error::other("zoid is stopping"))?;
+        let mut program = Self {
+            slot: None,
+            _work: work
+        };
         let child = cmd.spawn()?;
         if let Ok(pid) = i32::try_from(child.id()) {
             program.slot = PIDS.iter().find(|slot| {
@@ -151,11 +177,6 @@ impl Drop for Program {
         if let Some(slot) = self.slot {
             slot.store(0, Ordering::SeqCst);
         }
-        let mut running =
-            RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
-        *running = running.saturating_sub(1);
-        drop(running);
-        ENDED.notify_all();
     }
 }
 
@@ -165,7 +186,7 @@ pub(crate) fn end_programs() {
     let _ = process::request_end();
     let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     if *running > 0 {
-        println!("Waiting for running package operations to stop safely...");
+        println!("Waiting for what is running to stop safely...");
         tell_programs();
     }
     drop(
@@ -201,7 +222,7 @@ pub(crate) fn in_own_process(name: &str) -> bool {
 mod tests {
     use std::process::Command;
 
-    use super::{Program, end_programs, in_own_process};
+    use super::{Program, Work, end_programs, in_own_process};
 
     #[test]
     fn programs_are_told_and_waited_for() {
@@ -231,5 +252,25 @@ mod tests {
         end_programs();
         assert_eq!(waiting.join().expect("no panic"), Some(7));
         assert!(Program::start(&mut Command::new("true")).is_err());
+    }
+
+    #[test]
+    fn work_is_waited_for() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Whether it is over.
+        static DONE: AtomicBool = AtomicBool::new(false);
+        if !in_own_process("ending::tests::work_is_waited_for") {
+            return;
+        }
+        let work = Work::start().expect("nothing is ending");
+        std::thread::spawn(move || {
+            let _work = work;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            DONE.store(true, Ordering::SeqCst);
+        });
+        end_programs();
+        assert!(DONE.load(Ordering::SeqCst));
+        assert!(Work::start().is_none());
     }
 }

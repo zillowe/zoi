@@ -212,7 +212,7 @@ Every resolution (install, update, dependencies of other packages) respects the 
 | `zoi pin list` (or `zoi pin`)                 | show the locks and their kinds |
 | `zoi unpin foo`                               | remove the lock                |
 
-A plan that needs another version (or a forbidden package) fails, and the error names the lock. Locks are kept by package name in `pinned.json` in Zoi's state directory; entries written by older versions are "keep" locks. A new lock on a package replaces its old one. Root's locks are in the system's state directory; `zoi update` and `zoi pin list` read them for every user, for packages in the system scope.
+A plan that needs another version (or a forbidden package) fails, and the error names the lock. Locks are kept by package name in `pinned.json` in Zoi's state directory; entries written by older versions are "keep" locks. A new lock on a package replaces its old one. Root's locks are in the system's state directory; `zoi install`, `zoi update` and `zoi pin list` read them for every user, for packages in the system scope.
 
 ### When resolution fails
 

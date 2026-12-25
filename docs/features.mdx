@@ -240,7 +240,7 @@ These options can be used with any command:
 - With `1`, standard output has only these lines, and what Zoi prints for people goes to standard error. Use it through `pkexec` and `sudo`, which close every descriptor above 2. Not together with `--plan-json`.
 - With `3` or more, standard output and standard error are as always. `0`, `2` and a descriptor that is not open are refused.
 
-Read the lines as they come: a full pipe makes Zoi wait. When nobody reads them any more, Zoi goes on without them. Programs that Zoi starts do not get the descriptor.
+Read the lines as they come: a full pipe makes Zoi wait. When nobody reads them any more, or nothing was read for 30 seconds, Zoi goes on without them. Programs that Zoi starts do not get the descriptor.
 
 Every line has an `event`. Any line can have a `percent` (0 to 100, for the whole transaction), once that is known. Ignore events, fields and values you do not know: `format` only goes up when an older reader would misread the lines.
 
@@ -441,7 +441,7 @@ Resolve a package and its dependencies into an ephemeral environment, then run t
 
 An ephemeral package that another `zoi exec` or `zoi shell -p` still uses, or that you installed in the meantime, is kept. When several packages have a program of the same name, the package you asked for comes first (for `zoi shell -p` and `zoi dev`, in the order given), then dependencies by name.
 
-Since Zoi 1.40.0, packages downloaded from a registry are kept for a week after their last use, in `.zoi_ephemeral` in your package store, so that running them again does not download and install them again. They do not count as installed. One is downloaded again when the registry has another build of it. Packages that are built from source, come from a local file, have hooks or install files outside their own directory are installed for each run, as is everything with `--root`. `zoi cache list` shows how much space the kept packages take and `zoi cache clear` removes them.
+Since Zoi 1.40.0, packages downloaded from a registry are kept for a week after their last use, in `.zoi_ephemeral` in your package store, so that running them again does not download and install them again. They do not count as installed. One is downloaded again when the registry has another build of it, or when other signatures are asked for than when it was installed (`signature_enforcement`, the registry's keys). Packages that are built from source, come from a local file, have hooks or install files outside their own directory are installed for each run, as is everything with `--root`. `zoi cache list` shows how much space the kept packages take and `zoi cache clear` removes them.
 
 **Arguments:**
 
@@ -827,7 +827,7 @@ Lock a package. Every operation that resolves packages (install, update, the dep
 - `zoi pin --forbid foo`: never install foo.
 - `zoi pin list` (or `zoi pin`): show the locks and their kinds. Root's are marked `(system)`.
 
-Root's locks (`sudo zoi pin foo`) also hold the packages installed in the system scope when another user looks for updates.
+Root's locks (`sudo zoi pin foo`) also hold the packages in the system scope when another user looks for updates, updates them or installs others.
 
 A lock that keeps a version writes two stores, because they answer different questions:
 
@@ -1001,7 +1001,7 @@ Start, stop, enable and look at services through the system's service manager: s
 - `disable <name>...`: No longer start them at boot, and stop them. `--no-stop`: leave them running.
 - `status [name]...`: Whether they run and since when, whether they start at boot, their process, memory and last log lines. Without a name: how many services run, and which failed. `--json` prints JSON.
 - `logs <name>...` (alias `log`): What they logged, the last 100 lines. The log of a systemd socket or timer includes that of the service it starts.
-  - `-f`, `--follow`: Keep showing new lines.
+  - `-f`, `--follow`: Keep showing new lines. Services that log to different places (each its own on OpenRC and launchd) can only be followed one at a time.
   - `-n`, `--lines <N>`: How many of the last lines.
   - `--since <TIME>`: Only since then: `10m`, `2h`, `today`, `yesterday`, `2026-12-01` (systemd).
   - `-b`, `--boot`: Only since the computer started (systemd).
@@ -1017,7 +1017,7 @@ Start, stop, enable and look at services through the system's service manager: s
 
 **Rights:** for the system's services Zoi asks for them through `sudo` or `doas`; without either, systemd asks itself.
 
-**Exit status of `status`:** `0` when all named services run, `3` when one does not, `4` when there is no such service. A socket that waits for its service counts as running.
+**Exit status of `status`:** `0` when all named services run, `3` when one does not, `4` when there is no such service. A socket that waits for its service counts as running, but not when that service failed.
 
 **Another root:** in a `--root`, a chroot or a container the service manager is not running, so only `enable`, `disable`, `list` and `info` work there. launchd and Windows only manage the running system.
 
@@ -1049,7 +1049,7 @@ Start, stop, enable and look at services through the system's service manager: s
 
 **What differs between the managers:**
 
-- **OpenRC** keeps no log of its own: `logs` shows the files a service names (`output_log`, `error_log`) or its lines in the system log. It has no services of a user.
+- **OpenRC** keeps no log of its own: `logs` shows the files a service names (`output_log`, `error_log`) or its lines in the system log. Zoi manages no services of a user there, so `--user` is refused.
 - **launchd** cannot reload: `reload` restarts. `logs` shows the files the property list names. `enable` loads a service, which starts it.
 - **Windows** cannot reload either, and keeps no log for each service, so `logs` points to the Event Viewer. A disabled service can still be started by hand; a blocked one cannot.
 
@@ -1347,9 +1347,9 @@ Inspect recorded transactions. The logs of transactions made before Zoi 1.40.0 a
 - `show <id>`: Show the ordered operations recorded in a transaction.
 - `files <id>`: List the unique files modified by a transaction.
 - `undo [id]`: Revert all operations recorded in a transaction (installs are uninstalled, uninstalls are restored, upgrades are downgraded). Defaults to the most recent transaction when no ID is given (aliases: `rollback`). Packages the transaction installed are removed even if they depend on each other, a collection only removes itself (each package it pulled in is its own step), and packages installed before the transaction are never touched. Before it changes anything, Zoi makes sure that every removed or upgraded package can come back as the build it was, from the store or from an archive it fetches and verifies; if one cannot, it names it and changes nothing. If a rollback is incomplete, its log is kept and running it again picks up where it stopped. `--dry-run` (since Zoi 1.40.0) shows what would be removed and restored, and from where, and downloads and changes nothing. A transaction that changed the packages of a project can only be undone in that project's directory.
-- `commit <id>`: Keep the changes of a transaction that was interrupted, so it is not undone. A package it was installing at that moment is put back as it was before, and one it was removing is removed. The packages it changed are brought up to date in Zoi's package record (`zoi.lock`), which is otherwise written once all packages of a transaction are done. The hooks and the boot files' step that follow the packages run, too. For packages of a project, run it in the project's directory.
+- `commit <id>`: Keep the changes of a transaction that was interrupted, so it is not undone. A package it was installing at that moment is put back as it was before, and one it was removing is removed. The packages it changed are brought up to date in Zoi's package record (`zoi.lock`), which is otherwise written once all packages of a transaction are done. The hooks and the boot files' step that follow the packages run, too. A transaction that changed the packages of a project can only be kept in that project's directory, unless the project is gone.
 
-Before each package is installed, upgraded or removed, Zoi writes what it is about to do to the transaction's log, and before an install changes a file, it writes that to a journal in the package store (`.zoi-journal`). If Zoi is interrupted (killed, or the machine loses power), the next `install`, `update`, `uninstall` or similar command undoes the unfinished transaction before it does its own work, since Zoi 1.40.0. Files the interrupted install replaced come back as they were, also outside the store, except on filesystems without hard links. If all packages were in place already and only the steps after them were interrupted (hooks, the initramfs, boot entries), the next command does not undo the transaction: it runs these steps again and finishes it.
+Before each package is installed, upgraded or removed, Zoi writes what it is about to do to the transaction's log, and before an install changes a file, it writes that to a journal: in the package store (`.zoi-journal`), or for a project in your user state directory (`project-journals`), so that a journal somebody put into a project is never read. If Zoi is interrupted (killed, or the machine loses power), the next `install`, `update`, `uninstall` or similar command undoes the unfinished transaction before it does its own work, since Zoi 1.40.0. Files the interrupted install replaced come back as they were, also outside the store, except on filesystems without hard links. If all packages were in place already and only the steps after them were interrupted (hooks, the initramfs, boot entries), the next command does not undo the transaction: it runs these steps again and finishes it.
 
 This recovery downloads nothing and builds nothing. If a package can only come back that way, nothing is undone: Zoi warns, keeps the changes that were finished, as `zoi transaction commit <id>` does, and goes on. `zoi update --all` then completes an update that was interrupted, and `zoi transaction undo <id>` can still undo the changes; it does download. A dry run and a transaction of another project only give the warning. To keep an interrupted transaction's changes, run `zoi transaction commit <id>` before any other command that changes packages; `zoi transaction list` shows the ID.
 
@@ -1361,4 +1361,4 @@ Checks for common issues and provides actionable suggestions.
 
 **Options:**
 
-- `--rebuild-db`: Instead of running the checks, write the database of installed packages and their files anew from the package store (since Zoi 1.40.0). Use it when Zoi reports a damaged database, or wrong owners of files. A damaged database is kept as `local.db.old`. Each user has a database of their own; root's, which Zoi asks when it installs system packages, is rebuilt with `sudo zoi doctor --rebuild-db`. Packages of other projects stay recorded as they are, unless the database was damaged.
+- `--rebuild-db`: Instead of running the checks, write the database of installed packages and their files anew from the package store (since Zoi 1.40.0). Use it when Zoi reports a damaged database, or wrong owners of files. A damaged database is kept as `local.db.old`. Each user has a database of their own; root's, which Zoi asks when it installs system packages, is rebuilt with `sudo zoi doctor --rebuild-db`. Packages of other projects stay recorded as they are, unless the database was damaged. If the manifest of an installed package cannot be read, nothing is changed: reinstall that package first.

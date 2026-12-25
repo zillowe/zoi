@@ -328,6 +328,30 @@ fn an_offline_build_needs_a_sandbox() {
     }
 }
 
+/// `build_network` counts for each platform by itself.
+#[test]
+fn an_offline_build_asks_the_recipe_for_each_platform() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let pkg = tmp.path().join("net.pkg.lua");
+    fs::write(
+        &pkg,
+        "metadata({ name = 'net', maintainer = { name = 't', email = \
+         't@example.com' }, repo = 'core', version = '1', description = 'x', \
+         license = 'MIT', platforms = { 'linux-amd64', 'linux-arm64' }, types \
+         = { 'source' }, build_network = SYSTEM.ARCH == 'arm64' })\n"
+    )
+    .expect("recipe");
+    let mut args = pure_args(pkg);
+    args.offline_build = true;
+    args.platform = vec!["linux-amd64".into(), "linux-arm64".into()];
+    let (offline, online) =
+        zoi::cmd::package::build::split_by_network(&args).expect("split");
+    assert_eq!(offline, ["linux-amd64"]);
+    assert_eq!(online, ["linux-arm64"]);
+}
+
 #[test]
 fn run_pure_requires_a_prepared_sysroot() {
     let mut ctx = common::TestContextGuard::acquire();

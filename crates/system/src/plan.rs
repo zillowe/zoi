@@ -317,16 +317,32 @@ fn list_changes<'a>(
 
 /// The entries of `packages({...})` that differ.
 fn declared_packages(old: &SystemConfig, new: &SystemConfig) -> Vec<Change> {
-    // The version is part of the entries compared first.
+    // Without a table of options a package has the usual ones. `None` when it
+    // is not listed: the entries compared first tell that, and the version.
     let options = |config: &SystemConfig, name: &String| {
-        let mut spec = config.packages_v2.get(name).map(json)?;
+        let spec = config.packages_v2.get(name).cloned().or_else(|| {
+            config
+                .packages
+                .iter()
+                .any(|entry| {
+                    entry.strip_prefix(name.as_str()).is_some_and(|version| {
+                        version.is_empty() || version.starts_with('@')
+                    })
+                })
+                .then(zoi_project::config::PackageSpec::default)
+        })?;
+        let mut spec = json(&spec);
         if let Some(fields) = spec.as_object_mut() {
             fields.remove("version");
         }
         Some(spec)
     };
     let mut changes = list_changes(&old.packages, &new.packages);
-    let names: BTreeSet<&String> = new.packages_v2.keys().collect();
+    let names: BTreeSet<&String> = old
+        .packages_v2
+        .keys()
+        .chain(new.packages_v2.keys())
+        .collect();
     for name in names {
         if let (Some(before), Some(after)) =
             (options(old, name), options(new, name))
@@ -635,6 +651,28 @@ mod tests {
             let shown = format!("{:?}", Plan::between(from, to));
             assert!(!shown.contains("$y$"), "{shown}");
         }
+    }
+
+    /// `"@core/a"` and `["@core/a"] = {...}` name the same package.
+    #[test]
+    fn options_differ_from_none() {
+        let config = |text: &str| parse_system_lua(text).expect("system.lua");
+        let plain = config(r#"packages({ "@core/a", "@core/ab" })"#);
+        let table = config(
+            r#"packages({
+                ["@core/a"] = { optionals = { "extra" } }, "@core/ab"
+            })"#
+        );
+        let between = |old, new| lines(&Plan::between(old, new), PACKAGES);
+        assert_eq!(between(&plain, &table), ["+ @core/a.optionals: extra"]);
+        assert_eq!(between(&table, &plain), ["- @core/a.optionals: extra"]);
+        // Usual options, written out.
+        let usual = config(r#"packages({ ["@core/a"] = {}, "@core/ab" })"#);
+        assert_eq!(between(&plain, &usual), [] as [&str; 0]);
+        // One that comes or goes is a line of its own already.
+        let none = SystemConfig::default();
+        assert_eq!(between(&none, &table), ["+ @core/a", "+ @core/ab"]);
+        assert_eq!(between(&table, &none), ["- @core/a", "- @core/ab"]);
     }
 
     #[test]

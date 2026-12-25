@@ -226,14 +226,19 @@ fn write_ukis(
             &zoi_system::uki::guest_path(
                 target,
                 &dir.join(zoi_system::uki::uki_name("<version>"))
-            ),
-            signing
+            )
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         runner.note(&format!(
             "would run in the new system, per kernel: {}",
             crate::run::command_line("ukify", &args)
         ));
+        if let Some(key) = signing {
+            runner.note(&format!(
+                "would sign each with {} for Secure Boot",
+                key.key.display()
+            ));
+        }
         return Ok(vec!["<version>".to_string()]);
     }
     let kernels = zoi_system::kernel::discover_kernels(target)?;
@@ -958,6 +963,20 @@ pub fn install(
                 &limine,
                 &config
             )?;
+            // The keys are enrolled next: the firmware then starts nothing
+            // unsigned.
+            let binary = config.with_file_name("BOOTX64.EFI");
+            if uefi
+                && signing.is_some()
+                && !runner.dry_run()
+                && zoi_system::secure_boot::file_signature(&binary)
+                    != zoi_system::secure_boot::Signature::Signed
+            {
+                anyhow::bail!(
+                    "{} was not signed: it would not start with Secure Boot",
+                    binary.display()
+                );
+            }
             // The other systems' loaders on the shared ESP, after the
             // kernels.
             let others = crate::beside::limine_systems(&layout.other_systems);

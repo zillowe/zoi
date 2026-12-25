@@ -527,7 +527,7 @@ pub(crate) fn same_content(a: &Path, b: &Path) -> bool {
 
 /// Waits until the file `path` is on the disk, and fails if it is empty: a
 /// boot file that lost its content is worse than none.
-fn sync_file(path: &Path) -> Result<()> {
+pub(crate) fn sync_file(path: &Path) -> Result<()> {
     // Windows only syncs files opened for writing.
     let file = fs::OpenOptions::new()
         .read(true)
@@ -1035,6 +1035,7 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
     let root = root.as_path();
     let running = running_kernel_of(root);
     let boot = configured_boot(root);
+    check_menu_can_be_written(root, &boot)?;
     let to_copy: Vec<KernelImage> = if limit == 0 {
         Vec::new()
     } else {
@@ -1056,8 +1057,7 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
     }
     let retained = copy_current_kernels(root)?;
     let victims = retention_victims(&retained_kernels(root), limit, &running);
-    // Without a readable configuration the menu is not written, now or after
-    // the upgrade: what it lists then stays in place, too.
+    // Without a bootloader, that may not work, and there is no menu.
     if let Ok(settings) = menu_settings(root) {
         let menu = menu_of_copies(root, &victims)?;
         // A container has kernels to update but nothing that boots them.
@@ -1076,6 +1076,26 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
         }
     }
     Ok(retained)
+}
+
+/// Checks that the boot menu can be written with the settings `boot` of the
+/// system, if it has a bootloader and a kernel: after an update of the kernel,
+/// a menu left as it is names files that were replaced or deleted.
+///
+/// # Errors
+///
+/// Returns an error if [`menu_settings`] does.
+fn check_menu_can_be_written(root: &Path, boot: &BootSettings) -> Result<()> {
+    if discover_kernels(root)?.is_empty()
+        || crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())
+            .is_err()
+    {
+        return Ok(());
+    }
+    menu_settings(root).map(|_| ()).context(
+        "The boot menu could not be written after an update of the kernel. \
+         Nothing was changed"
+    )
 }
 
 /// Copies the installed kernels of `root` to where an upgrade does not reach
@@ -1324,7 +1344,7 @@ fn fits(dir: &Path, needed: u64, free: u64) -> Result<()> {
 /// links copied as links (a module tree's `build` link usually points at
 /// sources that are not installed), and files hard-linked, or copied when
 /// `dst` is on another filesystem.
-fn link_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn link_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -1383,20 +1403,28 @@ fn move_tree_into(
             if kind.is_dir() || there.is_dir() {
                 continue;
             }
-            // Left over in the old tree: `depmod`'s files, which no package
-            // owns, and which may have been made again without its modules.
-            fs::remove_file(&to)?;
         }
+        // Replaces what an upgrade left in the old tree: its modules, which
+        // are there at every moment, and `depmod`'s files, which may have
+        // been made again without them.
         if fs::rename(&from, &to).is_ok() {
             continue;
         }
         if kind.is_dir() {
             move_tree_into(&from, &to, &[])?;
-        } else if kind.is_symlink() {
-            copy_symlink(&from, &to)?;
-        } else {
-            fs::copy(&from, &to)?;
+            continue;
         }
+        // Not ending in `.ko*`, which `depmod` would take for a module.
+        let mut partial = name;
+        partial.push(PARTIAL_SUFFIX);
+        let partial = dst.join(partial);
+        let _ = fs::remove_file(&partial);
+        if kind.is_symlink() {
+            copy_symlink(&from, &partial)?;
+        } else {
+            fs::copy(&from, &partial)?;
+        }
+        fs::rename(&partial, &to)?;
     }
     fs::remove_dir_all(src)
 }
@@ -1443,15 +1471,21 @@ pub fn settle_retained_kernels(root: &Path) -> Result<Vec<String>> {
             && !packaged
             && find_kernel_image(root, version).is_none()
         {
+            // Marked first: interrupted later, it is known what it is.
+            fs::create_dir_all(&modules)
+                .and_then(|()| {
+                    fs::write(
+                        modules.join(RETAINED_MARKER),
+                        "Restored by Zoi's kernel retention: a previous \
+                         kernel kept bootable.\n"
+                    )
+                })
+                .with_context(|| {
+                    format!("Failed to mark {}", modules.display())
+                })?;
             move_tree_into(&staged, &modules, NOT_RESTORED).with_context(
                 || format!("Failed to restore {}", modules.display())
             )?;
-            fs::write(
-                modules.join(RETAINED_MARKER),
-                "Restored by Zoi's kernel retention: a previous kernel kept \
-                 bootable.\n"
-            )
-            .with_context(|| format!("Failed to mark {}", modules.display()))?;
             settled.push(version.clone());
         }
         // Gone once nothing is left in it.
@@ -1807,13 +1841,53 @@ pub(crate) fn exit_code_in_root(
         }
     }
 
-    let mut wrapped =
-        zoi_sandbox::wrap_command_in_root(root, &exe, &args, &env, &[], false)?;
+    let mut wrapped = if zoi_core::utils::is_effective_root()
+        && !zoi_core::utils::command_exists("bwrap")
+    {
+        chroot_command(root, &exe, &args, &env)
+    } else {
+        zoi_sandbox::wrap_command_in_root(root, &exe, &args, &env, &[], false)?
+    };
     let status =
         outlive_terminal(&mut wrapped).status().with_context(|| {
             format!("Failed to run {program} in {}", root.display())
         })?;
     Ok(status.code())
+}
+
+/// Enters the system `$0` and runs `$@` there, in a mount namespace of its
+/// own. Bound onto itself, the root is a mount, as `grub-probe` needs it.
+const ENTER_ROOT: &str = r#"
+mount --rbind "$0" "$0" || exit
+for dir in dev proc sys; do
+    mount --rbind "/$dir" "$0/$dir" || exit
+done
+mount -t tmpfs tmpfs "$0/run" && mount -t tmpfs tmpfs "$0/tmp" || exit
+exec chroot "$0" "$@"
+"#;
+
+/// Runs `exe` with `args` and only the variables `env` in the system at
+/// `root`, as [`zoi_sandbox::wrap_command_in_root`] does, but with util-linux
+/// and coreutils: Bubblewrap is an optional package, and a rollback must be
+/// able to write the menu of the root it starts without it. Needs root.
+fn chroot_command(
+    root: &Path,
+    exe: &Path,
+    args: &[String],
+    env: &std::collections::HashMap<String, String>
+) -> Command {
+    let mut command = Command::new("unshare");
+    command
+        .args(["--mount", "--", "/bin/sh", "-c", ENTER_ROOT])
+        .arg(root)
+        .arg(exe)
+        .args(args)
+        .current_dir("/")
+        .env_clear()
+        .envs(env)
+        .env("USER", "root")
+        .env("HOME", "/root");
+    command
 }
 
 /// The path inside `root` of `program`: itself when it is a path, otherwise
@@ -3012,6 +3086,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_command_enters_a_root_without_bubblewrap() {
+        let command = chroot_command(
+            Path::new("/mnt"),
+            Path::new("/usr/bin/grub-mkconfig"),
+            &["-o".to_string(), "/boot/grub/grub.cfg".to_string()],
+            &std::collections::HashMap::from([(
+                "PATH".to_string(),
+                "/usr/bin".to_string()
+            )])
+        );
+        let args: Vec<_> = command.get_args().skip(5).collect();
+        assert_eq!(
+            args,
+            [
+                "/mnt",
+                "/usr/bin/grub-mkconfig",
+                "-o",
+                "/boot/grub/grub.cfg"
+            ]
+        );
+        assert_eq!(command.get_program(), "unshare");
+        assert_eq!(command.get_envs().count(), 3);
+    }
+
+    #[test]
     fn boot_tools_outlive_the_terminal() {
         let mut cat = Command::new("cat");
         cat.arg("/proc/self/status");
@@ -3959,6 +4058,54 @@ mod tests {
             fs::read_to_string(tree.join("modules.dep")).expect("index"),
             "kernel.ko:"
         );
+    }
+
+    #[test]
+    fn a_kept_kernel_has_its_modules_at_every_moment() {
+        let root = root_with_kernel("6.11.0");
+        let tree = root.path().join(MODULES_DIR).join("6.11.0");
+        fs::write(tree.join("pkgbase"), "linux\n").expect("pkgbase");
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        assert!(
+            root.path()
+                .join(RETENTION_DIR)
+                .join("6.11.0/modules")
+                .is_dir()
+        );
+
+        // The upgrade leaves the modules (`zoi-install`'s `stale_files`), and
+        // power goes while they are replaced by the staged ones: the next
+        // start goes on.
+        for file in ["vmlinuz-6.11.0", "initramfs-6.11.0.img"] {
+            fs::remove_file(root.path().join(BOOT_DIR).join(file))
+                .expect("the old package's");
+        }
+        fs::remove_file(tree.join("pkgbase")).expect("the old package's");
+        fs::write(tree.join(RETAINED_MARKER), "").expect("marker");
+        let settled = settle_retained_kernels(root.path()).expect("settle");
+        assert_eq!(settled, ["6.11.0"]);
+        assert!(tree.join("kernel.ko").is_file());
+        assert!(is_restored_tree(&tree));
+    }
+
+    #[test]
+    fn a_kernel_is_not_updated_without_a_menu_for_it() {
+        let root = root_with_kernel("6.11.0");
+        let check = || {
+            let boot = configured_boot(root.path());
+            check_menu_can_be_written(root.path(), &boot)
+        };
+        let lua = root.path().join("etc/zoi/system.lua");
+        fs::create_dir_all(lua.parent().expect("parent")).expect("dir");
+        fs::write(&lua, "system({ kernel_params = ").expect("system.lua");
+        // As in a container, which nothing boots.
+        check().expect("no bootloader");
+        fs::create_dir_all(root.path().join("boot/loader/entries"))
+            .expect("systemd-boot");
+        let error = check().expect_err("a broken system.lua");
+        assert!(error.to_string().contains("Nothing was changed"), "{error}");
+        fs::write(&lua, "system({})").expect("system.lua");
+        check().expect("readable");
     }
 
     #[test]

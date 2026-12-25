@@ -26,10 +26,16 @@ pub struct Rebuilt {
 ///
 /// # Errors
 ///
-/// Returns an error if the installed packages cannot be read, or the database
-/// cannot be opened or written.
+/// Returns an error if one of the installed packages cannot be read, or the
+/// database cannot be opened or written.
 pub fn rebuild() -> anyhow::Result<Rebuilt> {
-    // First, so that nothing is lost if this fails.
+    // First, so that nothing is lost if this fails. A package that cannot be
+    // read would be missing from the new database.
+    let _kept = local::keep_manifests();
+    local::check_manifests().context(
+        "The database is left as it is, as not every installed package can be \
+         read. Reinstall the package with the damaged manifest first"
+    )?;
     let installed = local::get_installed_packages()?;
     let (conn, damaged) = db::open_or_replace("local")
         .context("The database of installed packages cannot be opened")?;

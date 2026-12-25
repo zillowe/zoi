@@ -320,6 +320,39 @@ fn test_hook_ignores_projects_that_are_not_approved() {
     assert_eq!(export(), "");
 }
 
+/// A shell that comes from another project leaves that one even if this one
+/// cannot be used, because its `zoi.lua` or the approvals are broken.
+#[test]
+fn test_hook_leaves_a_project_for_a_broken_one() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let base = tmp.path().canonicalize().expect("canonical temp dir");
+    ctx.set_env_var("HOME", base.join("home"));
+    let root = base.join("new");
+    fs::create_dir_all(&root).expect("project");
+    fs::write(root.join("zoi.lua"), "error('broken')").expect("zoi.lua");
+    trust::approve(&root).expect("approve");
+    ctx.set_current_dir(&root);
+    ctx.set_env_var("ZOI_HOOK_ROOT", base.join("old"));
+    ctx.set_env_var("ZOI_HOOK_VARS", "FROM_OLD");
+    ctx.set_env_var("FROM_OLD", "1");
+    ctx.remove_env_var("ZOI_HOOK_NOTICE");
+    let export = || environment::export_shell(None, Shell::Bash);
+
+    let script = export().expect("the old project is left");
+    assert!(script.contains("unset FROM_OLD"), "{script}");
+
+    let approvals =
+        zoi_core::project_trust::approvals_path().expect("approvals");
+    fs::write(approvals, "{").expect("damage");
+    let script = export().expect("the old project is left");
+    assert!(script.contains("unset FROM_OLD"), "{script}");
+
+    // The project the shell is in keeps its settings meanwhile.
+    ctx.set_env_var("ZOI_HOOK_ROOT", &root);
+    export().expect_err("the approvals are damaged");
+}
+
 /// A `checks()` command finds the programs of the project's own packages.
 #[cfg(unix)]
 #[test]

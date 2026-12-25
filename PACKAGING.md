@@ -212,14 +212,16 @@ cargo build -p zoi-software-center --release
 | `crates/software-center/data/org.zillowe.SoftwareCenter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.service` | `/usr/lib/systemd/user/zoi-software-center-notify.service` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.timer` | `/usr/lib/systemd/user/zoi-software-center-notify.timer` |
-| `crates/software-center/data/systemd/50-zoi-software-center.conf` | `/usr/lib/systemd/user/timers.target.d/50-zoi-software-center.conf` |
+| `crates/software-center/data/systemd/50-zoi-software-center.conf` | `/usr/share/doc/zoi-software-center/50-zoi-software-center.conf` |
 | `man/zoi-software-center.adoc`, rendered by `scripts/man.sh` | `/usr/share/man/man1/zoi-software-center.1` |
 
 The timer tells a user of updates once a day, and needs `busctl` and
-`systemctl`, which come with systemd. With the last of the three systemd files
-it is on for every user, who can turn it off in the Software Center's settings.
-Leave that file out where something else tells of updates, as Discover and
-GNOME Software do: the timer is off then, and the settings turn it on.
+`systemctl`, which come with systemd. It is off until a user turns it on in the
+Software Center's settings. A distribution that wants it on for every user
+installs the last of the three systemd files as
+`/usr/lib/systemd/user/timers.target.d/50-zoi-software-center.conf` instead; a
+user can still turn it off. Do not where something else tells of updates, as
+Discover and GNOME Software do.
 
 The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
 entry must keep that name. The window's name, its logo, the featured

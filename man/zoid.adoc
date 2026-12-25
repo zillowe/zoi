@@ -323,7 +323,8 @@ snapshot the root at the next boot. The top-level subvolume is mounted at
 made as `@.zoi-old-<m>` and exchanged with `@` in one step, so a failure or a
 power cut leaves a whole `@`. When the filesystem's default subvolume is not
 the top-level one, the new root becomes the default. Subvolumes inside the old
-root move to the new one. Before the exchange, the boot menu is written with
+root move to the new one, and are mounted at their place in the running system
+until the reboot. Before the exchange, the boot menu is written with
 the kernels the restored root has the modules of, and with an entry for the
 *pre-rollback* snapshot, whose kernels are kept in `/boot`: choose it when the
 restored root does not start. Without such a kernel or entry the rollback is

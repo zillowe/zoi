@@ -803,6 +803,45 @@ fn valid_password_hash(hash: &str) -> bool {
             .any(|c| c == ':' || c.is_whitespace() || c.is_control())
 }
 
+/// Whether a password can match `hash` from `/etc/shadow`: one of the forms
+/// `crypt(3)` makes, of the length it makes, or empty, which asks for none. A
+/// mistyped or cut off hash looks like a password and lets nobody in.
+fn matches_a_password(hash: &str) -> bool {
+    /// Whether `text` has only the characters of a hash.
+    fn is_plain(text: &str) -> bool {
+        text.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '/')
+    }
+    let Some(rest) = hash.strip_prefix('$') else {
+        // DES, plain and extended.
+        return hash.is_empty()
+            || (hash.len() == 13 && is_plain(hash))
+            || (hash.len() == 20
+                && hash.strip_prefix('_').is_some_and(is_plain));
+    };
+    let Some((method, rest)) = rest.split_once('$') else {
+        return false;
+    };
+    // bcrypt has its salt and hash in one, and Sun's MD5 its rounds in the
+    // method.
+    let (length, fields) = match method {
+        "1" => (22, 2..=2),
+        "2a" | "2b" | "2x" | "2y" => (53, 2..=2),
+        "5" | "sm3" => (43, 2..=3),
+        "6" => (86, 2..=3),
+        "7" => (43, 2..=2),
+        "y" | "gy" | "sm3y" => (43, 3..=3),
+        "sha1" => (28, 3..=3),
+        _ if method == "md5" || method.starts_with("md5,") => (22, 2..=3),
+        _ => return false
+    };
+    fields.contains(&rest.split('$').count())
+        && rest
+            .rsplit('$')
+            .next()
+            .is_some_and(|last| last.len() == length && is_plain(last))
+}
+
 /// Checks a `home` or `shell` (`what`) declared for user `name`: `:` or a
 /// line break in it would break `/etc/passwd`.
 fn check_user_path(what: &str, name: &str, path: &str) -> Result<()> {
@@ -1500,6 +1539,67 @@ fn holds_ssh_key(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|text| text.lines().any(valid_ssh_key))
 }
 
+/// Where `path`, a path inside the system under `root`, leads there: links
+/// are read as that system reads them. `None` when they lead in a circle.
+fn place_in(root: &Path, path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let parts = |path: &Path| -> Vec<_> {
+        path.components()
+            .rev()
+            .filter(|part| {
+                matches!(part, Component::Normal(_) | Component::ParentDir)
+            })
+            .map(|part| part.as_os_str().to_owned())
+            .collect()
+    };
+    let mut place = root.to_path_buf();
+    // The next one is at the end.
+    let mut left = parts(path);
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            if place != root {
+                place.pop();
+            }
+            continue;
+        }
+        let next = place.join(&part);
+        let Ok(target) = fs::read_link(&next) else {
+            place = next;
+            continue;
+        };
+        links += 1;
+        // As many as the kernel follows.
+        if links > 40 {
+            return None;
+        }
+        if target.has_root() {
+            place = root.to_path_buf();
+        }
+        left.extend(parts(&target));
+    }
+    Some(place)
+}
+
+/// Whether the login shell `shell` of `/etc/passwd` is a program the system
+/// under `root` has. Without one, `login` starts `/bin/sh`.
+fn is_shell_there(root: &Path, shell: &str) -> bool {
+    let shell = if shell.is_empty() { "/bin/sh" } else { shell };
+    place_in(root, Path::new(shell))
+        .and_then(|path| fs::metadata(path).ok())
+        .is_some_and(|meta| {
+            #[cfg(unix)]
+            let runs = {
+                use std::os::unix::fs::PermissionsExt as _;
+                meta.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let runs = true;
+            meta.is_file() && runs
+        })
+}
+
 /// Somebody who can log in and administer the system.
 #[derive(Debug)]
 struct Administrator {
@@ -1512,13 +1612,14 @@ struct Administrator {
 }
 
 /// Who in `db` can log in and administer the system: root and the members of
-/// an [`ADMIN_GROUPS`] group, with a shell, and with a password or an SSH
-/// key. `declared_key` says for a user whether their file in
-/// [`SSH_KEYS_DIR`] has one; their own `authorized_keys` is looked up.
+/// an [`ADMIN_GROUPS`] group, with a shell that `can_start`, and with a
+/// password or an SSH key. `declared_key` says for a user whether their file
+/// in [`SSH_KEYS_DIR`] has one; their own `authorized_keys` is looked up.
 fn administrators(
     db: &AccountDb,
     root: &Path,
-    declared_key: impl Fn(&str) -> bool
+    declared_key: impl Fn(&str) -> bool,
+    can_start: impl Fn(&str) -> bool
 ) -> Vec<Administrator> {
     let mut found = Vec::new();
     for user in &db.passwd {
@@ -1530,11 +1631,14 @@ fn administrators(
                         || group.members.contains(&user.name))
             });
         let shell = user.shell.rsplit('/').next().unwrap_or_default();
-        if !admin || matches!(shell, "nologin" | "false") {
+        if !admin
+            || matches!(shell, "nologin" | "false")
+            || !can_start(&user.shell)
+        {
             continue;
         }
         let has_password = db.shadow.iter().any(|entry| {
-            entry.name == user.name && !entry.hash.starts_with(['!', '*'])
+            entry.name == user.name && matches_a_password(&entry.hash)
         });
         let own_keys = root
             .join(user.home.trim_start_matches('/'))
@@ -1567,12 +1671,44 @@ fn check_lockout(
         "After this, nobody could log in and administer the system, so no \
          account was changed by this step. Until now these accounts can: {}. \
          In users({{...}}) in /etc/zoi/system.lua, leave one of them its \
-         password or SSH key, its login shell and the group wheel, and run \
-         `sudo zoi system apply`. If nobody is to administer the system (also \
-         when a rollback stopped here), declare that in system.lua and run \
-         `sudo zoi system apply --allow-lockout`",
+         password (a whole hash from `zoi system secret hash`) or SSH key, a \
+         login shell that is installed and the group wheel, and run `sudo zoi \
+         system apply`. If nobody is to administer the system (also when a \
+         rollback stopped here), declare that in system.lua and run `sudo zoi \
+         system apply --allow-lockout`",
         names.join(", ")
     )
+}
+
+/// [`administrators`] after a change to `db`. A preview runs before the
+/// packages are installed, so a shell that is not there may still come: when
+/// all depends on it, that is a warning in `report`.
+fn administrators_after(
+    db: &AccountDb,
+    root: &Path,
+    has_key: impl Fn(&str) -> bool,
+    dry_run: bool,
+    report: &mut AccountReport
+) -> Vec<Administrator> {
+    let there = |shell: &str| is_shell_there(root, shell);
+    let found = administrators(db, root, &has_key, there);
+    if !dry_run || !found.is_empty() {
+        return found;
+    }
+    let found = administrators(db, root, &has_key, |_| true);
+    if !found.is_empty() {
+        let shells: Vec<String> = found
+            .iter()
+            .filter_map(|admin| db.find_passwd(&admin.name))
+            .map(|user| format!("{} of {}", user.shell, user.name))
+            .collect();
+        report.warnings.push(format!(
+            "the login shells of all administrators are missing ({}). Unless \
+             a package in system.lua installs one, no account is changed",
+            shells.join(", ")
+        ));
+    }
+    found
 }
 
 /// A warning when administering the system takes `sudo`, and nobody has a
@@ -1895,8 +2031,12 @@ fn reconcile_in<S: std::hash::BuildHasher>(
 ) -> Result<()> {
     let dry_run = options.dry_run;
     let key_file = |name: &str| root.join(SSH_KEYS_DIR).join(name);
-    let administered =
-        administrators(db, root, |name| holds_ssh_key(&key_file(name)));
+    let administered = administrators(
+        db,
+        root,
+        |name| holds_ssh_key(&key_file(name)),
+        |shell| is_shell_there(root, shell)
+    );
 
     // A brand new sysroot has no shadow group. Create it so a later package
     // that needs group-shadow ownership (openssh, sudo) has somewhere to
@@ -1964,8 +2104,13 @@ fn reconcile_in<S: std::hash::BuildHasher>(
         }
     }
 
-    let still_administered =
-        administrators(db, root, |name| will_have_key(root, users, name));
+    let still_administered = administrators_after(
+        db,
+        root,
+        |name| will_have_key(root, users, name),
+        dry_run,
+        report
+    );
     check_lockout(&administered, &still_administered, options.allow_lockout)?;
     report.warnings.extend(sudo_warning(&still_administered));
 
@@ -2210,7 +2355,8 @@ fn remove_in(
     options: AccountOptions<'_>,
     report: &mut AccountReport
 ) -> Result<()> {
-    let administered = administrators(db, root, has_key);
+    let administered =
+        administrators(db, root, has_key, |shell| is_shell_there(root, shell));
 
     for name in users {
         if db.find_passwd(name).is_none() {
@@ -2245,7 +2391,8 @@ fn remove_in(
         report.removed_groups.push(name.clone());
     }
 
-    let still_administered = administrators(db, root, has_key);
+    let still_administered =
+        administrators_after(db, root, has_key, options.dry_run, report);
     check_lockout(&administered, &still_administered, options.allow_lockout)?;
     report.warnings.extend(sudo_warning(&still_administered));
     Ok(())
@@ -2825,9 +2972,10 @@ mod tests {
         let admin = |name: &str| {
             HashMap::from([(
                 name.to_string(),
-                cfg(Some(vec!["wheel"]), Some("/bin/bash"), Some("$y$hash"))
+                cfg(Some(vec!["wheel"]), Some("/bin/bash"), Some(HASH))
             )])
         };
+        put_program(root, "bin/bash");
         apply_accounts_in(root, &wheel, &admin("alice"), false).expect("apply");
         let gone = ["alice".to_string()];
         let options = AccountOptions::default();
@@ -3297,16 +3445,30 @@ mod tests {
         }
     }
 
+    /// A made-up password hash of the right shape.
+    const HASH: &str = "$y$j9T$F5Jx5fExrKuPp53xLKQ..1$X3DX6M94c7o.\
+                        9agCG9G317fhZg9SqC.5i5rd.RhAtQ7";
+
+    /// Installs a program at `path` in `root`.
+    fn put_program(root: &Path, path: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, "").expect("program");
+        zoi_core::utils::set_mode(&path, 0o755).expect("chmod");
+    }
+
     /// A system with root locked and alice its administrator.
     fn alices_system(root: &Path) -> SystemConfig {
         fs::create_dir_all(root.join("etc")).expect("etc");
+        put_program(root, "bin/sh");
+        put_program(root, "usr/sbin/nologin");
         fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
             .expect("passwd");
         fs::write(root.join("etc/shadow"), "root:!:1:0:99999:7:::\n")
             .expect("shadow");
         fs::write(root.join("etc/group"), "root:x:0:\nwheel:x:10:\n")
             .expect("group");
-        let config = only_alice(cfg(Some(vec!["wheel"]), None, Some("$y$a")));
+        let config = only_alice(cfg(Some(vec!["wheel"]), None, Some(HASH)));
         reapply(root, &SystemConfig::default(), &config.users)
             .expect("a new administrator");
         config
@@ -3325,9 +3487,13 @@ mod tests {
         let old = accounts();
 
         for locked_out in [
-            cfg(None, None, Some("$y$a")),
+            cfg(None, None, Some(HASH)),
+            // Cut off, and of no known kind.
+            cfg(Some(vec!["wheel"]), None, Some("$y$j9T$F5Jx5fExrK")),
+            cfg(Some(vec!["wheel"]), None, Some("$not-a-hash")),
+            cfg(Some(vec!["wheel"]), Some("/bin/bahs"), Some(HASH)),
             cfg(Some(vec!["wheel"]), None, Some("!")),
-            cfg(Some(vec!["wheel"]), Some("/usr/sbin/nologin"), Some("$y$a"))
+            cfg(Some(vec!["wheel"]), Some("/usr/sbin/nologin"), Some(HASH))
         ] {
             let after = only_alice(locked_out);
             let error = reapply(root, &before, &after.users)
@@ -3350,6 +3516,92 @@ mod tests {
         let report =
             remove_accounts(root, &gone, &[], forced).expect("asked for");
         assert_eq!(report.removed_users, gone);
+    }
+
+    #[test]
+    fn hashes_a_password_can_match_are_known() {
+        let long = |length| "a".repeat(length);
+        for good in [
+            HASH.to_string(),
+            String::new(),
+            long(13),
+            format!("$1$salt${}", long(22)),
+            format!("$2b$12${}", long(53)),
+            format!("$5$salt${}", long(43)),
+            format!("$6$rounds=5000$salt${}", long(86)),
+            format!("$md5,rounds=9$salt$${}", long(22))
+        ] {
+            assert!(matches_a_password(&good), "{good}");
+        }
+        for bad in [
+            "!".to_string(),
+            "*".to_string(),
+            "x".to_string(),
+            "$not-a-hash".to_string(),
+            format!("!{HASH}"),
+            format!("{HASH}a"),
+            format!("$6$salt${}", long(43)),
+            format!("$9$salt${}", long(43))
+        ] {
+            assert!(!matches_a_password(&bad), "{bad}");
+        }
+        for made in [
+            crate::secret::hash_password("a").expect("hash"),
+            crate::secret::hash_password("another one").expect("hash")
+        ] {
+            assert!(matches_a_password(&made), "{made}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shells_are_looked_up_in_their_system() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_root();
+        let root = dir.path();
+        put_program(root, "usr/bin/fish");
+        symlink("usr/bin", root.join("bin")).expect("link");
+        symlink("/usr/bin/fish", root.join("usr/bin/sh")).expect("link");
+        symlink("circle", root.join("usr/bin/circle")).expect("link");
+        fs::write(root.join("usr/bin/text"), "").expect("no program");
+        for good in ["/bin/fish", "/bin/sh", "", "/../bin/fish"] {
+            assert!(is_shell_there(root, good), "{good}");
+        }
+        for bad in ["/bin/bahs", "/bin", "/bin/circle", "/bin/text"] {
+            assert!(!is_shell_there(root, bad), "{bad}");
+        }
+    }
+
+    /// The packages of `system.lua` are installed before its accounts are
+    /// made, but not in a preview.
+    #[test]
+    fn a_preview_warns_about_a_shell_that_is_still_to_come() {
+        let dir = temp_root();
+        let root = dir.path();
+        let before = alices_system(root);
+        let fish = cfg(Some(vec!["wheel"]), Some("/usr/bin/fish"), Some(HASH));
+        let users = only_alice(fish).users;
+        let options = AccountOptions {
+            dry_run: true,
+            previous: Some(&before),
+            ..AccountOptions::default()
+        };
+        let (report, refused) =
+            preview_accounts(root, &HashMap::new(), &users, &[], &[], options)
+                .expect("a preview");
+        assert!(refused.is_none(), "{refused:?}");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("/usr/bin/fish of alice")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(reapply(root, &before, &users).is_err());
+        put_program(root, "usr/bin/fish");
+        reapply(root, &before, &users).expect("it is there now");
     }
 
     #[test]

@@ -232,3 +232,54 @@ fn a_file_another_package_is_installing_is_kept() {
     assert!(moved.exists(), "installed by another package");
     assert_eq!(result.removed.first(), Some(&dropped));
 }
+
+/// The kernel before an update can still start: its modules are not deleted
+/// and put back later, or a power cut in between would leave it without them.
+#[test]
+fn modules_of_a_kept_kernel_stay() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().join("root");
+    ctx.set_env_var("HOME", tmp.path());
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path().join("db"));
+    common::TestContextGuard::set_sysroot(root.clone());
+    let tree = |version: &str| root.join("usr/lib/modules").join(version);
+    let staged = root.join("var/lib/zoi/kernels/6.1/modules");
+    for dir in [&tree("6.1").join("kernel"), &staged.join("kernel")] {
+        fs::create_dir_all(dir).expect("mkdir");
+        fs::write(dir.join("a.ko"), "module").expect("write");
+    }
+    for file in ["vmlinuz", "extra.ko"] {
+        fs::write(tree("6.1").join(file), "x").expect("write");
+    }
+    fs::write(staged.join("vmlinuz"), "x").expect("write");
+    let old = [
+        "${usrroot}/usr/lib/modules/6.1/kernel/a.ko",
+        "${usrroot}/usr/lib/modules/6.1/vmlinuz",
+        "${usrroot}/usr/lib/modules/6.1/extra.ko"
+    ];
+    let conn = db::open_connection("local").expect("open db");
+    let update = |new: &[&str]| {
+        let result = remove_dropped(
+            &manifest("1.0.0", &old),
+            &manifest("2.0.0", new),
+            types::Scope::System,
+            &conn,
+            -1,
+            true
+        );
+        result.removed
+    };
+    let removed = update(&["${usrroot}/usr/lib/modules/6.2/kernel/a.ko"]);
+    // The package's image would make it an installed kernel; what was not
+    // staged is not known.
+    assert_eq!(
+        removed,
+        [tree("6.1").join("vmlinuz"), tree("6.1").join("extra.ko")]
+    );
+    assert!(tree("6.1").join("kernel/a.ko").is_file());
+
+    // A new build of the same kernel replaces it.
+    let removed = update(&["${usrroot}/usr/lib/modules/6.1/kernel/b.ko"]);
+    assert_eq!(removed.first(), Some(&tree("6.1").join("kernel/a.ko")));
+}

@@ -244,8 +244,23 @@ impl Target {
     ///
     /// # Errors
     ///
-    /// Returns an error if there is no supported service manager.
+    /// Returns an error if there is no supported service manager, or if Zoi
+    /// manages no services of users with it.
     pub fn detect(user: bool) -> Result<Self> {
+        let target = Self::new(user)?;
+        // Its commands would act on the system's services.
+        if user && target.manager == Manager::OpenRc {
+            bail!(
+                "On OpenRC Zoi only manages the system's services, not those \
+                 of a user"
+            );
+        }
+        Ok(target)
+    }
+
+    /// [`Target::detect`], also for the services of a user where there are
+    /// none.
+    fn new(user: bool) -> Result<Self> {
         let manager = Manager::detect()?;
         Ok(Self {
             manager,
@@ -256,7 +271,7 @@ impl Target {
 
     /// The target for a package installed in `scope`.
     fn for_scope(scope: Scope) -> Result<Self> {
-        Self::detect(scope != Scope::System)
+        Self::new(scope != Scope::System)
     }
 
     /// The service manager.
@@ -509,7 +524,7 @@ pub fn shipped_units(
             Some(Shipped {
                 name: name.to_string(),
                 enableable: !is_systemd
-                    || fs::read_to_string(path)
+                    || systemd::read_unit(path)
                         .is_ok_and(|text| systemd::is_enableable(&text)),
                 template: is_systemd && systemd::is_template(name)
             })
@@ -722,6 +737,15 @@ pub fn drop_moved(
         }
     }
     Ok(dropped)
+}
+
+/// Text from a service as a terminal can safely show it: without the
+/// characters that control one.
+#[must_use]
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect()
 }
 
 /// Whether a package's services may be stopped and restarted without being
@@ -1195,7 +1219,7 @@ fn own_log_files(service: &Services) -> Result<Vec<PathBuf>> {
 /// # Errors
 ///
 /// Returns an error if the manager does not run the target system, if there
-/// is no log, or if it cannot be read.
+/// is no log, if it cannot be read, or if several are to be followed.
 pub fn logs(
     target: &Target,
     services: &[Services],
@@ -1203,21 +1227,38 @@ pub fn logs(
 ) -> Result<()> {
     target.require_live()?;
     let mut files = Vec::new();
-    let mut units = Vec::new();
+    let mut units: Vec<Unit> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    let mut places = 0;
     for service in services {
         for unit in &service.units {
             check_unit_name(&unit.name)?;
+            if !names.contains(&unit.name.as_str()) {
+                names.push(&unit.name);
+            }
         }
         let own = own_log_files(service)?;
         if own.is_empty() {
-            units.extend(service.units.iter().cloned());
+            for unit in &service.units {
+                if !units.contains(unit) {
+                    units.push(unit.clone());
+                }
+            }
         } else {
             files.extend(own);
+            places += 1;
         }
     }
-    let one_log = files.is_empty() && target.manager == Manager::Systemd;
-    if query.follow && !one_log && services.len() > 1 {
-        bail!("These services log to different places: follow one at a time");
+    // All units log to the one journal; elsewhere each has its own log.
+    places += match target.manager {
+        Manager::Systemd => usize::from(!units.is_empty()),
+        _ => units.len()
+    };
+    if query.follow && places > 1 {
+        bail!(
+            "These services log to different places: follow one at a time ({})",
+            names.join(", ")
+        );
     }
     if !files.is_empty() {
         logfile::show(&files, None, query)?;

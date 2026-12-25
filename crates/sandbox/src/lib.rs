@@ -210,13 +210,13 @@ pub fn wrap_command(
     );
 
     if config.system {
+        // Not the addresses of D-Bus: one can be an abstract socket, which a
+        // program with the network reaches. `sandbox.dbus` sets its own.
         let passthrough_vars = [
             "DISPLAY",
             "WAYLAND_DISPLAY",
             "XDG_RUNTIME_DIR",
             "XDG_SESSION_TYPE",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "DBUS_SYSTEM_BUS_ADDRESS",
             "LANG",
             "LC_ALL",
             "USER"

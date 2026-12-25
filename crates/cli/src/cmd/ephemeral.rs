@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::pkg::install::installer::SignatureRules;
 use crate::pkg::install::plan::InstallAction;
 use crate::pkg::install::resolver::InstallNode;
 use crate::pkg::{db, local, types};
@@ -41,7 +42,20 @@ pub struct Part {
     pub sub_package: Option<String>,
     /// The digest the registry's index had for its archive: another one
     /// means the same version was built again.
-    pub archive_hash: Option<String>
+    pub archive_hash: Option<String>,
+    /// Which signatures were asked for when it was installed.
+    #[serde(default)]
+    pub signatures: SignatureRules
+}
+
+impl Part {
+    /// Whether this one, which was kept, is what installing `wanted` now
+    /// would give.
+    fn can_be(&self, wanted: &Self) -> bool {
+        self.sub_package == wanted.sub_package
+            && self.archive_hash == wanted.archive_hash
+            && self.signatures.satisfy(&wanted.signatures)
+    }
 }
 
 /// What is known about a kept directory.
@@ -80,7 +94,8 @@ pub fn part_of(node: &InstallNode, action: &InstallAction) -> Option<Part> {
     .flatten();
     Some(Part {
         sub_package: node.sub_package.clone(),
-        archive_hash
+        archive_hash,
+        signatures: SignatureRules::current(&node.registry_handle).ok()?
     })
 }
 
@@ -143,8 +158,8 @@ pub fn take(
     let name = name_of(version_dir);
     let record = read_record(&root, &name)?;
     let kept = root.join(&name);
-    if !kept.is_dir() || !wanted.iter().all(|part| record.parts.contains(part))
-    {
+    let has = |part: &Part| record.parts.iter().any(|kept| kept.can_be(part));
+    if !kept.is_dir() || !wanted.iter().all(has) {
         let _ = discard(&root, &name);
         return None;
     }

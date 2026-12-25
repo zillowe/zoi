@@ -7,6 +7,13 @@
 //! from it. If Zoi is killed or the power goes, the journal is left, and the
 //! next Zoi that installs into this store, or [`recover`], undoes them.
 //!
+//! Undoing removes and moves files, so a journal must be one Zoi wrote for
+//! this user. The store of a project comes with its checkout, and anybody can
+//! have put files there: the journals of a project are in the user's state
+//! directory instead, by the project's real path, and nothing in the project
+//! is read as one. [`recover`] also takes only journals of the user it runs
+//! as, and changes only what is in the places of the scope (`Bounds`).
+//!
 //! The process that places the files writes it, so for a system package
 //! installed through sudo that is root's helper. It holds a lock on its
 //! journal, which tells one that is in use from one that was left.
@@ -14,7 +21,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,11 +30,14 @@ use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use zoi_core::types::Scope;
-use zoi_core::utils;
+use zoi_core::{project_trust, utils};
 use zoi_resolver::local;
 
 /// The directory of the journals in a store.
 const DIR: &str = ".zoi-journal";
+
+/// The directory of the journals of projects, in the user's state directory.
+const PROJECTS_DIR: &str = "project-journals";
 
 /// The extension of a journal. One that is not complete yet has none.
 const EXTENSION: &str = "jsonl";
@@ -37,6 +47,16 @@ const NEW: &str = ".new-";
 
 /// The directory with the replaced files in [`StoreChange::holder`].
 pub(crate) const PREVIOUS: &str = "previous";
+
+/// The start of the name of the directory an install unpacks into, next to
+/// the versions of its package.
+pub(crate) const STAGING_PREFIX: &str = ".tmp-install-";
+
+/// The start of the name of a [`StoreChange::holder`], also there.
+pub(crate) const HOLDER_PREFIX: &str = ".tmp-previous-";
+
+/// The start and the end of the name of a [`Replaced::saved`].
+const SAVED: (&str, &str) = (".zoi-old-", ".tmp");
 
 /// One line of a journal.
 #[derive(Serialize, Deserialize)]
@@ -357,14 +377,160 @@ impl Changes {
     }
 }
 
+/// Where an install into a scope changes files.
+struct Bounds {
+    /// The store.
+    store: PathBuf,
+    /// The directories its other files are below.
+    roots: Vec<PathBuf>,
+    /// The project, in project scope. Links in it are not followed.
+    project: Option<PathBuf>
+}
+
+/// Whether `path` is a plain relative path: it stays below where it is put.
+fn is_plain(path: &Path) -> bool {
+    path.components().next().is_some()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Whether `path` is in the directory `dir` itself, with a name that starts
+/// with `prefix`.
+fn is_named(path: &Path, dir: &Path, prefix: &str) -> bool {
+    path.parent() == Some(dir)
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+}
+
+impl Bounds {
+    /// Those of `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the location of the store cannot be determined.
+    fn of(scope: Scope) -> Result<Self> {
+        let store = local::get_store_base_dir(scope)?;
+        let mut roots = Vec::new();
+        let mut project = None;
+        match scope {
+            Scope::System => {
+                roots.push(zoi_core::sysroot::apply_sysroot("/"));
+                roots.push(utils::get_system_data_dir());
+            }
+            Scope::User => {
+                // With what is next to Zoi's: the shells' completions.
+                let data = utils::get_user_data_dir()?;
+                roots.extend(data.parent().map(Path::to_path_buf));
+                roots.push(utils::get_user_bin_dir()?);
+                roots.extend(utils::get_target_user_home());
+            }
+            Scope::Project => {
+                let dir = std::env::current_dir()?;
+                roots.push(dir.clone());
+                roots.extend(utils::get_target_user_home());
+                project = Some(dir);
+            }
+        }
+        Ok(Self {
+            store,
+            roots,
+            project
+        })
+    }
+
+    /// Whether an install can have changed the file or directory `path`.
+    fn has(&self, path: &Path) -> bool {
+        if !path.has_root()
+            || path.components().any(|part| part == Component::ParentDir)
+            || !self
+                .roots
+                .iter()
+                .any(|root| path.strip_prefix(root).is_ok_and(is_plain))
+        {
+            return false;
+        }
+        self.is_not_linked(path.parent().unwrap_or(path))
+    }
+
+    /// Whether the directory `dir`, if it is in the project, is really there.
+    fn is_not_linked(&self, dir: &Path) -> bool {
+        self.project.as_ref().is_none_or(|project| {
+            !dir.starts_with(project) || !utils::has_link_below(project, dir)
+        })
+    }
+
+    /// Whether `change` is one of a package in the store.
+    fn has_store_change(&self, change: &StoreChange) -> bool {
+        let Some(package_dir) = change.version_dir.parent() else {
+            return false;
+        };
+        let is_dir_name = |path: &Path| {
+            path.file_name().is_some_and(|name| {
+                !name.to_string_lossy().starts_with('.') && name != "latest"
+            })
+        };
+        package_dir.parent() == Some(self.store.as_path())
+            && is_dir_name(package_dir)
+            && is_dir_name(&change.version_dir)
+            && self.is_not_linked(&change.version_dir)
+            && is_named(&change.staging, package_dir, STAGING_PREFIX)
+            && change.holder.as_ref().is_none_or(|holder| {
+                is_named(holder, package_dir, HOLDER_PREFIX)
+            })
+            && change.latest.as_ref().is_none_or(|version| {
+                utils::validate_path_component(version).is_ok()
+            })
+            && change.merged.as_ref().is_none_or(|merged| {
+                merged.added.iter().chain(&merged.created).all(|path| {
+                    let placed = change.version_dir.join(path);
+                    is_plain(path)
+                        && self.is_not_linked(
+                            placed.parent().unwrap_or(&change.version_dir)
+                        )
+                })
+            })
+    }
+
+    /// Takes everything out of `changes` that is somewhere else, and returns
+    /// it.
+    fn confine(&self, changes: &mut Changes) -> Vec<PathBuf> {
+        let mut outside = Vec::new();
+        for paths in [&mut changes.created, &mut changes.created_dirs] {
+            outside.extend(paths.extract_if(.., |path| !self.has(path)));
+        }
+        let (start, end) = SAVED;
+        outside.extend(
+            changes
+                .replaced
+                .extract_if(.., |Replaced { path, saved }| {
+                    !self.has(path)
+                        || path.parent().is_none_or(|dir| {
+                            !is_named(saved, dir, start)
+                                || !saved.to_string_lossy().ends_with(end)
+                        })
+                })
+                .map(|replaced| replaced.path)
+        );
+        if let Some(change) = changes
+            .store
+            .take_if(|change| !self.has_store_change(change))
+        {
+            outside.push(change.version_dir);
+        }
+        outside
+    }
+}
+
 /// The changes of the install of one package. Dropped without
 /// [`Journal::commit`], they are undone.
 ///
 /// The default one is not written to the disk.
 #[derive(Default)]
 pub struct Journal {
-    /// The directory it is written in, from the first change on.
-    dir: Option<PathBuf>,
+    /// Where it is written, from the first change on.
+    place: Option<Place>,
     /// Its file, locked, once there is one.
     file: Option<(PathBuf, File)>,
     /// The changes so far.
@@ -386,13 +552,13 @@ impl Journal {
         if let Err(e) = recover(scope) {
             eprintln!("{} {e:#}", "Warning:".yellow());
         }
-        Ok(Self::written_in(directory(scope)?))
+        Ok(Self::written_in(Place::of(scope)?))
     }
 
-    /// A journal written in `dir`.
-    fn written_in(dir: PathBuf) -> Self {
+    /// A journal written in `place`.
+    fn written_in(place: Place) -> Self {
         Self {
-            dir: Some(dir),
+            place: Some(place),
             file: None,
             changes: Changes::default(),
             seen: HashSet::new(),
@@ -512,9 +678,9 @@ impl Journal {
     /// Adds `line` to the file and waits until it is on the disk. The first
     /// one creates the file.
     fn append(&mut self, line: &Line) -> Result<()> {
-        let Some(dir) = &self.dir else {
+        if self.place.is_none() && self.file.is_none() {
             return Ok(());
-        };
+        }
         let mut data = serde_json::to_vec(line)?;
         data.push(b'\n');
         if let Some((_, file)) = &mut self.file {
@@ -522,6 +688,9 @@ impl Journal {
             file.sync_data()?;
             return Ok(());
         }
+        let Some(Place { dir, prefix }) = &self.place else {
+            return Ok(());
+        };
         fs::create_dir_all(dir)?;
         let mut temp = tempfile::Builder::new().prefix(NEW).tempfile_in(dir)?;
         // Locked before it gets the name `recover` looks for.
@@ -534,7 +703,7 @@ impl Journal {
             .and_then(|name| name.to_str())
             .map(|name| name.trim_start_matches(NEW).to_string())
             .ok_or_else(|| anyhow!("the temporary file has no name"))?;
-        let path = dir.join(format!("{name}.{EXTENSION}"));
+        let path = dir.join(format!("{prefix}{name}.{EXTENSION}"));
         let file = temp.persist_noclobber(&path).map_err(|e| e.error)?;
         #[cfg(unix)]
         let _ = File::open(dir).and_then(|dir| dir.sync_all());
@@ -596,21 +765,48 @@ fn saved_name() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!(".zoi-old-{nanos:x}-{}-{number}.tmp", std::process::id())
+    let (start, end) = SAVED;
+    format!("{start}{nanos:x}-{}-{number}{end}", std::process::id())
 }
 
-/// Where the journals of `scope` are.
-fn directory(scope: Scope) -> Result<PathBuf> {
-    Ok(local::get_store_base_dir(scope)?.join(DIR))
+/// Where the journals of a scope are.
+struct Place {
+    /// The directory.
+    dir: PathBuf,
+    /// The start of their names. Those of all projects are in one directory.
+    prefix: String
 }
 
-/// The journals in the store of `scope`, also those in use.
+impl Place {
+    /// Where those of `scope` are.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the location cannot be determined.
+    fn of(scope: Scope) -> Result<Self> {
+        if scope != Scope::Project {
+            return Ok(Self {
+                dir: local::get_store_base_dir(scope)?.join(DIR),
+                prefix: String::new()
+            });
+        }
+        let project = std::env::current_dir()?.canonicalize()?;
+        let hash =
+            project_trust::content_hash(project.as_os_str().as_encoded_bytes());
+        Ok(Self {
+            dir: utils::get_user_state_dir()?.join(PROJECTS_DIR),
+            prefix: format!("{hash}-")
+        })
+    }
+}
+
+/// The journals of `scope`, also those in use.
 ///
 /// # Errors
 ///
 /// Returns an error if the directory cannot be read.
 fn journals(scope: Scope) -> Result<Vec<PathBuf>> {
-    let dir = directory(scope)?;
+    let Place { dir, prefix } = Place::of(scope)?;
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -622,13 +818,16 @@ fn journals(scope: Scope) -> Result<Vec<PathBuf>> {
     let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION))
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == EXTENSION)
+                && is_named(path, &dir, &prefix)
+        })
         .collect();
     found.sort();
     Ok(found)
 }
 
-/// Whether there is a journal in the store of `scope`: of an install that is
+/// Whether there is a journal of `scope`: of an install that is
 /// running, or one [`recover`] has to undo.
 #[must_use]
 pub fn is_waiting(scope: Scope) -> bool {
@@ -639,14 +838,22 @@ pub fn is_waiting(scope: Scope) -> bool {
 /// running are left alone. Changes system files, so for system scope it runs
 /// as root.
 ///
+/// Only what is in the places of the scope is changed. Anything else a
+/// journal lists is left as it is and named in a warning.
+///
 /// # Errors
 ///
 /// Returns an error if a journal cannot be read or a change cannot be undone.
 /// The others are undone, and this one is tried again the next time.
 pub fn recover(scope: Scope) -> Result<()> {
     let mut problems = Vec::new();
-    for path in journals(scope)? {
-        if let Err(e) = recover_one(&path) {
+    let found = journals(scope)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let bounds = Bounds::of(scope)?;
+    for path in found {
+        if let Err(e) = recover_one(&path, &bounds) {
             problems.push(format!("{e:#} ({})", path.display()));
         }
     }
@@ -659,8 +866,14 @@ pub fn recover(scope: Scope) -> Result<()> {
     ))
 }
 
-/// Undoes the changes in the journal at `path`, unless it is in use.
-fn recover_one(path: &Path) -> Result<()> {
+/// Undoes the changes in the journal at `path` that are within `bounds`,
+/// unless it is in use.
+///
+/// # Errors
+///
+/// Returns an error if it is somebody else's, cannot be read, or a change
+/// cannot be undone.
+fn recover_one(path: &Path, bounds: &Bounds) -> Result<()> {
     let mut file =
         match fs::OpenOptions::new().read(true).write(true).open(path) {
             Ok(file) => file,
@@ -676,15 +889,27 @@ fn recover_one(path: &Path) -> Result<()> {
     if !exists(path) {
         return Ok(());
     }
+    // Nobody else may say what is removed.
+    if !utils::is_own_file(&file.metadata()?) {
+        return Err(anyhow!("the journal belongs to another user"));
+    }
     let mut content = Vec::new();
     file.read_to_end(&mut content)?;
-    let (changes, done, length) = parse(&content)?;
+    let (mut changes, done, length) = parse(&content)?;
     file.set_len(length)?;
     file.seek(SeekFrom::End(0))?;
-    changes.remove_temporary();
     let label = changes.label();
+    for left in bounds.confine(&mut changes) {
+        eprintln!(
+            "{} The interrupted install of {label} lists {}, which is not \
+             where it installs files. It is left as it is.",
+            "Warning:".yellow(),
+            left.display()
+        );
+    }
+    changes.remove_temporary();
     let mut journal = Journal {
-        dir: path.parent().map(Path::to_path_buf),
+        place: None,
         file: Some((path.to_path_buf(), file)),
         changes,
         seen: HashSet::new(),
@@ -733,7 +958,19 @@ mod tests {
 
     /// A journal written to `root/journal`.
     fn journal(root: &Path) -> Journal {
-        Journal::written_in(root.join("journal"))
+        Journal::written_in(Place {
+            dir: root.join("journal"),
+            prefix: String::new()
+        })
+    }
+
+    /// Everything below `root`, which is the store, too.
+    fn below(root: &Path) -> Bounds {
+        Bounds {
+            store: root.to_path_buf(),
+            roots: vec![root.to_path_buf()],
+            project: None
+        }
     }
 
     /// Ends `journal` as a crash does: nothing is undone, its lock is gone.
@@ -786,7 +1023,7 @@ mod tests {
         let path = crash(install);
         assert_eq!(read(&old), "replaced");
 
-        recover_one(&path).expect("undone");
+        recover_one(&path, &below(root.path())).expect("undone");
         assert_eq!(read(&old), "old");
         assert_eq!(names(&etc), ["old"]);
         assert!(!path.exists());
@@ -818,7 +1055,7 @@ mod tests {
         fs::write(etc.join(format!("a/.zoi-{other}-x.tmp")), "").expect("w");
         fs::write(etc.join(format!(".zoi-{other}9-x.tmp")), "").expect("w");
 
-        recover_one(&path).expect("undone");
+        recover_one(&path, &below(root.path())).expect("undone");
         assert_eq!(names(&etc), [format!(".zoi-{other}9-x.tmp")]);
     }
 
@@ -832,7 +1069,7 @@ mod tests {
         install
             .plan(&[etc.join("old"), etc.join("new")], &[])
             .expect("written");
-        recover_one(&crash(install)).expect("undone");
+        recover_one(&crash(install), &below(root.path())).expect("undone");
         assert_eq!(read(&etc.join("old")), "old");
         assert_eq!(names(&etc), ["old"]);
     }
@@ -845,7 +1082,7 @@ mod tests {
         install.before_write(&file).expect("written");
         fs::write(&file, "new").expect("write");
         let path = install.file.as_ref().expect("written").0.clone();
-        recover_one(&path).expect("skipped");
+        recover_one(&path, &below(root.path())).expect("skipped");
         assert_eq!(read(&file), "new");
         install.commit();
         assert_eq!(read(&file), "new");
@@ -864,7 +1101,7 @@ mod tests {
         fs::write(etc.join("temp"), "new").expect("write");
         fs::rename(etc.join("temp"), &file).expect("rename");
         install.append(&Line::Done).expect("written");
-        recover_one(&crash(install)).expect("cleaned up");
+        recover_one(&crash(install), &below(root.path())).expect("cleaned up");
         assert_eq!(read(&file), "new");
         assert_eq!(names(&etc), ["file"]);
     }
@@ -888,7 +1125,7 @@ mod tests {
         let mut damaged = b"garbage\n".to_vec();
         damaged.extend_from_slice(&whole);
         fs::write(&path, damaged).expect("write");
-        assert!(recover_one(&path).is_err());
+        assert!(recover_one(&path, &below(root.path())).is_err());
         assert!(path.exists(), "it is not thrown away");
         assert_eq!(read(&file), "new");
     }
@@ -923,7 +1160,7 @@ mod tests {
             if placed {
                 fs::rename(&staging, &version_dir).expect("rename");
             }
-            recover_one(&crash(install)).expect("undone");
+            recover_one(&crash(install), &below(root.path())).expect("undone");
             assert_eq!(read(&version_dir.join("file")), "old");
             assert_eq!(names(&package), ["1.0-1", "file"]);
         }
@@ -969,10 +1206,175 @@ mod tests {
         fs::rename(staging.join("first"), version_dir.join("first"))
             .expect("rename");
         install.changes.undo().expect("undone");
-        recover_one(&crash(install)).expect("undone again");
+        recover_one(&crash(install), &below(root.path()))
+            .expect("undone again");
         for file in ["first", "second", "other"] {
             assert_eq!(read(&version_dir.join(file)), "old", "{file}");
         }
         assert_eq!(names(&package), ["1.0-1", "first", "other", "second"]);
+    }
+
+    /// Writes `changes` as a journal that was left, and recovers from it
+    /// within `bounds`.
+    fn recover_from(dir: &Path, changes: Changes, bounds: &Bounds) {
+        let mut install = Journal::written_in(Place {
+            dir: dir.to_path_buf(),
+            prefix: String::new()
+        });
+        install.record(changes).expect("written");
+        let path = crash(install);
+        recover_one(&path, bounds).expect("recovered");
+        assert!(!path.exists());
+    }
+
+    /// Whatever a journal says, files outside of the scope's places are not
+    /// touched, and what is in them is still undone.
+    #[test]
+    fn nothing_outside_the_bounds_is_changed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let root = tmp.path().join("root");
+        let store = root.join("store");
+        let package = store.join("id-app");
+        fs::create_dir_all(home.join("dir/empty")).expect("mkdir");
+        fs::create_dir_all(package.join("1.0-1")).expect("mkdir");
+        for file in ["key", "rc", ".zoi-old-1.tmp", ".zoi-1-x"] {
+            fs::write(home.join(file), file).expect("write");
+        }
+        fs::write(root.join("mine"), "").expect("write");
+        fs::write(root.join("kept"), "").expect("write");
+        let before = names(&home);
+        let bounds = Bounds {
+            store,
+            roots: vec![root.clone()],
+            project: None
+        };
+        let journals = tmp.path().join("journal");
+
+        let replaced = |path: PathBuf, saved: PathBuf| Replaced { path, saved };
+        recover_from(
+            &journals,
+            Changes {
+                pid: Some(1),
+                created: vec![
+                    home.join("key"),
+                    root.join("../home/rc"),
+                    root.join("mine"),
+                    root.clone(),
+                    PathBuf::from("mine"),
+                ],
+                replaced: vec![
+                    replaced(home.join("rc"), home.join(".zoi-old-1.tmp")),
+                    replaced(root.join("kept"), home.join("key")),
+                    replaced(root.join("kept"), root.join("mine")),
+                ],
+                created_dirs: vec![home.join("dir/empty")],
+                store: None
+            },
+            &bounds
+        );
+        assert_eq!(names(&home), before);
+        assert!(!root.join("mine").exists(), "this one is undone");
+        assert!(root.join("kept").exists());
+
+        let change = |version_dir: &Path| StoreChange {
+            version_dir: version_dir.to_path_buf(),
+            staging: package.join(".tmp-install-x"),
+            latest: None,
+            fresh: true,
+            holder: None,
+            merged: None
+        };
+        let good = package.join("1.0-1");
+        let merged = |path: &str| {
+            Some(Merged {
+                added: vec![PathBuf::from(path)],
+                created: Vec::new()
+            })
+        };
+        let changes = [
+            change(&home),
+            change(&home.join("dir/empty")),
+            change(&package),
+            change(&package.join("../../../home")),
+            StoreChange {
+                staging: home.join("dir"),
+                ..change(&good)
+            },
+            StoreChange {
+                holder: Some(home.join(".tmp-previous-x")),
+                ..change(&good)
+            },
+            StoreChange {
+                latest: Some("../..".to_string()),
+                ..change(&good)
+            },
+            StoreChange {
+                merged: merged("../../../../home/key"),
+                ..change(&good)
+            },
+            StoreChange {
+                merged: merged(&home.join("key").to_string_lossy()),
+                ..change(&good)
+            }
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            recover_from(
+                &journals,
+                Changes {
+                    store: Some(Box::new(change)),
+                    ..Changes::default()
+                },
+                &bounds
+            );
+            assert_eq!(names(&home), before, "{index}");
+            assert!(good.is_dir(), "{index}");
+        }
+        recover_from(
+            &journals,
+            Changes {
+                store: Some(Box::new(change(&good))),
+                ..Changes::default()
+            },
+            &bounds
+        );
+        assert!(!good.exists(), "this one is undone");
+    }
+
+    /// A link in a project may have come with its checkout.
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_project_are_not_followed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        let store = project.join(".zoi/pkgs/store");
+        fs::create_dir_all(home.join("id-app/1.0-1")).expect("mkdir");
+        fs::write(home.join("file"), "").expect("write");
+        fs::create_dir_all(project.join(".zoi/pkgs")).expect("mkdir");
+        std::os::unix::fs::symlink(&home, &store).expect("link");
+        let before = names(&home);
+        let package = store.join("id-app");
+        recover_from(
+            &tmp.path().join("journal"),
+            Changes {
+                created: vec![store.join("file")],
+                store: Some(Box::new(StoreChange {
+                    version_dir: package.join("1.0-1"),
+                    staging: package.join(".tmp-install-x"),
+                    latest: None,
+                    fresh: true,
+                    holder: None,
+                    merged: None
+                })),
+                ..Changes::default()
+            },
+            &Bounds {
+                store,
+                roots: vec![project.clone()],
+                project: Some(project)
+            }
+        );
+        assert_eq!(names(&home), before);
     }
 }

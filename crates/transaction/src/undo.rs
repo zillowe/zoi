@@ -355,29 +355,67 @@ fn find_builds(
         old.sub_package.as_deref(),
         &old.store_version()
     );
-    let (graph, _) = resolve_dependency_graph(
-        std::slice::from_ref(&source),
-        Some(old.scope),
-        true,
-        true,
-        false,
-        None,
-        true,
-        None
-    )?;
-    let root = graph
-        .nodes
-        .iter()
-        .find(|(_, node)| is_build(node, old))
-        .map(|(id, _)| id.clone())
-        .ok_or_else(|| anyhow!("no archive of this build was found"))?;
-
+    let resolve = |sources: &[String]| {
+        resolve_dependency_graph(
+            sources,
+            Some(old.scope),
+            true,
+            true,
+            false,
+            None,
+            true,
+            None
+        )
+        .map(|(graph, _)| graph)
+    };
     // The build as it was: the options chosen then, not today's defaults.
     let had: Vec<PackageKey> = old
         .installed_dependencies
         .iter()
         .filter_map(|dep| dependency_key(dep))
         .collect();
+    let mut graph = resolve(std::slice::from_ref(&source))?;
+    let chosen = missing_choices(old, &graph.nodes, restored)?;
+    if !chosen.is_empty() {
+        let with = |chosen: &mut dyn Iterator<Item = String>| -> Vec<String> {
+            std::iter::once(source.clone()).chain(chosen).collect()
+        };
+        // At the version it had, else at one there is now.
+        graph = resolve(&with(&mut chosen.iter().map(|(_, dep)| dep.clone())))
+            .or_else(|_| {
+                resolve(&with(&mut chosen.iter().map(|(key, _)| {
+                    let (handle, repo, name, sub) = key;
+                    let sub = sub
+                        .as_ref()
+                        .map_or_else(String::new, |sub| format!(":{sub}"));
+                    format!("#{handle}@{repo}/{name}{sub}")
+                })))
+            })
+            .context("a dependency that was chosen for it is missing")?;
+    }
+    let root = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| is_build(node, old))
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| anyhow!("no archive of this build was found"))?;
+    // They were asked for by name here, but it is this build that needs them.
+    for (id, node) in &mut graph.nodes {
+        let key = node_key(node);
+        if *id != root
+            && chosen.iter().any(|(dep, _)| dependency_matches(dep, &key))
+        {
+            node.reason = types::InstallReason::Dependency {
+                parent: source.clone()
+            };
+            graph
+                .adj
+                .entry(root.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+    }
+
     let mut wanted = HashMap::new();
     let mut open = vec![root.clone()];
     while let Some(id) = open.pop() {
@@ -433,6 +471,43 @@ fn find_builds(
     Ok(builds)
 }
 
+/// The dependencies `old` had that resolving it again did not bring
+/// (`nodes`), as an optional one that was chosen, and that are not installed
+/// or restored by an earlier step either. Each with its source.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn missing_choices(
+    old: &types::InstallManifest,
+    nodes: &HashMap<String, InstallNode>,
+    restored: &[PackageKey]
+) -> Result<Vec<(PackageKey, String)>> {
+    let mut missing = Vec::new();
+    for dep in &old.installed_dependencies {
+        let Some(key) = dependency_key(dep) else {
+            continue;
+        };
+        let is_known = nodes
+            .values()
+            .any(|node| dependency_matches(&key, &node_key(node)))
+            || restored.iter().any(|other| dependency_matches(&key, other));
+        if is_known || is_in_scopes(&key.1, &key.2, key.3.clone(), SCOPES)? {
+            continue;
+        }
+        let source = dep.trim_start_matches("zoi:").trim().to_string();
+        missing.push((key, source));
+    }
+    Ok(missing)
+}
+
+/// Every scope a package can be installed in.
+const SCOPES: [types::Scope; 3] = [
+    types::Scope::Project,
+    types::Scope::User,
+    types::Scope::System
+];
+
 /// The identity of the package `node` installs.
 fn node_key(node: &InstallNode) -> PackageKey {
     (
@@ -463,15 +538,35 @@ fn is_build(node: &InstallNode, manifest: &types::InstallManifest) -> bool {
 ///
 /// Returns an error if the installed packages cannot be read.
 fn is_installed(node: &InstallNode) -> Result<bool> {
+    let allowed = node.pkg.scopes.iter().flatten().copied();
+    is_in_scopes(
+        &node.pkg.repo,
+        &node.pkg.name,
+        node.sub_package.clone(),
+        std::iter::once(node.pkg.scope).chain(allowed)
+    )
+}
+
+/// Whether the package `name` of `repo`, or its sub-package, is installed in
+/// one of `scopes`, at any version.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn is_in_scopes(
+    repo: &str,
+    name: &str,
+    sub_package: Option<String>,
+    scopes: impl IntoIterator<Item = types::Scope>
+) -> Result<bool> {
     let request = resolve::PackageRequest {
         handle: None,
-        repo: (!node.pkg.repo.is_empty()).then(|| node.pkg.repo.to_lowercase()),
-        name: node.pkg.name.to_lowercase(),
-        sub_package: node.sub_package.clone(),
+        repo: (!repo.is_empty()).then(|| repo.to_lowercase()),
+        name: name.to_lowercase(),
+        sub_package,
         version_spec: None
     };
-    let allowed = node.pkg.scopes.iter().flatten().copied();
-    for scope in std::iter::once(node.pkg.scope).chain(allowed) {
+    for scope in scopes {
         if !local::find_installed_manifests_matching(&request, scope)?
             .is_empty()
         {

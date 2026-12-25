@@ -856,15 +856,23 @@ pub fn set_up(
     let esp_kept = layout.partitions.iter().any(|p| {
         !p.format && find(details, &p.partition).is_some_and(|t| is(t, ESP))
     });
+    let mut encrypted_swaps = 0;
     for part in mounts {
         let table_part = find(details, &part.partition);
         if let Some(uuid) = random_key_swap(layout, details, part) {
-            result.crypttab = Some(format!(
-                "swap PARTUUID={uuid} /dev/urandom \
-                 swap,nofail,cipher=aes-xts-plain64,size=512\n"
-            ));
+            encrypted_swaps += 1;
+            let name = match encrypted_swaps {
+                1 => "swap".to_string(),
+                number => format!("swap{number}")
+            };
+            let crypttab = result.crypttab.get_or_insert_default();
+            let _ = writeln!(
+                crypttab,
+                "{name} PARTUUID={uuid} /dev/urandom \
+                 swap,nofail,cipher=aes-xts-plain64,size=512"
+            );
             result.filesystems.push(MountedFs {
-                device: "/dev/mapper/swap".to_string(),
+                device: format!("/dev/mapper/{name}"),
                 mount: "none".to_string(),
                 fstype: "swap".to_string(),
                 options: "defaults,nofail".to_string()
@@ -1433,6 +1441,52 @@ mod tests {
             crypttab.starts_with("swap PARTUUID=dddd-4 /dev/urandom swap,"),
             "{crypttab}"
         );
+    }
+
+    #[test]
+    fn every_encrypted_swap_has_a_name_of_its_own() {
+        let mut details = laid_out();
+        let mut second =
+            details.table.partitions.last().cloned().expect("swap");
+        second.node = "/dev/vda5".to_string();
+        second.uuid = Some("eeee-5".to_string());
+        details.table.partitions.push(second);
+        let mut layout = prefill(&details, Bootloader::SystemdBoot);
+        layout.encrypt = true;
+        layout
+            .partitions
+            .retain(|p| p.partition != "PARTUUID=eeee-5");
+        layout.partitions.push(ManualPartition {
+            partition: "PARTUUID=eeee-5".to_string(),
+            mount: ManualMount::Swap,
+            filesystem: None,
+            format: true,
+            format_anyway: false
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let result = set_up(
+            &mut Runner::new(true, Some(dir.path())),
+            &layout,
+            &details,
+            Some("secret"),
+            false,
+            "parlex",
+            &dir.path().join("mnt")
+        )
+        .expect("dry run");
+        let crypttab = result.crypttab.unwrap_or_default();
+        let opened: Vec<String> = crypttab
+            .lines()
+            .map(|l| l.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(opened, ["swap PARTUUID=dddd-4", "swap2 PARTUUID=eeee-5"]);
+        let used: Vec<&str> = result
+            .filesystems
+            .iter()
+            .filter(|f| f.fstype == "swap")
+            .map(|f| f.device.as_str())
+            .collect();
+        assert_eq!(used, ["/dev/mapper/swap", "/dev/mapper/swap2"]);
     }
 
     #[test]

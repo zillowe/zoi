@@ -249,3 +249,39 @@ fn a_snapshot_is_named_with_the_generation_after_it() {
     manager.set_snapshot(second, 7).expect("record");
     assert_eq!(manager.snapshot_after(first).expect("found"), (7, second));
 }
+
+/// A rollback that leaves one out would restore something else.
+#[test]
+fn a_damaged_record_is_not_skipped_by_a_rollback() {
+    let dir = tempdir().expect("temp dir");
+    let manager = GenerationManager::with_root(dir.path().join("generations"))
+        .expect("store");
+    for id in 1..=3 {
+        manager.create_generation(Vec::new()).expect("create");
+        manager.set_snapshot(id, id + 10).expect("record");
+    }
+    let ids = |first, last| -> Vec<u32> {
+        let range = manager.read_range(first, last).expect("range");
+        range.iter().map(|g| g.id).collect()
+    };
+    assert_eq!(ids(1, 3), [1, 2, 3]);
+    let last = manager.snapshot_after(3).expect_err("nothing after it");
+    assert!(last.to_string().contains("none was taken"), "{last}");
+
+    fs::write(manager.root.join("2/generation.json"), "{\"id\": 2,")
+        .expect("damage");
+    for error in [
+        manager
+            .snapshot_after(1)
+            .expect_err("13 holds generation 2"),
+        manager.read_range(1, 3).expect_err("2 is not known")
+    ] {
+        assert!(error.to_string().contains("generation 2"), "{error}");
+    }
+
+    // One that was pruned is not known either.
+    fs::remove_dir_all(manager.root.join("2")).expect("prune");
+    assert!(manager.snapshot_after(1).is_err());
+    assert!(manager.read_range(1, 3).is_err());
+    assert_eq!(manager.snapshot_of(3).ok(), None);
+}

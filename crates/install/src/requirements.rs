@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use zoi_core::types::InstallManifest;
+use zoi_core::types::{InstallManifest, Scope};
 use zoi_deps::DepExpr;
 use zoi_resolver::resolve::{self, PackageRequest};
 
@@ -50,6 +50,8 @@ pub fn describe(broken: &[BrokenRequirement]) -> String {
 /// A package on the system, before or after the transaction.
 #[derive(Clone, Copy)]
 struct Build<'a> {
+    /// The scope it is in.
+    scope: Scope,
     /// Its repository.
     repo: &'a str,
     /// Its name.
@@ -92,27 +94,55 @@ fn versioned_request(term: &str) -> Option<(PackageRequest, String)> {
     Some((request, version))
 }
 
-/// Whether `builds` meet the dependency `expr`. A term about a package that
-/// is not among them is met: something else provides it. `present` are the
-/// keys of the installed packages, for conditions.
+/// How far a scope reaches: a package only finds those in its own scope and
+/// in ones that reach further.
+fn reach(scope: Scope) -> u8 {
+    match scope {
+        Scope::Project => 0,
+        Scope::User => 1,
+        Scope::System => 2
+    }
+}
+
+/// Those of `builds` that a package in `scope` gets when it asks for
+/// `request`: of the scopes it finds packages in, the closest one that has
+/// any counts.
+fn builds_for<'b, 'a>(
+    builds: &'b [Build<'a>],
+    request: &PackageRequest,
+    scope: Scope
+) -> Vec<&'b Build<'a>> {
+    let mut found: Vec<_> = builds
+        .iter()
+        .filter(|build| {
+            reach(build.scope) >= reach(scope) && build.is_asked_for(request)
+        })
+        .collect();
+    let closest = found.iter().map(|build| reach(build.scope)).min();
+    found.retain(|build| Some(reach(build.scope)) == closest);
+    found
+}
+
+/// Whether `builds` meet the dependency `expr` of a package in `scope`. A
+/// term about a package that is not among them is met: something else
+/// provides it. `present` are the keys of the installed packages, for
+/// conditions.
 fn is_met<S: std::hash::BuildHasher>(
     expr: &DepExpr,
+    scope: Scope,
     builds: &[Build<'_>],
     present: &std::collections::HashSet<String, S>
 ) -> bool {
-    let met = |expr: &DepExpr| is_met(expr, builds, present);
+    let met = |expr: &DepExpr| is_met(expr, scope, builds, present);
     let branch = |chosen: Option<&DepExpr>| chosen.is_none_or(met);
     match expr {
         DepExpr::Term(term) => {
             let Some((request, version)) = versioned_request(term) else {
                 return true;
             };
-            let mut asked = builds
-                .iter()
-                .filter(|build| build.is_asked_for(&request))
-                .peekable();
-            asked.peek().is_none()
-                || asked.any(|build| {
+            let asked = builds_for(builds, &request, scope);
+            asked.is_empty()
+                || asked.iter().any(|build| {
                     build_in_range(build.version, build.epoch, Some(&version))
                 })
         }
@@ -142,6 +172,9 @@ fn is_met<S: std::hash::BuildHasher>(
 /// The requirements of packages in `installed` that are met now and would
 /// not be once `nodes` are installed over them.
 ///
+/// A requirement is about the package in the scope closest to the one that
+/// has it: a system package does not use a user's copy.
+///
 /// Packages that `nodes` replace are left out: the solver looked after what
 /// their new builds need. So is a requirement that is not met now either.
 #[must_use]
@@ -156,6 +189,7 @@ pub fn broken_requirements<S: std::hash::BuildHasher>(
     let mut staying = Vec::new();
     for manifest in installed {
         let build = Build {
+            scope: manifest.scope,
             repo: &manifest.repo,
             name: &manifest.name,
             sub: manifest.sub_package.as_deref(),
@@ -194,8 +228,9 @@ pub fn broken_requirements<S: std::hash::BuildHasher>(
             let Ok(expr) = entry_expr(entry) else {
                 continue;
             };
-            if is_met(&expr, &after, &present)
-                || !is_met(&expr, &before, &present)
+            let scope = manifest.scope;
+            if is_met(&expr, scope, &after, &present)
+                || !is_met(&expr, scope, &before, &present)
             {
                 continue;
             }
@@ -205,6 +240,9 @@ pub fn broken_requirements<S: std::hash::BuildHasher>(
                     expr.terms().into_iter().filter_map(versioned_request).any(
                         |(request, version)| {
                             build.is_asked_for(&request)
+                                && builds_for(&after, &request, scope)
+                                    .iter()
+                                    .any(|used| used.scope == build.scope)
                                 && !build_in_range(
                                     build.version,
                                     build.epoch,
@@ -239,4 +277,40 @@ pub fn broken_requirements<S: std::hash::BuildHasher>(
         ))
     });
     broken
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A system package needs the system's copy of a library. That a user
+    /// has another one changes nothing for it, but does for the user's own.
+    #[test]
+    fn each_package_uses_the_closest_copy() {
+        let expr =
+            entry_expr("zoi:@core/lib@<2").expect("a dependency expression");
+        let present = std::collections::HashSet::<String>::new();
+        let lib = |scope: Scope, version: &'static str| Build {
+            scope,
+            repo: "core",
+            name: "lib",
+            sub: None,
+            epoch: 0,
+            version
+        };
+        let met = |scope: Scope, user: &'static str, system: &'static str| {
+            let builds = [lib(Scope::User, user), lib(Scope::System, system)];
+            is_met(&expr, scope, &builds, &present)
+        };
+        assert!(met(Scope::System, "2.0", "1.0"));
+        assert!(!met(Scope::System, "1.0", "2.0"));
+        assert!(met(Scope::User, "1.0", "2.0"));
+        assert!(!met(Scope::User, "2.0", "1.0"));
+        assert!(met(Scope::Project, "1.0", "2.0"));
+
+        let only_system = [lib(Scope::System, "2.0")];
+        assert!(!is_met(&expr, Scope::User, &only_system, &present));
+        let only_user = [lib(Scope::User, "2.0")];
+        assert!(is_met(&expr, Scope::System, &only_user, &present));
+    }
 }

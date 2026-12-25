@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::status::{AtBoot, LogLine, LogQuery, State, UnitStatus};
 use super::{Action, Target, Unit, output, remove_unit_links, run};
 use crate::types::Service;
-use crate::{sysroot, utils};
+use crate::{atomic, sysroot, utils};
 
 /// The endings of unit names; a name without one is a service.
 const UNIT_TYPES: &[&str] = &[
@@ -100,6 +100,22 @@ fn home() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("Could not find the home directory"))
 }
 
+/// Where the target system has `path`. In another root, links are read as the
+/// system there reads them, not as the running one does.
+pub(super) fn in_target(path: PathBuf) -> PathBuf {
+    let path = sysroot::apply_sysroot(path);
+    if sysroot::get_sysroot().is_some() {
+        atomic::follow(&path)
+    } else {
+        path
+    }
+}
+
+/// Reads a unit file of the target system. An alias stands for its unit.
+pub(super) fn read_unit(path: &Path) -> std::io::Result<String> {
+    fs::read_to_string(atomic::follow(path))
+}
+
 /// The directories the administrator (or the user) sets units up in, the
 /// strongest first.
 fn config_dirs(user: bool) -> Result<Vec<PathBuf>> {
@@ -111,16 +127,14 @@ fn config_dirs(user: bool) -> Result<Vec<PathBuf>> {
     } else {
         vec![PathBuf::from("/etc/systemd/system")]
     };
-    Ok(dirs.into_iter().map(sysroot::apply_sysroot).collect())
+    Ok(dirs.into_iter().map(in_target).collect())
 }
 
 /// Every directory systemd loads units from, the strongest first.
 fn unit_dirs(user: bool) -> Result<Vec<PathBuf>> {
     let mut dirs = config_dirs(user)?;
     if user {
-        dirs.push(sysroot::apply_sysroot(
-            home()?.join(".local/share/systemd/user")
-        ));
+        dirs.push(in_target(home()?.join(".local/share/systemd/user")));
     }
     let kind = if user { "user" } else { "system" };
     for parent in [
@@ -129,7 +143,11 @@ fn unit_dirs(user: bool) -> Result<Vec<PathBuf>> {
         "/usr/lib/systemd",
         "/lib/systemd"
     ] {
-        dirs.push(sysroot::apply_sysroot(Path::new(parent).join(kind)));
+        let dir = in_target(Path::new(parent).join(kind));
+        // /lib is often a link to /usr/lib.
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
     }
     Ok(dirs)
 }
@@ -229,13 +247,7 @@ fn status_from_files(name: &str, user: bool) -> Result<UnitStatus> {
         return Ok(status);
     };
     status.loaded = true;
-    // An alias stands for its unit. An absolute one is meant from the
-    // target system's root.
-    let text = fs::read_to_string(&file).or_else(|_| {
-        fs::read_link(&file)
-            .and_then(|link| fs::read_to_string(sysroot::apply_sysroot(link)))
-    });
-    let text = text.unwrap_or_default();
+    let text = read_unit(&file).unwrap_or_default();
     status.enabled = if fs::read_link(&file)
         .is_ok_and(|target| target == Path::new("/dev/null"))
     {

@@ -304,6 +304,12 @@ pub struct Installer {
     pub leaving: bool,
     /// A package set is being looked for, to go on from the welcome screen.
     pub leaving_welcome: bool,
+    /// Offline package sets are being looked for, for the package source page:
+    /// also after it was left.
+    pub looking_for_sets: bool,
+    /// The number of the last read of a disk's partition table: what an
+    /// earlier one finds is out of date.
+    pub disk_read: u64,
     /// Drivers are being loaded.
     pub loading_drivers: bool,
     /// The keymap the live system is to have next.
@@ -465,6 +471,8 @@ impl Installer {
             reviewing: None,
             leaving: false,
             leaving_welcome: false,
+            looking_for_sets: false,
+            disk_read: 0,
             loading_drivers: false,
             keymap_wanted: None,
             keymap_loading: false,

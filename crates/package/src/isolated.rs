@@ -254,14 +254,18 @@ fn move_file(source: &Path, dest: &Path, name: &str) -> Result<()> {
         return Ok(());
     }
     // Another file system: copy under a temporary name, then rename.
-    let partial = dest.join(format!(".{name}.{}.part", std::process::id()));
-    let copied =
-        fs::copy(source, &partial).and_then(|_| fs::rename(&partial, &target));
-    if let Err(e) = copied {
-        let _ = fs::remove_file(&partial);
-        return Err(anyhow!("Could not write {}: {e}", target.display()));
-    }
-    Ok(())
+    let copy = || {
+        let mut partial = crate::archive::temporary_file(dest, name)?;
+        let mut source = fs::File::open(source)?;
+        std::io::copy(&mut source, partial.as_file_mut())?;
+        partial
+            .as_file()
+            .set_permissions(source.metadata()?.permissions())?;
+        std::io::Result::Ok(partial)
+    };
+    let partial = copy()
+        .map_err(|e| anyhow!("Could not write {}: {e}", target.display()))?;
+    crate::archive::move_into_place(partial, &target)
 }
 
 /// Signs one archive (see [`IsolatedOutput::deliver`]).

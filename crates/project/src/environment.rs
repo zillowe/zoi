@@ -515,15 +515,33 @@ pub fn render_changes(shell: Shell, changes: &[EnvChange]) -> String {
 pub fn export_shell(env_alias: Option<&str>, shell: Shell) -> Result<String> {
     let current = config::process_env();
     let mut unapproved = None;
+    let approved_target = |root: &Path| -> Result<Option<HookTarget>> {
+        if !crate::trust::is_approved(root)? {
+            return Ok(None);
+        }
+        let config = config::load_from(root)?;
+        hook_target(root, &config, env_alias).map(Some)
+    };
     let target = match config::find_project_root(&std::env::current_dir()?) {
-        Some(root) if !crate::trust::is_approved(&root)? => {
-            unapproved = Some(root);
-            None
-        }
-        Some(root) => {
-            let config = config::load_from(&root)?;
-            Some(hook_target(&root, &config, env_alias)?)
-        }
+        Some(root) => match approved_target(&root) {
+            Ok(None) => {
+                unapproved = Some(root);
+                None
+            }
+            Ok(target) => target,
+            // The project the shell came from is left all the same. While
+            // one's own `zoi.lua` is being edited, its settings stay.
+            Err(e)
+                if env_alias.is_none()
+                    && current
+                        .get(HOOK_ROOT_VAR)
+                        .is_some_and(|old| Path::new(old) != root) =>
+            {
+                eprintln!("zoi: {e:#}");
+                None
+            }
+            Err(e) => return Err(e)
+        },
         None if env_alias.is_some() => {
             return Err(anyhow!(
                 "No 'zoi.lua' found in this directory or above."
