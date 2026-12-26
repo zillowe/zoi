@@ -1,0 +1,8 @@
+# Used by CI's trial builds of the Media Writer (cargo --config): only whether
+# it builds and starts matters there, not how fast it runs.
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 0

@@ -101,7 +101,7 @@ mod unsupported {
     use zoi_media::drive::{Drive, DriveError, Drives, Identity, OpenDrive};
 
     /// Says that this system is not supported, whatever is asked.
-    pub struct NoDrives;
+    pub(super) struct NoDrives;
 
     /// The answer.
     fn no<T>() -> Result<T, DriveError> {

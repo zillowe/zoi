@@ -682,6 +682,8 @@ media-writer:zsync:
 # finds no drives yet. Started by hand, and nothing waits for it.
 .media_writer_trial:
   stage: build
+  # Not the tests, which take longer than some of these.
+  needs: []
   timeout: 3h
   variables:
     CARGO_PROFILE_DEV_DEBUG: "0"
@@ -706,28 +708,30 @@ media-writer:trial-macos:
     - target/aarch64-apple-darwin/debug/zoios-media-writer --version
     - cargo build -p zoios-media-writer --target x86_64-apple-darwin
 
-# On Windows itself: GPUI compiles its shaders with fxc.exe. Perl and NASM
-# build OpenSSL and aws-lc.
+# Two slow cores, and GitLab has no larger Windows runner: what was built is
+# kept for the next try, also when this one fails.
 media-writer:trial-windows-amd64:
   extends: .media_writer_trial
   tags:
     - saas-windows-medium-amd64
   variables:
     TARGET: x86_64-pc-windows-msvc
-    RUSTFLAGS: "-C target-feature=+crt-static"
+  cache:
+    key: target-$CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
+    fallback_keys:
+      - target-$CI_JOB_NAME_SLUG-main
+    paths:
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - target/
+    policy: pull-push
+    when: always
   before_script:
-    # OpenSSL's bindings are generated with libclang.
-    - choco install strawberryperl nasm llvm -y --no-progress
-    - $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
-    - Invoke-WebRequest -UseBasicParsing https://win.rustup.rs/x86_64 -OutFile rustup-init.exe
-    - .\rustup-init.exe -y --default-toolchain none
-    - $env:Path = "C:\Strawberry\perl\bin;C:\Program Files\NASM;C:\Program Files\LLVM\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
+    - .\scripts\media-writer-trial.ps1 prepare $env:TARGET
   script:
-    - rustup target add $env:TARGET
-    - cargo build -p zoios-media-writer --target $env:TARGET
-    - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    # A program for another processor cannot be started here.
-    - if ($env:TARGET -like "x86_64-*") { & "target\$env:TARGET\debug\zoios-media-writer.exe" --version }
+    - .\scripts\media-writer-trial.ps1 build $env:TARGET
+  after_script:
+    - .\scripts\media-writer-trial.ps1 trim $env:TARGET
 
 media-writer:trial-windows-arm64:
   extends: media-writer:trial-windows-amd64
