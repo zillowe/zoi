@@ -1640,7 +1640,7 @@ fn run_update_single_logic(
     if dry_run && !breaks.is_empty() {
         eprintln!("{}", broken_warning(&breaks));
     } else {
-        agree_to_broken(&breaks, yes)?;
+        accept_broken(&breaks, yes)?;
     }
 
     if !dry_run {
@@ -2296,7 +2296,7 @@ fn broken_warning(breaks: &[install::abi_check::PlannedBreak]) -> String {
 /// # Errors
 ///
 /// Returns an error if the user declines or cannot be asked.
-fn agree_to_broken(
+fn accept_broken(
     breaks: &[install::abi_check::PlannedBreak],
     yes: bool
 ) -> Result<()> {
@@ -2307,7 +2307,7 @@ fn agree_to_broken(
     if !allowed && (yes || !std::io::stdin().is_terminal()) {
         return Err(Code::Dependencies.mark(anyhow!(
             "The update would break installed packages, which --yes does not \
-             agree to:\n{}\nRun this in a terminal without --yes to be asked, \
+             accept:\n{}\nRun this in a terminal without --yes to be asked, \
              or allow it with --allow-broken.",
             install::abi_check::describe(breaks).trim_end()
         )));
@@ -3152,7 +3152,7 @@ fn download_upgrades(mut groups: Vec<UpgradeGroup>, yes: bool) -> Result<()> {
     if yes {
         let all = all_nodes(&groups);
         install::preflight::check_for_vulnerabilities(&all, yes)?;
-        agree_to_broken(&install::abi_check::planned_breaks(&all), yes)?;
+        accept_broken(&install::abi_check::planned_breaks(&all), yes)?;
     }
     for group in &mut groups {
         group.plan_installs()?;
@@ -3596,7 +3596,7 @@ fn check_upgrades(
     install::preflight::check_refusals(&all)?;
     install::preflight::check_for_vulnerabilities(&all, yes)?;
     let breaks = install::abi_check::planned_breaks(&all);
-    agree_to_broken(&breaks, yes)?;
+    accept_broken(&breaks, yes)?;
     println!("{} Checking available disk space...", "::".bold().blue());
     check_space(groups.iter().map(|group| &group.update))
 }

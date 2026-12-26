@@ -8,7 +8,7 @@
 //! packages then own their files (see [`stale_files::claim_files`]), so
 //! that the one a file moves from does not remove it.
 //!
-//! `--yes` does not agree to overwrite a file: only the user can, when
+//! `--yes` does not accept overwriting a file: only the user can, when
 //! asked, or `--overwrite` (see [`zoi_core::overwrite`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -515,7 +515,7 @@ pub(crate) fn refusal(
         .collect();
     let error = anyhow!(
         "File conflict: these files would be overwritten, which --yes does \
-         not agree to:\n{}\nMove them away or remove the package that owns \
+         not accept:\n{}\nMove them away or remove the package that owns \
          them, run this without --yes to be asked, or allow it with \
          --overwrite <GLOB>.",
         lines.join("\n")

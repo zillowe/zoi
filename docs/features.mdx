@@ -128,7 +128,7 @@ Zoi is packed with features designed to make package management and environment 
   - **Checksums:** Verify downloads against `SHA512` or `SHA256` hashes.
     - **OpenPGP Signatures:** Verify package archives against maintainer PGP keys. Manage keys easily with the `zoi pgp` command set.
     - **Built-in Keyring:** Supports baking trusted public keys directly into the Zoi binary for out-of-the-box registry verification.
-    - **Enhanced File Conflict Detection:** Prevents packages from accidentally overwriting existing files. All packages of an install or update are checked together before the first one changes anything, and `-y` never agrees to overwrite a file (see [File conflicts](#file-conflicts)).
+    - **Enhanced File Conflict Detection:** Prevents packages from accidentally overwriting existing files. All packages of an install or update are checked together before the first one changes anything, and `-y` never accepts overwriting a file (see [File conflicts](#file-conflicts)).
     - **No Leftovers After Upgrades:** When a new version no longer ships a file the old one installed, the upgrade removes it, along with directories that leaves empty. It keeps files the new version installs under another path (`/usr/sbin/x` is `/usr/bin/x` when `/usr/sbin` links to `bin`), files another package owns, and configuration files (`backup`) that were changed since they were installed.
     - **Configuration File Handling:** Automatically handles updates to configuration files, creating `.zoinew` files for new versions and `.zoisave` files for user-modified configurations upon removal.
 
@@ -1314,7 +1314,7 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 - `--all`: Update all installed packages.
 - `--scope <user|system|project>`: Only update packages installed in this scope.
 - `--interactive`: Interactively choose a subset of upgrade candidates (requires `--all`).
-- `--allow-broken`: Update although that breaks installed packages, because a library they were linked against is gone, without asking (since Zoi 1.40.0). `-y` does not agree to that: the command fails and names them, before anything is changed.
+- `--allow-broken`: Update although that breaks installed packages, because a library they were linked against is gone, without asking (since Zoi 1.40.0). `-y` does not accept that: the command fails and names them, before anything is changed.
 - `--explain`: Explain why each package is selected or skipped.
 - `-v`, `--verbose`: Show additional update details.
 - `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew. With `--all`, `packages` lists the updates and `held_back` those that do not fit them, with the `reason` when it is known (since Zoi 1.40.0); when the updates cannot be resolved, `error` says why (otherwise it is `null`).

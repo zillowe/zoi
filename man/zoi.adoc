@@ -263,7 +263,7 @@ update that cannot be resolved is its *error*, not a failure.
 *-v*, *--verbose*:: Verbose output. *--interactive*:: Interactively pick
 updates (requires *--all*).
 *--allow-broken*:: Update although that breaks installed packages, without
-asking. *--yes* does not agree to that.
+asking. *--yes* does not accept that.
 *--download-only*:: Only download and verify the updates' archives into the
 archive cache, changing nothing (requires *--all*); *zoi --offline update*
 installs them later. This is how *zoid*(8) prepares offline updates.

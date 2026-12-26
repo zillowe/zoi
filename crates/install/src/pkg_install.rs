@@ -722,7 +722,7 @@ impl Drop for RemoveIfEmpty {
 
 /// Performs the low-level extraction and staging of a package archive.
 ///
-/// `yes` answers the questions, but never agrees to overwrite a file that
+/// `yes` answers the questions, but never accepts overwriting a file that
 /// belongs to another package or to nobody: that is an error unless
 /// [`zoi_core::overwrite`] allows it, or the archive was checked together
 /// with the rest of its transaction (see [`crate::file_conflicts`]).

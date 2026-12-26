@@ -170,7 +170,7 @@ fn declares_conflict(
 }
 
 /// The conflicts `packages` declare (`conflicts`, either way) that `--yes`
-/// does not agree to, a line each: with an installed package, and with each
+/// does not accept, a line each: with an installed package, and with each
 /// other.
 ///
 /// Left out are an installed build that one of `packages` takes the place of,
@@ -273,7 +273,7 @@ fn declared_conflicts(
     lines
 }
 
-/// Fails if `packages` declare conflicts `--yes` does not agree to (see
+/// Fails if `packages` declare conflicts `--yes` does not accept (see
 /// [`declared_conflicts`]).
 ///
 /// # Errors
@@ -288,8 +288,8 @@ fn refuse_declared_conflicts(
         return Ok(());
     }
     Err(anyhow!(
-        "Package conflict, which --yes does not agree to:\n- {}\nKeep only \
-         one of them, or run this without --yes to be asked.",
+        "Package conflict, which --yes does not accept:\n- {}\nKeep only one \
+         of them, or run this without --yes to be asked.",
         declared.into_iter().collect::<Vec<_>>().join("\n- ")
     ))
 }
@@ -505,7 +505,7 @@ pub fn check_zoios_compliance_for(
 /// Checks for conflicts between packages to be installed (each with the
 /// sub-package being installed, if any) and existing ones.
 ///
-/// `yes` does not agree to a declared conflict (see [`declared_conflicts`]):
+/// `yes` does not accept a declared conflict (see [`declared_conflicts`]):
 /// that is an error.
 ///
 /// # Errors
@@ -541,7 +541,7 @@ fn collect_conflicts(
 }
 
 /// Reports the conflicts of `packages` with each other and with `installed`,
-/// and asks whether to go on. `yes` agrees: what it must not agree to is
+/// and asks whether to go on. `yes` accepts: what it must not accept is
 /// refused before (see [`refuse_declared_conflicts`]).
 ///
 /// # Errors
@@ -673,7 +673,7 @@ fn new_conflicts(
 /// and file conflicts, each asked about once for the whole update. Files
 /// that move between two packages of the update are not conflicts.
 ///
-/// `yes` does not agree to a conflict that is new with the update, between
+/// `yes` does not accept a conflict that is new with the update, between
 /// two packages of it or a declared one with another installed package: that
 /// is an error.
 ///
@@ -697,7 +697,7 @@ pub fn check_upgrade_conflicts(
         if !new.is_empty() {
             return Err(anyhow!(
                 "Packages of this update conflict with each other, which \
-                 --yes does not agree to:\n- {}\nRemove one of them, or run \
+                 --yes does not accept:\n- {}\nRemove one of them, or run \
                  this without --yes to be asked.",
                 new.into_iter().collect::<Vec<_>>().join("\n- ")
             ));

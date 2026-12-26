@@ -37,7 +37,7 @@ struct MiniCli {
         long = "accept-advisory",
         value_name = "ID",
         help = "Install packages with this known security problem (or 'all'), \
-                which --yes does not agree to",
+                which --yes does not accept",
         global = true
     )]
     accept_advisories: Vec<String>
@@ -441,6 +441,16 @@ mod tests {
             request.sub_package.as_deref(),
             request.version_spec.as_deref()
         )
+    }
+
+    /// Zoi says the same of what `--yes` does not answer.
+    #[test]
+    fn yes_does_not_accept_security_problems() {
+        let help = <MiniCli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("which --yes does not accept"), "{help}");
     }
 
     #[test]

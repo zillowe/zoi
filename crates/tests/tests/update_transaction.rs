@@ -1069,7 +1069,7 @@ fn a_configuration_file_that_is_there_is_kept() {
 }
 
 #[test]
-fn yes_does_not_agree_to_new_conflicts_between_updated_packages() {
+fn yes_does_not_accept_new_conflicts_between_updated_packages() {
     let fixture = Fixture::new(true);
     let conflicts = r#"conflicts = { "second" }"#;
     fixture.publish_files("first", conflicts, &[]);
