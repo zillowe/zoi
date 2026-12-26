@@ -158,10 +158,7 @@ pub fn run(
         .status()?;
 
     if !status.success() {
-        return Err(anyhow!(
-            "Docker build failed with exit code {:?}",
-            status.code()
-        ));
+        return Err(super::bwrap::build_failed("Docker", status));
     }
 
     println!("{}", "Docker build successful!".green());

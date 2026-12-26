@@ -209,6 +209,15 @@ pub fn run_pure(opts: &SandboxedBuild<'_>) -> Result<()> {
     }
 }
 
+/// The error for a build in `sandbox` that ended with `status`: its exit
+/// code, or the signal that killed it (as when the memory ran out).
+pub(crate) fn build_failed(
+    sandbox: &str,
+    status: std::process::ExitStatus
+) -> anyhow::Error {
+    anyhow!("{sandbox} build failed ({status})")
+}
+
 /// Builds as `opts` says, in the sysroot `root` or else with the host's
 /// programs, and signs and delivers the archives.
 #[cfg(target_os = "linux")]
@@ -500,10 +509,7 @@ impl Sandbox<'_> {
         if status.success() {
             return Ok(());
         }
-        Err(anyhow!(
-            "Bubblewrap build failed with exit code {:?}",
-            status.code()
-        ))
+        Err(build_failed("Bubblewrap", status))
     }
 
     /// The command that runs `stage` inside the sysroot `root`.
@@ -769,6 +775,21 @@ mod tests {
         let recipe = dir.join("demo.pkg.lua");
         fs::write(&recipe, code).expect("recipe");
         recipe
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_build_says_how_it_ended() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for (raw, text) in [
+            (1 << 8, "Docker build failed (exit status: 1)"),
+            (9, "Docker build failed (signal: 9 (SIGKILL))")
+        ] {
+            let status = std::process::ExitStatus::from_raw(raw);
+            let error = super::build_failed("Docker", status);
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     #[test]
