@@ -80,10 +80,6 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 roxmltree.workspace = true
 
-# The virtual disks of the tests.
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_Storage_Vhd"] }
-
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 async-io.workspace = true
 

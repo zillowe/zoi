@@ -237,6 +237,200 @@ function Test-Start {
     if ($code -ne "0x00000000") { Test-WithoutDesktop $code }
 }
 
+# Removes what a test left behind, so that the next one starts as the first.
+function Clear-Leftovers {
+    $actions = @(
+        {
+            Get-Process | Where-Object {
+                $_.Name -like "zoi_media-*" -or $_.Name -eq $app
+            } | Stop-Process -Force
+        },
+        {
+            Get-Disk | Where-Object { $_.BusType -eq "File Backed Virtual" } |
+                ForEach-Object {
+                    Write-Host "Detaching what is left: $($_.Location)"
+                    Dismount-DiskImage -ImagePath $_.Location | Out-Null
+                }
+        },
+        {
+            $user = "zoi-media-test"
+            if (Get-LocalUser | Where-Object { $_.Name -eq $user }) {
+                Write-Host "Removing the account that is left"
+                Remove-LocalUser -Name $user
+            }
+        },
+        {
+            $note = Join-Path $env:TEMP "zoi-media-helper-test"
+            if (Test-Path $note) { Remove-Item -Force $note }
+        }
+    )
+    # One that fails does not keep the others from being done.
+    foreach ($action in $actions) {
+        try { & $action } catch { Write-Host "Cleaning up: $_" }
+    }
+}
+
+# Runs the program $Path with $Arguments for at most $Seconds, and shows what
+# it says. Returns how it went: "ok", or why not.
+function Invoke-Limited {
+    param([string]$Path, [string[]]$Arguments, [int]$Seconds)
+    $out = Join-Path $env:TEMP "media-test-out.txt"
+    $err = Join-Path $env:TEMP "media-test-err.txt"
+    $process = Start-Process -FilePath $Path -ArgumentList $Arguments `
+        -WorkingDirectory "$PWD\crates\media" -NoNewWindow -PassThru `
+        -RedirectStandardOutput $out -RedirectStandardError $err
+    # Without this, there is no exit code later.
+    $process.Handle | Out-Null
+    $ended = $process.WaitForExit($Seconds * 1000)
+    if (-not $ended) {
+        cmd /c "taskkill /T /F /PID $($process.Id) 2>&1" | Out-Host
+        $process.WaitForExit(10000) | Out-Null
+    }
+    Get-Content $out, $err -ErrorAction SilentlyContinue | Out-Host
+    if (-not $ended) { return "did not end in $Seconds seconds" }
+    if ($process.ExitCode -eq 0) { return "ok" }
+    # 0x00000065 is a test that failed, 0x00000046 one of whose steps did not
+    # end, and anything like 0xC0000005 a crash.
+    "exit code 0x{0:X8}" -f $process.ExitCode
+}
+
+# Runs the program $Path once for each entry of $Runs, a name and arguments,
+# and cleans up before each. Returns how they went, by their names.
+function Invoke-Each {
+    param([string]$Path, $Runs, [int]$Seconds)
+    $results = [ordered]@{}
+    foreach ($name in @($Runs.Keys)) {
+        Clear-Leftovers | Out-Host
+        Write-Host "--- $name"
+        $results[$name] = Invoke-Limited $Path $Runs[$name] $Seconds
+        Write-Host "--- $name`: $($results[$name])"
+    }
+    Clear-Leftovers | Out-Host
+    $results
+}
+
+# Lists $Results, and fails if one of them is not "ok".
+function Assert-Results {
+    param($Results)
+    Write-Host "--- Results"
+    foreach ($name in @($Results.Keys)) {
+        Write-Host "$name`: $($Results[$name])"
+    }
+    $failed = @($Results.Keys | Where-Object { $Results[$_] -ne "ok" })
+    if ($failed.Count -gt 0) {
+        throw "$($failed.Count) of $($Results.Count) failed: $($failed -join ', ')"
+    }
+}
+
+# The test program, from what Cargo says in JSON.
+function Select-Program {
+    param([string[]]$Lines)
+    $Lines | Where-Object { $_.StartsWith("{") } |
+        ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq "compiler-artifact" -and $_.executable -and
+            $_.profile.test
+        } | Select-Object -Last 1 -ExpandProperty executable
+}
+
+# What to run, from the test program's list of the tests that write virtual
+# disks: each by itself, the most important one first, which is what a user
+# without special rights sees. Then all tests without disks.
+function Select-Runs {
+    param([string[]]$Lines)
+    $first = "windows::disks::tests::a_normal_user_is_offered_the_stick"
+    $helper = "windows::disks::tests::as_the_helper"
+    $names = @($Lines | Where-Object { $_ -match ': test$' } |
+        ForEach-Object { $_ -replace ': test$', '' })
+    if ($names -notcontains $first) { throw "there is no test $first" }
+    $names = @($first) + @($names | Where-Object { $_ -notin $first, $helper })
+    $runs = [ordered]@{}
+    foreach ($name in $names) {
+        $runs[$name] = @("$name", "--exact", "--include-ignored", "--nocapture")
+    }
+    $runs["all others"] = @("--nocapture")
+    $runs
+}
+
+# Runs the engine's tests. One that crashes does not hide the others.
+function Test-Engine {
+    $test = @("test") + $options + @(
+        "-p", "zoi-media", "--all-features", "--lib", "--target", $Target,
+        "--no-run")
+    Invoke-Checked "cargo" $test
+    # Once more, only to hear where it is.
+    $test += "--message-format=json"
+    $program = Select-Program @(& cargo @test)
+    if (-not $program) { throw "there is no test program" }
+    Write-Host "--- The tests are built: $program"
+    $runs = Select-Runs @(& $program --list --ignored)
+    Assert-Results (Invoke-Each $program $runs 600)
+}
+
+# Fails if $Is is not $Wanted.
+function Assert-Same {
+    param([string]$What, [string]$Is, [string]$Wanted)
+    if ($Is -cne $Wanted) { throw "$What is '$Is', not '$Wanted'" }
+}
+
+# Tries the functions above with cmd.exe instead of the test program. A slip
+# in them shows here, not after building for half an hour.
+function Test-Script {
+    Write-Host "--- Trying this script"
+    $program = Select-Program @(
+        "not JSON",
+        '{"reason":"compiler-artifact","executable":null,"profile":{"test":false}}',
+        '{"reason":"compiler-artifact","executable":"C:\\it.exe","profile":{"test":true}}',
+        '{"reason":"build-finished","success":true}')
+    Assert-Same "the program" $program "C:\it.exe"
+    $tests = "windows::disks::tests"
+    $found = Select-Runs @(
+        "${tests}::a_first: test", "${tests}::as_the_helper: test",
+        "${tests}::a_normal_user_is_offered_the_stick: test", "",
+        "3 tests, 0 benchmarks")
+    Assert-Same "the order" (@($found.Keys) -join " ") (
+        "${tests}::a_normal_user_is_offered_the_stick ${tests}::a_first all others")
+    Assert-Same "the arguments" ($found["${tests}::a_first"] -join " ") `
+        "${tests}::a_first --exact --include-ignored --nocapture"
+
+    # What a test that crashed leaves behind.
+    $note = Join-Path $env:TEMP "zoi-media-helper-test"
+    Set-Content $note "left"
+    Invoke-Checked "net" @("user", "zoi-media-test", "Kx-0a1b2c3d", "/add") |
+        Out-Host
+    $image = "$PWD\left.vhd"
+    "create vdisk file=`"$image`" maximum=16 type=fixed", "attach vdisk", "exit" |
+        diskpart | Out-Host
+
+    $runs = [ordered]@{
+        "good"   = @("/c", "exit 0")
+        "failed" = @("/c", "exit 101")
+        "crash"  = @("/c", "exit -1073741819")
+        "slow"   = @("/c", "ping -n 60 127.0.0.1")
+        "last"   = @("/c", "exit 0")
+    }
+    $results = Invoke-Each "$env:SystemRoot\System32\cmd.exe" $runs 5
+    Assert-Same "the result" (@($results.Values) -join ", ") (
+        "ok, exit code 0x00000065, exit code 0xC0000005, " +
+        "did not end in 5 seconds, ok")
+    $said = "nothing"
+    try { Assert-Results $results } catch { $said = "$_" }
+    Assert-Same "the end" $said "3 of 5 failed: failed, crash, slow"
+    Assert-Results ([ordered]@{ "good" = "ok" })
+
+    if (Test-Path $note) { throw "the note is still there" }
+    if (Get-LocalUser | Where-Object { $_.Name -eq "zoi-media-test" }) {
+        throw "the account is still there"
+    }
+    # The tests can do without this: it does not stop the job.
+    try {
+        Remove-Item -Force $image
+        Write-Host "The image that was left is detached"
+    } catch {
+        Write-Host "WARNING: the image that was left is still attached: $_"
+    }
+    Write-Host "--- This script works"
+}
+
 Remove-Secrets
 
 switch ($Step) {
@@ -259,6 +453,7 @@ switch ($Step) {
             "-y", "--profile", "minimal", "--target", $Target)
     }
     "trial" {
+        Test-Script
         Use-BuildTools
         Invoke-Checked "cargo" (@("build") + $options + @(
             "-p", $app, "--target", $Target))
@@ -268,12 +463,7 @@ switch ($Step) {
         # program itself. What Windows answers is kept.
         $env:ZOI_MEDIA_WRITER = (Resolve-Path $exe).Path
         $env:ZOI_MEDIA_ANSWERS = "$PWD\answers"
-        $test = @("test") + $options + @(
-            "-p", "zoi-media", "--all-features", "--lib", "--target", $Target)
-        Invoke-Checked "cargo" ($test + "--no-run")
-        Write-Host "--- The tests are built, now they run"
-        Invoke-Checked "cargo" ($test + @(
-            "--", "--include-ignored", "--nocapture", "--test-threads=1"))
+        Test-Engine
     }
     "release" {
         Use-BuildTools

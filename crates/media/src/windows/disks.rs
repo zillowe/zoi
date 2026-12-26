@@ -411,7 +411,6 @@ impl Drives for Disks {
 mod tests {
     use std::fmt::Write as _;
     use std::path::PathBuf;
-    use std::sync::Mutex;
 
     use super::*;
     use crate::attached::{
@@ -420,28 +419,48 @@ mod tests {
     };
     use crate::windows::system::Process;
 
-    /// An image that Windows attaches as a disk. With a fixed size its file
-    /// begins with the disk's bytes.
+    /// An image that `diskpart` attaches as a disk. With a fixed size its
+    /// file begins with the disk's bytes.
     struct Vhd {
         /// The folder with it.
         _dir: tempfile::TempDir,
         /// Its file.
-        file: PathBuf,
-        /// It, while it is attached.
-        attached: Mutex<Option<system::Attached>>
+        file: PathBuf
     }
 
     impl Vhd {
         /// An empty one.
         fn new() -> Self {
+            step("making the image");
             let dir = tempfile::tempdir().expect("a folder");
-            let file = dir.path().join("disk.vhd");
-            system::make_vhd(&file, (SIZE as u64) << 20).expect("an image");
-            Self {
-                _dir: dir,
-                file,
-                attached: Mutex::new(None)
-            }
+            // With its long name: Windows knows what is attached by that, and
+            // the folder for temporary files can be `GITLAB~1`.
+            let folder = dir.path().canonicalize().expect("it is there");
+            let Place::Path(folder) = place(&folder.to_string_lossy()) else {
+                panic!("a strange folder: {}", folder.display());
+            };
+            let file = Path::new(&folder).join("disk.vhd");
+            let made = Self { _dir: dir, file };
+            made.tell(&format!(
+                "create vdisk file=FILE maximum={SIZE} type=fixed"
+            ));
+            assert!(made.file.exists(), "diskpart made no disk");
+            made
+        }
+
+        /// Has `diskpart` do `command`, where `FILE` is the image.
+        fn tell(&self, command: &str) {
+            let file = format!("\"{}\"", self.file.display());
+            let script = format!("{command}\r\nexit\r\n");
+            run_diskpart(&script.replace("FILE", &file)).expect("it runs");
+        }
+
+        /// Whether it is detached: until then, nobody else may write it.
+        fn is_free(&self) -> bool {
+            (0..12).any(|_| {
+                std::thread::sleep(Duration::from_millis(250));
+                OpenOptions::new().write(true).open(&self.file).is_ok()
+            })
         }
     }
 
@@ -451,21 +470,24 @@ mod tests {
         }
 
         fn attach(&self) {
-            let attached = system::Attached::new(&self.file);
-            *self.attached.lock().expect("nobody has it") =
-                Some(attached.expect("it is attached"));
+            self.tell("select vdisk file=FILE\r\nattach vdisk");
         }
 
         fn detach(&self) {
-            self.attached.lock().expect("nobody has it").take();
-            // Until that is done, nobody else may write the file.
-            for _ in 0..40 {
-                if OpenOptions::new().write(true).open(&self.file).is_ok() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(250));
+            self.tell("select vdisk file=FILE\r\ndetach vdisk");
+            if self.is_free() {
+                return;
             }
-            println!("{} is still attached", self.file.display());
+            // Another part of Windows, should that not know of it.
+            let said = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("Dismount-DiskImage -ImagePath $env:ZOI_IMAGE")
+                .env("ZOI_IMAGE", &self.file)
+                .output();
+            println!("Dismount-DiskImage: {said:?}");
+            if !self.is_free() {
+                println!("{} is still attached", self.file.display());
+            }
         }
 
         fn place(&self, label: &str) -> PathBuf {
@@ -525,13 +547,9 @@ mod tests {
     #[ignore = "attaches a disk: for CI's machines"]
     fn a_normal_user_is_offered_the_stick() {
         let _alone = alone();
-        let vhd = Vhd::new();
-        let drives = Disks::new();
-        let path = attach(&drives, &vhd);
-        be_a_stick(Some(&path));
-        let all = drives.list(None).expect("the drives");
         // The account may look into the folder of CI's user, as everybody may
         // look into their own.
+        step("making an account");
         let home = std::env::home_dir().expect("a home");
         let user = system::User::new();
         let result = Command::new("icacls")
@@ -539,22 +557,49 @@ mod tests {
             .args(["/grant", &format!("{}:(RX)", system::User::NAME)])
             .output();
         assert!(result.expect("it runs").status.success());
+
+        // What it sees, and each answer that this is made of. All of it is
+        // shown before anything is checked, and before there is an image.
+        let drives = Disks::new();
+        let ask = |name: &str| {
+            let (seen, text) = user.does(|| {
+                let numbers =
+                    system::dos_devices(None).map(|names| disk_numbers(&names));
+                let disks: Vec<_> = (0..4)
+                    .map(|number| {
+                        let file = look(&path(number));
+                        (number, file.map(|file| describe(&file)))
+                    })
+                    .collect();
+                let seen = drives.list(None);
+                let text = format!(
+                    "used: {:#?}\nvolumes: {:#?}\ndisks: \
+                     {numbers:?}\n{disks:#?}\ndrives: {seen:#?}\n",
+                    used(),
+                    volumes()
+                );
+                (seen, text)
+            });
+            println!("{text}");
+            keep_answer(name, text.as_bytes());
+            seen
+        };
         step("asking without special rights");
-        let (seen, text, opened) = user.does(|| {
-            let text = format!(
-                "{:#?}\n{:#?}\n{:#?}\n",
-                used(),
-                volumes(),
-                system::dos_devices(None).map(|names| disk_numbers(&names))
-            );
-            (drives.list(None), text, open(&path, 0).is_ok())
-        });
-        println!("{text}");
-        keep_answer("windows-user.txt", text.as_bytes());
+        let before = ask("windows-user.txt");
+        let system = drives.list(None).expect("the drives");
+
+        let vhd = Vhd::new();
+        let path = attach(&drives, &vhd);
+        be_a_stick(Some(&path));
+        let all = drives.list(None).expect("the drives");
+        step("asking for the stick without special rights");
+        let seen = ask("windows-user-stick.txt");
+        let opened = user.does(|| open(&path, 0).is_ok());
+
         assert!(!opened, "it still has special rights");
-        let seen = seen.expect("the drives");
-        assert_eq!(seen, all);
-        for drive in seen {
+        assert_eq!(before, Ok(system));
+        assert_eq!(seen.as_ref(), Ok(&all));
+        for drive in all {
             assert_eq!(refusal(&drive).is_none(), drive.identity.path == path);
         }
     }

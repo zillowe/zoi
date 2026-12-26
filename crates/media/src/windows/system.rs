@@ -503,118 +503,6 @@ pub(super) fn other_side(pipe: &File, server: bool) -> Result<u32> {
     Ok(id)
 }
 
-/// The kind of images that [`make_vhd`] makes.
-#[cfg(test)]
-const VHD: windows_sys::Win32::Storage::Vhd::VIRTUAL_STORAGE_TYPE = {
-    use windows_sys::Win32::Storage::Vhd as vhd;
-    vhd::VIRTUAL_STORAGE_TYPE {
-        DeviceId: vhd::VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
-        VendorId: vhd::VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT
-    }
-};
-
-/// The error `code`, if it is one.
-#[cfg(test)]
-fn succeeded(code: u32) -> Result<()> {
-    if code == 0 {
-        return Ok(());
-    }
-    Err(Error::from_raw_os_error(code.cast_signed()))
-}
-
-/// Makes the image `file` of a disk of `size` bytes, with room for all of it.
-#[cfg(test)]
-pub(super) fn make_vhd(file: &Path, size: u64) -> Result<()> {
-    use windows_sys::Win32::Storage::Vhd as vhd;
-    let file = wide(file);
-    let about = vhd::CREATE_VIRTUAL_DISK_PARAMETERS {
-        Version: vhd::CREATE_VIRTUAL_DISK_VERSION_1,
-        Anonymous: vhd::CREATE_VIRTUAL_DISK_PARAMETERS_0 {
-            Version1: vhd::CREATE_VIRTUAL_DISK_PARAMETERS_0_0 {
-                MaximumSize: size,
-                SectorSizeInBytes: 512,
-                ..Default::default()
-            }
-        }
-    };
-    let mut handle = null_mut();
-    // SAFETY: the name ends with a zero, the parameters are of the version
-    // they say, and there is room for the handle.
-    succeeded(unsafe {
-        vhd::CreateVirtualDisk(
-            &VHD,
-            file.as_ptr(),
-            vhd::VIRTUAL_DISK_ACCESS_ALL,
-            null_mut(),
-            vhd::CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION,
-            0,
-            &raw const about,
-            null(),
-            &raw mut handle
-        )
-    })?;
-    // SAFETY: the handle was made just now, and nothing else has it.
-    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
-    Ok(())
-}
-
-/// An image that is attached as a disk until this is dropped.
-#[cfg(test)]
-pub(super) struct Attached(OwnedHandle);
-
-#[cfg(test)]
-impl Attached {
-    /// Attaches the image `file`.
-    pub(super) fn new(file: &Path) -> Result<Self> {
-        use windows_sys::Win32::Storage::Vhd as vhd;
-        let file = wide(file);
-        let mut handle = null_mut();
-        // SAFETY: the name ends with a zero, and there is room for the
-        // handle.
-        succeeded(unsafe {
-            vhd::OpenVirtualDisk(
-                &VHD,
-                file.as_ptr(),
-                vhd::VIRTUAL_DISK_ACCESS_ALL,
-                vhd::OPEN_VIRTUAL_DISK_FLAG_NONE,
-                null(),
-                &raw mut handle
-            )
-        })?;
-        // SAFETY: the handle was made just now, and nothing else has it.
-        let disk = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
-        // SAFETY: the handle is open, and nothing else is passed.
-        succeeded(unsafe {
-            vhd::AttachVirtualDisk(
-                disk.0.as_raw_handle(),
-                null_mut(),
-                vhd::ATTACH_VIRTUAL_DISK_FLAG_NONE,
-                0,
-                null(),
-                null()
-            )
-        })?;
-        Ok(disk)
-    }
-}
-
-#[cfg(test)]
-impl Drop for Attached {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Storage::Vhd as vhd;
-        // It can be detached already, as it was ejected.
-        // SAFETY: the handle is open.
-        let result = succeeded(unsafe {
-            vhd::DetachVirtualDisk(
-                self.0.as_raw_handle(),
-                vhd::DETACH_VIRTUAL_DISK_FLAG_NONE,
-                0
-            )
-        });
-        println!("detaching the disk: {result:?}");
-    }
-}
-
 /// An account without special rights, on a computer that is thrown away.
 #[cfg(test)]
 pub(super) struct User(OwnedHandle);
@@ -633,7 +521,7 @@ impl User {
         };
         // Longer ones make `net` ask a question.
         let secret = RandomState::new().hash_one(0) >> 32;
-        let secret = format!("Zoi-{secret:08x}");
+        let secret = format!("Kx-{secret:08x}");
         let made = std::process::Command::new("net")
             .args(["user", Self::NAME, &secret, "/add"])
             .output()
