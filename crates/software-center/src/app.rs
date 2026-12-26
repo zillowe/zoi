@@ -25,7 +25,8 @@ use crate::form::{self, Drafts, Field, Takes, Target};
 use crate::inside::{self, Inside};
 use crate::machine::{self, Personal};
 use crate::model::{
-    Action, Category, Change, Choices, Kind, Purpose, Software, Task, Update
+    Action, Category, Change, Choices, HeldBack, Kind, NewZoi, Purpose,
+    Software, Task, Update
 };
 use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
@@ -261,7 +262,8 @@ impl Job {
 
     /// Whether it updates everything there is in a scope.
     fn updates_all(&self) -> bool {
-        matches!(self.action, Action::Update { source: None, .. })
+        matches!(&self.action, Action::Update { sources, .. }
+            if sources.is_empty())
     }
 }
 
@@ -330,6 +332,16 @@ pub struct SoftwareCenter {
     pub updates: Load<Vec<Update>>,
     /// What could not be checked for updates, each with the reason.
     pub unchecked: Vec<String>,
+    /// The updates that do not go with other software now.
+    pub held_back: Vec<HeldBack>,
+    /// The updates ticked, by source and scope, while some are chosen.
+    pub picked: Option<Vec<(String, Scope)>>,
+    /// The updates that were downloaded, by source and version.
+    downloaded: Vec<(String, String)>,
+    /// The newer Zoi, if there is one that Zoi has to fetch itself.
+    pub new_zoi: Option<NewZoi>,
+    /// Whether that was looked for.
+    zoi_checked: bool,
     /// Whether it is being looked for updates: what is shown can be old.
     pub checking: bool,
     /// How often everything was read, to tell the last time apart.
@@ -451,6 +463,11 @@ impl SoftwareCenter {
             sources: Vec::new(),
             updates: Load::Loading,
             unchecked: Vec::new(),
+            held_back: Vec::new(),
+            picked: None,
+            downloaded: Vec::new(),
+            new_zoi: None,
+            zoi_checked: false,
             checking: false,
             round: 0,
             history: Load::Loading,
@@ -632,6 +649,7 @@ impl SoftwareCenter {
         self.checking = true;
         let round = self.round;
         self.pictures.update(cx, |pictures, _| pictures.retry());
+        self.look_for_zoi(cx);
         self.look_after(cx);
         let cache = self.options.cache.clone();
         cx.spawn(async move |this, cx| {
@@ -694,10 +712,31 @@ impl SoftwareCenter {
                 this.updates = match updates {
                     Ok(found) => {
                         this.unchecked = found.unchecked;
+                        this.held_back = found.held_back;
                         Load::Ready(found.updates)
                     }
                     Err(e) => Load::Failed(format!("{e:#}"))
                 };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Looks for a newer Zoi, unless that was done.
+    fn look_for_zoi(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.zoi_checked, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let found =
+                cx.background_spawn(async move { zoi::newer_zoi() }).await;
+            let _ = this.update(cx, |this, cx| {
+                match found {
+                    Ok(found) => this.new_zoi = found,
+                    // Without a connection: the next time then.
+                    Err(_) => this.zoi_checked = false
+                }
                 cx.notify();
             });
         })
@@ -1261,12 +1300,12 @@ impl SoftwareCenter {
     /// Whether anything waits or runs for `source`.
     pub fn is_busy(&self, wanted: &str) -> bool {
         self.jobs.iter().any(|job| match &job.action {
-            Action::Install { source, .. }
-            | Action::Remove { source, .. }
-            | Action::Update {
-                source: Some(source),
-                ..
-            } => self.belongs_to(source, wanted),
+            Action::Install { source, .. } | Action::Remove { source, .. } => {
+                self.belongs_to(source, wanted)
+            }
+            Action::Update { sources, .. } => {
+                sources.iter().any(|source| self.belongs_to(source, wanted))
+            }
             Action::Run(task) => task
                 .replaces()
                 .is_some_and(|source| self.belongs_to(source, wanted)),
@@ -1290,15 +1329,24 @@ impl SoftwareCenter {
                 format!("Removing {}", title(source))
             }
             Action::Update {
-                source: Some(source),
-                ..
-            } => format!("Updating {}", title(source)),
-            Action::Update {
-                source: None,
-                scope: Scope::System
-            } => "Updating the system".to_string(),
-            Action::Update { source: None, .. } => {
-                "Updating your packages".to_string()
+                sources,
+                scope,
+                download
+            } => {
+                let does = if *download { "Downloading" } else { "Updating" };
+                match sources.as_slice() {
+                    [] if *download => "Downloading the updates".to_string(),
+                    [] if *scope == Scope::System => {
+                        "Updating the system".to_string()
+                    }
+                    [] => "Updating your packages".to_string(),
+                    [source] => format!("{does} {}", title(source)),
+                    [first, rest @ ..] => format!(
+                        "{does} {} and {} more",
+                        title(first),
+                        rest.len()
+                    )
+                }
             }
             Action::Undo { .. } => "Undoing a change".to_string(),
             Action::GoBack { .. } => "Going back to a snapshot".to_string(),
@@ -1498,13 +1546,11 @@ impl SoftwareCenter {
     pub fn around(&self, failure: &Failure) -> Around {
         let source = match failure.tried.as_ref().map(|t| &t.action) {
             Some(
-                Action::Install { source, .. }
-                | Action::Remove { source, .. }
-                | Action::Update {
-                    source: Some(source),
-                    ..
-                }
+                Action::Install { source, .. } | Action::Remove { source, .. }
             ) => Some(source.as_str()),
+            Some(Action::Update { sources, .. }) => {
+                sources.first().map(String::as_str)
+            }
             _ => None
         };
         let in_the_way = self.catalogue.ready().and_then(|catalogue| {
@@ -1653,7 +1699,12 @@ impl SoftwareCenter {
     fn done(&mut self, job: Job, printed: Vec<String>) {
         match job.action {
             Action::Run(task) => match task.purpose {
-                Purpose::Change => {}
+                Purpose::Change => {
+                    if task.args.first().is_some_and(|arg| arg == "upgrade") {
+                        self.new_zoi = None;
+                        self.zoi_checked = false;
+                    }
+                }
                 Purpose::Show => self.over(Dialog::Output {
                     title: task.title,
                     log: if printed.is_empty() { job.log } else { printed }
@@ -1699,6 +1750,20 @@ impl SoftwareCenter {
                     self.drafts.clear(target);
                 }
             },
+            Action::Update {
+                scope,
+                download: true,
+                ..
+            } => {
+                let got = self
+                    .updates
+                    .ready()
+                    .into_iter()
+                    .flatten()
+                    .filter(|update| update.scope == scope)
+                    .map(|update| (update.source.clone(), update.to.clone()));
+                self.downloaded.extend(got);
+            }
             // The file lists it from now on, or no longer.
             Action::Install {
                 source,
@@ -1892,28 +1957,106 @@ impl SoftwareCenter {
 
     /// Looks for newer versions again.
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
+        self.zoi_checked = false;
         self.start(Action::Refresh { scope: Scope::User }, cx);
     }
 
-    /// Updates everything: the system first, then the user's.
-    pub fn update_all(&mut self, cx: &mut Context<Self>) {
-        let scopes: Vec<Scope> = [Scope::System, Scope::User]
+    /// The scopes there are updates in, the system first.
+    fn outdated_scopes(&self) -> Vec<Scope> {
+        [Scope::System, Scope::User]
             .into_iter()
             .filter(|scope| {
                 self.updates
                     .ready()
                     .is_some_and(|all| all.iter().any(|u| u.scope == *scope))
             })
-            .collect();
-        for scope in scopes {
+            .collect()
+    }
+
+    /// Updates everything: the system first, then the user's.
+    pub fn update_all(&mut self, cx: &mut Context<Self>) {
+        for scope in self.outdated_scopes() {
+            self.start(Action::update_all(scope), cx);
+        }
+    }
+
+    /// Downloads every update, to be installed later.
+    pub fn download_all(&mut self, cx: &mut Context<Self>) {
+        for scope in self.outdated_scopes() {
             self.start(
                 Action::Update {
-                    source: None,
-                    scope
+                    sources: Vec::new(),
+                    scope,
+                    download: true
                 },
                 cx
             );
         }
+    }
+
+    /// Whether every update that is shown was downloaded.
+    pub fn is_downloaded(&self) -> bool {
+        self.updates.ready().is_some_and(|all| {
+            all.iter().all(|update| {
+                self.downloaded.iter().any(|(source, to)| {
+                    *source == update.source && *to == update.to
+                })
+            })
+        })
+    }
+
+    /// Installs the updates that `wanted` picks, the system's first.
+    pub fn update_some(
+        &mut self,
+        wanted: impl Fn(&Update) -> bool,
+        cx: &mut Context<Self>
+    ) {
+        for scope in self.outdated_scopes() {
+            let sources: Vec<String> = self
+                .updates
+                .ready()
+                .into_iter()
+                .flatten()
+                .filter(|update| update.scope == scope && wanted(update))
+                .map(|update| update.source.clone())
+                .collect();
+            if !sources.is_empty() {
+                self.start(
+                    Action::Update {
+                        sources,
+                        scope,
+                        download: false
+                    },
+                    cx
+                );
+            }
+        }
+        self.picked = None;
+        cx.notify();
+    }
+
+    /// Whether the update of `source` in `scope` is ticked.
+    pub fn is_picked(&self, source: &str, scope: Scope) -> bool {
+        self.picked.as_ref().is_some_and(|picked| {
+            picked.iter().any(|(s, at)| s == source && *at == scope)
+        })
+    }
+
+    /// Ticks the update of `source` in `scope`, or no longer.
+    pub fn pick(
+        &mut self,
+        source: &str,
+        scope: Scope,
+        on: bool,
+        cx: &mut Context<Self>
+    ) {
+        if let Some(picked) = &mut self.picked {
+            picked.retain(|(s, at)| s != source || *at != scope);
+            if on {
+                picked.push((source.to_string(), scope));
+            }
+        }
+        cx.notify();
     }
 
     // MARK: settings

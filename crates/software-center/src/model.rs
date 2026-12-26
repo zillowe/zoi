@@ -255,6 +255,34 @@ pub struct Update {
     pub security: bool
 }
 
+/// An update that does not go with other software now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBack {
+    /// What is held back.
+    pub source: String,
+    /// The name people see.
+    pub title: String,
+    /// The installed version.
+    pub from: String,
+    /// The new version.
+    pub to: String,
+    /// What keeps it back, if that is known (`@main/kate needs ...`).
+    pub reason: Option<String>,
+    /// Where it is installed.
+    pub scope: Scope
+}
+
+/// A newer Zoi than the one that is here, which is no package of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewZoi {
+    /// The version here.
+    pub from: String,
+    /// The new one.
+    pub to: String,
+    /// Whether it takes the administrator to put it in place.
+    pub scope: Scope
+}
+
 /// A change made earlier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -297,12 +325,14 @@ pub enum Action {
         /// Whether it is taken off `system.lua` or `home.lua` too.
         declare: bool
     },
-    /// Update `source`, or everything in `scope`.
+    /// Update `sources`, or everything in `scope`.
     Update {
-        /// What to update; everything when `None`.
-        source: Option<String>,
+        /// What to update; everything when there are none.
+        sources: Vec<String>,
         /// Where.
-        scope: Scope
+        scope: Scope,
+        /// Whether the updates are only downloaded, to be installed later.
+        download: bool
     },
     /// Undo the transaction `id`.
     Undo {
@@ -436,6 +466,26 @@ impl Task {
 }
 
 impl Action {
+    /// Updates `source` in `scope`.
+    #[must_use]
+    pub fn update(source: String, scope: Scope) -> Self {
+        Self::Update {
+            sources: vec![source],
+            scope,
+            download: false
+        }
+    }
+
+    /// Updates everything in `scope`.
+    #[must_use]
+    pub fn update_all(scope: Scope) -> Self {
+        Self::Update {
+            sources: Vec::new(),
+            scope,
+            download: false
+        }
+    }
+
     /// Whether it changes nothing: what Zoi prints is what it is for.
     #[must_use]
     pub fn only_reads(&self) -> bool {
@@ -502,9 +552,19 @@ impl Action {
                 }
                 args.push(source.clone());
             }
-            Self::Update { source, scope } => {
+            Self::Update {
+                sources,
+                scope,
+                download
+            } => {
                 scoped(&mut args, "update", *scope);
-                args.push(source.clone().unwrap_or_else(|| "--all".into()));
+                if sources.is_empty() {
+                    args.push("--all".into());
+                }
+                args.extend(sources.iter().cloned());
+                if *download {
+                    args.push("--download-only".into());
+                }
             }
             Self::Undo { id, .. } => {
                 args.extend(["transaction", "undo"].map(String::from));

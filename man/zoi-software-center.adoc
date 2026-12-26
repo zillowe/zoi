@@ -22,6 +22,11 @@ Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.
 
+Updates installs everything, the ones that are chosen, or only the security
+fixes, and can download them to be installed later. It lists the updates that
+wait for other software, with the reason, and the versions that are held,
+which it lets go. Where Zoi is no package itself, a newer Zoi is there too.
+
 The page of an installed package holds its version, so that updates leave it
 alone, and goes back to an older one that is still on the computer, telling
 which of them have known security problems. It also shows what the package

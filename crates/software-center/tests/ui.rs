@@ -244,10 +244,7 @@ fn everything_is_updated_the_system_first(cx: &mut TestAppContext) {
     let opened = open(cx);
     opened.click(cx, "place-updates");
     opened.click(cx, "update-all");
-    let all = |scope| Action::Update {
-        source: None,
-        scope
-    };
+    let all = |scope| Action::update_all(scope);
     assert_eq!(
         opened.actions(cx),
         vec![all(Scope::System), all(Scope::User)]
@@ -726,10 +723,7 @@ fn a_sub_package_s_update_is_its_package_s(cx: &mut TestAppContext) {
     opened.click(cx, "update");
     assert_eq!(
         opened.actions(cx),
-        vec![Action::Update {
-            source: Some(part),
-            scope: Scope::System
-        }]
+        vec![Action::update(part, Scope::System)]
     );
     assert!(opened.read(cx, |c| c.is_busy(&source("main/kate"))));
 }
@@ -1660,13 +1654,7 @@ fn tab_stays_in_what_is_over_the_window(cx: &mut TestAppContext) {
     opened.update(cx, |c, window, cx| {
         c.start(Action::Refresh { scope: Scope::User }, cx);
         c.press_get(&source("main/okular"), window, cx);
-        c.start(
-            Action::Update {
-                source: None,
-                scope: Scope::User
-            },
-            cx
-        );
+        c.start(Action::update_all(Scope::User), cx);
         c.press_get(&source("main/okular"), window, cx);
         assert!(!c.may_close(window, cx));
     });
@@ -1682,4 +1670,104 @@ fn tab_stays_in_what_is_over_the_window(cx: &mut TestAppContext) {
     opened.update(cx, |_, _, _| ());
     let after = opened.update(cx, |_, window, cx| window.focused(cx));
     assert_eq!(after, Some(before), "the focus goes back");
+}
+
+#[gpui_kit::test]
+fn some_updates_are_chosen(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-updates");
+    let updates = opened.read(cx, |c| c.updates.ready().cloned());
+    let updates = updates.expect("updates");
+    let of = |scope| {
+        updates
+            .iter()
+            .find(|update| update.scope == scope)
+            .map(|update| update.source.clone())
+            .expect("one of each scope")
+    };
+    let (system, mine) = (of(Scope::System), of(Scope::User));
+    let pick = |source: &str| {
+        ElementId::from(SharedString::from(format!("pick-{source}")))
+    };
+    opened.click(cx, "choose");
+    opened.click(cx, "update-picked");
+    assert_eq!(opened.actions(cx), [] as [Action; 0], "none is chosen");
+    opened.click(cx, pick(&system));
+    opened.click(cx, pick(&mine));
+    opened.click(cx, pick(&mine));
+    opened.click(cx, "update-picked");
+    assert_eq!(
+        opened.actions(cx),
+        [Action::update(system.clone(), Scope::System)]
+    );
+    assert_eq!(opened.read(cx, |c| c.picked.clone()), None);
+    assert!(opened.read(cx, |c| c.is_busy(&system)));
+}
+
+#[gpui_kit::test]
+fn updates_are_downloaded_for_later(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-updates");
+    opened.click(cx, "download-updates");
+    let actions = opened.actions(cx);
+    assert_eq!(
+        actions.first().expect("a download").arguments(false),
+        ["update", "--scope", "system", "--all", "--download-only"]
+    );
+    for _ in 0..2 {
+        assert!(!opened.read(cx, SoftwareCenter::is_downloaded));
+        opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+    }
+    assert!(opened.read(cx, SoftwareCenter::is_downloaded));
+    // A newer version is not.
+    opened.update(cx, |c, _, _| {
+        if let Load::Ready(updates) = &mut c.updates
+            && let Some(first) = updates.first_mut()
+        {
+            first.to = "99".to_string();
+        }
+    });
+    assert!(!opened.read(cx, SoftwareCenter::is_downloaded));
+}
+
+#[gpui_kit::test]
+fn security_fixes_are_installed_alone(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-updates");
+    opened.click(cx, "update-fixes");
+    let fixes: Vec<String> = opened.read(cx, |c| {
+        let all = c.updates.ready().cloned().unwrap_or_default();
+        all.into_iter()
+            .filter(|update| update.security)
+            .map(|update| update.source)
+            .collect()
+    });
+    let done: Vec<String> = opened
+        .actions(cx)
+        .into_iter()
+        .flat_map(|action| match action {
+            Action::Update { sources, .. } => sources,
+            _ => Vec::new()
+        })
+        .collect();
+    assert_eq!(done, fixes);
+}
+
+#[gpui_kit::test]
+fn what_is_held_is_let_go(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        testing::hold(c);
+        c.updates = Load::Ready(Vec::new());
+        c.go(View::Updates, cx);
+    });
+    assert!(shows(&opened, cx, "held-back".into()));
+    assert_eq!(
+        told(&opened, cx, "let-go-system-linux", false),
+        (["unpin", "linux"].map(String::from).to_vec(), Scope::System)
+    );
+    assert_eq!(told(&opened, cx, "let-go-user-btop", false).1, Scope::User);
+    // Zoi itself is no package here.
+    assert_eq!(told(&opened, cx, "update-zoi", false).0, ["upgrade"]);
+    assert!(opened.read(cx, |c| c.new_zoi.is_none()));
 }

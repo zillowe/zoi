@@ -27,8 +27,8 @@ use crate::appstream::{self, Component};
 use crate::asks;
 use crate::launch::is_ready;
 use crate::model::{
-    Action, Category, Change, Choices, Installed, Kind, Launch, Picture,
-    Purpose, Shot, Software, Task, Update
+    Action, Category, Change, Choices, HeldBack, Installed, Kind, Launch,
+    NewZoi, Picture, Purpose, Shot, Software, Task, Update
 };
 use crate::plan::{self, Planned};
 
@@ -614,7 +614,9 @@ pub struct Outdated {
     /// The updates, the system's first.
     pub updates: Vec<Update>,
     /// What could not be checked, each with the reason.
-    pub unchecked: Vec<String>
+    pub unchecked: Vec<String>,
+    /// The updates that do not go with other software now.
+    pub held_back: Vec<HeldBack>
 }
 
 /// What is outdated.
@@ -641,6 +643,7 @@ fn together(parts: [(Scope, Result<Outdated>); 2]) -> Result<Outdated> {
                 worked = true;
                 found.updates.extend(part.updates);
                 found.unchecked.extend(part.unchecked);
+                found.held_back.extend(part.held_back);
             }
             Err(e) => {
                 let whose = if scope == Scope::System {
@@ -759,19 +762,7 @@ pub fn parse_updates(
             };
             let source = field("source")?;
             let name = field("name")?;
-            let title = titles.get(source.as_str()).map_or_else(
-                || {
-                    let whole = titles
-                        .get(whole_package(&source))
-                        .copied()
-                        .unwrap_or(name.as_str());
-                    field("sub_package").map_or_else(
-                        || whole.to_string(),
-                        |sub| format!("{whole} ({sub})")
-                    )
-                },
-                |t| (*t).to_string()
-            );
+            let title = title_of(&titles, &source, &name, field("sub_package"));
             let mut from = field("from_version")?;
             let mut to = field("to_version")?;
             // Only the build is new: without it both look the same.
@@ -793,7 +784,85 @@ pub fn parse_updates(
             })
         })
         .collect();
-    Ok(Outdated { updates, unchecked })
+    let held_back = plan
+        .get("held_back")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|package| {
+            let field = |name: &str| {
+                package
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            };
+            let source = field("source")?;
+            Some(HeldBack {
+                title: title_of(
+                    &titles,
+                    &source,
+                    &field("name")?,
+                    field("sub_package")
+                ),
+                source,
+                from: field("installed_version")?,
+                to: field("available_version")?,
+                reason: field("reason"),
+                scope
+            })
+        })
+        .collect();
+    Ok(Outdated {
+        updates,
+        unchecked,
+        held_back
+    })
+}
+
+/// The name people see of the package `source`, `name` with the sub-package
+/// `sub`, by the `titles` of what is on offer.
+fn title_of(
+    titles: &HashMap<&str, &str>,
+    source: &str,
+    name: &str,
+    sub: Option<String>
+) -> String {
+    if let Some(title) = titles.get(source) {
+        return (*title).to_string();
+    }
+    let whole = titles.get(whole_package(source)).copied().unwrap_or(name);
+    sub.map_or_else(|| whole.to_string(), |sub| format!("{whole} ({sub})"))
+}
+
+/// The newer Zoi there is, when `zoi upgrade` is what brings it: Zoi can be
+/// a package of its own, or another package manager's.
+///
+/// # Errors
+///
+/// Returns why it could not be looked for.
+pub fn newer_zoi() -> Result<Option<NewZoi>> {
+    let printed = ask(&["upgrade", "--check", "--json"])?;
+    Ok(read_newer_zoi(&serde_json::from_str(&printed)?))
+}
+
+/// Reads what `zoi upgrade --check --json` found.
+fn read_newer_zoi(found: &serde_json::Value) -> Option<NewZoi> {
+    let text = |name: &str| {
+        found
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    found.get("newer")?.as_bool()?.then_some(())?;
+    Some(NewZoi {
+        from: text("current")?,
+        to: text("latest")?,
+        scope: if text("scope")? == "system" {
+            Scope::System
+        } else {
+            Scope::User
+        }
+    })
 }
 
 /// When packages were last changed by a finished command, for the system and
@@ -1170,8 +1239,7 @@ pub fn commands(
     // would not find the version the window shows.
     let refresh = match action {
         _ if choices.offline => false,
-        Action::Update { source: None, .. } => true,
-        Action::Update { .. } => system,
+        Action::Update { sources, .. } => system || sources.is_empty(),
         Action::Install { .. } => system && !system_synced,
         _ => false
     };
@@ -1913,11 +1981,51 @@ mod tests {
     }
 
     #[test]
-    fn the_system_asks_for_the_password_once() {
-        let action = Action::Update {
-            source: None,
-            scope: Scope::System
+    fn a_newer_zoi_is_offered_only_when_there_is_one() {
+        let found = |newer: bool| {
+            serde_json::json!({
+                "schema": "zoi.upgrade.v1", "current": "1.40.0",
+                "latest": "1.41.0", "newer": newer, "managed_by": null,
+                "command": "zoi upgrade", "scope": "system"
+            })
         };
+        assert_eq!(read_newer_zoi(&found(false)), None);
+        let new = read_newer_zoi(&found(true)).expect("a newer one");
+        assert_eq!(
+            (new.from.as_str(), new.to.as_str(), new.scope),
+            ("1.40.0", "1.41.0", Scope::System)
+        );
+    }
+
+    #[test]
+    fn what_is_held_back_is_told_with_the_reason() {
+        let plan = serde_json::json!({
+            "packages": [],
+            "held_back": [{
+                "source": "#z@core/qt:base", "name": "qt",
+                "sub_package": "base", "installed_version": "6.9",
+                "available_version": "6.10",
+                "reason": "@main/kate needs @core/qt@<6.10"
+            }, {
+                "source": "#z@core/x", "name": "x", "sub_package": null,
+                "installed_version": "1", "available_version": "2",
+                "reason": null
+            }]
+        });
+        let found = parse_updates(&plan.to_string(), Scope::System, &[])
+            .expect("a plan");
+        let [qt, x] = found.held_back.as_slice() else {
+            panic!("two: {:?}", found.held_back);
+        };
+        assert_eq!(qt.title, "qt (base)");
+        assert_eq!((qt.from.as_str(), qt.to.as_str()), ("6.9", "6.10"));
+        assert!(qt.reason.as_ref().is_some_and(|r| r.contains("kate")));
+        assert_eq!(x.reason, None);
+    }
+
+    #[test]
+    fn the_system_asks_for_the_password_once() {
+        let action = Action::update_all(Scope::System);
         let commands =
             plainly(&action, Path::new("/usr/bin/zoi"), true, Platform::Linux);
         let [command] = commands.as_slice() else {
@@ -1947,10 +2055,7 @@ mod tests {
     #[test]
     fn one_package_of_the_system_is_updated_from_new_lists() {
         let script = |scope| {
-            let action = Action::Update {
-                source: Some("#zoidberg@core/openssl".into()),
-                scope
-            };
+            let action = Action::update("#zoidberg@core/openssl".into(), scope);
             let commands =
                 plainly(&action, Path::new("zoi"), true, Platform::Linux);
             assert_eq!(commands.len(), 1, "{commands:?}");

@@ -577,10 +577,7 @@ mod tests {
     #[test]
     fn breaking_other_software_is_for_the_terminal() {
         let failure = failed(
-            Action::Update {
-                source: None,
-                scope: Scope::System
-            },
+            Action::update_all(Scope::System),
             Code::Dependencies,
             "It would break kate. Allow it with --allow-broken."
         );

@@ -464,6 +464,33 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     shots.shot("07-updates", wide, |c, window, cx| {
         c.go_top(View::Updates, window, cx);
     });
+    shots.shot("07b-updates-choose", wide, |c, window, cx| {
+        c.go_top(View::Updates, window, cx);
+        c.picked = Some(Vec::new());
+        let first = c
+            .updates
+            .ready()
+            .and_then(|all| all.first())
+            .map(|update| (update.source.clone(), update.scope));
+        if let Some((source, scope)) = first {
+            c.pick(&source, scope, true, cx);
+        }
+    });
+    shots.shot_after(
+        "07c-updates-end",
+        wide,
+        |c, window, cx| {
+            testing::hold(c);
+            c.go_top(View::Updates, window, cx);
+        },
+        &[],
+        true
+    );
+    shots.shot("07d-updates-none", wide, |c, window, cx| {
+        testing::hold(c);
+        c.updates = Load::Ready(Vec::new());
+        c.go_top(View::Updates, window, cx);
+    });
     shots.shot("08-history", wide, |c, window, cx| {
         c.go_top(View::History, window, cx);
     });
@@ -532,10 +559,7 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                 scope: Scope::User,
                 declare: false
             },
-            Action::Update {
-                source: None,
-                scope: Scope::System
-            }
+            Action::update_all(Scope::System)
         ] {
             c.jobs.push_back(Job {
                 title: "Installing Inkscape".to_string(),

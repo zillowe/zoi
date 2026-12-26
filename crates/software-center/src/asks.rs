@@ -79,7 +79,10 @@ pub fn plan_arguments(action: &Action) -> Option<Vec<String>> {
             scope: *scope,
             declare: false
         },
-        Action::Update { .. } => action.clone(),
+        // What is only downloaded is asked about when it is installed.
+        Action::Update {
+            download: false, ..
+        } => action.clone(),
         // Installed again.
         Action::Run(Task { args, .. })
             if args.first().is_some_and(|arg| arg == "install") =>
@@ -99,7 +102,8 @@ pub fn of_plan(action: &Action, printed: &[String]) -> Option<Asked> {
     // Without a plan there is nothing to do.
     let plan = read_plan(printed)?;
     // Zoi shows a recipe's notices for these only.
-    let notices = !matches!(action, Action::Update { source: None, .. });
+    let notices = !matches!(action, Action::Update { sources, .. }
+        if sources.is_empty());
     let refused = is_refused();
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();

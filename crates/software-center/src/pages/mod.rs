@@ -568,10 +568,7 @@ impl SoftwareCenter {
                 .aria_label(format!("Update {}", software.title))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.start(
-                        crate::model::Action::Update {
-                            source: Some(source.clone()),
-                            scope
-                        },
+                        crate::model::Action::update(source.clone(), scope),
                         cx
                     );
                 }))

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use zoi_core::alternatives::{Alternative, AlternativeStatus};
+use zoi_core::pin::{LockKind, PinnedPackage};
 use zoi_core::service::{AtBoot, State};
 use zoi_core::types::Scope;
 use zoi_system::kernel::KernelStatus;
@@ -17,9 +18,11 @@ use crate::config::Config;
 use crate::inside::{Copy, Inside, Linked, Older};
 use crate::machine::Personal;
 use crate::model::{
-    Category, Change, Installed, Kind, Launch, Picture, Shot, Software, Update
+    Category, Change, HeldBack, Installed, Kind, Launch, NewZoi, Picture, Shot,
+    Software, Update
 };
 use crate::plan::{Choice, Offer, Part, Planned};
+use crate::reads::Held;
 use crate::upkeep::{
     Earlier, Kept, Left, Live, Service, Snapshots, Space, Startup, Unused,
     Upkeep
@@ -263,6 +266,33 @@ pub fn updates() -> Vec<Update> {
             ..update("main/btop", "btop", "1.4.5-1", "1.4.6-1")
         },
     ]
+}
+
+/// Has `center` show an update that is held back, versions held and a newer
+/// Zoi.
+pub fn hold(center: &mut SoftwareCenter) {
+    let pin = |name: &str, version: &str, kind| PinnedPackage {
+        source: name.to_string(),
+        version: version.to_string(),
+        kind
+    };
+    center.held_back = vec![HeldBack {
+        source: format!("#{REGISTRY}@core/qt"),
+        title: "Qt".to_string(),
+        from: "6.9.3".to_string(),
+        to: "6.10.1".to_string(),
+        reason: Some("@main/krita needs @core/qt@<6.10".to_string()),
+        scope: Scope::System
+    }];
+    center.reads.held = Held {
+        mine: vec![pin("btop", "1.4.5-1", LockKind::Keep)],
+        everyones: vec![pin("linux", "<6.18", LockKind::Range)]
+    };
+    center.new_zoi = Some(NewZoi {
+        from: "1.40.0".to_string(),
+        to: "1.41.0".to_string(),
+        scope: Scope::User
+    });
 }
 
 /// What was changed.

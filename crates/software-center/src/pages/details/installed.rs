@@ -227,10 +227,7 @@ impl SoftwareCenter {
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start(
-                                Action::Update {
-                                    source: Some(source.clone()),
-                                    scope
-                                },
+                                Action::update(source.clone(), scope),
                                 cx
                             );
                         }))
