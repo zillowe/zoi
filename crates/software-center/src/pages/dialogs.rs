@@ -103,11 +103,7 @@ impl SoftwareCenter {
         cx: &mut Context<Self>
     ) -> AnyElement {
         let title = format!("{title}: go on?");
-        let (yes, look) = if asked.risky {
-            ("Go on anyway", Look::Danger)
-        } else {
-            ("Go on", Look::Primary)
-        };
+        let (yes, look) = ("Go on anyway", Look::Danger);
         let lines = asked
             .lines
             .into_iter()
@@ -119,13 +115,11 @@ impl SoftwareCenter {
             .child(
                 row()
                     .gap(px(11.))
-                    .when(asked.risky, |r| {
-                        r.child(icon(
-                            IconName::TriangleAlert,
-                            21.,
-                            theme::error_text()
-                        ))
-                    })
+                    .child(icon(
+                        IconName::TriangleAlert,
+                        21.,
+                        theme::error_text()
+                    ))
                     .child(heading(title, 19.).flex_1().min_w_0())
             )
             .child(
@@ -611,7 +605,14 @@ impl SoftwareCenter {
                 title, text, yes, ..
             } if self.review.is_some() => {
                 let review = self.review.clone()?;
-                Self::render_remove(title, text, yes, &review, cx)
+                if matches!(
+                    review.action,
+                    Action::Several { removes: false, .. }
+                ) {
+                    Self::render_install_several(title, text, &review, cx)
+                } else {
+                    Self::render_remove(title, text, yes, &review, cx)
+                }
             }
             Dialog::Confirm {
                 title,

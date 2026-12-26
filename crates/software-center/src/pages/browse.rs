@@ -8,7 +8,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
     Window, div, px
 };
-use napled::prelude::Toggle;
+use napled::prelude::{Checkbox, Toggle};
 use zoi_core::types::Scope;
 
 use crate::app::{PAGE, SoftwareCenter, View};
@@ -59,6 +59,13 @@ impl SoftwareCenter {
     ) -> AnyElement {
         let source = software.source.clone();
         let (place, label) = place_of(software);
+        let ticked = self.chosen.as_ref().map(|c| c.contains(&source));
+        let picked = source.clone();
+        // What there is to do about it: remove it, or install it.
+        let can = software.is_installed() == (self.view == View::Installed)
+            && (software.is_installed()
+                || !software.offered_scopes().is_empty())
+            && !self.is_busy(&source);
         row()
             .id(SharedString::from(format!(
                 "row-{}",
@@ -74,6 +81,22 @@ impl SoftwareCenter {
             .hover(|s| s.bg(theme::ink(0.035)))
             .tab_index(0)
             .focus_visible(|s| s.bg(theme::tint(0.14)))
+            .when_some(ticked, |r, on| {
+                r.child(
+                    Checkbox::new(SharedString::from(format!(
+                        "choose-{}",
+                        software.short_source()
+                    )))
+                    .aria_label(format!("Select {}", software.title))
+                    .checked(on)
+                    .disabled(!can)
+                    .on_change(cx.listener(
+                        move |this, on: &bool, _, cx| {
+                            this.choose(&picked, *on, cx);
+                        }
+                    ))
+                )
+            })
             .child(self.icon_of(software, 40., cx))
             .child(
                 column()
@@ -112,11 +135,17 @@ impl SoftwareCenter {
                         .truncate()
                     )
             )
+            .when(software.orphan, |r| {
+                r.child(scope_tag(IconName::Unlink, "From no source"))
+            })
             .child(scope_tag(place, label))
-            .child(self.state_button(software, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.go(View::Details(source.clone()), cx);
-            }))
+            // While some are chosen, only that is done here.
+            .when(ticked.is_none(), |r| {
+                r.child(self.state_button(software, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go(View::Details(source.clone()), cx);
+                    }))
+            })
             .test_support()
             .into_any_element()
     }
@@ -136,6 +165,41 @@ impl SoftwareCenter {
                 cx.notify();
             }
         ))
+    }
+
+    /// The buttons that choose several.
+    fn render_select(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(chosen) = &self.chosen else {
+            return vec![
+                button("select", "Select", Look::Open)
+                    .aria_label("Select several")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen = Some(Vec::new());
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ];
+        };
+        let removes = self.view == View::Installed;
+        let (does, look) = if removes {
+            ("Remove", Look::Danger)
+        } else {
+            ("Install", Look::Primary)
+        };
+        vec![
+            button("stop-selecting", "Cancel", Look::Plain)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.chosen = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            button("chosen", format!("{does} {}", chosen.len()), look)
+                .disabled(chosen.is_empty())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.ask_about_chosen(removes, window, cx);
+                }))
+                .into_any_element(),
+        ]
     }
 
     /// The choices above a list.
@@ -181,6 +245,8 @@ impl SoftwareCenter {
                     cx.notify();
                 })
             ))
+            .when(!kinds, |r| r.child(div().flex_1()))
+            .children(self.render_select(cx))
             .into_any_element()
     }
 
@@ -236,7 +302,9 @@ impl SoftwareCenter {
             }
             _ => None
         };
-        let cards = matches!(self.view, View::Browse(Kind::App));
+        // A list has room for the ticks.
+        let cards = matches!(self.view, View::Browse(Kind::App))
+            && self.chosen.is_none();
         let nothing = found.is_empty();
         let content = if nothing {
             match &self.view {

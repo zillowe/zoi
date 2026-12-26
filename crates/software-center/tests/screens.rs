@@ -494,6 +494,17 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     shots.shot("08-history", wide, |c, window, cx| {
         c.go_top(View::History, window, cx);
     });
+    shots.shot("08b-history-unfinished", wide, |c, window, cx| {
+        testing::interrupt(c);
+        c.go_top(View::History, window, cx);
+    });
+    shots.shot("08c-installed-select", wide, |c, window, cx| {
+        testing::orphan(c);
+        c.go_top(View::Installed, window, cx);
+        c.chosen = Some(Vec::new());
+        c.choose("#zoidberg@main/kate", true, cx);
+        c.choose("#zoidberg@main/btop", true, cx);
+    });
     shots.shot("09-sources", wide, |c, window, cx| {
         c.go_top(View::Sources(sources::Tab::Registries), window, cx);
     });
@@ -660,7 +671,6 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                          in 2.14.2."
                             .to_string(),
                     ],
-                    risky: true,
                     advisories: vec!["ZSA-2026-14".to_string()]
                 },
                 tried: installing_inkscape()

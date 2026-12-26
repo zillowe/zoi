@@ -69,12 +69,26 @@ pub struct Planned {
 #[must_use]
 pub fn arguments(action: &Action, choices: &Choices) -> Option<Vec<String>> {
     let mut args = choices.arguments();
-    if let Action::Remove { source, scope, .. } = action {
-        let planned = Action::Remove {
+    let removal = match action {
+        Action::Remove { source, scope, .. } => Some(Action::Remove {
             source: source.clone(),
             scope: *scope,
             declare: false
-        };
+        }),
+        Action::Several {
+            sources,
+            scope,
+            removes: true,
+            ..
+        } => Some(Action::Several {
+            sources: sources.clone(),
+            scope: *scope,
+            removes: true,
+            declare: false
+        }),
+        _ => None
+    };
+    if let Some(planned) = removal {
         args.extend(planned.arguments(true));
         args.extend(["--dry-run", "--plan-json"].map(String::from));
         return Some(args);
@@ -137,17 +151,25 @@ impl Planned {
                 .and_then(Value::as_u64)
                 .unwrap_or_default()
         };
-        let removes = matches!(action, Action::Remove { .. });
+        let removes = matches!(
+            action,
+            Action::Remove { .. } | Action::Several { removes: true, .. }
+        );
         let asked_for = match action {
             Action::Install { source, .. } | Action::Remove { source, .. } => {
-                short(source)
+                vec![short(source)]
             }
-            _ => String::new()
+            Action::Several { sources, .. } => {
+                sources.iter().map(|source| short(source)).collect()
+            }
+            _ => Vec::new()
         };
         // A split package is asked for by its name alone.
         let whole = |name: &str| {
-            name.split(':').next().unwrap_or(name) == asked_for
-                || name == asked_for
+            let package = name.split(':').next().unwrap_or(name);
+            asked_for
+                .iter()
+                .any(|asked| asked == package || asked == name)
         };
         let mut others: Vec<Part> = list(&plan, "packages")
             .map(|package| {
@@ -344,7 +366,6 @@ mod tests {
             asked: Some(Asked {
                 about: "Zoi knows of something.".to_string(),
                 lines: vec!["curl has a problem".to_string()],
-                risky: true,
                 advisories: vec!["ZSA-1".to_string()]
             }),
             ..Planned::default()

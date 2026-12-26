@@ -847,7 +847,6 @@ fn a_warning_is_read_before_zoi_goes_on(cx: &mut TestAppContext) {
     let asked = || Asked {
         about: "Read this first.".to_string(),
         lines: vec!["okular 1 has a known security problem".to_string()],
-        risky: true,
         advisories: vec!["ZSA-1".to_string()]
     };
     fail_to_install(&opened, cx, asked().into());
@@ -1911,5 +1910,114 @@ fn extensions_and_plugins_are_looked_after(cx: &mut TestAppContext) {
     assert_eq!(
         told(&opened, cx, "drop-extension-team", true).0,
         ["extension", "remove", "#zoidberg@main/team@1.0"]
+    );
+}
+
+#[gpui_kit::test]
+fn a_change_tells_what_it_did_and_what_undoing_does(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-history");
+    opened.click(cx, "details-4");
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    let Some(Dialog::Output { log, .. }) = dialog else {
+        panic!("the details: {dialog:?}");
+    };
+    assert_eq!(
+        log.first().map(String::as_str),
+        Some("Installed GIMP 1.0-1")
+    );
+    opened.update(cx, |c, _, cx| c.close_dialog(cx));
+    opened.click(cx, "undo-4");
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    let Some(Dialog::Confirm { text, .. }) = dialog else {
+        panic!("it asks: {dialog:?}");
+    };
+    assert!(text.contains("GIMP is removed"), "{text}");
+}
+
+#[gpui_kit::test]
+fn an_interrupted_change_is_sorted_out(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-history");
+    assert!(!shows(&opened, cx, "unfinished".into()));
+    opened.update(cx, |c, _, cx| {
+        testing::interrupt(c);
+        cx.notify();
+    });
+    assert!(shows(&opened, cx, "unfinished".into()));
+    // It is no step to go back to.
+    assert!(!shows(&opened, cx, "undo-8".into()));
+    assert_eq!(
+        told(&opened, cx, "finish-8", false),
+        (
+            ["transaction", "commit", "8"].map(String::from).to_vec(),
+            Scope::System
+        )
+    );
+    opened.click(cx, "take-back-8");
+    opened.click(cx, "confirm");
+    assert_eq!(
+        opened.actions(cx),
+        [Action::Undo {
+            id: "8".to_string(),
+            scope: Scope::System
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn several_are_removed_at_once(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-installed");
+    opened.click(cx, "select");
+    opened.click(cx, "chosen");
+    assert!(opened.read(cx, |c| c.dialog.is_none()), "none is chosen");
+    for name in ["main/kate", "main/btop", "main/gimp"] {
+        opened.click(cx, SharedString::from(format!("choose-{name}")));
+    }
+    opened.click(cx, "chosen");
+    // Those for everyone, then the user's own.
+    opened.click(cx, "confirm");
+    opened.click(cx, "confirm");
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    let several = |names: &[&str], scope| Action::Several {
+        sources: names.iter().map(|name| source(name)).collect(),
+        scope,
+        removes: true,
+        declare: false
+    };
+    assert_eq!(
+        opened.actions(cx),
+        [
+            several(&["main/kate", "main/gimp"], Scope::System),
+            several(&["main/btop"], Scope::User)
+        ]
+    );
+    assert!(opened.read(cx, |c| c.is_busy(&source("main/gimp"))));
+}
+
+#[gpui_kit::test]
+fn several_are_installed_at_once(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-apps");
+    opened.click(cx, "select");
+    for name in ["main/krita", "main/kdenlive"] {
+        opened.click(cx, SharedString::from(format!("choose-{name}")));
+    }
+    // It is there already.
+    opened.click(cx, "choose-main/gimp");
+    opened.click(cx, "chosen");
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    let action = actions.first().expect("something to do");
+    assert_eq!(
+        action.arguments(false),
+        [
+            "install",
+            "--scope",
+            "user",
+            &source("main/krita"),
+            &source("main/kdenlive")
+        ]
     );
 }

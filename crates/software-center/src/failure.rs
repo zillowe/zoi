@@ -22,6 +22,7 @@ impl Tried {
         match &self.action {
             Action::Install { .. }
             | Action::Remove { .. }
+            | Action::Several { .. }
             | Action::Update { .. } => true,
             Action::Run(task) => task.replaces().is_some(),
             _ => false

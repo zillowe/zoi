@@ -5,7 +5,7 @@
 //! through `pkexec` for the system, so the window itself never runs as
 //! root and does nothing the command line does not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::BuildHasher;
 use std::io::{BufRead as _, BufReader};
@@ -28,7 +28,7 @@ use crate::asks;
 use crate::launch::is_ready;
 use crate::model::{
     Action, Category, Change, Choices, HeldBack, Installed, Kind, Launch,
-    NewZoi, Picture, Purpose, Shot, Software, Task, Update
+    Moved, NewZoi, Picture, Purpose, Shot, Software, Task, Unfinished, Update
 };
 use crate::plan::{self, Planned};
 
@@ -248,11 +248,15 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
             count: knowledge.software.len() - before
         });
     }
-    if knowledge.sources.is_empty()
-        && let Some(e) = failure
-    {
-        return Err(e);
+    if let Some(e) = failure {
+        if knowledge.sources.is_empty() {
+            return Err(e);
+        }
+        // What the registry offers that could not be read is not known.
+        return Ok(knowledge);
     }
+    let orphans = orphans(&installed, &knowledge.software);
+    knowledge.software.extend(orphans);
     Ok(knowledge)
 }
 
@@ -484,8 +488,86 @@ fn software(
         tags,
         // Looked up here, once: it reads files, which drawing must not.
         launch: launch.filter(|l| !copies.is_empty() && is_ready(l)),
-        installed: copies
+        installed: copies,
+        orphan: false
     }
+}
+
+/// What is `installed` and that no source in use offers, going by the
+/// `offered` software.
+fn orphans(
+    installed: &[InstallManifest],
+    offered: &[Software]
+) -> Vec<Software> {
+    let known: HashSet<(&str, &str, &str)> = offered
+        .iter()
+        .map(|s| (s.registry.as_str(), s.repo.as_str(), s.name.as_str()))
+        .collect();
+    let mut found: Vec<Software> = Vec::new();
+    for manifest in installed {
+        let key = (
+            manifest.registry_handle.as_str(),
+            manifest.repo.as_str(),
+            manifest.name.as_str()
+        );
+        // Extensions have a tab in Sources; a project's packages are its own.
+        if known.contains(&key)
+            || manifest.package_type == PackageType::Extension
+            || manifest.scope == Scope::Project
+        {
+            continue;
+        }
+        let sub = manifest.sub_package.as_deref();
+        let source = source(key.0, key.1, key.2, sub);
+        let copy = Installed {
+            version: manifest.version.clone(),
+            scope: manifest.scope,
+            direct: matches!(manifest.reason, InstallReason::Direct)
+        };
+        if let Some(other) = found.iter_mut().find(|s| s.source == source) {
+            other.installed.push(copy);
+            continue;
+        }
+        let kind = if manifest.bins.as_ref().is_some_and(|b| !b.is_empty()) {
+            Kind::Tool
+        } else {
+            Kind::Library
+        };
+        let launch = launch_of(manifest, kind, Platform::this());
+        found.push(Software {
+            source,
+            title: sub.map_or_else(
+                || manifest.name.clone(),
+                |sub| format!("{} ({sub})", manifest.name)
+            ),
+            name: manifest.name.clone(),
+            summary: manifest.description.clone(),
+            description: manifest.description.clone(),
+            icon: None,
+            screenshots: Vec::new(),
+            categories: Vec::new(),
+            kind: if launch.is_some() && Platform::this() == Platform::Linux {
+                Kind::App
+            } else {
+                kind
+            },
+            version: manifest.version.clone(),
+            license: String::new(),
+            website: None,
+            code: None,
+            author: None,
+            registry: manifest.registry_handle.clone(),
+            repo: manifest.repo.clone(),
+            scopes: Vec::new(),
+            download_size: None,
+            installed_size: manifest.installed_size,
+            tags: Vec::new(),
+            launch: launch.filter(is_ready),
+            installed: vec![copy],
+            orphan: true
+        });
+    }
+    found
 }
 
 /// What the installed files of an application say to start it by.
@@ -980,7 +1062,9 @@ fn read_changes(
 ) -> Vec<Change> {
     let root = state.join("transactions");
     let mut changes = Vec::new();
-    for dir in [root.join("history"), root] {
+    // Of one that Zoi is making now the log is there too.
+    let making = zoi_core::lock::is_held();
+    for (dir, open) in [(root.join("history"), false), (root, true)] {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -994,7 +1078,36 @@ fn read_changes(
             let Ok(transaction) = transaction_log::read(&path) else {
                 continue;
             };
-            changes.extend(describe(&transaction, scope, titles));
+            let unfinished =
+                (open && !making).then_some(if transaction.in_place {
+                    Unfinished::InPlace
+                } else {
+                    Unfinished::Halfway
+                });
+            let change = describe(&transaction, scope, titles).or_else(|| {
+                // It was stopped at its first package.
+                let pending = transaction.pending.first()?;
+                Some(Change {
+                    title: match pending.action.as_str() {
+                        "remove" => format!("Removing {}", pending.label),
+                        "upgrade" => format!("Updating {}", pending.label),
+                        _ => format!("Installing {}", pending.label)
+                    },
+                    detail: String::new(),
+                    moved: Vec::new(),
+                    id: transaction.id.clone(),
+                    time: transaction.start_time.clone(),
+                    scope,
+                    snapshot: None,
+                    unfinished,
+                    failed_steps: Vec::new(),
+                    undoable: true
+                })
+            });
+            changes.extend(change.map(|change| Change {
+                unfinished,
+                ..change
+            }));
         }
     }
     changes
@@ -1036,6 +1149,37 @@ pub fn describe<S: BuildHasher>(
         };
         system |= manifest.scope == Scope::System;
     }
+    let moved = transaction
+        .operations
+        .iter()
+        .map(|operation| {
+            let (old, new) = match operation {
+                TransactionOperation::Install { manifest } => {
+                    (None, Some(manifest))
+                }
+                TransactionOperation::Uninstall { manifest } => {
+                    (Some(manifest), None)
+                }
+                TransactionOperation::Upgrade {
+                    old_manifest,
+                    new_manifest
+                } => (Some(old_manifest), Some(new_manifest))
+            };
+            let title = new.or(old).map(|m| {
+                let title = title_of(m);
+                m.sub_package
+                    .as_ref()
+                    .map_or_else(|| title.clone(), |s| format!("{title} ({s})"))
+            });
+            let version =
+                |m: Option<&Box<InstallManifest>>| Some(m?.store_version());
+            Moved {
+                title: title.unwrap_or_default(),
+                old: version(old),
+                new: version(new)
+            }
+        })
+        .collect();
     // Named after what the user asked for; the rest came with it.
     let sentence = |verb: &str, all: &[&InstallManifest], rest: &str| {
         let asked: Vec<_> = all
@@ -1086,6 +1230,9 @@ pub fn describe<S: BuildHasher>(
         detail,
         scope: if system { Scope::System } else { Scope::User },
         snapshot: None,
+        moved,
+        unfinished: None,
+        failed_steps: transaction.failed_steps.clone(),
         undoable: system == (scope == Scope::System)
     })
 }
@@ -1241,6 +1388,7 @@ fn way(action: &Action, platform: Platform) -> Way {
         // change files too, which would stay changed.
         Action::Install { declare: false, .. }
         | Action::Remove { declare: false, .. }
+        | Action::Several { declare: false, .. }
         | Action::Update { .. }
         | Action::Refresh { .. } => {
             if system {
@@ -1279,15 +1427,13 @@ pub fn commands(
 ) -> Vec<Vec<String>> {
     let zoi = zoi.to_string_lossy().into_owned();
     let way = way(action, platform);
-    // Zoi lists what it would do and asks, until the person has seen that.
-    let yes = choices.warned || !asks::is_listed_by_zoi(action);
     let arguments = |action: &Action, choices: &Choices| {
         let mut args = Vec::new();
         if way.tells() {
             args.extend(["--progress-fd", "1"].map(String::from));
         }
         args.extend(choices.arguments());
-        args.extend(action.arguments(yes));
+        args.extend(action.arguments(true));
         args
     };
     let mut steps = Vec::new();
@@ -1297,7 +1443,9 @@ pub fn commands(
     let refresh = match action {
         _ if choices.offline => false,
         Action::Update { sources, .. } => system || sources.is_empty(),
-        Action::Install { .. } => system && !system_synced,
+        Action::Install { .. } | Action::Several { removes: false, .. } => {
+            system && !system_synced
+        }
         _ => false
     };
     if refresh {
@@ -1998,26 +2146,6 @@ mod tests {
     }
 
     #[test]
-    fn an_extension_is_added_once_its_changes_were_seen() {
-        let add = Action::Run(Task::new(
-            "Adding",
-            &["extension", "add", "@main/x"],
-            Scope::User,
-            crate::model::Purpose::Change
-        ));
-        for warned in [false, true] {
-            let choices = Choices {
-                warned,
-                ..Choices::default()
-            };
-            let zoi = Path::new("zoi");
-            let commands =
-                commands(&add, &choices, zoi, true, Platform::Linux).concat();
-            assert_eq!(commands.contains(&"--yes".to_string()), warned);
-        }
-    }
-
-    #[test]
     fn found_problems_are_an_answer() {
         let audit = Action::Run(Task::new(
             "Known security problems",
@@ -2035,6 +2163,34 @@ mod tests {
         assert_eq!(ends(3, way).expect("an answer"), ["found"]);
         assert!(ends(1, way).is_err(), "it could not check everything");
         assert!(ends(3, Way::Printing).is_err());
+    }
+
+    #[test]
+    fn what_no_source_offers_is_still_listed() {
+        let manifest =
+            |name: &str, scope: &str, kind: &str| -> InstallManifest {
+                serde_json::from_value(serde_json::json!({
+                "name": name, "version": "1.0", "repo": "main",
+                "registry_handle": "local", "package_type": kind,
+                "reason": "Direct", "scope": scope, "bins": [name],
+                "installed_at": "2026-12-22T00:00:00Z", "installed_files": []
+            }))
+            .expect("a manifest")
+            };
+        let installed = [
+            manifest("mine", "user", "package"),
+            manifest("mine", "system", "package"),
+            manifest("project", "project", "package"),
+            manifest("setup", "user", "extension")
+        ];
+        let found = orphans(&installed, &[]);
+        let [mine] = found.as_slice() else {
+            panic!("only one: {found:?}");
+        };
+        assert_eq!(mine.source, "#local@main/mine");
+        assert_eq!(mine.installed.len(), 2);
+        assert!(mine.orphan && mine.offered_scopes().is_empty());
+        assert_eq!(orphans(&installed, &found).len(), 0, "known now");
     }
 
     #[test]

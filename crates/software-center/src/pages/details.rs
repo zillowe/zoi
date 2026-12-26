@@ -201,6 +201,19 @@ impl SoftwareCenter {
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
+        let (mark, color, from) = if software.orphan {
+            (
+                IconName::Unlink,
+                theme::muted_foreground(),
+                "From no source in use, so it gets no updates".to_string()
+            )
+        } else {
+            (
+                IconName::ShieldCheck,
+                theme::success(),
+                format!("From {}", self.source_name(&software.registry))
+            )
+        };
         row()
             .gap(px(22.))
             .mt(px(8.))
@@ -234,21 +247,8 @@ impl SoftwareCenter {
                                 row()
                                     .gap(px(6.))
                                     .flex_shrink_0()
-                                    .child(icon(
-                                        IconName::ShieldCheck,
-                                        15.,
-                                        theme::success()
-                                    ))
-                                    .child(text(
-                                        format!(
-                                            "From {}",
-                                            self.source_name(
-                                                &software.registry
-                                            )
-                                        ),
-                                        14.,
-                                        theme::success()
-                                    ))
+                                    .child(icon(mark, 15., color))
+                                    .child(text(from, 14., color))
                             )
                     )
             )

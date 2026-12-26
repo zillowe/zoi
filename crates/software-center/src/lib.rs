@@ -57,6 +57,7 @@ mod icons {
             AppWindow,
             ArrowLeft,
             ArrowRight,
+            Blocks,
             Camera,
             Check,
             ChevronRight,
@@ -70,6 +71,7 @@ mod icons {
             GraduationCap,
             LayoutGrid,
             House,
+            KeyRound,
             LoaderCircle,
             Monitor,
             Package,
@@ -83,6 +85,7 @@ mod icons {
             SlidersHorizontal,
             Terminal,
             TriangleAlert,
+            Unlink,
             User,
             Users,
             Wrench
@@ -202,4 +205,50 @@ pub fn run(args: &Args) -> Result<()> {
         .detach();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use gpui_kit::AssetSource as _;
+
+    /// One that is missing is an empty space, which nothing else tells.
+    #[test]
+    fn every_icon_that_is_drawn_is_there() {
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut seen = 0;
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(dir)
+                .expect("the source")
+                .map(|entry| entry.expect("a file").path())
+            {
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let code = std::fs::read_to_string(&path).expect("code");
+                for rest in code.split("IconName::").skip(1) {
+                    let name: String = rest
+                        .chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .collect();
+                    let mut file = String::new();
+                    for c in name.chars() {
+                        if c.is_ascii_uppercase() && !file.is_empty() {
+                            file.push('-');
+                        }
+                        file.push(c.to_ascii_lowercase());
+                    }
+                    if file.is_empty() || file == "gamepad2" {
+                        continue;
+                    }
+                    let icon = super::ASSETS.load(&format!("icons/{file}.svg"));
+                    assert!(matches!(icon, Ok(Some(_))), "{name}: {file}");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 30, "only {seen}");
+    }
 }

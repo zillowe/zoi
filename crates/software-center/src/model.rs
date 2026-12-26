@@ -199,7 +199,10 @@ pub struct Software {
     /// What to start it by, when it is an application.
     pub launch: Option<Launch>,
     /// The installed copies: one for the system, one for the user, or both.
-    pub installed: Vec<Installed>
+    pub installed: Vec<Installed>,
+    /// Whether none of the sources in use offers it: it is only listed
+    /// because it is installed.
+    pub orphan: bool
 }
 
 impl Software {
@@ -298,10 +301,66 @@ pub struct Change {
     pub scope: Scope,
     /// The snapshot of the system taken before it, by number.
     pub snapshot: Option<u32>,
+    /// The packages it changed, in the order it did.
+    pub moved: Vec<Moved>,
+    /// Whether it was interrupted, and how far it was.
+    pub unfinished: Option<Unfinished>,
+    /// The steps after the packages that failed: the computer may not start
+    /// with what it installed.
+    pub failed_steps: Vec<String>,
     /// Whether it can be undone here. A change to the system made from the
     /// user's own terminal is in the user's records, where the
     /// administrator does not look: `zoi transaction undo` there undoes it.
     pub undoable: bool
+}
+
+/// A change that was interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfinished {
+    /// In the middle of its packages.
+    Halfway,
+    /// All its packages are in place, only the steps after them are missing.
+    InPlace
+}
+
+/// A package that a change installed, removed or replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    /// The name people see.
+    pub title: String,
+    /// The version there was.
+    pub old: Option<String>,
+    /// The version there is since.
+    pub new: Option<String>
+}
+
+impl Moved {
+    /// What was done.
+    #[must_use]
+    pub fn done(&self) -> String {
+        let title = &self.title;
+        match (&self.old, &self.new) {
+            (Some(old), Some(new)) => {
+                format!("Updated {title} from {old} to {new}")
+            }
+            (Some(old), None) => format!("Removed {title} {old}"),
+            (None, Some(new)) => format!("Installed {title} {new}"),
+            (None, None) => title.clone()
+        }
+    }
+
+    /// What undoing it does.
+    #[must_use]
+    pub fn undone(&self) -> String {
+        let title = &self.title;
+        match (&self.old, &self.new) {
+            (Some(old), Some(new)) => {
+                format!("{title} goes back from {new} to {old}")
+            }
+            (Some(old), None) => format!("{title} {old} comes back"),
+            _ => format!("{title} is removed")
+        }
+    }
 }
 
 /// Something the user asked for.
@@ -323,6 +382,17 @@ pub enum Action {
         /// Where from.
         scope: Scope,
         /// Whether it is taken off `system.lua` or `home.lua` too.
+        declare: bool
+    },
+    /// Install or remove several packages at once.
+    Several {
+        /// The packages.
+        sources: Vec<String>,
+        /// Where.
+        scope: Scope,
+        /// Whether they are removed.
+        removes: bool,
+        /// Whether `system.lua` or `home.lua` changes too.
         declare: bool
     },
     /// Update `sources`, or everything in `scope`.
@@ -522,6 +592,7 @@ impl Action {
         match self {
             Self::Install { scope, .. }
             | Self::Remove { scope, .. }
+            | Self::Several { scope, .. }
             | Self::Update { scope, .. }
             | Self::Undo { scope, .. }
             | Self::Refresh { scope } => *scope,
@@ -569,6 +640,24 @@ impl Action {
                     scoped(&mut args, "uninstall", *scope);
                 }
                 args.push(source.clone());
+            }
+            Self::Several {
+                sources,
+                scope,
+                removes,
+                declare
+            } => {
+                let (word, command) = if *removes {
+                    ("remove", "uninstall")
+                } else {
+                    ("add", "install")
+                };
+                if *declare {
+                    args.extend([file_command(*scope), word].map(Into::into));
+                } else {
+                    scoped(&mut args, command, *scope);
+                }
+                args.extend(sources.iter().cloned());
             }
             Self::Update {
                 sources,
@@ -635,6 +724,11 @@ impl Action {
                 ..
             }
             | Self::Remove {
+                scope: Scope::System,
+                declare: true,
+                ..
+            }
+            | Self::Several {
                 scope: Scope::System,
                 declare: true,
                 ..

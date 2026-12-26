@@ -32,7 +32,7 @@ fn counted(count: usize, what: &str) -> String {
 }
 
 /// `names` as a sentence has them ("a, b and c"), not more than a few.
-fn listed(names: &[String]) -> String {
+pub fn listed(names: &[String]) -> String {
     /// How many are named.
     const NAMED: usize = 4;
     if names.len() > NAMED + 1 {
@@ -516,6 +516,49 @@ impl SoftwareCenter {
                     )))
             )
             .child(Self::render_go_on(yes, look, review.is_open(), cx))
+            .test_support()
+            .into_any_element()
+    }
+
+    /// Installing several packages, asked as `title`.
+    pub(super) fn render_install_several(
+        title: String,
+        about: String,
+        review: &Reviewed,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let plan = review.plan.ready().and_then(Option::as_ref);
+        let (yes, look) = if plan.is_some_and(|plan| plan.asked.is_some()) {
+            ("Install anyway", Look::Danger)
+        } else {
+            ("Install", Look::Primary)
+        };
+        sheet(510.)
+            .id("question")
+            .role(Role::Dialog)
+            .aria_label(SharedString::from(title.clone()))
+            .child(heading(title, 19.))
+            .child(
+                text(about, 14.5, theme::muted_foreground())
+                    .mt(px(8.))
+                    .mb(px(10.))
+            )
+            .child(
+                column()
+                    .flex_shrink_0()
+                    .max_h(px(300.))
+                    .overflow_y_scrollbar()
+                    .id("review")
+                    .children(plan.into_iter().flat_map(Self::render_warnings))
+                    .children(Self::render_no_plan(&review.plan))
+                    .children(plan.into_iter().flat_map(|plan| {
+                        Self::render_plan(plan, review.listed, cx)
+                    }))
+            )
+            .children(review.refused.clone().map(Self::render_refused))
+            .child(
+                Self::render_go_on(yes, look, review.is_open(), cx).mt(px(14.))
+            )
             .test_support()
             .into_any_element()
     }

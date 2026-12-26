@@ -23,9 +23,6 @@ use crate::zoi::{Cancelled, Said};
 /// answers.
 const NOTICES: &str = "Important Updates:";
 
-/// What the list of an extension's changes begins with.
-const EXTENSION: &str = "This extension makes these changes:";
-
 /// Something Zoi wants an answer to: nothing was changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
@@ -33,8 +30,6 @@ pub struct Asked {
     pub about: String,
     /// What there is to know, a line each.
     pub lines: Vec<String>,
-    /// Whether going on can do harm.
-    pub risky: bool,
     /// The IDs of the known security problems among them.
     pub advisories: Vec<String>
 }
@@ -55,18 +50,9 @@ impl Asked {
                     Nothing has been changed yet."
                 .to_string(),
             lines,
-            risky: true,
             advisories
         }
     }
-}
-
-/// Whether Zoi lists what `action` does and asks, which it cannot without a
-/// terminal: it is run without `--yes` first, for that list.
-#[must_use]
-pub fn is_listed_by_zoi(action: &Action) -> bool {
-    matches!(action, Action::Run(Task { args, .. })
-        if args.starts_with(&["extension", "add"].map(String::from)))
 }
 
 /// The arguments that print what `action` would do, for one that may be
@@ -77,6 +63,17 @@ pub fn plan_arguments(action: &Action) -> Option<Vec<String>> {
         Action::Install { source, scope, .. } => Action::Install {
             source: source.clone(),
             scope: *scope,
+            declare: false
+        },
+        Action::Several {
+            sources,
+            scope,
+            removes: false,
+            ..
+        } => Action::Several {
+            sources: sources.clone(),
+            scope: *scope,
+            removes: false,
             declare: false
         },
         // What is only downloaded is asked about when it is installed.
@@ -362,9 +359,7 @@ enum Hearing {
     /// A warning, which `--yes` accepts.
     Warning,
     /// A warning, after which Zoi was to be stopped.
-    Stopped,
-    /// The changes of an extension.
-    Extension
+    Stopped
 }
 
 /// What a [`Watch`] knows.
@@ -392,10 +387,6 @@ impl Watch {
                     heard.hearing = Hearing::Warning;
                     return false;
                 }
-                if line == EXTENSION {
-                    heard.hearing = Hearing::Extension;
-                    return false;
-                }
                 line.starts_with("::")
             }
             Said::Progress(line) => matches!(
@@ -414,11 +405,6 @@ impl Watch {
             (Hearing::Warning, Said::Line(line)) => {
                 heard.lines.push(line.trim().to_string());
             }
-            (Hearing::Extension, Said::Line(line)) => {
-                if let Some(change) = line.trim().strip_prefix("- ") {
-                    heard.lines.push(change.to_string());
-                }
-            }
             _ => {}
         }
         false
@@ -428,24 +414,8 @@ impl Watch {
     #[must_use]
     pub fn asked(&self, error: &anyhow::Error) -> Option<Asked> {
         let heard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match heard.hearing {
-            Hearing::Stopped if error.is::<Cancelled>() => {
-                Some(Asked::warning(heard.lines.clone(), Vec::new()))
-            }
-            Hearing::Extension
-                if error.to_string().contains("needs a confirmation") =>
-            {
-                Some(Asked {
-                    about: "It would make these changes to Zoi. Only go on if \
-                            you trust who made it."
-                        .to_string(),
-                    lines: heard.lines.clone(),
-                    risky: false,
-                    advisories: Vec::new()
-                })
-            }
-            _ => None
-        }
+        (heard.hearing == Hearing::Stopped && error.is::<Cancelled>())
+            .then(|| Asked::warning(heard.lines.clone(), Vec::new()))
     }
 }
 
@@ -456,7 +426,6 @@ mod tests {
     use zoi_core::progress::Line;
 
     use super::*;
-    use crate::model::Purpose;
 
     /// A plan's text as the lines it is printed in, after something else.
     fn printed(plan: &Value) -> Vec<String> {
@@ -581,7 +550,6 @@ mod tests {
             Code::Vulnerable.mark_with(anyhow!("refused"), details.clone());
         let asked = of_refusal(&error).expect("a question");
         assert_eq!(asked.advisories, ["ZSA-7"]);
-        assert!(asked.risky);
         assert_eq!(
             asked.lines,
             ["curl 8.8-1 has a known security problem: Reads too much \
@@ -626,7 +594,6 @@ mod tests {
         assert!(hears(&watch, ":: Downloading"));
         assert!(!hears(&watch, ":: Downloading"), "it is told once");
         let asked = watch.asked(&Cancelled.into()).expect("it asked");
-        assert!(asked.risky);
         assert_eq!(asked.lines, ["[NOTE] Move your settings"]);
         assert_eq!(watch.asked(&anyhow!("the disk is full")), None);
 
@@ -639,33 +606,5 @@ mod tests {
         assert!(!hears(&watch, "Important Updates:"));
         assert!(watch.hear(&Said::Progress(change)));
         assert_eq!(Watch::default().asked(&Cancelled.into()), None);
-    }
-
-    #[test]
-    fn the_changes_of_an_extension_are_shown() {
-        let watch = Watch::default();
-        for line in [
-            "Adding extension: @main/x",
-            EXTENSION,
-            "  - Adds the registry https://example.org/r.git",
-            "They are written out in /tmp/x.pkg.lua"
-        ] {
-            assert!(!hears(&watch, line));
-        }
-        let error = anyhow!(
-            "Adding an extension needs a confirmation, but there is no \
-             terminal to ask on."
-        );
-        let asked = watch.asked(&error).expect("it asked");
-        assert!(!asked.risky);
-        assert_eq!(
-            asked.lines,
-            ["Adds the registry https://example.org/r.git"]
-        );
-        let task = |args: &[&str]| {
-            Action::Run(Task::new("x", args, Scope::User, Purpose::Change))
-        };
-        assert!(is_listed_by_zoi(&task(&["extension", "add", "@main/x"])));
-        assert!(!is_listed_by_zoi(&task(&["extension", "remove", "x"])));
     }
 }

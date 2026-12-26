@@ -28,6 +28,7 @@ use crate::model::{
     Action, Category, Change, Choices, HeldBack, Kind, NewZoi, Purpose,
     Software, Task, Update
 };
+use crate::pages::review::listed;
 use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
 use crate::plan::Planned;
@@ -174,6 +175,44 @@ pub enum Dialog {
         source: String,
         /// Which one.
         index: usize
+    }
+}
+
+/// The question whether `sources`, known by `titles`, are to be installed in
+/// `scope`, or removed from it.
+fn several(
+    sources: Vec<String>,
+    titles: &[String],
+    scope: Scope,
+    removes: bool,
+    declare: bool
+) -> Dialog {
+    let does = if removes { "Remove" } else { "Install" };
+    let whom = if scope == Scope::System {
+        "for everyone on this PC"
+    } else {
+        "for you"
+    };
+    let what = match titles {
+        [one] => one.clone(),
+        all => format!("{} packages", all.len())
+    };
+    let more = if removes {
+        " Packages nothing else needs go with them. Your own files stay, and \
+         History can bring them back."
+    } else {
+        ""
+    };
+    Dialog::Confirm {
+        title: format!("{does} {what} {whom}?"),
+        text: format!("{}.{more}", listed(titles)),
+        yes: does.to_string(),
+        action: Action::Several {
+            sources,
+            scope,
+            removes,
+            declare
+        }
     }
 }
 
@@ -336,6 +375,8 @@ pub struct SoftwareCenter {
     pub unchecked: Vec<String>,
     /// The updates that do not go with other software now.
     pub held_back: Vec<HeldBack>,
+    /// The software ticked in a list, by source, while some is chosen.
+    pub chosen: Option<Vec<String>>,
     /// The updates ticked, by source and scope, while some are chosen.
     pub picked: Option<Vec<(String, Scope)>>,
     /// The updates that were downloaded, by source and version.
@@ -468,6 +509,7 @@ impl SoftwareCenter {
             unchecked: Vec::new(),
             held_back: Vec::new(),
             picked: None,
+            chosen: None,
             downloaded: Vec::new(),
             new_zoi: None,
             zoi_checked: false,
@@ -839,6 +881,7 @@ impl SoftwareCenter {
     /// Starts the new page at its top.
     fn arrive(&mut self, cx: &mut Context<Self>) {
         self.filter = Filter::default();
+        self.chosen = None;
         self.shown = PAGE;
         self.scroll.set_offset(point(px(0.), px(0.)));
         if self.view == View::Settings {
@@ -1021,7 +1064,8 @@ impl SoftwareCenter {
                 declare: self.declares(source, *scope, false)
             },
             Some(Dialog::Confirm {
-                action: action @ Action::Remove { .. },
+                action:
+                    action @ (Action::Remove { .. } | Action::Several { .. }),
                 ..
             }) => action.clone(),
             _ => {
@@ -1260,6 +1304,38 @@ impl SoftwareCenter {
         .detach();
     }
 
+    /// Lets a place be chosen, and saves the audit log there.
+    pub fn export_history(&mut self, cx: &mut Context<Self>) {
+        let home = dirs::home_dir().unwrap_or_default();
+        let chosen = cx.prompt_for_new_path(&home, Some("zoi-history.json"));
+        cx.spawn(async move |this, cx| {
+            let chosen = match chosen.await {
+                Ok(Ok(Some(path))) => Ok(path),
+                Ok(Err(error)) => Err(error),
+                Ok(Ok(None)) | Err(_) => return
+            };
+            let _ = this.update(cx, |this, cx| match chosen {
+                Ok(path) => this.start(
+                    Action::Run(Task::new(
+                        "Saving the audit log",
+                        &["history", "--export", &path.to_string_lossy()],
+                        Scope::User,
+                        Purpose::Show
+                    )),
+                    cx
+                ),
+                Err(error) => this.show_over(
+                    Dialog::Failure(Failure::new(
+                        "No place could be chosen",
+                        format!("{error:#}")
+                    )),
+                    cx
+                )
+            });
+        })
+        .detach();
+    }
+
     /// Shows `dialog` when no other one is open, or after it.
     pub fn show_over(&mut self, dialog: Dialog, cx: &mut Context<Self>) {
         self.over(dialog);
@@ -1272,7 +1348,7 @@ impl SoftwareCenter {
             self.placed = false;
         }
         self.dialog = self.later.pop_front();
-        self.review = None;
+        self.look_at(cx);
         self.entries.clear();
         self.entry_error = None;
         cx.notify();
@@ -1292,6 +1368,60 @@ impl SoftwareCenter {
             source: source.clone(),
             index: (index + step) % count
         });
+        cx.notify();
+    }
+
+    /// Ticks the software `source`, or no longer.
+    pub fn choose(&mut self, source: &str, on: bool, cx: &mut Context<Self>) {
+        if let Some(chosen) = &mut self.chosen {
+            chosen.retain(|other| other != source);
+            if on {
+                chosen.push(source.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asks whether what is ticked is to be installed, or removed where it
+    /// is: once for the user and once for everyone, as those are done apart.
+    pub fn ask_about_chosen(
+        &mut self,
+        removes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let chosen = self.chosen.take().unwrap_or_default();
+        let mut parts: Vec<((Scope, bool), Vec<(String, String)>)> = Vec::new();
+        for source in &chosen {
+            let Some(software) = self.software(source) else {
+                continue;
+            };
+            let offered = software.offered_scopes();
+            let scopes: Vec<Scope> = if removes {
+                software.installed.iter().map(|copy| copy.scope).collect()
+            } else if offered.contains(&self.settings.scope) {
+                vec![self.settings.scope]
+            } else {
+                offered.into_iter().take(1).collect()
+            };
+            let named = (source.clone(), software.title.clone());
+            for scope in scopes {
+                let key = (scope, self.declares(source, scope, removes));
+                match parts.iter_mut().find(|(other, _)| *other == key) {
+                    Some((_, all)) => all.push(named.clone()),
+                    None => parts.push((key, vec![named.clone()]))
+                }
+            }
+        }
+        let mut dialogs = parts.into_iter().map(|((scope, declare), all)| {
+            let (sources, titles): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+            several(sources, &titles, scope, removes, declare)
+        });
+        let first = dialogs.next();
+        self.later.extend(dialogs);
+        if let Some(first) = first {
+            self.open_dialog(first, window, cx);
+        }
         cx.notify();
     }
 
@@ -1333,7 +1463,8 @@ impl SoftwareCenter {
             Action::Install { source, .. } | Action::Remove { source, .. } => {
                 self.belongs_to(source, wanted)
             }
-            Action::Update { sources, .. } => {
+            Action::Update { sources, .. }
+            | Action::Several { sources, .. } => {
                 sources.iter().any(|source| self.belongs_to(source, wanted))
             }
             Action::Run(task) => task
@@ -1357,6 +1488,15 @@ impl SoftwareCenter {
             }
             Action::Remove { source, .. } => {
                 format!("Removing {}", title(source))
+            }
+            Action::Several {
+                sources, removes, ..
+            } => {
+                let does = if *removes { "Removing" } else { "Installing" };
+                match sources.as_slice() {
+                    [source] => format!("{does} {}", title(source)),
+                    sources => format!("{does} {} packages", sources.len())
+                }
             }
             Action::Update {
                 sources,
@@ -1813,6 +1953,16 @@ impl SoftwareCenter {
                 scope: Scope::System,
                 declare: true
             } => self.listed(source, false),
+            Action::Several {
+                sources,
+                scope: Scope::System,
+                removes,
+                declare: true
+            } => {
+                for source in sources {
+                    self.listed(source, !removes);
+                }
+            }
             _ => {}
         }
     }

@@ -21,8 +21,8 @@ use crate::config::Config;
 use crate::inside::{Copy, Inside, Linked, Older};
 use crate::machine::Personal;
 use crate::model::{
-    Category, Change, HeldBack, Installed, Kind, Launch, NewZoi, Picture, Shot,
-    Software, Update
+    Category, Change, HeldBack, Installed, Kind, Launch, Moved, NewZoi,
+    Picture, Shot, Software, Unfinished, Update
 };
 use crate::plan::{Choice, Offer, Part, Planned};
 use crate::reads::Held;
@@ -172,7 +172,8 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
                         scope: *scope,
                         direct: sample.kind != Kind::Library
                     })
-                    .collect()
+                    .collect(),
+                orphan: false
             }
         })
         .collect()
@@ -227,7 +228,6 @@ pub fn planned(risky: bool) -> Planned {
                  file can run code (ZSA-2026-7, high). Fixed in 25.12.0."
                     .to_string(),
             ],
-            risky: true,
             advisories: vec!["ZSA-2026-7".to_string()]
         }),
         ..Planned::default()
@@ -308,6 +308,13 @@ pub fn history() -> Vec<Change> {
         detail: detail.to_string(),
         scope: Scope::System,
         snapshot: None,
+        moved: vec![Moved {
+            title: title.split(' ').next_back().unwrap_or_default().to_string(),
+            old: None,
+            new: Some("1.0-1".to_string())
+        }],
+        unfinished: None,
+        failed_steps: Vec::new(),
         undoable: true
     };
     vec![
@@ -644,6 +651,33 @@ fn trust(center: &mut SoftwareCenter) {
     };
     center.reads.plugins =
         vec![plugin("hello", Trust::New), plugin("notes", Trust::Trusted)];
+}
+
+/// Has `center` show a change that was stopped, one whose last steps failed
+/// and one made from a terminal.
+pub fn interrupt(center: &mut SoftwareCenter) {
+    let mut all = history();
+    for (change, id) in all.iter_mut().zip(["8", "7", "6"]) {
+        change.id = id.to_string();
+        change.snapshot = None;
+    }
+    if let [halfway, failed, elsewhere, ..] = all.as_mut_slice() {
+        halfway.unfinished = Some(Unfinished::Halfway);
+        failed.failed_steps = vec!["initramfs: No space left".to_string()];
+        elsewhere.undoable = false;
+    }
+    center.history = Load::Ready(all);
+    center.reads.audited = true;
+}
+
+/// Has `center` show software that none of the sources in use offers.
+pub fn orphan(center: &mut SoftwareCenter) {
+    let mut all = software(None);
+    if let Some(kate) = all.iter_mut().find(|s| s.name == "kate") {
+        kate.orphan = true;
+        kate.scopes.clear();
+    }
+    center.catalogue = Load::Ready(Catalogue::new(all));
 }
 
 /// Installs the made-up btop for the user and for everyone.

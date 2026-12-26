@@ -30,7 +30,9 @@ pub struct Reads {
     /// The extensions that were added.
     pub added: Vec<Extension>,
     /// The plugins there are.
-    pub plugins: Vec<PluginFile>
+    pub plugins: Vec<PluginFile>,
+    /// Whether Zoi keeps an audit log, which can be saved in a file.
+    pub audited: bool
 }
 
 /// Where the main registry is.
@@ -92,6 +94,8 @@ pub fn read() -> Reads {
         keys: pgp::shown_keys().unwrap_or_default(),
         main,
         unused,
+        audited: zoi_core::config::read_config()
+            .is_ok_and(|config| config.audit_log_enabled),
         added: extension::added().unwrap_or_default(),
         plugins: zoi_plugins::plugin_files().unwrap_or_default(),
         held: Held {

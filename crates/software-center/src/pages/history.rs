@@ -12,11 +12,14 @@ use jiff::{Timestamp, ZonedDateTime};
 use zoi_core::types::Scope;
 
 use crate::app::{Dialog, Load, SoftwareCenter};
-use crate::model::{Action, Change};
+use crate::model::{Action, Change, Moved, Purpose, Task, Unfinished};
 use crate::pages::browse::scope_tag;
+use crate::pages::setup::setting;
 use crate::pages::{empty, loading, page_title};
 use crate::theme;
-use crate::widgets::{Look, button, column, list, row, text};
+use crate::widgets::{
+    Look, button, column, heading, list, row, terminal_note, text
+};
 
 /// `time` as people say it on `today`: "Today 14:20", "Yesterday", "19
 /// Dec", "3 Jan 2025".
@@ -44,7 +47,169 @@ pub fn said(time: Timestamp) -> String {
     when(&time.to_string(), now.time_zone(), now.date())
 }
 
+/// `lines`, not more than a few.
+fn some(lines: impl ExactSizeIterator<Item = String>) -> String {
+    /// How many are shown.
+    const SHOWN: usize = 8;
+    let more = lines.len().saturating_sub(SHOWN);
+    let mut shown: Vec<String> =
+        lines.take(SHOWN).map(|line| format!("• {line}")).collect();
+    if more > 0 {
+        shown.push(format!("• and {more} more"));
+    }
+    shown.join("\n")
+}
+
+/// The question whether to undo `change`, with what that does.
+fn undoing(change: &Change) -> Dialog {
+    // The last one is undone first.
+    let steps = some(change.moved.iter().rev().map(Moved::undone));
+    Dialog::Confirm {
+        title: "Undo this change?".to_string(),
+        text: if steps.is_empty() {
+            format!("{}. What was begun is taken back.", change.title)
+        } else {
+            format!("{}. Undoing it does this:\n{steps}", change.title)
+        },
+        yes: "Undo".to_string(),
+        action: Action::Undo {
+            id: change.id.clone(),
+            scope: change.scope
+        }
+    }
+}
+
+/// Everything there is to know about `change`.
+fn details(change: &Change) -> Dialog {
+    let mut log: Vec<String> = change.moved.iter().map(Moved::done).collect();
+    if !change.failed_steps.is_empty() {
+        log.push(String::new());
+        log.push("These steps after it failed:".to_string());
+        log.extend(change.failed_steps.iter().cloned());
+        log.push(
+            "The computer may not start with it. Maintenance, Startup makes \
+             the files again it starts with."
+                .to_string()
+        );
+    }
+    log.push(String::new());
+    if !change.undoable {
+        log.push(format!(
+            "It was made from a terminal, which can undo it: zoi transaction \
+             undo {}",
+            change.id
+        ));
+    }
+    log.push(format!(
+        "To list its files in a terminal: zoi transaction files {}",
+        change.id
+    ));
+    Dialog::Output {
+        title: change.title.clone(),
+        log
+    }
+}
+
 impl SoftwareCenter {
+    /// The changes that were interrupted, and what can be done about them.
+    fn render_unfinished(
+        &self,
+        changes: &[Change],
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        // One that is being made or sorted out now is not one of them.
+        let busy = !self.jobs.is_empty();
+        let rows: Vec<_> = changes
+            .iter()
+            .filter_map(|change| Some((change, change.unfinished?)))
+            .map(|(change, how)| {
+                let halfway = how == Unfinished::Halfway;
+                if !change.undoable {
+                    let word = if halfway { "undo" } else { "commit" };
+                    return column()
+                        .px(px(18.))
+                        .py(px(13.))
+                        .child(terminal_note(
+                            SharedString::from(format!("sort-{}", change.id)),
+                            format!(
+                                "{} was stopped before it was done. It was \
+                                 made from a terminal, which sorts it out:",
+                                change.title
+                            ),
+                            format!("zoi transaction {word} {}", change.id)
+                        ))
+                        .into_any_element();
+                }
+                let finish = Task::new(
+                    format!("Finishing: {}", change.title),
+                    &["transaction", "commit", &change.id],
+                    change.scope,
+                    Purpose::Change
+                );
+                let ask = undoing(change);
+                let buttons = row()
+                    .gap(px(7.))
+                    .flex_shrink_0()
+                    .child(
+                        button(
+                            SharedString::from(format!("finish-{}", change.id)),
+                            if halfway {
+                                "Keep it as it is"
+                            } else {
+                                "Finish"
+                            },
+                            Look::Open
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.start(Action::Run(finish.clone()), cx);
+                            }
+                        ))
+                    )
+                    .when(halfway, |r| {
+                        r.child(
+                            button(
+                                SharedString::from(format!(
+                                    "take-back-{}",
+                                    change.id
+                                )),
+                                "Undo",
+                                Look::Open
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_dialog(ask.clone(), window, cx);
+                                }
+                            ))
+                        )
+                    });
+                setting(
+                    &change.title,
+                    if halfway {
+                        "It was stopped in the middle. The next change undoes \
+                         it by itself."
+                    } else {
+                        "Its packages are in place, but it was stopped before \
+                         the last steps. The next change finishes it by itself."
+                    },
+                    buttons.into_any_element()
+                )
+            })
+            .collect();
+        (!rows.is_empty()).then(|| {
+            column()
+                .id("unfinished")
+                .gap(px(10.))
+                .mb(px(22.))
+                .child(heading("Not finished", 18.))
+                .child(list(rows))
+                .test_support()
+                .into_any_element()
+        })
+    }
+
     /// A row: when, what, where, and undoing it.
     fn change_row(
         change: &Change,
@@ -57,19 +222,9 @@ impl SoftwareCenter {
         } else {
             (IconName::User, "User")
         };
-        let undo = Dialog::Confirm {
-            title: "Undo this change?".to_string(),
-            text: format!(
-                "{}. What it installed is removed, and what it removed or \
-                 replaced comes back.",
-                change.title
-            ),
-            yes: "Undo".to_string(),
-            action: Action::Undo {
-                id: change.id.clone(),
-                scope: change.scope
-            }
-        };
+        let undo = undoing(change);
+        let about = details(change);
+        let failed = !change.failed_steps.is_empty();
         let snapshot = change.snapshot.map(|number| Dialog::Confirm {
             title: "Go back to before this change?".to_string(),
             text: "The whole system goes back to that snapshot when you \
@@ -121,8 +276,29 @@ impl SoftwareCenter {
                         )
                         .truncate()
                     )
+                    .when(failed, |c| {
+                        c.child(text(
+                            "The files the computer starts with could not be \
+                             made",
+                            13.5,
+                            theme::error_text()
+                        ))
+                    })
             )
             .child(scope_tag(name, label))
+            .child(
+                button(
+                    SharedString::from(format!("details-{}", change.id)),
+                    "Details",
+                    Look::Open
+                )
+                .aria_label(format!("Details of: {}", change.title))
+                .on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.open_dialog(about.clone(), window, cx);
+                    }
+                ))
+            )
             .when_some(snapshot, |r, dialog| {
                 r.child(
                     button(
@@ -183,20 +359,33 @@ impl SoftwareCenter {
         }
         let rows = changes
             .iter()
+            .filter(|change| change.unfinished.is_none())
             .enumerate()
             .map(|(index, change)| Self::change_row(change, index == 0, cx))
             .collect();
+        let unfinished = self.render_unfinished(&changes, cx);
         column()
-            .child(page_title(
-                "History",
-                if self.options.snapshots {
-                    "Everything Zoi changed on this computer. Undo a step, or \
-                     go back to a snapshot."
-                } else {
-                    "Everything Zoi changed on this computer. Any step can be \
-                     undone."
-                }
-            ))
+            .child(
+                page_title(
+                    "History",
+                    if self.options.snapshots {
+                        "Everything Zoi changed on this computer. Undo a step, \
+                         or go back to a snapshot."
+                    } else {
+                        "Everything Zoi changed on this computer. Any step can \
+                         be undone."
+                    }
+                )
+                .when(self.reads.audited, |title| {
+                    title.child(
+                        button("export", "Save the audit log", Look::Plain)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_history(cx);
+                            }))
+                    )
+                })
+            )
+            .children(unfinished)
             .child(list(rows))
             .into_any_element()
     }
@@ -205,6 +394,23 @@ impl SoftwareCenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undoing_says_what_comes_and_goes() {
+        let moved = |old: Option<&str>, new: Option<&str>| Moved {
+            title: "Kate".to_string(),
+            old: old.map(str::to_string),
+            new: new.map(str::to_string)
+        };
+        assert_eq!(moved(None, Some("2")).undone(), "Kate is removed");
+        assert_eq!(moved(Some("1"), None).undone(), "Kate 1 comes back");
+        let updated = moved(Some("1"), Some("2"));
+        assert_eq!(updated.undone(), "Kate goes back from 2 to 1");
+        assert_eq!(updated.done(), "Updated Kate from 1 to 2");
+        let lines = some((0..10).map(|n| n.to_string()));
+        assert_eq!(lines.lines().count(), 9);
+        assert!(lines.ends_with("and 2 more"));
+    }
 
     #[test]
     fn a_time_is_said_as_people_do() {
