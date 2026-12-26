@@ -21,6 +21,32 @@
     </p>
   </description>
   <launchable type="desktop-id">org.zillowe.ZoiosInstaller.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Welcome to the installer</caption>
+      <image type="source" width="1600" height="1001">https://zillowe.qzz.io/wiki/screenshots/installer-welcome.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Choose the software to install</caption>
+      <image type="source" width="1600" height="1001">https://zillowe.qzz.io/wiki/screenshots/installer-profile.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Choose the disk</caption>
+      <image type="source" width="1600" height="1001">https://zillowe.qzz.io/wiki/screenshots/installer-destination.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Install beside another system</caption>
+      <image type="source" width="1600" height="1001">https://zillowe.qzz.io/wiki/screenshots/installer-dual-boot.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Encrypt the disk</caption>
+      <image type="source" width="1600" height="1001">https://zillowe.qzz.io/wiki/screenshots/installer-encryption.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Review everything before a disk is changed</caption>
+      <image type="source" width="1600" height="1598">https://zillowe.qzz.io/wiki/screenshots/installer-review.webp</image>
+    </screenshot>
+  </screenshots>
   <url type="homepage">https://zillowe.qzz.io/zds/zoi</url>
   <url type="vcs-browser">https://gitlab.com/zillowe/zillwen/zusty/zoi</url>
   <developer id="org.zillowe">

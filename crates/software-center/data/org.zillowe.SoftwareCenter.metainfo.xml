@@ -18,6 +18,32 @@
     </p>
   </description>
   <launchable type="desktop-id">org.zillowe.SoftwareCenter.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Discover software for everything you do</caption>
+      <image type="source" width="1600" height="1058">https://zillowe.qzz.io/wiki/screenshots/software-center-discover.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Read about it before you install it</caption>
+      <image type="source" width="1600" height="1058">https://zillowe.qzz.io/wiki/screenshots/software-center-details.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>See what comes with it first</caption>
+      <image type="source" width="1600" height="1058">https://zillowe.qzz.io/wiki/screenshots/software-center-install.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Choose which updates to install</caption>
+      <image type="source" width="1600" height="1058">https://zillowe.qzz.io/wiki/screenshots/software-center-updates.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Undo any change</caption>
+      <image type="source" width="1600" height="1058">https://zillowe.qzz.io/wiki/screenshots/software-center-history.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Check the health of the computer</caption>
+      <image type="source" width="1600" height="1058">https://zillowe.qzz.io/wiki/screenshots/software-center-maintenance.webp</image>
+    </screenshot>
+  </screenshots>
   <url type="homepage">https://zillowe.qzz.io/zds/zoi</url>
   <url type="vcs-browser">https://gitlab.com/zillowe/zillwen/zusty/zoi</url>
   <developer id="org.zillowe">

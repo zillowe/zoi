@@ -297,6 +297,23 @@ fn escape(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Our own two applications show pictures of themselves.
+    #[test]
+    fn our_own_applications_have_screenshots() {
+        for text in [
+            include_str!("../data/org.zillowe.SoftwareCenter.metainfo.xml"),
+            include_str!(
+                "../../installer-gui/data/org.zillowe.ZoiosInstaller.metainfo.\
+                 xml"
+            )
+        ] {
+            let document = Document::parse(text).expect("valid XML");
+            let shots = screenshots(document.root_element());
+            assert!(shots.len() >= 3, "{shots:?}");
+            assert!(shots.iter().all(|shot| !shot.caption.is_empty()));
+        }
+    }
+
     /// A catalogue with an application, a tool, an add-on and a component
     /// without a package.
     const CATALOGUE: &str = r#"<?xml version="1.0"?>
