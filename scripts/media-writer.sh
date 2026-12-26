@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+
+# Builds the ZoiOS Media Writer for a release, for Linux, into
+# scripts/release/media-writer: a .tar.zst with the program and its files
+# under share/, a .deb and an .rpm (cargo-deb and cargo-generate-rpm), and an
+# .AppImage.
+#
+# Usage: scripts/media-writer.sh linux-amd64|linux-arm64
+
+set -euo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+PLATFORM=${1:-}
+case "$PLATFORM" in
+linux-amd64) TARGET="x86_64-unknown-linux-gnu" ;;
+linux-arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+*)
+  echo -e "${RED}Usage: $0 linux-amd64|linux-arm64${NC}"
+  exit 1
+  ;;
+esac
+
+NAME="zoios-media-writer"
+ID="org.zillowe.MediaWriter"
+OUTPUT_DIR="$PWD/scripts/release/media-writer"
+DATA="crates/media-writer/data"
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+echo -e "${CYAN}Building the Media Writer for ${TARGET}...${NC}"
+mkdir -p "$OUTPUT_DIR"
+rustup target add "$TARGET"
+
+if [ "$PLATFORM" = "linux-arm64" ] && [ "$(uname -m)" != "aarch64" ]; then
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+  export PKG_CONFIG_ALLOW_CROSS=1
+  export PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig
+fi
+
+cargo build -p "$NAME" --target "$TARGET" --release
+BINARY="target/${TARGET}/release/${NAME}"
+
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+
+# Downloads URL to FILE and checks its SHA-256.
+fetch() {
+  local url=$1 file=$2 sha256=$3
+  curl -fsSL --retry 3 -o "$file" "$url"
+  echo "$sha256  $file" | sha256sum -c --quiet -
+}
+
+# Copies the libraries BINARY needs into DIR, and theirs, except those every
+# desktop has and that belong to its glibc, display server and drivers (the
+# AppImage project's excludelist).
+bundle_libraries() {
+  local binary=$1 dir=$2 triplet=$3 library
+  for library in $(patchelf --print-needed "$binary"); do
+    case "$library" in
+    ld-linux* | libc.so.* | libm.so.* | libdl.so.* | libpthread.so.* | \
+      librt.so.* | libresolv.so.* | libutil.so.* | libstdc++.so.* | \
+      libgcc_s.so.* | libz.so.* | libexpat.so.* | libxcb.so.* | \
+      libX11.so.* | libX11-xcb.so.* | libwayland-client.so.* | \
+      libfontconfig.so.* | libfreetype.so.* | libEGL.so.* | libGL.so.* | \
+      libdrm.so.* | libgbm.so.*)
+      continue
+      ;;
+    esac
+    [ -e "$dir/$library" ] && continue
+    install -Dm644 "/usr/lib/$triplet/$library" "$dir/$library"
+    bundle_libraries "$dir/$library" "$dir" "$triplet"
+    patchelf --set-rpath '$ORIGIN' "$dir/$library"
+  done
+}
+
+# Makes the .AppImage from the files staged for the .tar.zst.
+appimage() {
+  local arch=$1 id=$2 runtime_sha256=$3
+  local dir="$STAGE/AppDir" tools="$STAGE/tools"
+  local github="https://github.com/AppImage"
+  # Where AppImageUpdate and the like find the newest release's .zsync.
+  local latest="https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/permalink/latest/downloads"
+  local file="${NAME}-${PLATFORM}.AppImage"
+
+  mkdir -p "$dir/usr/bin" "$tools"
+  cp -r "$STAGE/share" "$dir/usr/share"
+  install -m755 "$STAGE/$NAME" "$dir/usr/bin/$NAME"
+  bundle_libraries "$dir/usr/bin/$NAME" "$dir/usr/lib" "${arch}-linux-gnu"
+  patchelf --set-rpath '$ORIGIN/../lib' "$dir/usr/bin/$NAME"
+  ln -s "usr/bin/$NAME" "$dir/AppRun"
+  cp "$DATA/$id.desktop" "$DATA/$id.svg" "$dir/"
+  cp "$DATA/icon.png" "$dir/.DirIcon"
+
+  fetch "$github/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" \
+    "$tools/appimagetool" ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+  fetch "$github/type2-runtime/releases/download/20251108/runtime-${arch}" \
+    "$tools/runtime" "$runtime_sha256"
+  chmod +x "$tools/appimagetool"
+  ARCH="$arch" VERSION="$VERSION" "$tools/appimagetool" --appimage-extract-and-run \
+    --no-appstream --runtime-file "$tools/runtime" \
+    --updateinformation "zsync|$latest/$file.zsync" "$dir" "$OUTPUT_DIR/$file"
+  # Its own .zsync, left here, names no release: the media-writer:zsync
+  # job makes the one that is published.
+  rm -f "$file.zsync"
+}
+
+install -Dm755 "$BINARY" "$STAGE/$NAME"
+install -Dm644 "$DATA/$ID.desktop" "$STAGE/share/applications/$ID.desktop"
+install -Dm644 "$DATA/$ID.metainfo.xml" "$STAGE/share/metainfo/$ID.metainfo.xml"
+install -Dm644 "$DATA/$ID.svg" "$STAGE/share/icons/hicolor/scalable/apps/$ID.svg"
+ARCHIVE="$OUTPUT_DIR/${NAME}-${PLATFORM}.tar.zst"
+tar -C "$STAGE" -cf - "$NAME" share | zstd -T0 -19 -q -f -o "$ARCHIVE"
+cargo deb -p "$NAME" --target "$TARGET" --no-build --no-strip --output "$OUTPUT_DIR/"
+cargo generate-rpm -p crates/media-writer --target "$TARGET" --output "$OUTPUT_DIR/"
+case "$PLATFORM" in
+linux-amd64) appimage x86_64 "$ID" 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+linux-arm64) appimage aarch64 "$ID" 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+esac
+
+echo -e "${GREEN}Built $(basename "$ARCHIVE") ($(du -h "$ARCHIVE" | cut -f1))${NC}"

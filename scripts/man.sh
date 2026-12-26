@@ -93,7 +93,7 @@ done
 # The rendered set is asserted here rather than assumed, because a page that
 # silently fails to render would otherwise be published as a missing download
 # that only shows up as `man zoid` finding nothing on a user's machine.
-EXPECTED=("zoi.1" "zoi-mini.1" "zoi-rs.3" "zoi-lua.5" "zoid.8" "zoios-installer.8" "zoios-installer-gui.8" "zoi-software-center.1" "distro-check.1")
+EXPECTED=("zoi.1" "zoi-mini.1" "zoi-rs.3" "zoi-lua.5" "zoid.8" "zoios-installer.8" "zoios-installer-gui.8" "zoi-software-center.1" "zoios-media-writer.1" "distro-check.1")
 MISSING=()
 for page in "${EXPECTED[@]}"; do
     if [ ! -s "${OUTPUT_DIR}/${page}" ]; then

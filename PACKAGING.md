@@ -238,6 +238,51 @@ At run time it needs:
 - `pkexec` (polkit, with the desktop's agent) for changes for everyone,
 - recommended: the Zeno fonts (`@main/fonts/zeno`).
 
+### The Media Writer
+
+`crates/media-writer` builds `zoios-media-writer`, a graphical program (GPUI,
+through gpui-kit) that writes Parlex Linux or an ISO file to a USB drive. It is
+for Linux so far. Zoi's releases ship it since 1.40.0:
+
+| File | What it is |
+| --- | --- |
+| `zoios-media-writer-linux-{amd64,arm64}.tar.zst` | the program, and its desktop entry, metadata and icon under `share/` |
+| `zoios-media-writer-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
+| `zoios-media-writer_VERSION_{amd64,arm64}.deb`, `zoios-media-writer-VERSION.{x86_64,aarch64}.rpm` | packages, which do not need `zoi` |
+
+`scripts/media-writer.sh` builds them. It needs the same development files as
+the graphical installer, which `./configure --with-bin=zoios-media-writer`
+checks for:
+
+```sh
+cargo build -p zoios-media-writer --release
+```
+
+| File | Installed as |
+| --- | --- |
+| `target/release/zoios-media-writer` | `/usr/bin/zoios-media-writer` |
+| `crates/media-writer/data/org.zillowe.MediaWriter.desktop` | `/usr/share/applications/org.zillowe.MediaWriter.desktop` |
+| `crates/media-writer/data/org.zillowe.MediaWriter.metainfo.xml` | `/usr/share/metainfo/org.zillowe.MediaWriter.metainfo.xml` |
+| `crates/media-writer/data/org.zillowe.MediaWriter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.MediaWriter.svg` |
+| `man/zoios-media-writer.adoc`, rendered by `scripts/man.sh` | `/usr/share/man/man1/zoios-media-writer.1` |
+
+The window's application ID is `org.zillowe.MediaWriter`, so the desktop entry
+must keep that name.
+
+At run time it needs:
+
+- `udisks2`, which lists, opens, ejects and formats the drives, and polkit with
+  the desktop's agent, which asks for a password where one is needed. The
+  program itself never runs as root,
+- a Vulkan driver and loader, fontconfig, freetype, and a Wayland or X11
+  session,
+- a desktop portal for choosing a file,
+- recommended: the Zeno fonts (`@main/fonts/zeno`).
+
+The distributions it offers, with the servers and the fingerprints of the keys
+that must have signed a release, are in `crates/media/distributions/`, one file
+for each, and are built in.
+
 ### distro-check (Linux)
 
 A script that checks a distribution; nothing is compiled when packaging it.

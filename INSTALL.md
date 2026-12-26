@@ -228,6 +228,31 @@ to Applications. It is not notarized by Apple, so the first time, open
 [How to use it](https://zillowe.qzz.io/wiki/handbooks/zoi/software-center) is
 in the wiki.
 
+## ZoiOS Media Writer
+
+Since Zoi 1.40.0 every release also has the ZoiOS Media Writer
+(`zoios-media-writer`), which writes Parlex Linux or an ISO file to a USB
+drive. It is for Linux so far, and does not need Zoi. All files are on the
+[latest release](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases).
+
+**Debian / Ubuntu and Fedora / RHEL:**
+
+```sh
+sudo apt install ./zoios-media-writer_*.deb
+sudo dnf install ./zoios-media-writer-*.rpm
+```
+
+**Any Linux distribution, as an AppImage** (`amd64` or `arm64`):
+
+```sh
+chmod +x zoios-media-writer-linux-amd64.AppImage
+./zoios-media-writer-linux-amd64.AppImage
+```
+
+`zoios-media-writer-linux-amd64.tar.zst` has the same files to install by hand,
+as the Software Center's does. It needs `udisks2`, a Vulkan driver, and a
+Wayland or X11 session.
+
 ## Build from Source
 
 If you prefer, you can build Zoi from source.

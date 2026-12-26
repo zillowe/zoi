@@ -187,10 +187,13 @@ fi
 
 echo -e "${CYAN}📦 Starting archival process...${NC}"
 
-# The Software Center comes from its own jobs as finished archives.
-if [ -d "$COMPILED_DIR/packages" ] || [ -d "$COMPILED_DIR/software-center" ]; then
-    echo -e "${CYAN}  -> Processing packages and the Software Center...${NC}"
-    for pkg_path in "$COMPILED_DIR/packages"/* "$COMPILED_DIR/software-center"/*; do
+# The Software Center and the Media Writer come from their own jobs as finished
+# archives.
+if [ -d "$COMPILED_DIR/packages" ] || [ -d "$COMPILED_DIR/software-center" ] ||
+    [ -d "$COMPILED_DIR/media-writer" ]; then
+    echo -e "${CYAN}  -> Processing packages, the Software Center and the Media Writer...${NC}"
+    for pkg_path in "$COMPILED_DIR/packages"/* "$COMPILED_DIR/software-center"/* \
+        "$COMPILED_DIR/media-writer"/*; do
         if [ -f "$pkg_path" ]; then
             pkg_filename=$(basename "$pkg_path")
             echo -e "${CYAN}     -> Copying ${pkg_filename}...${NC}"

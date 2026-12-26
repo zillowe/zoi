@@ -1,0 +1,94 @@
+= zoios-media-writer(1)
+:doctype: manpage
+:manmanual: Zoi Manual
+:mansource: zoios-media-writer
+
+== Name
+
+zoios-media-writer - write Parlex Linux or an ISO file to a USB drive
+
+== Synopsis
+
+*zoios-media-writer* [_FILE_]
+
+== Description
+
+*zoios-media-writer* is a graphical program that makes a USB drive a computer
+can start from. It downloads a release of Parlex Linux, or takes a file that is
+already there, checks it, and writes it to the drive that is chosen and
+confirmed. It can also make such a drive a normal, empty one again.
+
+Everything on the chosen drive is deleted. The window asks first, and names the
+drive.
+
+Of Parlex Linux, the newest stable release is offered first, or the newest beta
+while there is no stable one. Older ones can be chosen too. When a release that
+was offered before is gone, the window says so before it offers an older one.
+
+=== What is checked
+
+A release is offered only when it is signed. There are two signatures, a
+post-quantum one and a PGP one, made with keys that are built into the program.
+One good signature is enough: when the post-quantum one is missing or cannot be
+checked, the window says so. A wrong signature always stops, whatever the other
+one is.
+
+The image must have the checksum that the signed list gives for it. It is
+checked again while it is written: the drive gets its first mebibyte, without
+which no computer starts from it, only once all the rest was right. Then
+everything is read back from the drive and compared.
+
+A file of your own is compared with the signed lists. When it is in none of
+them, the window shows its SHA-256 and SHA-512 checksums, to be compared with
+those its makers publish. A file that is no image of a disc or disk is refused,
+as are packed images: unpack those first.
+
+=== Which drives are offered
+
+USB drives and memory cards. Never offered are drives that the running system
+uses in any way, internal drives, and the drive that has the image on it.
+Drives of more than 256 GB and external hard drives are offered when the switch
+below the list is on. Write-protected ones are named.
+
+A drive is looked at again after it was opened and before the first byte is
+written. If it is not exactly the one that was confirmed, nothing is written.
+
+The drives are opened, ejected and formatted by *udisks2*, which may ask for
+a password. The program does not run as root. The computer does not go to sleep
+while a drive is written.
+
+When writing is cancelled, the start of the drive is empty: no computer starts
+from half an image. The drive can be written again, or made a normal one.
+
+== Options
+
+_FILE_::
+  Take this ISO or IMG file. It is only looked at: nothing is written before a
+  drive was chosen and confirmed.
+
+*-h*, *--help*::
+  Print help.
+
+*-V*, *--version*::
+  Print the version.
+
+== Files
+
+~/.config/zoios-media-writer/settings.json::
+  The settings: `desktop`, `light` or `dark` as `appearance`.
+
+~/.local/state/zoios-media-writer/seen.json::
+  The newest releases that were offered, to notice when one is gone.
+
+~/.cache/zoios-media-writer/images::
+  The downloaded images: the last one of each desktop, and unfinished downloads,
+  which are continued. The settings show how much they use, and delete them.
+
+== Examples
+
+Write a file::
+  zoios-media-writer ~/Downloads/linux.iso
+
+== See also
+
+*zoi*(1), *zoios-installer*(8), *udisks*(8)

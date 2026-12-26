@@ -141,7 +141,7 @@ format:
 # Lint and tests run for every platform Zoi is released for. The daemon and
 # the installers exist only on Linux.
 .not_linux_vars: &not_linux_vars
-  NOT_LINUX: "--workspace --exclude zoi-daemon --exclude zoios-installer --exclude zoios-installer-gui"
+  NOT_LINUX: "--workspace --exclude zoi-daemon --exclude zoios-installer --exclude zoios-installer-gui --exclude zoios-media-writer"
 
 lint:linux-amd64:
   stage: test
@@ -607,6 +607,77 @@ software-center:zsync:
       - scripts/release/software-center/*.zsync
     expire_in: 1 day
 
+# The ZoiOS Media Writer, for Linux only so far, built as the Software Center
+# is.
+.media_writer:
+  stage: build
+  retry:
+    max: 1
+    when: runner_system_failure
+  artifacts:
+    paths:
+      - scripts/release/media-writer/
+    expire_in: 1 day
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+      changes: &media_writer_changes
+        - crates/media/**/*
+        - crates/media-writer/**/*
+        - scripts/media-writer.*
+    - if: $CI_COMMIT_BRANCH
+      changes: *media_writer_changes
+
+media-writer:linux-amd64:
+  extends: .media_writer
+  image: rust:bookworm
+  tags:
+    - saas-linux-large-amd64
+  before_script:
+    - *base_apt
+    - *system_libs
+    - apt-get install -y zstd curl file patchelf desktop-file-utils
+    - cargo install cargo-deb cargo-generate-rpm --locked
+  script:
+    - ./scripts/media-writer.sh linux-amd64
+
+media-writer:linux-arm64:
+  extends: .media_writer
+  image: rust:bookworm
+  tags:
+    - saas-linux-large-amd64
+  before_script:
+    - dpkg --add-architecture arm64
+    - apt-get update -yq
+    - apt-get install -y build-essential gcc-aarch64-linux-gnu g++-aarch64-linux-gnu pkg-config git clang libclang-dev zstd curl file patchelf desktop-file-utils
+    - apt-get install -y libssl-dev:arm64 liblzma-dev:arm64 libwayland-dev:arm64 libxkbcommon-dev:arm64 libxkbcommon-x11-dev:arm64 libxcb1-dev:arm64 libfontconfig-dev:arm64 libfreetype-dev:arm64 libvulkan-dev:arm64
+    - cargo install cargo-deb cargo-generate-rpm --locked
+  script:
+    - ./scripts/media-writer.sh linux-arm64
+
+media-writer:zsync:
+  extends: .media_writer
+  stage: package
+  image: registry.gitlab.com/zillowe/zillowex/parlex/linux/images:latest
+  needs:
+    - media-writer:linux-amd64
+    - media-writer:linux-arm64
+  before_script:
+    - zoi sync
+    - zoi install --scope system --yes @zillowe/zync
+  script:
+    - |
+      cd scripts/release/media-writer
+      for file in *.AppImage; do
+        zyncmake "$file" -o "$file.zsync" \
+          -u "$CI_PROJECT_URL/-/releases/${CI_COMMIT_TAG:-untagged}/downloads/$file"
+      done
+      ls -l
+  artifacts:
+    paths:
+      - scripts/release/media-writer/*.zsync
+    expire_in: 1 day
+
 package:deb:
   stage: package
   image: rust:latest
@@ -669,6 +740,9 @@ package:archive:
     - software-center:macos-amd64
     - software-center:macos-arm64
     - software-center:zsync
+    - media-writer:linux-amd64
+    - media-writer:linux-arm64
+    - media-writer:zsync
   before_script:
     - apt-get update -y && apt-get install -y p7zip-full tar zstd curl git jq
       unzip gnupg coreutils cargo asciidoctor

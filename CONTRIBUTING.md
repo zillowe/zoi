@@ -212,6 +212,29 @@ ZOI_SCREENS_DIR=/tmp/screens cargo test -p zoi-software-center --test screens
 Building GPUI takes a lot of memory: avoid running another large cargo build
 at the same time.
 
+### The Media Writer
+
+`crates/media-writer` (`zoios-media-writer`) is the window of the ZoiOS Media
+Writer, and `crates/media` (`zoi-media`) its engine: releases and their
+signatures, downloads, drives, and writing. Releases ship it for Linux, built by
+the `media-writer:*` CI jobs. Its own recipes:
+
+```sh
+just writer       # build it (debug) into dist/bin
+just writer-run   # run it: it erases the drive that is chosen and confirmed
+just writer-lint  # clippy on it alone
+just writer-test  # its tests (headless windows)
+```
+
+The tests use made-up drives and a server on this computer (`zoi_media::testing`)
+and never touch a real drive. `tests/screens.rs` draws every screen to PNG files:
+
+```sh
+ZOI_SCREENS_DIR=/tmp/screens cargo test -p zoios-media-writer --test screens
+```
+
+To offer another distribution, add a file to `crates/media/distributions/`.
+
 ## Crash Reports
 
 Zoi has a built-in crash reporter that saves crash reports to disk.

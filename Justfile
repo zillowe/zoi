@@ -12,11 +12,11 @@ ARCH_NAME := env("ARCH_NAME", shell("uname -m"))
 WITH_BIN := env("WITH_BIN", "zoi")
 
 # Cargo packages for WITH_BIN, a comma-separated list of binaries (or all,
-# every one but zoios-installer-gui and zoi-software-center, which are built
-# only when named). Packages are named with -p because the
+# every one but zoios-installer-gui, zoi-software-center and zoios-media-writer,
+# which are built only when named). Packages are named with -p because the
 # workspace's default-members is only zoi-rs, so `--bin zoi-mini` or
 # `--bin zoid` would not be found.
-CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; zoi-software-center) printf " -p zoi-software-center" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
+CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; zoi-software-center) printf " -p zoi-software-center" ;; zoios-media-writer) printf " -p zoios-media-writer" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
 
 BINDIR := env("BINDIR", PREFIX + "/bin")
 MANDIR := env("MANDIR", PREFIX + "/share/man")
@@ -30,9 +30,11 @@ DAEMON_NAME := "zoid"
 INSTALLER_NAME := "zoios-installer"
 GUI_NAME := "zoios-installer-gui"
 CENTER_NAME := "zoi-software-center"
-# The graphical installer and the Software Center are checked, linted and tested
-# with the workspace, but need graphical libraries: `all` leaves them out, and
-# the gui-* and center-* recipes build, run, lint and test them alone.
+WRITER_NAME := "zoios-media-writer"
+# The graphical installer, the Software Center and the Media Writer are checked,
+# linted and tested with the workspace, but need graphical libraries: `all`
+# leaves them out, and the gui-*, center-* and writer-* recipes build, run, lint
+# and test them alone.
 # The checkout's commit from git; outside a git checkout (a source tarball),
 # `ZOI_COMMIT_HASH`, else the `COMMIT` file the release tarball ships. Git
 # comes first so a stale exported variable cannot mislabel a build.
@@ -45,12 +47,14 @@ DAEMON_SRC_BIN := "target/" + PROFILE + "/" + DAEMON_NAME + EXE_EXT
 INSTALLER_SRC_BIN := "target/" + PROFILE + "/" + INSTALLER_NAME + EXE_EXT
 GUI_SRC_BIN := "target/" + PROFILE + "/" + GUI_NAME + EXE_EXT
 CENTER_SRC_BIN := "target/" + PROFILE + "/" + CENTER_NAME + EXE_EXT
+WRITER_SRC_BIN := "target/" + PROFILE + "/" + WRITER_NAME + EXE_EXT
 DEBUG_SRC_BIN := "target/debug/" + NAME + EXE_EXT
 MINI_DEBUG_SRC_BIN := "target/debug/" + MINI_NAME + EXE_EXT
 DAEMON_DEBUG_SRC_BIN := "target/debug/" + DAEMON_NAME + EXE_EXT
 INSTALLER_DEBUG_SRC_BIN := "target/debug/" + INSTALLER_NAME + EXE_EXT
 GUI_DEBUG_SRC_BIN := "target/debug/" + GUI_NAME + EXE_EXT
 CENTER_DEBUG_SRC_BIN := "target/debug/" + CENTER_NAME + EXE_EXT
+WRITER_DEBUG_SRC_BIN := "target/debug/" + WRITER_NAME + EXE_EXT
 
 # Linux links with mold when it is installed, as CI does.
 MOLD_FLAGS := if OS_NAME == "linux" { shell("command -v mold >/dev/null 2>&1 && printf ' -C link-arg=-fuse-ld=mold' || true") } else { "" }
@@ -110,6 +114,10 @@ dev:
     @if [[ ",{{ WITH_BIN }}," == *",zoi-software-center,"* ]]; then \
         cp -f "{{ CENTER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
         echo "Software Center (debug) copied to {{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
+    fi
+    @if [[ ",{{ WITH_BIN }}," == *",zoios-media-writer,"* ]]; then \
+        cp -f "{{ WRITER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ WRITER_NAME }}{{ EXE_EXT }}"; \
+        echo "Media Writer (debug) copied to {{ DEV_BINDIR }}/{{ WRITER_NAME }}{{ EXE_EXT }}"; \
     fi
     @echo "Build complete for {{ OS_NAME }} ({{ ARCH_NAME }})."
 
@@ -173,6 +181,14 @@ install:
             install -m 755 "{{ CENTER_SRC_BIN }}" "{{ BINDIR }}/{{ CENTER_NAME }}"; \
         fi; \
         echo "Software Center installed successfully to {{ BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
+    fi
+    @if [[ ",{{ WITH_BIN }}," == *",zoios-media-writer,"* ]]; then \
+        if [ "{{ IS_WINDOWS }}" = "1" ]; then \
+            cp -f "{{ WRITER_SRC_BIN }}" "{{ BINDIR }}/{{ WRITER_NAME }}.exe"; \
+        else \
+            install -m 755 "{{ WRITER_SRC_BIN }}" "{{ BINDIR }}/{{ WRITER_NAME }}"; \
+        fi; \
+        echo "Media Writer installed successfully to {{ BINDIR }}/{{ WRITER_NAME }}{{ EXE_EXT }}"; \
     fi
     @echo "Make sure '{{ BINDIR }}' is in your PATH."
 
@@ -335,6 +351,25 @@ center-lint:
 # Run the Software Center's tests (headless windows; they also save screenshots)
 center-test:
     @{{ SYSTEM_LIBS }}cargo test -p {{ CENTER_NAME }} --all-targets --all-features
+
+# Build the Media Writer (debug) into DEBUGDIR/bin
+writer:
+    @{{ SYSTEM_LIBS }}cargo build -p {{ WRITER_NAME }}
+    @mkdir -p "{{ DEV_BINDIR }}"
+    @cp -f "{{ WRITER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ WRITER_NAME }}{{ EXE_EXT }}"
+    @echo "Media Writer (debug) copied to {{ DEV_BINDIR }}/{{ WRITER_NAME }}{{ EXE_EXT }}"
+
+# Run the Media Writer (debug): it erases the drive that is chosen and confirmed
+writer-run *args:
+    @{{ SYSTEM_LIBS }}cargo run -p {{ WRITER_NAME }} -- {{ args }}
+
+# Run lints on the Media Writer
+writer-lint:
+    @{{ SYSTEM_LIBS }}cargo clippy -p {{ WRITER_NAME }} --all-targets --all-features
+
+# Run the Media Writer's tests (headless windows; they also save screenshots)
+writer-test:
+    @{{ SYSTEM_LIBS }}cargo test -p {{ WRITER_NAME }} --all-targets --all-features
 
 # Bump Zoi version
 bump *args:
