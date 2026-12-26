@@ -114,10 +114,12 @@ fn is_remote(spec: &str) -> bool {
         .any(|start| spec.starts_with(start))
 }
 
-/// Whether `node` is the installed package `manifest`, whatever the version.
+/// Whether `node` is the installed package `manifest`, whatever the version,
+/// or one of the sub-packages it was split into since.
 fn is_node(node: &InstallNode, manifest: &InstallManifest) -> bool {
     manifest.scope == Scope::System
-        && manifest.sub_package == node.sub_package
+        && (manifest.sub_package == node.sub_package
+            || zoi_install::split::is_piece_of(node, manifest))
         && manifest.name.eq_ignore_ascii_case(&node.pkg.name)
         && manifest.repo.eq_ignore_ascii_case(&node.pkg.repo)
         && manifest

@@ -2123,6 +2123,10 @@ pub struct PendingOperation {
     /// The full version of the build that is replaced, if one was installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<String>,
+    /// Whether that build is the package in one piece, from before the
+    /// sub-package was split off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previous_whole: bool,
     /// The manifest of the package that is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<Box<InstallManifest>>

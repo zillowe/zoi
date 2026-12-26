@@ -61,6 +61,18 @@ pub(crate) fn claim_real(package: String, files: HashSet<PathBuf>) {
         .insert(package, files);
 }
 
+/// Takes back what the package of `manifest` claimed (see [`claim_files`]):
+/// it is not installed any more.
+pub(crate) fn unclaim(manifest: &types::InstallManifest) {
+    if let Some(claimed) = CLAIMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        claimed.remove(&claimant_of(manifest));
+    }
+}
+
 /// The files the installed build `previous` has that other packages claimed
 /// (see [`claim_files`]). The process that installs its new build has to know
 /// them, if it is not this one.

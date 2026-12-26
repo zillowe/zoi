@@ -8,9 +8,9 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::pkg::install::manifest;
 use crate::pkg::install::pkg_install::Placed;
 use crate::pkg::install::resolver::InstallNode;
+use crate::pkg::install::{manifest, split};
 use crate::pkg::uninstall::Removal;
 use crate::pkg::{local, types};
 
@@ -131,6 +131,12 @@ pub fn elevate_install_node(
         );
     }
 
+    if let Some(whole) = &cmd.whole_json {
+        let whole: types::InstallManifest =
+            serde_json::from_str(&read_temp_input(whole)?)?;
+        split::remember(&whole, &node.store_version());
+    }
+
     let pkg = &node.pkg;
     let handle = &node.registry_handle;
     let sub_packages_vec = node.sub_package.clone().map(|s| vec![s]);
@@ -148,7 +154,11 @@ pub fn elevate_install_node(
         )
         .ok()
         .flatten()
+        .or_else(|| split::whole_before_node(&node))
     };
+    let put_back = !pkg.install_private
+        && node.sub_package.is_none()
+        && !split::pieces_before(pkg, handle).is_empty();
 
     // Install hooks run here, as root, on a first install (the unprivileged
     // parent leaves them to this helper).
@@ -159,7 +169,7 @@ pub fn elevate_install_node(
     let hooks = pkg.hooks.as_ref().filter(|_| {
         crate::pkg::install::installer::runs_install_hooks(
             pkg,
-            previous_manifest.is_some()
+            previous_manifest.is_some() || put_back
         )
     });
     if let Some(hooks) = hooks {
@@ -230,8 +240,9 @@ pub fn elevate_install_node(
     }
     crate::pkg::install::installer::link_dependents(&node)?;
 
+    split::disown_whole(&node.pkg, &manifest);
     crate::pkg::install::stale_files::remove_dropped_after_install(
-        previous_manifest.as_ref(),
+        split::to_clear(&node, previous_manifest.as_ref()).as_deref(),
         &manifest,
         false
     );

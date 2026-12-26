@@ -51,6 +51,8 @@ pub mod service;
 pub mod shim;
 /// Checking that an install or update fits on the disk.
 pub mod space;
+/// Packages that were installed in one piece and are split now.
+pub mod split;
 /// Files an upgrade no longer installs.
 pub mod stale_files;
 /// Utility functions.

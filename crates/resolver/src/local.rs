@@ -817,6 +817,33 @@ pub fn find_installed_manifests_matching(
         .collect())
 }
 
+/// The installed packages that meet a dependency on `request`: those it names
+/// (see [`find_installed_manifests_matching`]) or, when it names a sub-package
+/// that is not installed, the package installed in one piece, from before it
+/// was split. That one has the files of all of them.
+///
+/// # Errors
+///
+/// Returns an error if installed manifests cannot be retrieved.
+pub fn find_installed_meeting(
+    request: &PackageRequest,
+    scope: Scope
+) -> Result<Vec<InstallManifest>> {
+    let found = find_installed_manifests_matching(request, scope)?;
+    let is_piece = request
+        .sub_package
+        .as_deref()
+        .is_some_and(|sub| sub != zoi_core::types::DEBUG_SUB_PACKAGE);
+    if !found.is_empty() || !is_piece {
+        return Ok(found);
+    }
+    let whole = PackageRequest {
+        sub_package: None,
+        ..request.clone()
+    };
+    find_installed_manifests_matching(&whole, scope)
+}
+
 /// Formats a package source string from its components.
 pub fn package_source_string(
     registry_handle: &str,

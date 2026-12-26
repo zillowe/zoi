@@ -1,7 +1,9 @@
 //! Configuration files (`backup`) and services of a package that another one
 //! replaces (`replaces`): as in an upgrade of the package itself, what the
 //! user wrote stays, and nothing of it is lost, whoever owns the file
-//! afterwards; and what the user turned off stays off.
+//! afterwards; and what the user turned off stays off. The same goes for a
+//! package that was installed in one piece and is split since: its
+//! sub-packages take its place together.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -128,6 +130,8 @@ impl Fixture {
         fs::create_dir_all(&dir).expect("package directory");
         let path = dir.join(format!("{name}.pkg.lua"));
         fs::write(&path, &recipe).expect("recipe");
+        // As the sync that brings it does.
+        zoi_core::utils::invalidate_run_caches();
         let pkg = zoi_lua::parser::parse_lua_package(
             path.to_str().expect("utf-8"),
             None,
@@ -1171,5 +1175,427 @@ fn a_generated_service_is_as_the_user_left_it() {
             !place_of("${usrhome}/.config/systemd/user/zoi-old.service")
                 .exists()
         );
+    }
+}
+
+/// The program of `acl`.
+const TOOL: &str = "${usrhome}/bin/getacl";
+/// Its library.
+const LIB: &str = "${usrhome}/lib/libacl.so";
+/// A file only the build in one piece has.
+const GONE: &str = "${usrhome}/share/acl/old";
+/// A file only the split build has.
+const ADDED: &str = "${usrhome}/share/acl/new";
+
+/// The runtime dependencies `deps`, as a recipe declares them.
+fn needs(deps: &[&str]) -> String {
+    let deps: Vec<String> =
+        deps.iter().map(|dep| format!("\"zoi:{dep}\"")).collect();
+    format!("dependencies({{ runtime = {{ {} }} }})", deps.join(", "))
+}
+
+impl Fixture {
+    /// Publishes 1.0.0 of `acl`, in one piece, and of `app`, which needs it.
+    fn publish_whole(&self) {
+        let files = [
+            ("", TOOL, "getacl 1"),
+            ("", LIB, "libacl 1"),
+            ("", GONE, "1"),
+            ("", CONF, DEFAULT)
+        ];
+        self.publish("acl", "1.0.0", &backup(CONF), "", &files);
+        let files = [("", "${usrhome}/bin/app", "app 1")];
+        self.publish("app", "1.0.0", "", &needs(&["@core/acl"]), &files);
+    }
+
+    /// Publishes 2.0.0 of both: `acl` is split, and `app` only needs its
+    /// library.
+    fn publish_split(&self) {
+        let fields = format!(
+            "sub_packages = {{ \"main\", \"libs\", \"docs\" }}, main_subs = \
+             {{ \"main\" }}, sub_backup = {{ main = {{ \"{CONF}\" }}, libs = \
+             {{}}, docs = {{}} }},"
+        );
+        let rest = "dependencies({ runtime = { sub_packages = { main = { \
+                    required = { \"zoi:@core/acl:libs\" } } } } })";
+        let files = [
+            ("main", TOOL, "getacl 2"),
+            ("main", CONF, NEW_DEFAULT),
+            ("main", ADDED, "2"),
+            ("libs", LIB, "libacl 2"),
+            ("docs", "${usrhome}/share/acl/manual", "2")
+        ];
+        self.publish("acl", "2.0.0", &fields, rest, &files);
+        let files = [("", "${usrhome}/bin/app", "app 2")];
+        self.publish("app", "2.0.0", "", &needs(&["@core/acl:libs"]), &files);
+    }
+}
+
+/// The installed build of `package` (`name` or `name:sub`).
+fn build_of(package: &str) -> types::InstallManifest {
+    local::get_installed_packages()
+        .expect("installed packages")
+        .into_iter()
+        .find(|m| label(m) == package)
+        .unwrap_or_else(|| panic!("{package} is not installed"))
+}
+
+/// Whether the user asked for `package`.
+fn is_direct(package: &str) -> bool {
+    matches!(build_of(package).reason, types::InstallReason::Direct)
+}
+
+/// Asserts that `acl` and `app` are at 1.0.0, with every file, and the
+/// configuration file has `conf`.
+fn assert_whole(conf: &str) {
+    assert_eq!(installed(), ["acl", "app"]);
+    assert_eq!(build_of("acl").version, "1.0.0");
+    assert_eq!(build_of("app").version, "1.0.0");
+    assert_eq!(read(TOOL).as_deref(), Some("getacl 1"));
+    assert_eq!(read(LIB).as_deref(), Some("libacl 1"));
+    assert_eq!(read(GONE).as_deref(), Some("1"));
+    assert_eq!(read(ADDED), None, "it is only in the split build");
+    assert_eq!(read(CONF).as_deref(), Some(conf));
+}
+
+/// Asserts that both are at 2.0.0, `acl` in pieces, with every file.
+fn assert_split() {
+    assert_eq!(installed(), ["acl:libs", "acl:main", "app"]);
+    for package in ["acl:libs", "acl:main", "app"] {
+        assert_eq!(build_of(package).version, "2.0.0", "{package}");
+    }
+    assert_eq!(read(TOOL).as_deref(), Some("getacl 2"));
+    assert_eq!(read(LIB).as_deref(), Some("libacl 2"));
+    assert_eq!(read(ADDED).as_deref(), Some("2"));
+    assert_eq!(read(GONE), None, "only the old build has it");
+    assert_eq!(owners(TOOL), ["acl:main"]);
+    assert_eq!(owners(LIB), ["acl:libs"]);
+}
+
+/// A package that is split since is updated with what needs it, in one
+/// transaction, and undoing that brings it back in one piece.
+#[test]
+fn a_package_that_was_split_is_updated_and_comes_back() {
+    for (edit, undone) in UNDONE {
+        for direct in [true, false] {
+            let fixture = Fixture::new();
+            fixture.publish_whole();
+            if direct {
+                install("@core/acl");
+            }
+            install("@core/app");
+            assert_eq!(is_direct("acl"), direct);
+            if let Some(edit) = edit {
+                fs::write(place_of(CONF), edit).expect("edit");
+            }
+            fixture.publish_split();
+
+            update_all();
+
+            assert_split();
+            let texts = match edit {
+                Some(edit) => [Some(edit), Some(NEW_DEFAULT), None],
+                None => [Some(NEW_DEFAULT), None, None]
+            };
+            assert_eq!(files_of(CONF), expected(texts));
+            assert_eq!(is_direct("acl:main"), direct);
+            assert!(!is_direct("acl:libs"));
+            assert!(is_direct("app"));
+            // Nothing is left to do.
+            update_all();
+            assert_split();
+            cmd::transaction::undo(None, false, true).expect("undone");
+
+            assert_whole(undone);
+            assert_eq!(is_direct("acl"), direct);
+            assert_eq!(owners(LIB), ["acl"]);
+            // And it can be updated again.
+            update_all();
+            assert_split();
+            assert_eq!(
+                read(CONF).as_deref(),
+                Some(edit.unwrap_or(NEW_DEFAULT))
+            );
+        }
+    }
+}
+
+/// An update that fails after the package was split puts everything back.
+#[test]
+fn a_failed_update_puts_a_package_that_was_split_back() {
+    for (edit, undone) in UNDONE {
+        let fixture = Fixture::new();
+        fixture.publish_whole();
+        install("@core/app");
+        let files = [("", "${usrhome}/share/last", "1")];
+        let rest = needs(&["@core/acl"]);
+        fixture.publish("last", "1.0.0", "", &rest, &files);
+        install("@core/last");
+        if let Some(edit) = edit {
+            fs::write(place_of(CONF), edit).expect("edit");
+        }
+        fixture.publish_split();
+        // A file is where it needs a directory.
+        fs::write(place_of("${usrhome}/blocked"), "x").expect("write");
+        let files = [("", "${usrhome}/blocked/file", "2")];
+        fixture.publish("last", "2.0.0", "", &rest, &files);
+
+        cmd::update::run(true, &[], true, false, false, false, false, false)
+            .expect_err("last cannot be installed");
+
+        assert_eq!(build_of("last").version, "1.0.0");
+        uninstall("last");
+        assert_whole(undone);
+    }
+}
+
+/// Zoi is killed when only the library has taken the place of the package:
+/// the next command puts it back.
+#[test]
+fn an_interrupted_split_is_put_back() {
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/app");
+    fixture.publish_split();
+    let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+        &["@core/acl:libs".to_string()],
+        Some(Scope::User),
+        true,
+        true,
+        false,
+        None,
+        true,
+        None
+    )
+    .expect("resolves");
+    let plan =
+        zoi_install::plan::create_install_plan(&graph.nodes, None, false)
+            .expect("plan");
+    let (id, node) = graph.nodes.iter().next().expect("the library");
+    let action = plan.get(id).expect("its action");
+    let prepared = zoi_install::installer::prepare_node(
+        node, action, None, None, false, false
+    )
+    .expect("prepared");
+    let mut tx = transaction::begin().expect("begin");
+    let pending = node.pending("upgrade").expect("pending");
+    transaction::record_pending(&mut tx, pending).expect("record");
+    zoi_install::file_conflicts::check_prepared([(node, &prepared)], true)
+        .expect("the files are its package's");
+    zoi_install::installer::install_prepared_node(
+        node, &prepared, None, true, true, true, false
+    )
+    .expect("installs");
+    assert_eq!(installed(), ["acl:libs", "app"]);
+    assert_eq!(read(TOOL).as_deref(), Some("getacl 1"), "it comes later");
+
+    cmd::transaction::recover_interrupted();
+
+    assert_whole(DEFAULT);
+}
+
+/// The update of one package alone: of the one that was split, and of one
+/// that needs a part of it, which the whole package has.
+#[test]
+fn a_package_that_was_split_is_updated_by_name() {
+    let update = |name: &str| {
+        let names = [name.to_string()];
+        cmd::update::run(
+            false, &names, true, false, false, false, false, false
+        )
+        .expect("update");
+    };
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/app");
+    fixture.publish_split();
+
+    update("app");
+    assert_eq!(installed(), ["acl", "app"]);
+    assert_eq!(build_of("app").version, "2.0.0");
+    assert_eq!(read(LIB).as_deref(), Some("libacl 1"));
+
+    update("acl");
+    assert_split();
+}
+
+/// A pinned package stays in one piece, and holds nothing back that it has
+/// what is needed for.
+#[test]
+fn a_pinned_package_that_was_split_stays() {
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/app");
+    fixture.publish_split();
+    cmd::pin::run("@core/acl", "1.0.0", true).expect("pin");
+
+    update_all();
+
+    assert_eq!(installed(), ["acl", "app"]);
+    assert_eq!(build_of("acl").version, "1.0.0");
+    assert_eq!(build_of("app").version, "2.0.0");
+    // Something still needs it, although under another name.
+    let unused = zoi::pkg::uninstall::plan::Installed::new(
+        local::get_installed_packages().expect("installed")
+    )
+    .expect("dependents")
+    .unused();
+    assert_eq!(unused.len(), 0, "acl is needed by app");
+}
+
+/// Installing something that needs a part of it leaves the package alone,
+/// also with `--force`, which installs every dependency again.
+#[test]
+fn an_install_that_needs_a_part_of_a_whole_package_leaves_it() {
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/app");
+    fixture.publish_split();
+    let files = [("", "${usrhome}/bin/tool", "tool")];
+    let rest = needs(&["@core/acl:libs"]);
+    fixture.publish("tool", "1.0.0", "", &rest, &files);
+
+    install("@core/tool");
+
+    assert_eq!(installed(), ["acl", "app", "tool"]);
+    assert_eq!(build_of("acl").version, "1.0.0");
+    assert_eq!(read(TOOL).as_deref(), Some("getacl 1"));
+    update_all();
+    assert_eq!(installed(), ["acl:libs", "acl:main", "app", "tool"]);
+}
+
+/// Zoi before 1.40.1 installed a part of the split package over the whole one
+/// and left the rest without a package. The next update finds it.
+#[test]
+fn a_package_an_earlier_zoi_lost_is_found_again() {
+    for (edit, _) in UNDONE {
+        let fixture = Fixture::new();
+        fixture.publish_whole();
+        install("@core/acl");
+        install("@core/app");
+        if let Some(edit) = edit {
+            fs::write(place_of(CONF), edit).expect("edit");
+        }
+        fixture.publish_split();
+        let mut libs = build_of("acl");
+        libs.version = "2.0.0".to_string();
+        libs.sub_package = Some("libs".to_string());
+        libs.reason = types::InstallReason::Dependency {
+            parent: format!("#{REGISTRY}@core/app@2.0.0")
+        };
+        libs.backup = None;
+        libs.installed_files = vec![LIB.to_string()];
+        libs.file_digests = None;
+        fs::write(place_of(LIB), "libacl 2").expect("write");
+        local::write_manifest(&libs).expect("manifest");
+        let recipe = fixture.recipe_dir("acl").join("acl.pkg.lua");
+        local::persist_package_source(&libs, &recipe).expect("recipe");
+        assert_eq!(installed(), ["acl:libs", "app"], "acl is lost");
+
+        update_all();
+
+        assert_split();
+        assert!(is_direct("acl:main"));
+        assert_eq!(read(CONF).as_deref(), Some(edit.unwrap_or(NEW_DEFAULT)));
+        // The user can remove it for good now.
+        uninstall("acl:main");
+        update_all();
+        assert_eq!(installed(), ["acl:libs", "app"]);
+    }
+}
+
+/// It can have installed all of them, too. What only the whole package had is
+/// left then, and goes with the next update.
+#[test]
+fn what_an_earlier_zoi_left_of_a_package_is_cleared_away() {
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/app");
+    let whole = build_of("acl");
+    let store = local::get_package_version_dir(
+        whole.scope,
+        &whole.registry_handle,
+        &whole.repo,
+        &whole.name,
+        &whole.store_version()
+    )
+    .expect("its directory");
+    fixture.publish_split();
+    update_all();
+    assert_split();
+    // As it was before 1.40.1.
+    fs::create_dir_all(&store).expect("directory");
+    let manifest = serde_json::to_vec(&whole).expect("manifest");
+    fs::write(store.join(local::manifest_filename(None)), manifest)
+        .expect("write");
+    let conn = zoi_db::open_connection("local").expect("database");
+    let package = types::Package {
+        name: "acl".to_string(),
+        repo: "core".to_string(),
+        version: Some("1.0.0".to_string()),
+        scope: whole.scope,
+        ..Default::default()
+    };
+    zoi_db::record_installed_package(
+        &conn,
+        &package,
+        REGISTRY,
+        whole.scope,
+        None,
+        &whole.reason,
+        &whole.installed_files
+    )
+    .expect("recorded");
+    let gone = place_of(GONE);
+    fs::create_dir_all(gone.parent().expect("parent")).expect("directory");
+    fs::write(&gone, "1").expect("write");
+
+    update_all();
+
+    assert_split();
+}
+
+/// The service of a package that was split is as the user left it: the
+/// sub-package that has it now is no first installation.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_of_a_package_that_was_split_is_as_the_user_left_it() {
+    use zoi_core::service::AtBoot;
+    let unit = "${usrroot}/usr/lib/systemd/system/app.service";
+    let text = "[Service]\nExecStart=/bin/app\n[Install]\nWantedBy=multi-user.\
+                target\n";
+    let lib = "${usrroot}/usr/lib/libapp.so";
+    let scopes = "scopes = { \"system\" },";
+    let service = "service({ units = { systemd = { \"app.service\" } }, \
+                   run_at_load = true })";
+    for (verb, state) in
+        [("disable", AtBoot::Disabled), ("enable", AtBoot::Enabled)]
+    {
+        let mut fixture = Fixture::new();
+        fake_systemctl(&mut fixture);
+        let files = [("", unit, text), ("", lib, "1")];
+        fixture.publish("daemon", "1.0.0", scopes, service, &files);
+        install_in("@core/daemon", InstallScope::System);
+        systemctl(&fixture, verb, "app.service");
+        let fields = format!(
+            "{scopes} sub_packages = {{ \"main\", \"libs\" }}, main_subs = {{ \
+             \"main\" }},"
+        );
+        let rest = format!(
+            "{service}\ndependencies({{ runtime = {{ sub_packages = {{ main = \
+             {{ required = {{ \"zoi:@core/daemon:libs\" }} }} }} }} }})"
+        );
+        let files = [("main", unit, text), ("libs", lib, "2")];
+        fixture.publish("daemon", "2.0.0", &fields, &rest, &files);
+
+        update_all();
+
+        assert_eq!(installed(), ["daemon:libs", "daemon:main"], "{verb}");
+        assert_eq!(at_boot("app.service"), state, "{verb}");
+
+        cmd::transaction::undo(None, false, true).expect("undone");
+
+        assert_eq!(installed(), ["daemon"], "{verb}");
+        assert_eq!(at_boot("app.service"), state, "{verb}, undone");
     }
 }

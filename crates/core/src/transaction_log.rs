@@ -259,6 +259,7 @@ mod tests {
             store_dir: String::new(),
             sub_package: None,
             previous: None,
+            previous_whole: false,
             removed: None
         }])
     }

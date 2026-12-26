@@ -13,9 +13,9 @@ use colored::Colorize;
 use zoi_core::types;
 use zoi_install::installer::{self, PreparedNode};
 use zoi_install::plan::{InstallAction, archive_is_here, create_install_plan};
-use zoi_install::prebuilt;
 use zoi_install::resolver::{InstallNode, resolve_dependency_graph};
 use zoi_install::stale_files::remove_dropped_after_install;
+use zoi_install::{prebuilt, split};
 use zoi_resolver::{local, resolve};
 use zoi_uninstall as uninstall;
 
@@ -41,7 +41,9 @@ pub(crate) enum Step<'a> {
         /// The build to restore.
         old: &'a types::InstallManifest,
         /// The build it replaces, if one is installed.
-        current: Option<Box<types::InstallManifest>>
+        current: Option<Box<types::InstallManifest>>,
+        /// The sub-packages it was split into, which it replaces.
+        pieces: Vec<types::InstallManifest>
     },
     /// This build is installed again from its archive.
     Reinstall {
@@ -49,6 +51,8 @@ pub(crate) enum Step<'a> {
         old: &'a types::InstallManifest,
         /// The build it replaces, if one is installed.
         current: Option<Box<types::InstallManifest>>,
+        /// The sub-packages it was split into, which it replaces.
+        pieces: Vec<types::InstallManifest>,
         /// What to install, dependencies first: the build itself, and
         /// dependencies of it that are missing.
         builds: Vec<Build>
@@ -140,13 +144,30 @@ pub(crate) fn plan<'a>(
     // twice.
     let mut put_back: Vec<&types::InstallManifest> = Vec::new();
     for operation in operations {
+        let mut pieces = Vec::new();
         let old = match operation {
             types::TransactionOperation::Install { manifest } => {
                 steps.push(Step::Remove(manifest));
                 continue;
             }
             types::TransactionOperation::Uninstall { manifest } => manifest,
-            types::TransactionOperation::Upgrade { old_manifest, .. } => {
+            types::TransactionOperation::Upgrade {
+                old_manifest,
+                new_manifest
+            } => {
+                // The package was split. In one piece it takes the place of
+                // all its sub-packages at once, which are cleared away after
+                // that (see [`finish`]): what they have in common with it is
+                // never gone.
+                if split::is_piece_of_installed(new_manifest, old_manifest) {
+                    let is_back = put_back.iter().any(|build| {
+                        uninstall::plan::same_package(build, old_manifest)
+                    });
+                    if is_back {
+                        continue;
+                    }
+                    pieces = installed_pieces(old_manifest)?;
+                }
                 old_manifest
             }
         };
@@ -164,17 +185,38 @@ pub(crate) fn plan<'a>(
             matches!(operation, types::TransactionOperation::Uninstall { .. });
         let damaged = removed && !is_intact(old);
         match restore(old, current, damaged, &restored, &mut found) {
-            Ok(step) => {
+            Ok(mut step) => {
+                step.set_pieces(pieces);
                 put_back.push(old);
                 steps.push(step);
             }
-            Err(e) => problems.push(problem(old, &e))
+            Err(e) => {
+                // Once for a package that was split into several.
+                let line = problem(old, &e);
+                if !problems.contains(&line) {
+                    problems.push(line);
+                }
+            }
         }
     }
     if problems.is_empty() {
         return Ok(steps);
     }
     Err(cannot_undo(&problems))
+}
+
+/// The installed sub-packages of the package that `whole` is a build of in
+/// one piece.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn installed_pieces(
+    whole: &types::InstallManifest
+) -> Result<Vec<types::InstallManifest>> {
+    let mut installed = local::get_installed_manifests_in_scope(whole.scope)?;
+    installed.retain(|m| split::is_piece_of_installed(m, whole));
+    Ok(installed)
 }
 
 /// Why `old` cannot be put back, as a line of [`cannot_undo`].
@@ -269,12 +311,17 @@ fn restore<'a>(
     let can_activate = current.is_some()
         || !zoi_core::utils::system_scope_needs_escalation(old.scope);
     if can_activate && is_stored(old) {
-        return Ok(Step::Activate { old, current });
+        return Ok(Step::Activate {
+            old,
+            current,
+            pieces: Vec::new()
+        });
     }
     let builds = find_builds(old, restored, found)?;
     Ok(Step::Reinstall {
         old,
         current,
+        pieces: Vec::new(),
         builds
     })
 }
@@ -440,6 +487,9 @@ fn find_builds(
             node.chosen_options.clone_from(&old.chosen_options);
             node.chosen_optionals.clone_from(&old.chosen_optionals);
             node.dependencies.clone_from(&old.installed_dependencies);
+            if old.sub_package.is_none() {
+                as_it_was(&mut node.pkg, old);
+            }
         }
         wanted.insert(id.clone(), node);
         for dep in graph.adj.get(&id).into_iter().flatten() {
@@ -469,6 +519,18 @@ fn find_builds(
         }
     }
     Ok(builds)
+}
+
+/// Gives `pkg`, read from a recipe that can have been split since, what its
+/// build `old` declared for itself.
+fn as_it_was(pkg: &mut types::Package, old: &types::InstallManifest) {
+    pkg.bins.clone_from(&old.bins);
+    pkg.backup.clone_from(&old.backup);
+    pkg.conflicts.clone_from(&old.conflicts);
+    pkg.replaces.clone_from(&old.replaces);
+    pkg.provides.clone_from(&old.provides);
+    pkg.detected_deps.clone_from(&old.detected_deps);
+    pkg.service.clone_from(&old.service);
 }
 
 /// The dependencies `old` had that resolving it again did not bring
@@ -567,9 +629,7 @@ fn is_in_scopes(
         version_spec: None
     };
     for scope in scopes {
-        if !local::find_installed_manifests_matching(&request, scope)?
-            .is_empty()
-        {
+        if !local::find_installed_meeting(&request, scope)?.is_empty() {
             return Ok(true);
         }
     }
@@ -580,6 +640,16 @@ fn is_in_scopes(
 pub type Replaced = (types::InstallManifest, types::InstallManifest);
 
 impl Step<'_> {
+    /// Has the build this step puts back take the place of `installed`, the
+    /// sub-packages the package was split into.
+    fn set_pieces(&mut self, installed: Vec<types::InstallManifest>) {
+        if let Self::Activate { pieces, .. } | Self::Reinstall { pieces, .. } =
+            self
+        {
+            *pieces = installed;
+        }
+    }
+
     /// What this step would do, for a dry run.
     pub(crate) fn describe(&self) -> String {
         let build = |manifest: &types::InstallManifest| {
@@ -616,13 +686,13 @@ impl Step<'_> {
         }
     }
 
-    /// Says what this step does, then does it. Returns the build it
-    /// replaced, if any, for [`finish`].
+    /// Says what this step does, then does it. Returns the builds it
+    /// replaced for [`finish`].
     ///
     /// # Errors
     ///
     /// Returns an error if the package cannot be removed or put back.
-    pub(crate) fn run(self) -> Result<Option<Replaced>> {
+    pub(crate) fn run(self) -> Result<Vec<Replaced>> {
         let (doing, manifest) = match &self {
             Self::Remove(manifest) => ("Removing", *manifest),
             Self::Keep { old, .. } => ("Keeping", *old),
@@ -644,21 +714,25 @@ impl Step<'_> {
     /// # Errors
     ///
     /// Returns an error if the package cannot be removed or put back.
-    fn apply(self) -> Result<Option<Replaced>> {
-        let (old, current) = match self {
+    fn apply(self) -> Result<Vec<Replaced>> {
+        let (old, current, pieces) = match self {
             Self::Remove(manifest) => {
                 hand_back_configs(manifest)?;
                 uninstall::rollback_install(manifest, false)?;
-                return Ok(None);
+                return Ok(Vec::new());
             }
             Self::Keep { old, mut build } => {
                 if !zoi_core::utils::system_scope_needs_escalation(old.scope) {
                     build.reason.clone_from(&old.reason);
                     uninstall::activate_stored_manifest(&build, true)?;
                 }
-                return Ok(None);
+                return Ok(Vec::new());
             }
-            Self::Activate { old, current } => {
+            Self::Activate {
+                old,
+                current,
+                pieces
+            } => {
                 match &current {
                     Some(current) => uninstall::replace_with_stored(
                         current,
@@ -667,11 +741,12 @@ impl Step<'_> {
                     )?,
                     None => uninstall::activate_stored_manifest(old, false)?
                 }
-                (old, current)
+                (old, current, pieces)
             }
             Self::Reinstall {
                 old,
                 current,
+                pieces,
                 builds
             } => {
                 for build in &builds {
@@ -689,14 +764,18 @@ impl Step<'_> {
                         format!("{} could not be installed", node.pkg.name)
                     })?;
                 }
-                (old, current)
+                (old, current, pieces)
             }
         };
-        let Some(current) = current else {
+        if current.is_none() && pieces.is_empty() {
             crate::rollback::restore_saved_configs(old);
-            return Ok(None);
-        };
-        Ok(Some((*current, old.clone())))
+        }
+        Ok(current
+            .map(|build| *build)
+            .into_iter()
+            .chain(pieces)
+            .map(|build| (build, old.clone()))
+            .collect())
     }
 }
 
@@ -753,12 +832,28 @@ pub fn finish(replaced: &[Replaced]) -> Result<()> {
             &serde_json::to_string(&as_root)?
         )?;
     }
+    // The sub-packages of a package that is in one piece again would keep
+    // their files as if they were still installed. Root does it too, for its
+    // own records.
+    for (old, restored) in replaced {
+        if split::is_piece_of_installed(old, restored) {
+            split::forget_piece(old);
+        }
+    }
     if here.is_empty() {
         return Ok(());
     }
+    // Until their builds are gone, the sub-packages of a package that is in
+    // one piece again still count as installed.
+    let is_piece = |package: &types::InstallManifest| {
+        replaced
+            .iter()
+            .any(|(_, whole)| split::is_piece_of_installed(package, whole))
+    };
     let owned: BTreeSet<(types::Scope, String)> =
         local::get_installed_packages()?
             .into_iter()
+            .filter(|package| !is_piece(package))
             .flat_map(|package| {
                 let scope = package.scope;
                 package

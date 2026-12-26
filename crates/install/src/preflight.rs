@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use zoi_core::{types, utils};
 use zoi_db as db;
 
 use crate::resolver::InstallNode;
+use crate::split::is_earlier_build;
 
 /// Whether the `conflicts` entry `entry` names the package `name` of
 /// repository `repo` with sub-package `sub`.
@@ -61,8 +62,8 @@ fn display_name(name: &str, sub: Option<&str>) -> String {
 ///
 /// Conflicts are checked both ways: the package's own `conflicts`, and the
 /// `conflicts` recorded by installed packages that name it. Neither matches
-/// the installed copy of the same package and sub-package, which this
-/// install replaces.
+/// the installed copy of the same package and sub-package, or of the package
+/// before it was split, which this install replaces.
 ///
 /// # Errors
 ///
@@ -75,7 +76,8 @@ pub fn get_conflicts(
     let mut conflict_messages = Vec::new();
     let this = display_name(&pkg.name, sub);
     let is_self = |p: &types::InstallManifest| {
-        p.name == pkg.name && p.sub_package.as_deref() == sub
+        (p.name == pkg.name && p.sub_package.as_deref() == sub)
+            || is_earlier_build(pkg, sub, p)
     };
 
     if let Some(conflicts_with) = &pkg.conflicts {
@@ -182,12 +184,7 @@ fn declared_conflicts(
     installed: &[types::InstallManifest]
 ) -> BTreeSet<String> {
     let build_of = |pkg: &types::Package, sub: Option<&str>| {
-        installed.iter().find(|p| {
-            p.scope == pkg.scope
-                && p.repo == pkg.repo
-                && p.name == pkg.name
-                && p.sub_package.as_deref() == sub
-        })
+        installed.iter().find(|p| is_earlier_build(pkg, sub, p))
     };
     let in_conflict = |a: &types::InstallManifest,
                        b: &types::InstallManifest| {
@@ -212,12 +209,9 @@ fn declared_conflicts(
         let old = build_of(pkg, *sub);
         for other in installed {
             let other_sub = other.sub_package.as_deref();
-            let gets_new_build = packages.iter().any(|(new, new_sub)| {
-                new.scope == other.scope
-                    && new.repo == other.repo
-                    && new.name == other.name
-                    && *new_sub == other_sub
-            });
+            let gets_new_build = packages
+                .iter()
+                .any(|(new, new_sub)| is_earlier_build(new, *new_sub, other));
             if gets_new_build
                 || (other.name == pkg.name && other_sub == *sub)
                 || replaced.iter().any(|r| {
@@ -571,6 +565,34 @@ fn confirm_conflicts(
     Ok(())
 }
 
+/// The packages an install replaces, by name.
+type ReplacedPackages<'a> = HashMap<&'a str, Vec<&'a InstallNode>>;
+
+/// `nodes` by the name of their package.
+fn replaced_packages<'a>(
+    nodes: impl Iterator<Item = &'a InstallNode>
+) -> ReplacedPackages<'a> {
+    let mut by_name = ReplacedPackages::new();
+    for node in nodes {
+        by_name.entry(&node.pkg.name).or_default().push(node);
+    }
+    by_name
+}
+
+/// Whether one of `replaced` takes the place of the installed `manifest`.
+fn is_replaced(
+    manifest: &types::InstallManifest,
+    replaced: &ReplacedPackages<'_>
+) -> bool {
+    replaced
+        .get(manifest.name.as_str())
+        .into_iter()
+        .flatten()
+        .any(|node| {
+            is_earlier_build(&node.pkg, node.sub_package.as_deref(), manifest)
+        })
+}
+
 /// The installed packages that no package of `graphs` replaces with a new
 /// build: the ones still there, as they are, once all of `graphs` are
 /// installed.
@@ -578,28 +600,11 @@ fn untouched_packages(
     graphs: &[&crate::resolver::DependencyGraph],
     installed: Vec<types::InstallManifest>
 ) -> Vec<types::InstallManifest> {
-    let replaced: BTreeSet<(types::Scope, &str, &str, Option<&str>)> = graphs
-        .iter()
-        .flat_map(|graph| graph.nodes.values())
-        .map(|node| {
-            (
-                node.pkg.scope,
-                node.pkg.repo.as_str(),
-                node.pkg.name.as_str(),
-                node.sub_package.as_deref()
-            )
-        })
-        .collect();
+    let nodes = graphs.iter().flat_map(|graph| graph.nodes.values());
+    let replaced = replaced_packages(nodes);
     installed
         .into_iter()
-        .filter(|p| {
-            !replaced.contains(&(
-                p.scope,
-                p.repo.as_str(),
-                p.name.as_str(),
-                p.sub_package.as_deref()
-            ))
-        })
+        .filter(|p| !is_replaced(p, &replaced))
         .collect()
 }
 
@@ -642,12 +647,8 @@ fn new_conflicts(
     let before: Vec<(types::Package, Option<&str>)> = packages
         .iter()
         .filter_map(|(pkg, sub)| {
-            let old = installed.iter().find(|p| {
-                p.scope == pkg.scope
-                    && p.repo == pkg.repo
-                    && p.name == pkg.name
-                    && p.sub_package.as_deref() == *sub
-            })?;
+            let old =
+                installed.iter().find(|p| is_earlier_build(pkg, *sub, p))?;
             Some((
                 types::Package {
                     name: old.name.clone(),
@@ -719,27 +720,10 @@ fn replaced_files(
     nodes: &[&InstallNode],
     installed: &[types::InstallManifest]
 ) -> HashSet<String> {
-    let names: BTreeSet<(types::Scope, &str, &str, Option<&str>)> = nodes
-        .iter()
-        .map(|node| {
-            (
-                node.pkg.scope,
-                node.pkg.repo.as_str(),
-                node.pkg.name.as_str(),
-                node.sub_package.as_deref()
-            )
-        })
-        .collect();
+    let replaced = replaced_packages(nodes.iter().copied());
     installed
         .iter()
-        .filter(|p| {
-            names.contains(&(
-                p.scope,
-                p.repo.as_str(),
-                p.name.as_str(),
-                p.sub_package.as_deref()
-            ))
-        })
+        .filter(|p| is_replaced(p, &replaced))
         .flat_map(expanded_files)
         .collect()
 }
@@ -1513,9 +1497,7 @@ fn confirm_file_conflicts(
         let owned_files: HashSet<String> = installed_packages
             .iter()
             .filter(|p| {
-                (p.name == node.pkg.name
-                    && p.repo == node.pkg.repo
-                    && p.sub_package.as_deref() == sub_package_to_check)
+                is_earlier_build(&node.pkg, sub_package_to_check, p)
                     || replaces.iter().any(|m| {
                         m.names(
                             &p.registry_handle,

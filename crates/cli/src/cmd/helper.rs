@@ -169,7 +169,12 @@ pub struct ElevateInstallNodeCommand {
     /// Path to the JSON file with the files other packages of the caller's
     /// transaction install, which stay when the old build is removed
     #[arg(long)]
-    pub claimed_json: Option<std::path::PathBuf>
+    pub claimed_json: Option<std::path::PathBuf>,
+    /// Path to the JSON file containing the `InstallManifest` of the package
+    /// in one piece that this sub-package takes the place of, which another
+    /// sub-package can have replaced already
+    #[arg(long)]
+    pub whole_json: Option<std::path::PathBuf>
 }
 
 /// Arguments for the escalated uninstall command.

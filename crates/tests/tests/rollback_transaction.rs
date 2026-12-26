@@ -189,6 +189,7 @@ fn pending_install(name: &str) -> types::PendingOperation {
         store_dir: dir.to_string_lossy().into_owned(),
         sub_package: None,
         previous: None,
+        previous_whole: false,
         removed: None
     }
 }

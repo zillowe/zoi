@@ -15,7 +15,7 @@ use zoi_install::pubgrub::{
     Offer, SolverOptions, offers, set_solver_options, solver_options
 };
 use zoi_install::{
-    installer, lockfile, pipeline, plan, preflight, resolver, util
+    installer, lockfile, pipeline, plan, preflight, resolver, split, util
 };
 use zoi_plugins::PluginManager;
 use zoi_project as project;
@@ -245,6 +245,15 @@ fn install_with_upgrade_hooks(
     // Not knowing whether it was installed must stop the install: rolling
     // it back would remove a package that was there before.
     let previous = installed()?;
+    // A package can have been split since.
+    let whole = previous
+        .is_none()
+        .then(|| split::whole_before_node(node))
+        .flatten();
+    if let Some(whole) = &whole {
+        split::remember(whole, &node.store_version());
+    }
+    let previous = previous.or(whole);
     let upgrade_hooks = pkg
         .hooks
         .as_ref()
@@ -252,7 +261,17 @@ fn install_with_upgrade_hooks(
     if let Some(hooks) = upgrade_hooks {
         run_upgrade_hooks(hooks, zoi_hooks::HookType::PreUpgrade, pkg.scope)?;
     }
-    let node = &keeping_direct(node, previous.as_ref());
+    let node = &match &previous {
+        // Only what stands for the whole package was asked for with it.
+        Some(old) if split::is_piece_of(node, old) => {
+            if split::is_main(&node.pkg, node.sub_package.as_deref()) {
+                keeping_direct(node, Some(old))
+            } else {
+                Cow::Borrowed(node)
+            }
+        }
+        previous => keeping_direct(node, previous.as_ref())
+    };
     let manifest = match installer::install_prepared_node(
         node, prepared, m, yes, true, true, verbose
     ) {
@@ -1250,6 +1269,46 @@ fn outdated_siblings(
         .collect())
 }
 
+/// Leaves the sub-packages out of `graph` that would replace an installed
+/// package from before it was split without all of it: something needs only
+/// one of them, which that package meets as it is.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read, or if the user
+/// asked for such a sub-package.
+fn keep_whole_packages(graph: &mut resolver::DependencyGraph) -> Result<()> {
+    let installed = local::get_installed_packages()?;
+    let mut kept = Vec::new();
+    for (id, node) in &graph.nodes {
+        let Some(whole) =
+            split::staying_whole(node, graph.nodes.values(), &installed)
+        else {
+            continue;
+        };
+        if matches!(node.reason, types::InstallReason::Direct) {
+            return Err(anyhow!(
+                "'{}' {} is installed in one piece, with everything '{}' has. \
+                 Update it first, which splits it: zoi update {}",
+                whole.name,
+                whole.store_version(),
+                node.progress_name(),
+                whole.name
+            ));
+        }
+        kept.push(id.clone());
+    }
+    for id in kept {
+        graph.nodes.remove(&id);
+        let children = graph.adj.remove(&id).unwrap_or_default();
+        if let Some(root) = graph.adj.get_mut("$root") {
+            root.remove(&id);
+            root.extend(children);
+        }
+    }
+    Ok(())
+}
+
 /// Creates the install plan, honouring each package's build settings from
 /// zoi.lua (see [`node_build_settings`]).
 ///
@@ -1701,7 +1760,7 @@ impl<'a> Orchestrator<'a> {
                 {
                     let mut found = None;
                     for scope in allowed {
-                        found = local::find_installed_manifests_matching(
+                        found = local::find_installed_meeting(
                             &request_base,
                             *scope
                         )?
@@ -1718,10 +1777,8 @@ impl<'a> Orchestrator<'a> {
                     }
                 }
 
-                let installed = local::find_installed_manifests_matching(
-                    &request_base,
-                    target_scope
-                )?;
+                let installed =
+                    local::find_installed_meeting(&request_base, target_scope)?;
 
                 if installed.is_empty() {
                     // Not installed in the requested scope. If it exists in
@@ -1947,6 +2004,10 @@ impl<'a> Orchestrator<'a> {
                 &skipped_dep_strings,
                 options.deps_only
             );
+        }
+
+        if options.force {
+            keep_whole_packages(&mut graph)?;
         }
 
         // The sub-packages of a package come from one build: installed

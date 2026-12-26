@@ -118,10 +118,25 @@ impl Installed {
                 .filter_map(|dep| crate::zoi_dependency_source(dep))
                 .filter_map(|source| resolve::parse_source_string(source).ok())
             {
-                for package in named(&request, manifest) {
+                let packages = named(&request, manifest);
+                let exact = packages
+                    .iter()
+                    .any(|&p| sub_of(p) == request.sub_package.as_ref());
+                for package in packages {
                     explained.insert((index, package));
+                    // A package can have been split since the manifest was
+                    // written, or not be updated to its split build yet.
+                    let is_needed = if exact {
+                        sub_of(package) == request.sub_package.as_ref()
+                    } else if request.sub_package.is_some() {
+                        sub_of(package).is_none()
+                    } else {
+                        manifests
+                            .get(package)
+                            .is_some_and(|m| asks_for(&request, m))
+                    };
                     if package != index
-                        && sub_of(package) == request.sub_package.as_ref()
+                        && is_needed
                         && let Some(set) = dependents.get_mut(package)
                     {
                         set.insert(index);

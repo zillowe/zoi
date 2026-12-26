@@ -688,6 +688,18 @@ The sub-packages of a package are built together, so Zoi keeps the installed one
 - `zoi update` updates every installed sub-package of a package together.
 - `zoi install linux:headers` with `linux:kernel` installed at an older build first updates `linux:kernel` to the build being installed. `--keep-siblings` leaves it at its build instead. When the build being installed is not the newest (a version was asked for) or an installed sub-package is newer, Zoi updates nothing and warns.
 
+### Splitting a Package That Is Installed
+
+A package can be split later, without a new name and without `replaces`: publish the next version (or revision) with `sub_packages`. Since Zoi 1.40.1, where the earlier build is installed in one piece:
+
+- It meets every dependency on one of the sub-packages (`acl` has what `acl:libs` has), so nothing has to be updated with it, and a pinned one can stay as it is.
+- `zoi update` replaces it with the sub-packages `main_subs` lists and the ones these need, in one step. Changed configuration files, the state of its services and the reason it is installed for are kept. Files that none of them has are removed.
+- `zoi transaction undo` puts it back in one piece.
+
+Sub-packages that are neither in `main_subs` nor needed by one of these or another installed package are not installed: what they have is gone after the update. List a sub-package in `main_subs`, or have the main one recommend it, if people expect it to stay.
+
+Zoi 1.38 and 1.39 refuse such an update, or install a needed sub-package next to the old build. Zoi 1.40.1 and later repair that with the next `zoi update --all`.
+
 ### Sub-package Archive Structure
 
 Split packages build an independent `.zpa` archive for each sub-package:

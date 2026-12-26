@@ -472,7 +472,7 @@ fn installed_or_exact(
     yes: bool
 ) -> Result<(String, Vec<types::InstallManifest>)> {
     let request = resolve::parse_source_string(&name)?;
-    let installed = local::find_installed_manifests_matching(&request, scope)?;
+    let installed = local::find_installed_meeting(&request, scope)?;
     if !installed.is_empty() {
         return Ok((name, installed));
     }
@@ -482,7 +482,7 @@ fn installed_or_exact(
         return Ok((name, installed));
     }
     let request = resolve::parse_source_string(&exact)?;
-    let installed = local::find_installed_manifests_matching(&request, scope)?;
+    let installed = local::find_installed_meeting(&request, scope)?;
     Ok((exact, installed))
 }
 

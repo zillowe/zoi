@@ -147,6 +147,7 @@ fn new_transaction_id() -> String {
 ///
 /// Returns an error if the home directory cannot be found.
 pub fn begin() -> Result<types::Transaction> {
+    zoi_install::split::forget();
     Ok(types::Transaction {
         id: new_transaction_id(),
         start_time: jiff::Timestamp::now().to_string(),
@@ -234,6 +235,7 @@ pub fn removal_pending(
         store_dir: store_dir.to_string_lossy().into_owned(),
         sub_package: manifest.sub_package.clone(),
         previous: None,
+        previous_whole: false,
         removed: Some(Box::new(manifest.clone()))
     })
 }
@@ -954,18 +956,22 @@ fn finished_operation(
             }
         });
     }
-    let build = |dir: &Path| {
-        let sub_package = pending.sub_package.as_deref();
+    let build = |dir: &Path, sub_package: Option<&str>| {
         let path = local::find_store_manifest(dir, sub_package)?;
         local::read_store_manifest(&path).ok().map(Box::new)
     };
     let store_dir = Path::new(&pending.store_dir);
-    let new_manifest = build(store_dir)?;
+    let sub_package = pending.sub_package.as_deref();
+    let previous_sub = sub_package.filter(|_| !pending.previous_whole);
+    let new_manifest = build(store_dir, sub_package)?;
     match &pending.previous {
         // The same build again.
         Some(version) if *version == new_manifest.store_version() => None,
         Some(version) => Some(types::TransactionOperation::Upgrade {
-            old_manifest: build(&store_dir.parent()?.join(version))?,
+            old_manifest: build(
+                &store_dir.parent()?.join(version),
+                previous_sub
+            )?,
             new_manifest
         }),
         None => Some(types::TransactionOperation::Install {

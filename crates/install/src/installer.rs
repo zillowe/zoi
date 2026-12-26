@@ -16,7 +16,7 @@ use zoi_resolver::local;
 
 use crate::pkg_install::Placed;
 use crate::resolver::InstallNode;
-use crate::{manifest, plan, prebuilt, util};
+use crate::{manifest, plan, prebuilt, split, util};
 
 /// Whether progress output is condensed: archives that verified, and
 /// packages that installed, leave no line of their own (warnings and errors
@@ -1886,10 +1886,7 @@ pub fn link_dependents(node: &InstallNode) -> Result<()> {
             // version than the one the graph names; link whichever single
             // installation satisfies it, as uninstall's lookup does.
             dep_req.version_spec = None;
-            matches = local::find_installed_manifests_matching(
-                &dep_req,
-                node.pkg.scope
-            )?;
+            matches = local::find_installed_meeting(&dep_req, node.pkg.scope)?;
         }
         let [dep_manifest] = matches.as_slice() else {
             continue;
@@ -2077,7 +2074,8 @@ fn install_prepared(
     // installed and the new build does not is removed afterwards, and so are
     // services only it had. A first install enables a `run_at_load` service;
     // an upgrade restarts it.
-    let replaced = if pkg.install_private {
+    let store_version = node.store_version();
+    let same_sub = if pkg.install_private {
         None
     } else {
         local::is_package_installed(
@@ -2089,7 +2087,22 @@ fn install_prepared(
         .ok()
         .flatten()
     };
-    let fresh_install = !pkg.install_private && replaced.is_none();
+    // A package can have been split since, or be put back in one piece (see
+    // `split`).
+    let whole = (!pkg.install_private && same_sub.is_none())
+        .then(|| split::whole_before_node(node))
+        .flatten();
+    if let Some(whole) = &whole {
+        split::remember(whole, &store_version);
+    }
+    let pieces = if pkg.install_private || node.sub_package.is_some() {
+        Vec::new()
+    } else {
+        split::pieces_before(pkg, handle)
+    };
+    let replaced = same_sub.or(whole);
+    let fresh_install =
+        !pkg.install_private && replaced.is_none() && pieces.is_empty();
     // Install hooks run on a first install only (an upgrade runs the
     // upgrade hooks), and as root for a system package: the escalated
     // helper runs them then, around its own install.
@@ -2163,6 +2176,16 @@ fn install_prepared(
             serde_json::to_writer(&mut claimed_file, &claimed)?;
             claimed_file.flush()?;
             cmd.arg("--claimed-json").arg(claimed_file.path());
+        }
+        // Another piece can have replaced the whole package already.
+        let mut whole_file = tempfile::NamedTempFile::new()?;
+        if let Some(whole) = replaced
+            .as_ref()
+            .filter(|old| split::is_piece_of(node, old))
+        {
+            serde_json::to_writer(&mut whole_file, whole)?;
+            whole_file.flush()?;
+            cmd.arg("--whole-json").arg(whole_file.path());
         }
 
         // The progress bars stay hidden while it runs: their redraws would
@@ -2287,8 +2310,9 @@ fn install_prepared(
         link_dependents(node)?;
 
         if record {
+            split::disown_whole(pkg, &install_manifest);
             crate::stale_files::remove_dropped_after_install(
-                replaced.as_ref(),
+                split::to_clear(node, replaced.as_ref()).as_deref(),
                 &install_manifest,
                 is_quiet() || step_pb.is_some() || main_pb.is_some()
             );
@@ -2303,7 +2327,15 @@ fn install_prepared(
         prebuilt::remove_built_archive(archive_path);
     }
 
+    split::note_installed(
+        pkg,
+        handle,
+        sub_package_to_install.as_deref(),
+        &store_version
+    );
     if record {
+        split::disown_whole(pkg, &install_manifest);
+        split::unrecord_whole(pkg, &install_manifest);
         if let Ok(conn) = db::open_connection("local") {
             let _ = db::record_installed_package(
                 &conn,
@@ -2351,7 +2383,10 @@ fn install_prepared(
 
     // Services start after the hooks, which may create what they need.
     let has_service = install_manifest.service.is_some()
-        || replaced.as_ref().is_some_and(|old| old.service.is_some());
+        || replaced
+            .iter()
+            .chain(&pieces)
+            .any(|old| old.service.is_some());
     if record && !pkg.install_private && has_service {
         if let Some(pb) = &step_pb {
             pb.set_message("Setting up services...");
@@ -2367,7 +2402,9 @@ fn install_prepared(
             } else {
                 Vec::new()
             },
-            previous: replaced.clone()
+            previous: replaced.clone().or_else(|| {
+                pieces.iter().find(|old| old.service.is_some()).cloned()
+            })
         };
         let setup = || {
             if needs_escalation {

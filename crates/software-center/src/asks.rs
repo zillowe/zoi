@@ -343,7 +343,8 @@ impl Planned {
                 && old.registry_handle.eq_ignore_ascii_case(&self.registry)
                 && old.repo == self.repo
                 && old.name == self.name
-                && old.sub_package == self.sub
+                // One from before it was split has all of it.
+                && (old.sub_package == self.sub || old.sub_package.is_none())
                 && version_in_range(
                     &advisory.affected_range,
                     FullVersion::new(old.epoch, &old.version, &old.revision)

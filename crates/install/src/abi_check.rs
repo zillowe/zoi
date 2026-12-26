@@ -56,11 +56,13 @@ fn required_capabilities(
 }
 
 /// Whether `node` installs a new build of the package `manifest` records.
+/// A sub-package replaces the package it was split off, too.
 pub(crate) fn replaces(node: &InstallNode, manifest: &InstallManifest) -> bool {
-    node.pkg.name == manifest.name
-        && node.pkg.repo == manifest.repo
-        && node.sub_package == manifest.sub_package
-        && node.pkg.scope == manifest.scope
+    crate::split::is_piece_of(node, manifest)
+        || (node.pkg.name == manifest.name
+            && node.pkg.repo == manifest.repo
+            && node.sub_package == manifest.sub_package
+            && node.pkg.scope == manifest.scope)
 }
 
 /// The plan's breaks, given what is installed (`installed`) and whether

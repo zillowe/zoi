@@ -1242,6 +1242,9 @@ fn run_unpacked(
             ) {
                 owned_files.extend(manifest.installed_files);
             }
+            for old in other_layout(&metadata, sub_opt, registry_handle) {
+                owned_files.extend(old.installed_files);
+            }
             for replaced in replaced_manifests(&metadata, sub_opt, scope) {
                 owned_files.extend(replaced.installed_files);
             }
@@ -2296,6 +2299,10 @@ fn extract_pooled_zpa(
             owned_files.extend(manifest.installed_files.iter().cloned());
             before.push(manifest);
         }
+        for old in other_layout(metadata, sub_opt, registry_handle) {
+            owned_files.extend(old.installed_files.iter().cloned());
+            before.push(old);
+        }
         for replaced in replaced_manifests(metadata, sub_opt, scope) {
             owned_files.extend(replaced.installed_files);
         }
@@ -3031,6 +3038,28 @@ pub(crate) fn replaced_manifests(
                 .cloned()
                 .collect::<Vec<_>>()
         })
+        .collect()
+}
+
+/// The builds of `metadata`'s own package that sub-package `sub` takes files
+/// of when it is not laid out as they are: the package in one piece, from
+/// before it was split, or its pieces, when an undo puts it back together
+/// (see [`crate::split`]).
+fn other_layout(
+    metadata: &types::Package,
+    sub: Option<&str>,
+    registry_handle: &str
+) -> Vec<types::InstallManifest> {
+    if sub.is_none() {
+        return crate::split::pieces_before(metadata, registry_handle);
+    }
+    let version = zoi_core::version::file_version(
+        metadata.epoch,
+        metadata.version.as_deref().unwrap_or_default(),
+        &metadata.revision
+    );
+    crate::split::whole_before(metadata, registry_handle, sub, &version)
+        .into_iter()
         .collect()
 }
 

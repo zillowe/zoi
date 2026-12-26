@@ -129,8 +129,7 @@ fn find_dependency_manifest(
         return matches.pop();
     }
     request.version_spec = None;
-    let mut matches =
-        local::find_installed_manifests_matching(&request, scope).ok()?;
+    let mut matches = local::find_installed_meeting(&request, scope).ok()?;
     if matches.len() == 1 {
         matches.pop()
     } else {

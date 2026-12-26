@@ -2232,25 +2232,55 @@ pub fn resolve_package_and_version(
     Ok(resolved)
 }
 
-/// Whether the archive cache holds a prebuilt archive of `name` at the full
-/// version `full_version` (`{name}-{full_version}-{platform}[.sub].zpa`).
-fn cached_build_exists(name: &str, full_version: &str) -> bool {
+/// The prebuilt archives of `name` at the full version `full_version` in the
+/// archive cache (`{name}-{full_version}-{platform}[.sub].zpa`): the
+/// `{platform}[.sub]` of each.
+fn cached_builds(name: &str, full_version: &str) -> Vec<String> {
     let Ok(root) = zoi_core::cache::get_archive_cache_root() else {
-        return false;
+        return Vec::new();
     };
     let Ok(entries) = fs::read_dir(root) else {
-        return false;
+        return Vec::new();
     };
     let prefix = format!("{name}-{full_version}-");
-    entries.flatten().any(|entry| {
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        Path::new(&file_name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa"))
-            && file_name.strip_prefix(&prefix).is_some_and(|platform| {
-                platform.starts_with(|c: char| c.is_ascii_alphabetic())
-            })
-    })
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let build =
+                file_name.strip_prefix(&prefix)?.strip_suffix(".zpa")?;
+            build
+                .starts_with(|c: char| c.is_ascii_alphabetic())
+                .then(|| build.to_string())
+        })
+        .collect()
+}
+
+/// Whether the archive cache holds a prebuilt archive of `name` at the full
+/// version `full_version`, or of one of its sub-packages.
+fn cached_build_exists(name: &str, full_version: &str) -> bool {
+    !cached_builds(name, full_version).is_empty()
+}
+
+/// Whether the archive cache holds `name` at the full version `full_version`
+/// in one piece: that build is from before the package was split.
+fn is_cached_whole(name: &str, full_version: &str) -> bool {
+    let builds = cached_builds(name, full_version);
+    !builds.is_empty() && builds.iter().all(|build| !build.contains('.'))
+}
+
+/// Makes `pkg`, read from the recipe of the split package, the package in one
+/// piece that an earlier build was.
+fn put_together(pkg: &mut types::Package) {
+    pkg.sub_packages = None;
+    pkg.main_subs = None;
+    if let Some(types::DependencyGroup::Complex(runtime)) = pkg
+        .dependencies
+        .as_mut()
+        .and_then(|dependencies| dependencies.runtime.as_mut())
+    {
+        runtime.sub_packages = None;
+    }
 }
 
 /// What [`resolve_package_and_version`] returns: the package, its version,
@@ -2376,6 +2406,21 @@ fn resolve_package_and_version_uncached(
                 &pkg.revision
             )
         ));
+    }
+
+    if pin.revision.is_some()
+        && request.sub_package.is_none()
+        && pkg.sub_packages.as_ref().is_some_and(|s| !s.is_empty())
+        && is_cached_whole(
+            &pkg.name,
+            &zoi_core::version::file_version(
+                pkg.epoch,
+                &version_string,
+                &pkg.revision
+            )
+        )
+    {
+        put_together(&mut pkg);
     }
 
     let registry_handle = resolved_source.registry_handle.clone();

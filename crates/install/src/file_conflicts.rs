@@ -346,7 +346,9 @@ fn find_conflicts(
             )
         })
         .collect();
-    for manifest in local::get_installed_packages()? {
+    let mut installed = local::get_installed_packages()?;
+    installed.extend(crate::split::lost(&installed));
+    for manifest in installed {
         let successors: Vec<usize> = incoming
             .iter()
             .zip(&replaced)
@@ -450,7 +452,8 @@ fn same_file(a: &IncomingFile, b: &IncomingFile) -> bool {
 }
 
 /// Whether `manifest` is an installed build of the package `node` installs.
-/// A package installed whole takes the place of its sub-packages' files.
+/// A package installed whole takes the place of its sub-packages' files, and a
+/// sub-package that of the whole package it was split off.
 fn is_build_of(node: &InstallNode, manifest: &types::InstallManifest) -> bool {
     let subs = || {
         node.pkg
@@ -462,6 +465,7 @@ fn is_build_of(node: &InstallNode, manifest: &types::InstallManifest) -> bool {
         && manifest.repo == node.pkg.repo
         && manifest.scope == node.pkg.scope
         && (manifest.sub_package == node.sub_package
+            || crate::split::is_piece_of(node, manifest)
             || (node.sub_package.is_none()
                 && manifest.sub_package.as_ref().is_some_and(|sub| {
                     subs().is_some_and(|subs| subs.contains(sub))

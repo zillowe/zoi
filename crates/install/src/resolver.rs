@@ -123,6 +123,12 @@ impl InstallNode {
             self.sub_package.as_deref(),
             self.pkg.scope
         )?;
+        let whole = previous
+            .is_none()
+            .then(|| crate::split::whole_before_node(self))
+            .flatten();
+        let previous_whole = whole.is_some();
+        let previous = previous.or(whole);
         Ok(zoi_core::types::PendingOperation {
             action: action.to_string(),
             label: format!(
@@ -133,6 +139,7 @@ impl InstallNode {
             store_dir: store_dir.to_string_lossy().into_owned(),
             sub_package: self.sub_package.clone(),
             previous: previous.map(|installed| installed.store_version()),
+            previous_whole,
             removed: None
         })
     }

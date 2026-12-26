@@ -534,6 +534,7 @@ fn complete_records(tx: &types::Transaction) -> Result<()> {
         if !recorder::is_recorded(&installed)? {
             crate::pkg::uninstall::record_installed(&installed)?;
         }
+        install::split::complete_records(&installed);
     }
     Ok(())
 }

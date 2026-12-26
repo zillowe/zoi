@@ -927,7 +927,8 @@ fn the_install_helper_records_the_owner_of_files() {
             yes: true,
             link_bins: true,
             files_checked: false,
-            claimed_json: None
+            claimed_json: None,
+            whole_json: None
         }
     )
     .expect("installs");
