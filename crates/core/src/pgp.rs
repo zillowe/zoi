@@ -935,8 +935,55 @@ pub fn get_all_local_certs() -> Result<Vec<Cert>> {
 use sequoia_openpgp::KeyHandle;
 use sequoia_openpgp::parse::stream::{
     DetachedVerifierBuilder, MessageLayer, MessageStructure, VerificationError,
-    VerificationHelper
+    VerificationHelper, VerificationResult
 };
+
+/// Why no signature in `results` counts, each reason once, to say after "No
+/// valid signature found".
+///
+/// This only explains: whether a signature is good is decided by Sequoia and
+/// its policy, which among others refuses a key whose own signatures were
+/// made with SHA-1 when it signed, although `GnuPG` may accept it.
+fn why_not_valid(results: &[VerificationResult<'_>]) -> String {
+    let mut reasons: Vec<String> = Vec::new();
+    for error in results.iter().filter_map(|r| r.as_ref().err()) {
+        let reason = match error {
+            VerificationError::MissingKey { sig } => {
+                sig.get_issuers().first().map_or_else(
+                    || "it does not name the key that made it".to_string(),
+                    |key| {
+                        format!(
+                            "it was made by the key {key}, which is not one \
+                             of the keys to check it with"
+                        )
+                    }
+                )
+            }
+            VerificationError::UnboundKey { cert, error, .. } => format!(
+                "the key {} was not valid when it signed: {error:#}",
+                cert.fingerprint()
+            ),
+            VerificationError::BadKey { ka, error, .. } => format!(
+                "the key {} may not sign this: {error:#}",
+                ka.cert().fingerprint()
+            ),
+            VerificationError::BadSignature { ka, error, .. } => format!(
+                "the signature by the key {} does not match the data: \
+                 {error:#}",
+                ka.cert().fingerprint()
+            ),
+            other => other.to_string()
+        };
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    if reasons.is_empty() {
+        "there is none".to_string()
+    } else {
+        reasons.join("; ")
+    }
+}
 
 /// A Sequoia verification helper that allows verification against multiple
 /// trusted certificates.
@@ -1001,7 +1048,8 @@ impl VerificationHelper for MultiCertHelper {
                         return Ok(());
                     }
                     return Err(anyhow!(
-                        "No valid signature found from any trusted key."
+                        "No valid signature found from any trusted key: {}",
+                        why_not_valid(&results)
                     ));
                 }
                 _ => {
@@ -1036,7 +1084,10 @@ impl VerificationHelper for OneCertHelper {
                     if results.iter().any(Result::is_ok) {
                         return Ok(());
                     }
-                    return Err(anyhow!("No valid signature found"));
+                    return Err(anyhow!(
+                        "No valid signature found: {}",
+                        why_not_valid(&results)
+                    ));
                 }
                 _ => return Err(anyhow!("Unexpected message structure"))
             }

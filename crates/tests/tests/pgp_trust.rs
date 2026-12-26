@@ -305,3 +305,94 @@ fn a_revoked_key_is_no_longer_trusted() {
     fs::write(&data, changed).expect("data");
     assert!(pgp::verify_trusted_signature(&data, &signature, certs).is_err());
 }
+
+/// A key that vouches for itself with SHA-1 only, as old ones do, is still
+/// refused, and the message says so; so it does for the other reasons.
+#[test]
+fn a_refused_signature_says_why() {
+    use openpgp::Packet;
+    use openpgp::packet::signature::SignatureBuilder;
+    use openpgp::types::{HashAlgorithm, KeyFlags, SignatureType};
+
+    let (modern, _) = new_cert("Modern <modern@example.org>");
+    let key = modern
+        .primary_key()
+        .key()
+        .clone()
+        .parts_into_secret()
+        .expect("secret key");
+    let mut signer = key.clone().into_keypair().expect("key pair");
+    let user = openpgp::packet::UserID::from("Old <old@example.org>");
+    let bare = openpgp::Cert::from_packets(std::iter::once(Packet::from(
+        key.role_into_primary()
+    )))
+    .expect("bare certificate");
+    let certified =
+        |hash: HashAlgorithm, signer: &mut openpgp::crypto::KeyPair| {
+            let binding = user
+                .bind(
+                    signer,
+                    &bare,
+                    SignatureBuilder::new(SignatureType::PositiveCertification)
+                        .set_hash_algo(hash)
+                        .set_key_flags(
+                            KeyFlags::empty().set_certification().set_signing()
+                        )
+                        .expect("key flags")
+                )
+                .expect("self-signature");
+            bare.clone()
+                .insert_packets([
+                    Packet::from(user.clone()),
+                    Packet::from(binding)
+                ])
+                .expect("certificate")
+                .0
+        };
+    let old = certified(HashAlgorithm::SHA1, &mut signer);
+    let new = certified(HashAlgorithm::SHA256, &mut signer);
+
+    let tmp = tempdir().expect("temp dir");
+    let secret = tmp.path().join("secret.asc");
+    fs::write(&secret, new.as_tsk().armored().to_vec().expect("armor"))
+        .expect("secret key");
+    let (data, sig) = (tmp.path().join("data"), tmp.path().join("data.sig"));
+    fs::write(&data, "data").expect("data");
+    pgp::sign_detached_with_password(
+        &data,
+        &sig,
+        &secret.to_string_lossy(),
+        None
+    )
+    .expect("sign");
+    let (other, _) = new_cert("Other <other@example.org>");
+
+    let why = |cert: &openpgp::Cert| {
+        let one = pgp::verify_detached_signature(&data, &sig, cert)
+            .expect_err("refused");
+        let many = pgp::verify_detached_signature_multi_key(
+            &data,
+            &sig,
+            vec![cert.clone()]
+        )
+        .expect_err("refused");
+        let (one, many) = (format!("{one:#}"), format!("{many:#}"));
+        println!("{one}\n{many}");
+        assert!(one.starts_with("No valid signature found: "), "{one}");
+        [one, many]
+    };
+    pgp::verify_detached_signature(&data, &sig, &new).expect("good");
+    let fingerprint = new.fingerprint().to_hex();
+    for text in why(&old) {
+        assert!(text.contains(&fingerprint), "{text}");
+        assert!(text.contains("SHA1"), "{text}");
+    }
+    for text in why(&other) {
+        assert!(text.contains("which is not one of the keys"), "{text}");
+        assert!(text.contains(&fingerprint), "{text}");
+    }
+    fs::write(&data, "other data").expect("data");
+    for text in why(&new) {
+        assert!(text.contains("does not match the data"), "{text}");
+    }
+}
