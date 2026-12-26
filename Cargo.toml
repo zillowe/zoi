@@ -26,6 +26,8 @@ members = [
     # The graphical installer: not a default member and left out of releases.
     # `just gui` builds it.
     "crates/installer-gui",
+    # The engine of the ZoiOS Media Writer, without its window.
+    "crates/media",
     # The graphical software center: not a default member, and released by CI
     # jobs of its own. `just center` builds it.
     "crates/software-center",
@@ -322,6 +324,7 @@ roxmltree = { version = "0.21.3", default-features = false, features = [
 
 zoi-common = { path = "crates/common", version = "1.40.0" }
 zoi-core = { path = "crates/core", version = "1.40.0" }
+zoi-media = { path = "crates/media", version = "1.40.0" }
 zoi-hooks = { path = "crates/hooks", version = "1.40.0" }
 zoi-lua = { path = "crates/lua", version = "1.40.0" }
 zoi-purl = { path = "crates/purl", version = "1.40.0" }

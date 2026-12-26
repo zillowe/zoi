@@ -1,0 +1,62 @@
+# Parlex Linux in the ZoiOS Media Writer. build.rs checks this file; the
+# fields are described in src/distribution.rs.
+
+schema = 1
+id = "parlex"
+name = "Parlex Linux"
+description = "A ZoiOS distribution that keeps itself up to date."
+website = "https://zillowe.qzz.io"
+logo = "parlex.svg"
+order = 10
+# Advice when a release has no manifest.
+min_drive_bytes = 4_000_000_000
+
+[release]
+source = "gitlab"
+host = "https://gitlab.com"
+project = 89681780
+# Group 1 is the release.
+tag = '^v(\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)$'
+# Nothing older is offered: the first one signed with both keys and named
+# after its profile.
+oldest = "2026.12.21"
+manifest = "release.json"
+# The newest release of the first channel that has one is offered.
+channels = ["stable", "beta"]
+sums = "SHA512SUMS"
+image = "parlex-{profile}-{release}-{arch}.iso"
+mirrors = []
+
+[signatures.post_quantum]
+suffix = ".sig.pq"
+key = "zillowe-main-pq"
+fingerprint = "5D76A82B994A5F0E10F60060849CE790105F6CD2B3BAF6CF38BACBBDB4ED0128"
+
+[signatures.pgp]
+suffix = ".asc"
+key = "zillowe-main"
+fingerprint = "B2DF6A70FAEBAF2F43D9D68B79590A44041642E9"
+
+[[arch]]
+id = "amd64"
+name = "PC (Intel or AMD, 64-bit)"
+
+[[arch]]
+id = "arm64"
+name = "ARM (64-bit)"
+
+[[profile]]
+id = "plasma"
+name = "KDE Plasma"
+description = "A full desktop, familiar if you come from Windows."
+default = true
+
+[[profile]]
+id = "gnome"
+name = "GNOME"
+description = "A full desktop, simple and calm."
+
+[[profile]]
+id = "minimal"
+name = "Minimal"
+description = "No desktop. Installs in a text screen."

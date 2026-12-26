@@ -1,0 +1,60 @@
+[package]
+name = "zoi-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The engine of the ZoiOS Media Writer: releases, checks, drives and writing"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+publish = false
+
+[lib]
+name = "zoi_media"
+
+[features]
+# Made-up drives and servers without TLS, for tests only. No released program
+# turns it on.
+testing = []
+
+[[test]]
+name = "download"
+required-features = ["testing"]
+
+[[test]]
+name = "releases"
+required-features = ["testing"]
+
+[[test]]
+name = "write"
+required-features = ["testing"]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+regex.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dependencies]
+zoi-core.workspace = true
+hex.workspace = true
+jiff.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+zbus.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+async-io.workspace = true
+
