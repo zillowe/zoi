@@ -199,7 +199,6 @@ fn parse(content: &[u8]) -> Result<Transaction> {
     Ok(transaction)
 }
 
-/// Writing, reading and repairing a log.
 /// The builds that undoing `transaction` brings back: those it replaced or
 /// removed first of each package.
 #[must_use]
@@ -234,6 +233,7 @@ pub fn brought_back(transaction: &Transaction) -> Vec<&InstallManifest> {
     back
 }
 
+/// Writing, reading and repairing a log.
 #[cfg(test)]
 mod tests {
     use super::*;
