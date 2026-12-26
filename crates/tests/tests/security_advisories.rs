@@ -323,6 +323,73 @@ fn a_rollback_to_a_vulnerable_build_is_refused() {
     assert_eq!(versions, ["2.0"], "nothing was changed");
 }
 
+/// Undoing an update warns of the problems that come back, but nothing makes
+/// it impossible: `--yes` and a policy that blocks installs do not.
+#[test]
+fn undoing_warns_of_vulnerable_builds_and_goes_on() {
+    use zoi::cmd::transaction::{problems_brought_back, undo};
+    use zoi::pkg::transaction;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("temp dir");
+    ctx.set_env_var("ZOI_DB_DIR", dir.path().join("db"));
+    ctx.set_env_var("HOME", dir.path());
+    ctx.set_env_var("XDG_DATA_HOME", dir.path().join("data"));
+    ctx.set_env_var("XDG_STATE_HOME", dir.path().join("state"));
+    common::TestContextGuard::set_sysroot(dir.path().to_path_buf());
+    common::TestContextGuard::set_offline(true);
+    let conn = db::open_connection("test-reg").expect("database");
+    db::update_advisory(&conn, &tool_advisory("<2.0"), "core", "test-reg")
+        .expect("advisory");
+    let config = zoi_core::utils::get_system_config_dir();
+    std::fs::create_dir_all(&config).expect("a directory");
+    std::fs::write(
+        config.join("config.yaml"),
+        "policy:\n  advisory_enforcement_unoverridable: true\n"
+    )
+    .expect("a policy");
+    zoi_core::utils::invalidate_run_caches();
+
+    let versions = ["1.0", "2.0", "2.1"].map(installed_tool);
+    for version in &versions {
+        zoi::pkg::local::write_manifest(version).expect("install");
+    }
+    let [old, new, newest] = versions.map(Box::new);
+    let mut tx = transaction::begin().expect("begin");
+    let upgrade = |from: &types::InstallManifest,
+                   to: &types::InstallManifest| {
+        types::TransactionOperation::Upgrade {
+            old_manifest: Box::new(from.clone()),
+            new_manifest: Box::new(to.clone())
+        }
+    };
+    let fixed = upgrade(&new, &newest);
+    transaction::record_operation(&mut tx, upgrade(&old, &new))
+        .expect("record");
+    transaction::record_operation(&mut tx, fixed.clone()).expect("record");
+    transaction::commit(&tx.id).expect("commit");
+
+    let ids = |tx: &types::Transaction| -> Vec<String> {
+        problems_brought_back(tx)
+            .expect("installed packages")
+            .into_iter()
+            .map(|problem| problem.id)
+            .collect()
+    };
+    assert_eq!(ids(&tx), ["ZSA-2026-D0009"]);
+    let mut only_fixed = tx.clone();
+    only_fixed.operations = vec![fixed];
+    assert!(ids(&only_fixed).is_empty(), "2.0 is not affected");
+
+    undo(Some(&tx.id), true, true).expect("shown");
+    undo(Some(&tx.id), false, true).expect("undone");
+    let installed =
+        zoi::pkg::local::get_installed_packages().expect("installed");
+    let versions: Vec<&str> =
+        installed.iter().map(|m| m.version.as_str()).collect();
+    assert_eq!(versions, ["1.0"]);
+}
+
 /// `zoi audit --for` audits what a fresh system gets: also what the packages
 /// need, and whatever this machine has installed.
 #[test]

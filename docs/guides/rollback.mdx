@@ -37,6 +37,8 @@ When undoing, Zoi reads the transaction log and reverses every operation in orde
 
 Before it changes anything, Zoi makes sure that every package can come back as exactly the build it was: from the store, or from an archive in the cache or the registry, which it downloads and verifies first. If one cannot (you are offline and its archive is not cached, or the registry no longer has that build), Zoi names it, stops, and leaves everything as it is. The same goes for the automatic rollback of a failed update. An old build is installed over the new one, so a package the system needs is never missing in between. (Since Zoi 1.40.0.)
 
+If a version that comes back has a known security problem that the installed one does not have, Zoi warns of it before it asks, and with `--dry-run`. It never refuses to undo because of that, also not with `--yes` or under a policy that [blocks vulnerable packages](/docs/zds/zoi/guides/security-policy#security-advisory-enforcement): the version was installed before, and undoing is the way out of an update that went wrong. Update it again afterwards. (Since Zoi 1.40.0.)
+
 ### Inspecting Transactions
 
 Before undoing, you can inspect what a transaction contains:

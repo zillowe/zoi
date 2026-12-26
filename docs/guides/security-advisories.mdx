@@ -60,7 +60,7 @@ When you attempt to install or upgrade a package to a version known to be vulner
 >
 > **Do you want to continue anyway? \[y/N]**
 
-You must explicitly confirm with `y` to proceed with the installation of a vulnerable package. Since Zoi 1.40.0, `zoi rollback` and `zoi downgrade` ask too when the older build is a vulnerable one.
+You must explicitly confirm with `y` to proceed with the installation of a vulnerable package. Since Zoi 1.40.0, `zoi rollback` and `zoi downgrade` ask too when the older build is a vulnerable one. `zoi transaction undo` only [warns](/docs/zds/zoi/guides/rollback#reverting-a-transaction).
 
 Nothing answers this question for you. With `--yes`, or without a terminal to ask on, the command fails before anything is changed and names the packages and the IDs of the advisories (since Zoi 1.40.0). Accept the ones you have read about with `--accept-advisory`, once for each:
 

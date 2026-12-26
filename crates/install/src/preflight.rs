@@ -1268,6 +1268,61 @@ pub fn check_for_vulnerabilities(
     check_builds_for_vulnerabilities(&builds, &installed, yes)
 }
 
+/// The known security problems that `builds` bring: those the builds in
+/// `installed` they take the place of do not have.
+#[must_use]
+pub fn problems_brought(
+    builds: &[NewBuild<'_>],
+    installed: &[types::InstallManifest]
+) -> Vec<KnownProblem> {
+    let mut brought = Vec::new();
+    for build in builds {
+        let mut problems = known_problems(std::slice::from_ref(build)).affected;
+        if problems.is_empty() {
+            continue;
+        }
+        let replaced: Vec<NewBuild<'_>> = installed
+            .iter()
+            .map(NewBuild::from)
+            .filter(|old| old.is_same_package(build))
+            .collect();
+        let before = known_problems(&replaced).affected;
+        problems.retain(|problem| {
+            !before.iter().any(|old| old.id == problem.id)
+                && !brought.contains(problem)
+        });
+        brought.extend(problems);
+    }
+    brought
+}
+
+/// Prints the security warning about `problems`.
+pub fn print_problems(problems: &[KnownProblem]) {
+    println!("\n{}", "SECURITY WARNING".red().bold());
+    for problem in problems {
+        println!(
+            "Package {} v{} is known to be vulnerable:",
+            problem.package.cyan().bold(),
+            problem.version.red()
+        );
+        println!(
+            "[{}] {} (Severity: {})",
+            problem.id.dimmed(),
+            problem.summary,
+            match problem.severity.as_str() {
+                "low" => "Low".blue(),
+                "medium" => "Medium".yellow(),
+                "high" => "High".red(),
+                _ => "Critical".magenta().bold()
+            }
+        );
+        if let Some(fixed) = &problem.fixed_in {
+            println!("Fixed in version: {}", fixed.green());
+        }
+        println!();
+    }
+}
+
 /// Warns of the known security problems of `builds`, and asks whether to go
 /// on.
 ///
@@ -1313,29 +1368,7 @@ pub fn check_builds_for_vulnerabilities(
         return Ok(());
     }
 
-    println!("\n{}", "SECURITY WARNING".red().bold());
-    for problem in &found {
-        println!(
-            "Package {} v{} is known to be vulnerable:",
-            problem.package.cyan().bold(),
-            problem.version.red()
-        );
-        println!(
-            "[{}] {} (Severity: {})",
-            problem.id.dimmed(),
-            problem.summary,
-            match problem.severity.as_str() {
-                "low" => "Low".blue(),
-                "medium" => "Medium".yellow(),
-                "high" => "High".red(),
-                _ => "Critical".magenta().bold()
-            }
-        );
-        if let Some(fixed) = &problem.fixed_in {
-            println!("Fixed in version: {}", fixed.green());
-        }
-        println!();
-    }
+    print_problems(&found);
 
     let refused = |error: anyhow::Error, advisories: Vec<KnownProblem>| {
         Code::Vulnerable.mark_with(

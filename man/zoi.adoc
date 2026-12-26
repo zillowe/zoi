@@ -582,7 +582,8 @@ Packages it installed are removed regardless of dependencies among them,
 packages installed before it are left alone, and an incomplete rollback can
 be run again to finish it. Nothing is changed unless every removed or
 upgraded package can come back as the build it was, from the store or from an
-archive that is fetched and verified first.
+archive that is fetched and verified first. Known security problems of the
+versions that come back are warned of, never a reason to refuse.
 
 == Maintenance and health
 

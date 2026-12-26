@@ -219,6 +219,10 @@ pub fn show(transaction_id: &str) -> Result<()> {
 /// reverse order. Falls back to the most recent transaction when no ID is
 /// given. With `dry_run`, only shows what that would do.
 ///
+/// Warns of known security problems in the versions that come back, but never
+/// refuses because of them: they were installed before, and undoing is the
+/// way out of an update that went wrong.
+///
 /// # Errors
 ///
 /// Returns an error if the transaction cannot be read or the revert fails, or
@@ -237,8 +241,13 @@ pub fn undo(id: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
             "::".bold().blue(),
             transaction_id.cyan()
         );
-        return transaction::preview(&transaction_id);
+        transaction::preview(&transaction_id)?;
+        warn_of_problems(&transaction_id);
+        return Ok(());
     }
+
+    let transaction_id = id.map_or_else(last, |id| Ok(id.to_string()))?;
+    warn_of_problems(&transaction_id);
 
     if !utils::confirm_command(
         "This will revert all operations recorded in the transaction. Are you \
@@ -248,8 +257,6 @@ pub fn undo(id: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
         println!("Operation aborted.");
         return Ok(());
     }
-
-    let transaction_id = id.map_or_else(last, |id| Ok(id.to_string()))?;
 
     println!("Undoing transaction {transaction_id}...");
     // An undo is finished rather than left halfway.
@@ -265,6 +272,71 @@ pub fn undo(id: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
     }
     println!("{}", "Transaction undone successfully.".green());
     Ok(())
+}
+
+/// The known security problems that undoing `tx` brings back: those of the
+/// builds it replaced or removed that what is installed now does not have.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+pub fn problems_brought_back(
+    tx: &types::Transaction
+) -> Result<Vec<zoi_core::progress::KnownProblem>> {
+    let is_same = |a: &types::InstallManifest, b: &types::InstallManifest| {
+        a.scope == b.scope
+            && a.registry_handle == b.registry_handle
+            && a.repo == b.repo
+            && a.name == b.name
+            && a.sub_package == b.sub_package
+    };
+    // The first change of a package tells what was there before.
+    let mut changed: Vec<&types::InstallManifest> = Vec::new();
+    let mut back: Vec<&types::InstallManifest> = Vec::new();
+    for operation in &tx.operations {
+        let (manifest, returns) = match operation {
+            types::TransactionOperation::Install { manifest } => {
+                (manifest, false)
+            }
+            types::TransactionOperation::Uninstall { manifest }
+            | types::TransactionOperation::Upgrade {
+                old_manifest: manifest,
+                ..
+            } => (manifest, true)
+        };
+        if changed.iter().any(|known| is_same(known, manifest)) {
+            continue;
+        }
+        changed.push(manifest);
+        if returns {
+            back.push(manifest);
+        }
+    }
+    let builds: Vec<install::preflight::NewBuild<'_>> =
+        back.into_iter().map(Into::into).collect();
+    Ok(install::preflight::problems_brought(
+        &builds,
+        &local::get_installed_packages()?
+    ))
+}
+
+/// Warns of what [`problems_brought_back`] finds for the transaction `id`.
+/// Undoing it says what is wrong with one that cannot be read.
+fn warn_of_problems(id: &str) {
+    let Ok(problems) = transaction::read_transaction(id)
+        .and_then(|tx| problems_brought_back(&tx))
+    else {
+        return;
+    };
+    if problems.is_empty() {
+        return;
+    }
+    install::preflight::print_problems(&problems);
+    println!(
+        "{} Undoing brings these versions back. Update them again when the \
+         reason for undoing is gone.\n",
+        "::".bold().yellow()
+    );
 }
 
 /// The transactions an earlier Zoi run started and neither committed nor
