@@ -977,7 +977,7 @@ Zoi checks the block when it reads the recipe: it needs `run` or `units`, the ma
 
 ### What install, upgrade and uninstall do
 
-- **First install:** a generated service is written. With `run_at_load`, the services are enabled and started.
+- **First install:** a generated service is written. With `run_at_load`, the services are enabled and started. When the package [replaces](/docs/zds/zoi/guides/moving-packages#configuration-services-and-hooks) another one, services that one had too stay as the user left them (since Zoi 1.40.0).
 - **Upgrade:** a generated service is rewritten, and services that are running are restarted (unless `restart = false`), all of a package in one step. What was stopped stays stopped. Enablement is left as the user set it. A service the new version no longer has is stopped and disabled (and deleted if it was generated). If it was enabled, the services that are new in this version are enabled in its place, so a service can be renamed. On a running OpenRC system, a removed service whose init script is gone keeps running until the next boot, and Zoi says so.
 - **Uninstall:** the services are stopped (unless `restart = false`) and disabled before the package's files are removed, and a generated service is deleted.
 - **Installing into another root** (`--root`, image builds) or a chroot: the service manager is not running there, so services are only enabled or disabled, and start when that system boots.

@@ -373,13 +373,13 @@ fn a_replaced_package_leaves_the_service_its_successor_has() {
     service::activate(&new, true).expect("the new package");
     assert!(enabled("shared") && enabled("gone"));
 
-    service::deactivate_replaced(&old, &[old.clone(), new])
+    service::deactivate_replaced(&old, &[old.clone(), new.clone()], &[new])
         .expect("the old package goes");
     assert!(enabled("shared"));
     assert!(!enabled("gone"));
 
     // Nobody else has it.
-    service::deactivate_replaced(&old, std::slice::from_ref(&old))
+    service::deactivate_replaced(&old, std::slice::from_ref(&old), &[])
         .expect("the old package goes");
     assert!(!enabled("shared"));
 }
@@ -702,6 +702,77 @@ fn units_go_to_systemd_in_one_call() {
         command_lines(dir),
         ["--quiet disable --now zt.socket zt.service"]
     );
+}
+
+/// The service Zoi generates for a package has another name in the one that
+/// replaces it, and goes on there as it was: on or off, running or not.
+#[cfg(unix)]
+#[test]
+fn a_generated_service_goes_on_under_its_new_name() {
+    let script = format!(
+        "case \"$*\" in *is-active*) sed -n s/^ActiveState=//p \
+         $STATE/units/zoi-old.service; exit ;; esac\n{SYSTEMCTL}"
+    );
+    let enable = "--user --quiet enable zoi-new.service";
+    let enable_now = "--user --quiet enable --now zoi-new.service";
+    let (stop, start) = (
+        "--user stop zoi-old.service",
+        "--user start zoi-new.service"
+    );
+    for (enabled, runs, restart, expected) in [
+        (true, true, true, [stop, enable_now].as_slice()),
+        (true, false, true, &[enable]),
+        (false, true, true, &[stop, start]),
+        (false, false, true, &[]),
+        // One that must not be stopped is not started twice.
+        (true, true, false, &[enable])
+    ] {
+        let tmp = tempdir().expect("temp dir");
+        let dir = tmp.path();
+        let _ctx = faked_manager(dir, "systemd", &["systemctl"], &script);
+        let package = |name: &str| {
+            let service = types::Service {
+                run: Some("/usr/bin/agent".to_string()),
+                run_at_load: true,
+                restart,
+                ..Default::default()
+            };
+            manifest(name, types::Scope::User, service, vec![])
+        };
+        let (old, new) = (package("old"), package("new"));
+        service::activate(&old, true).expect("the old package");
+        let units = dir.join(".config/systemd/user");
+        if enabled {
+            let wants = units.join("default.target.wants");
+            fs::create_dir_all(&wants).expect("mkdir");
+            std::os::unix::fs::symlink(
+                units.join("zoi-old.service"),
+                wants.join("zoi-old.service")
+            )
+            .expect("enable");
+        }
+        let state = if runs { "active" } else { "inactive" };
+        show(dir, "zoi-old.service", &format!("ActiveState={state}"));
+        show(dir, "zoi-new.service", "ActiveState=inactive");
+        command_lines(dir);
+
+        service::activate_in_place(&new, std::slice::from_ref(&old))
+            .expect("the new package");
+        assert_eq!(command_lines(dir), ["--user daemon-reload"]);
+
+        let installed = [old.clone(), new.clone()];
+        service::deactivate_replaced(&old, &installed, &[new])
+            .expect("the old package goes");
+        let lines: Vec<String> = command_lines(dir)
+            .into_iter()
+            .filter(|line| {
+                !line.contains("is-active") && !line.contains("daemon-reload")
+            })
+            .collect();
+        assert_eq!(lines, expected, "{enabled} {runs} {restart}");
+        assert!(!units.join("zoi-old.service").exists());
+        assert!(units.join("zoi-new.service").exists());
+    }
 }
 
 /// What a socket started goes with it, and what cannot be done is refused

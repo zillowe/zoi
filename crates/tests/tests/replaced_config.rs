@@ -1,6 +1,7 @@
-//! Configuration files (`backup`) of a package that another one replaces
-//! (`replaces`): as in an upgrade of the package itself, what the user wrote
-//! stays, and nothing of it is lost, whoever owns the file afterwards.
+//! Configuration files (`backup`) and services of a package that another one
+//! replaces (`replaces`): as in an upgrade of the package itself, what the
+//! user wrote stays, and nothing of it is lost, whoever owns the file
+//! afterwards; and what the user turned off stays off.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -214,7 +215,10 @@ fn write_archive(path: &Path, name: &str, recipe: &str, files: &[File<'_>]) {
     let mappings = subs
         .into_iter()
         .map(|(sub, mapping)| {
-            let scopes = BTreeMap::from([(Scope::User, mapping)]);
+            let scopes = BTreeMap::from([
+                (Scope::User, mapping.clone()),
+                (Scope::System, mapping)
+            ]);
             let mapping = SubPackageMapping {
                 scopes,
                 ..Default::default()
@@ -252,13 +256,18 @@ fn write_archive(path: &Path, name: &str, recipe: &str, files: &[File<'_>]) {
 
 /// Runs `zoi install -y --scope user` for `source`.
 fn install(source: &str) {
+    install_in(source, InstallScope::User);
+}
+
+/// Runs `zoi install -y` for `source` in `scope`.
+fn install_in(source: &str, scope: InstallScope) {
     cmd::install::run(
         &[source.to_string()],
         None,
         false,
         false,
         true,
-        Some(InstallScope::User),
+        Some(scope),
         false,
         false,
         false,
@@ -942,4 +951,221 @@ fn the_service_of_the_new_package_stays() {
 
     assert!(unit("new").is_file());
     assert!(!unit("old").exists());
+}
+
+/// A `systemctl` that keeps the links systemd would, below `--root`.
+#[cfg(target_os = "linux")]
+const SYSTEMCTL: &str = r#"#!/bin/sh
+root= verb= units=
+for arg; do
+    case $arg in
+        --root=*) root=${arg#--root=} ;;
+        -*) ;;
+        *) if [ "$verb" ]; then units="$units $arg"; else verb=$arg; fi ;;
+    esac
+done
+etc=$root/etc/systemd/system
+wants=$etc/multi-user.target.wants
+mkdir -p "$wants"
+for unit in $units; do
+    file=/usr/lib/systemd/system/$unit
+    case $verb in
+        enable)
+            [ "$(readlink "$etc/$unit")" = /dev/null ] && exit 1
+            ln -sf "$file" "$wants/$unit"
+            for alias in $(sed -n 's/^Alias=//p' "$root$file"); do
+                ln -sf "$file" "$etc/$alias"
+            done ;;
+        disable)
+            rm -f "$wants/$unit"
+            for link in "$etc"/*; do
+                [ "$(readlink "$link")" = "$file" ] && rm "$link"
+            done ;;
+        mask) ln -sf /dev/null "$etc/$unit" ;;
+        unmask) rm -f "$etc/$unit" ;;
+    esac
+done
+exit 0
+"#;
+
+/// Puts [`SYSTEMCTL`] in the place of the system's.
+#[cfg(target_os = "linux")]
+fn fake_systemctl(fixture: &mut Fixture) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = fixture.tmp.path().join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let program = bin.join("systemctl");
+    fs::write(&program, SYSTEMCTL).expect("write");
+    let mode = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(&program, mode).expect("chmod");
+    let path = std::env::var("PATH").unwrap_or_default();
+    fixture
+        .ctx
+        .set_env_var("PATH", format!("{}:{path}", bin.display()));
+    fixture.ctx.set_env_var("ZOI_SERVICE_MANAGER", "systemd");
+    fixture.ctx.remove_env_var("ZOI_TEST_SKIP_SERVICE_COMMANDS");
+}
+
+/// Runs `systemctl <verb> <unit>` on the target root, as its user would.
+#[cfg(target_os = "linux")]
+fn systemctl(fixture: &Fixture, verb: &str, unit: &str) {
+    let status = std::process::Command::new("systemctl")
+        .arg(format!("--root={}", fixture.tmp.path().display()))
+        .args([verb, unit])
+        .status()
+        .expect("systemctl");
+    assert!(status.success(), "{verb} {unit}");
+}
+
+/// Whether the system starts `unit` by itself.
+#[cfg(target_os = "linux")]
+fn at_boot(unit: &str) -> zoi_core::service::AtBoot {
+    let target = zoi_core::service::Target::detect(false).expect("systemd");
+    let unit = zoi_core::service::Unit {
+        name: unit.to_string(),
+        generated: false
+    };
+    let statuses = zoi_core::service::statuses(&target, &[unit]);
+    statuses.expect("status").first().expect("one").enabled
+}
+
+/// A service the user turned off or blocked is not on after a replacement,
+/// nor after its undo, and one that was on still is: whether the unit has the
+/// same name or one is an alias of the other. Units that only the new package
+/// has are enabled as in any installation.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_is_as_the_user_left_it() {
+    use zoi_core::service::AtBoot;
+    let states = [
+        ("disable", AtBoot::Disabled),
+        ("enable", AtBoot::Enabled),
+        ("mask", AtBoot::Blocked)
+    ];
+    // The new unit's name, and the aliases of the old and the new unit.
+    let names = [
+        ("app.service", "", ""),
+        ("appd.service", "", "Alias=app.service\n"),
+        ("appd.service", "Alias=appd.service\n", "")
+    ];
+    for (verb, state) in states {
+        for (unit, old_alias, new_alias) in names {
+            for declared in [true, false] {
+                let what = format!("{verb} {unit} {old_alias} {declared}");
+                let mut fixture = Fixture::new();
+                fake_systemctl(&mut fixture);
+                let scopes = "scopes = { \"user\", \"system\" },";
+                let service = |units: &str| {
+                    format!(
+                        "service({{ units = {{ systemd = {{ {units} }} }}, \
+                         run_at_load = true }})"
+                    )
+                };
+                let text = |alias: &str| {
+                    [
+                        "[Service]",
+                        "ExecStart=/bin/app",
+                        "[Install]",
+                        "WantedBy=multi-user.target",
+                        alias
+                    ]
+                    .join("\n")
+                };
+                let dest = |unit: &str| {
+                    format!("${{usrroot}}/usr/lib/systemd/system/{unit}")
+                };
+                let old = service("\"app.service\"");
+                let rest = if declared { old.as_str() } else { "" };
+                let (path, unit_text) = (dest("app.service"), text(old_alias));
+                let files = [("", path.as_str(), unit_text.as_str())];
+                fixture.publish("old", "1.0.0", scopes, rest, &files);
+                install_in("@core/old", InstallScope::System);
+                if declared {
+                    assert_eq!(at_boot("app.service"), AtBoot::Enabled);
+                }
+                systemctl(&fixture, verb, "app.service");
+                if verb == "mask" {
+                    // One that is blocked was usually disabled before.
+                    fs::remove_file(place_of(
+                        "${usrroot}/etc/systemd/system/multi-user.target.\
+                         wants/app.service"
+                    ))
+                    .ok();
+                }
+                let (path, extra) = (dest(unit), dest("extra.service"));
+                let (unit_text, extra_text) = (text(new_alias), text(""));
+                let files = [
+                    ("", path.as_str(), unit_text.as_str()),
+                    ("", extra.as_str(), extra_text.as_str())
+                ];
+                let rest = service(&format!("\"{unit}\", \"extra.service\""));
+                let fields = format!("{scopes}{REPLACES}");
+                fixture.publish("new", "2.0.0", &fields, &rest, &files);
+
+                update_all();
+
+                assert_eq!(installed(), ["new"], "{what}");
+                assert_eq!(at_boot(unit), state, "{what}");
+                assert_eq!(at_boot("extra.service"), AtBoot::Enabled, "{what}");
+
+                cmd::transaction::undo(None, false, true).expect("undone");
+
+                assert_eq!(installed(), ["old"], "{what}");
+                assert_eq!(at_boot("app.service"), state, "{what}, undone");
+                assert_eq!(at_boot("extra.service"), AtBoot::Unknown);
+                if unit != "app.service" {
+                    let left = "${usrroot}/etc/systemd/system/multi-user.\
+                                target.wants/appd.service";
+                    assert!(!place_of(left).is_symlink(), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The unit Zoi generates is named after the package; it is the same service
+/// under the new name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_generated_service_is_as_the_user_left_it() {
+    let link = |name: &str| {
+        place_of(&format!(
+            "${{usrhome}}/.config/systemd/user/default.target.wants/\
+             zoi-{name}.service"
+        ))
+    };
+    for enabled in [true, false] {
+        let mut fixture = Fixture::new();
+        fake_systemctl(&mut fixture);
+        // What enables a unit of a user.
+        let log = fixture.tmp.path().join("log");
+        let program = fixture.tmp.path().join("bin/systemctl");
+        fs::write(&program, "#!/bin/sh\necho \"$*\" >> $LOG\n").expect("write");
+        fixture.ctx.set_env_var("LOG", &log);
+        let service = "service({ run = \"/bin/app\", run_at_load = true })";
+        let files = [("", CONF, DEFAULT)];
+        fixture.publish("old", "1.0.0", "", service, &files);
+        install("@core/old");
+        if enabled {
+            let link = link("old");
+            fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+            std::os::unix::fs::symlink("../zoi-old.service", link)
+                .expect("enable");
+        }
+        fixture.publish("new", "2.0.0", REPLACES, service, &files);
+        fs::write(&log, "").expect("clear");
+
+        update_all();
+
+        let log = fs::read_to_string(&log).expect("log");
+        let enables = |line: &str| {
+            line.contains("enable") && line.ends_with(" zoi-new.service")
+        };
+        assert_eq!(log.lines().any(enables), enabled, "{log}");
+        assert!(!link("old").is_symlink());
+        assert!(
+            !place_of("${usrhome}/.config/systemd/user/zoi-old.service")
+                .exists()
+        );
+    }
 }

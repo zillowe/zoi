@@ -2356,17 +2356,30 @@ fn install_prepared(
         if let Some(pb) = &step_pb {
             pb.set_message("Setting up services...");
         }
+        let before = crate::service::Before {
+            replaced: if fresh_install {
+                crate::pkg_install::predecessors(
+                    pkg,
+                    sub_package_to_install.as_deref(),
+                    handle,
+                    pkg.scope
+                )
+            } else {
+                Vec::new()
+            },
+            previous: replaced.clone()
+        };
         let setup = || {
             if needs_escalation {
                 activate_services_escalated(
                     &install_manifest,
-                    replaced.as_ref(),
+                    &before,
                     fresh_install
                 );
             } else {
                 crate::service::activate_or_warn(
                     &install_manifest,
-                    replaced.as_ref(),
+                    &before,
                     fresh_install
                 );
             }
@@ -2396,7 +2409,7 @@ fn install_prepared(
 /// is a warning: the package is installed either way.
 fn activate_services_escalated(
     manifest: &types::InstallManifest,
-    previous: Option<&types::InstallManifest>,
+    before: &crate::service::Before,
     fresh: bool
 ) {
     let run = || -> Result<()> {
@@ -2404,7 +2417,8 @@ fn activate_services_escalated(
             .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
         let mut temp_file = tempfile::NamedTempFile::new()?;
         temp_file.write_all(serde_json::to_string(manifest)?.as_bytes())?;
-        let mut previous_file = tempfile::NamedTempFile::new()?;
+        let mut before_file = tempfile::NamedTempFile::new()?;
+        before_file.write_all(serde_json::to_string(before)?.as_bytes())?;
         let mut cmd = std::process::Command::new(escalator);
         cmd.arg(std::env::current_exe()?);
         if let Some(root) = zoi_core::sysroot::get_sysroot() {
@@ -2413,12 +2427,9 @@ fn activate_services_escalated(
         cmd.arg("helper")
             .arg("activate-services")
             .arg("--manifest-json")
-            .arg(temp_file.path());
-        if let Some(previous) = previous {
-            previous_file
-                .write_all(serde_json::to_string(previous)?.as_bytes())?;
-            cmd.arg("--previous-json").arg(previous_file.path());
-        }
+            .arg(temp_file.path())
+            .arg("--before-json")
+            .arg(before_file.path());
         if fresh {
             cmd.arg("--fresh");
         }

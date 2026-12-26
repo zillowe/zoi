@@ -612,7 +612,25 @@ fn unit_file_in<'a>(
 /// Returns an error if a service cannot be set up; the package itself is
 /// installed by then. The other services are set up either way.
 pub fn activate(manifest: &InstallManifest, fresh: bool) -> Result<()> {
-    set_up(manifest, fresh, &[])
+    set_up(manifest, fresh, &[], &[])
+}
+
+/// Sets up the services of a package on its first install, when it takes the
+/// place of the packages `replaced`, which are still installed.
+///
+/// As in an upgrade, the services those have too stay as they are, whether
+/// the user enabled, disabled or blocked them; one that has another name now
+/// gets its state when the old package goes (see [`deactivate_replaced`]).
+/// Only the other ones are set up as [`activate`] does.
+///
+/// # Errors
+///
+/// As [`activate`].
+pub fn activate_in_place(
+    manifest: &InstallManifest,
+    replaced: &[InstallManifest]
+) -> Result<()> {
+    set_up(manifest, true, &[], replaced)
 }
 
 /// Sets up a package's services after it replaced the version `previous`
@@ -634,7 +652,7 @@ pub fn upgrade(
 ) -> Result<()> {
     // A version whose services could not be used here left none behind.
     let Ok(Some((target, old))) = units_of(previous) else {
-        return set_up(manifest, false, &[]);
+        return set_up(manifest, false, &[], &[]);
     };
     // Also when the new version's services cannot be used here: the error
     // is reported below, after the old ones are gone.
@@ -664,7 +682,7 @@ pub fn upgrade(
         .into_iter()
         .filter(|unit| was_enabled && !old.contains(unit))
         .collect();
-    set_up(manifest, false, &replacements)
+    set_up(manifest, false, &replacements, &[])
 }
 
 /// Whether the package of `manifest`, in any of its sub-packages, ships the
@@ -836,11 +854,13 @@ fn list_names(units: &[Unit]) -> String {
 }
 
 /// Sets up a package's services: see [`activate`]. On an upgrade, those in
-/// `replacements` are enabled.
+/// `replacements` are enabled; on a first install, those that the packages
+/// `replaced` have are not (see [`activate_in_place`]).
 fn set_up(
     manifest: &InstallManifest,
     fresh: bool,
-    replacements: &[Unit]
+    replacements: &[Unit],
+    replaced: &[InstallManifest]
 ) -> Result<()> {
     let Some(service) = &manifest.service else {
         return Ok(());
@@ -858,14 +878,28 @@ fn set_up(
         write_generated(&target, &unit.name, &expanded(manifest, service)?)?;
     }
     reload(&target)?;
-    let (enable, rest): (Vec<Unit>, Vec<Unit>) =
+    let before: Vec<(&InstallManifest, Vec<Unit>)> = replaced
+        .iter()
+        .map(|old| (old, all_units(old, &target)))
+        .collect();
+    let had = |is_it: &dyn Fn(&InstallManifest, &Unit) -> bool| {
+        before
+            .iter()
+            .any(|(old, units)| units.iter().any(|unit| is_it(old, unit)))
+    };
+    let (enable, mut rest): (Vec<Unit>, Vec<Unit>) =
         units.into_iter().partition(|unit| {
             if fresh {
                 service.run_at_load
+                    && !had(&|old, other| {
+                        is_same_unit(&target, (old, other), (manifest, unit))
+                    })
             } else {
                 replacements.contains(unit)
             }
         });
+    // They are what the user made them.
+    rest.retain(|unit| !had(&|_, other| other.name == unit.name));
     // One that fails must not keep the others from running the new version.
     let mut errors = Vec::new();
     if !enable.is_empty() {
@@ -941,18 +975,25 @@ pub fn deactivate(
     remove_units(manifest, &target, &units)
 }
 
-/// Stops and disables the services of a package another one replaces, as
-/// [`deactivate`] does, except those a package of `installed` has as well:
-/// they are that one's now, and are restarted if they run, as in an upgrade.
+/// Hands the services of a package that others replace over to them, before
+/// its files are removed. `installed` are the installed packages,
+/// `successors` those of them that take its place.
+///
+/// A unit another package has as well is that one's now: it stays as it is,
+/// and is restarted if it runs, as in an upgrade. One that a successor has
+/// under another name (see [`is_same_unit`]) goes, and that one is enabled,
+/// blocked and started as it was. The rest is stopped and disabled, as
+/// [`deactivate`] does.
 ///
 /// # Errors
 ///
-/// As [`deactivate`].
+/// Returns an error if a service cannot be removed or set up.
 pub fn deactivate_replaced(
     manifest: &InstallManifest,
-    installed: &[InstallManifest]
+    installed: &[InstallManifest],
+    successors: &[InstallManifest]
 ) -> Result<()> {
-    let Some((target, units)) = units_here(manifest)? else {
+    let Some(target) = target_here(manifest)? else {
         return Ok(());
     };
     let others: Vec<Unit> = installed
@@ -964,20 +1005,197 @@ pub fn deactivate_replaced(
                     && other.registry_handle == manifest.registry_handle
                     && other.sub_package == manifest.sub_package)
         })
-        .filter_map(|other| units_of(other).ok().flatten())
-        .flat_map(|(_, units)| units)
+        .flat_map(|other| all_units(other, &target))
         .collect();
-    let (kept, dropped): (Vec<Unit>, Vec<Unit>) = units
-        .into_iter()
-        .partition(|unit| others.iter().any(|other| other.name == unit.name));
+    let declared = units_here(manifest)?.map_or_else(Vec::new, |(_, u)| u);
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    let mut moved = Vec::new();
+    for unit in all_units(manifest, &target) {
+        if others.iter().any(|other| other.name == unit.name) {
+            // What a package does not declare is not Zoi's to restart.
+            if declared.contains(&unit) {
+                kept.push(unit);
+            }
+            continue;
+        }
+        let new = successors.iter().find_map(|new| {
+            all_units(new, &target)
+                .into_iter()
+                .find(|other| {
+                    is_same_unit(&target, (manifest, &unit), (new, other))
+                })
+                .map(|other| (new, other))
+        });
+        match new {
+            Some((new, other)) => moved.push((unit, new, other)),
+            // Nor to disable.
+            None if declared.contains(&unit) => dropped.push(unit),
+            None => {}
+        }
+    }
+    let restart = restarts(manifest) && successors.iter().all(restarts);
     if !dropped.is_empty() {
         remove_units(manifest, &target, &dropped)?;
     }
-    if !kept.is_empty() && restarts(manifest) {
-        reload(&target)?;
-        try_restart(&target, &kept)?;
+    // Asked before the first one is changed.
+    let states: Vec<(AtBoot, bool)> = moved
+        .iter()
+        .map(|(unit, ..)| {
+            let runs = !running(&target, std::slice::from_ref(unit)).is_empty();
+            (at_boot(&target, unit), runs)
+        })
+        .collect();
+    for ((unit, ..), (state, _)) in moved.iter().zip(&states) {
+        drop_unit(&target, unit, restart)?;
+        if *state == AtBoot::Blocked {
+            set_blocked(&target, unit, false)?;
+        }
     }
-    Ok(())
+    if !moved.is_empty() || (!kept.is_empty() && restart) {
+        reload(&target)?;
+    }
+    let mut errors = Vec::new();
+    for ((_, _, unit), (state, runs)) in moved.iter().zip(states) {
+        errors.extend(take_over(&target, unit, state, runs && restart).err());
+    }
+    if !kept.is_empty() && restart {
+        errors.extend(try_restart(&target, &kept).err());
+    }
+    joined(errors)
+}
+
+/// Brings `unit` into the state of the one it takes the place of: whether it
+/// starts at boot (`state`), and whether it is started now (`start`).
+///
+/// # Errors
+///
+/// Returns an error if the service manager cannot do that.
+fn take_over(
+    target: &Target,
+    unit: &Unit,
+    state: AtBoot,
+    start: bool
+) -> Result<()> {
+    match state {
+        AtBoot::Blocked => set_blocked(target, unit, true),
+        AtBoot::Enabled => {
+            println!("Enabling service {}...", unit.name);
+            set_enabled(target, std::slice::from_ref(unit), true, start)
+        }
+        _ if start => {
+            let services = Services {
+                units: vec![unit.clone()],
+                manifest: None
+            };
+            perform(target, &[services], Action::Start)
+        }
+        // It is off, as nothing enabled it: see `activate_in_place`.
+        _ => Ok(())
+    }
+}
+
+/// Whether a unit starts at boot.
+///
+/// For systemd its files tell that: the unit can have become an alias of the
+/// one that takes its place, for which systemd would answer then.
+fn at_boot(target: &Target, unit: &Unit) -> AtBoot {
+    let name = std::slice::from_ref(&unit.name);
+    let statuses = match target.manager {
+        Manager::Systemd => systemd::statuses_from_files(name, target.user),
+        _ if skip_commands() => return AtBoot::Unknown,
+        _ => statuses(target, std::slice::from_ref(unit))
+    };
+    statuses
+        .ok()
+        .and_then(|statuses| statuses.first().map(|status| status.enabled))
+        .unwrap_or_default()
+}
+
+/// Blocks a unit, so that nothing can start it, or undoes that. Only where
+/// [`at_boot`] can tell that one is blocked.
+fn set_blocked(target: &Target, unit: &Unit, block: bool) -> Result<()> {
+    let action = if block {
+        Action::Block
+    } else {
+        Action::Unblock
+    };
+    match target.manager {
+        Manager::Systemd => systemd::set_blocked(target, unit, block),
+        Manager::Windows => windows::act(target, unit, action).map(|_| ()),
+        Manager::OpenRc | Manager::Launchd => Ok(())
+    }
+}
+
+/// Where the services of a package are, if something here can run any.
+fn target_here(manifest: &InstallManifest) -> Result<Option<Target>> {
+    if Manager::find()?.is_none() {
+        return Ok(None);
+    }
+    Target::for_scope(manifest.scope).map(Some)
+}
+
+/// The units of a package: those it declares, and the others it has files of.
+fn all_units(manifest: &InstallManifest, target: &Target) -> Vec<Unit> {
+    let declared = declared_units(manifest, target).ok().flatten();
+    let mut units = declared.unwrap_or_default();
+    for name in unit_files(manifest, target) {
+        if !units.iter().any(|unit| unit.name == name) {
+            units.push(Unit {
+                name: name.to_string(),
+                generated: false
+            });
+        }
+    }
+    units
+}
+
+/// Whether the unit of a package and that of one that takes its place are the
+/// same service: they have the same name, one is an alias of the other, or
+/// Zoi generates both, which are named after their packages.
+fn is_same_unit(
+    target: &Target,
+    (old, old_unit): (&InstallManifest, &Unit),
+    (new, new_unit): (&InstallManifest, &Unit)
+) -> bool {
+    let is_alias = |manifest, unit: &Unit, name: &String| {
+        target.manager == Manager::Systemd
+            && !unit.generated
+            && aliases(manifest, target, &unit.name).contains(name)
+    };
+    old_unit.name == new_unit.name
+        || (old_unit.generated && new_unit.generated)
+        || is_alias(new, new_unit, &old_unit.name)
+        || is_alias(old, old_unit, &new_unit.name)
+}
+
+/// The other names of a systemd unit of a package: those it gets when it is
+/// enabled, and the links to it that the package has.
+fn aliases(
+    manifest: &InstallManifest,
+    target: &Target,
+    unit: &str
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for file in &manifest.installed_files {
+        let Some(name) = unit_of_file(file, target) else {
+            continue;
+        };
+        let Ok(path) =
+            utils::expand_placeholders(file, Path::new(""), manifest.scope)
+        else {
+            continue;
+        };
+        let path = Path::new(&path);
+        if name == unit {
+            found.extend(systemd::aliases(path));
+        } else if fs::read_link(path)
+            .is_ok_and(|to| to.file_name().is_some_and(|to| to == unit))
+        {
+            found.push(name.to_string());
+        }
+    }
+    found
 }
 
 /// Stops and disables `units` of `manifest`, and deletes those Zoi generated.

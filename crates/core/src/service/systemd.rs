@@ -238,6 +238,27 @@ fn is_linked(dirs: &[PathBuf], name: &str) -> bool {
     })
 }
 
+/// The names a unit gets when it is enabled, besides its own, by its file.
+pub(super) fn aliases(file: &Path) -> Vec<String> {
+    let text = read_unit(file).unwrap_or_default();
+    values(&text, "Install", "Alias")
+        .iter()
+        .flat_map(|value| value.split_whitespace())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// The status of units as their files tell it, in their order.
+pub(super) fn statuses_from_files(
+    units: &[String],
+    user: bool
+) -> Result<Vec<UnitStatus>> {
+    units
+        .iter()
+        .map(|unit| status_from_files(unit, user))
+        .collect()
+}
+
 /// The status of a unit as its files tell it, without a running systemd.
 fn status_from_files(name: &str, user: bool) -> Result<UnitStatus> {
     let dirs = unit_dirs(user)?;
@@ -436,10 +457,7 @@ pub(super) fn statuses(
     if target.live {
         show(target, units)
     } else {
-        units
-            .iter()
-            .map(|unit| status_from_files(unit, target.user))
-            .collect()
+        statuses_from_files(units, target.user)
     }
 }
 
@@ -550,6 +568,16 @@ pub(super) fn set_enabled(
         args.push("--now");
     }
     command(target, &args, units)
+}
+
+/// Blocks a unit (`systemctl mask`), or undoes that.
+pub(super) fn set_blocked(
+    target: &Target,
+    unit: &Unit,
+    block: bool
+) -> Result<()> {
+    let verb = if block { "mask" } else { "unmask" };
+    command(target, &["--quiet", verb], std::slice::from_ref(unit))
 }
 
 /// Restarts those units that are running (after an upgrade). One that only
@@ -764,11 +792,27 @@ pub(super) fn drop_unit(
     } else {
         PathBuf::from("/etc/systemd/system")
     };
-    remove_unit_links(&sysroot::apply_sysroot(dir), &unit.name, |dir| {
-        Path::new(dir)
-            .extension()
-            .is_some_and(|ext| ext == "wants" || ext == "requires")
-    })
+    let dir = sysroot::apply_sysroot(dir);
+    let mut enabled = remove_unit_links(&dir, &unit.name, |dir| {
+        Path::new(dir).extension().is_some_and(|ext| {
+            ext == "wants" || ext == "requires" || ext == "upholds"
+        })
+    })?;
+    // Its aliases, which would hide a unit of that name.
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let link = entry.path();
+        if entry.file_name() != *unit.name
+            && fs::read_link(&link).is_ok_and(|target| {
+                target.file_name().is_some_and(|file| file == &*unit.name)
+            })
+        {
+            fs::remove_file(&link).with_context(|| {
+                format!("Failed to remove {}", link.display())
+            })?;
+            enabled = true;
+        }
+    }
+    Ok(enabled)
 }
 
 /// Whether starting a unit anew ends the user's session: it is what shows

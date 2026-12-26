@@ -125,6 +125,33 @@ pub fn is_replaced_by(
         })
 }
 
+/// The packages among `installed` that replace `manifest`, or that it
+/// replaces, as when an undo brought one back: with all of their
+/// sub-packages, any of which can have what it had.
+#[must_use]
+pub fn counterparts(
+    manifest: &types::InstallManifest,
+    installed: &[types::InstallManifest]
+) -> Vec<types::InstallManifest> {
+    let same = |a: &types::InstallManifest, b: &types::InstallManifest| {
+        a.name == b.name
+            && a.repo == b.repo
+            && a.registry_handle == b.registry_handle
+    };
+    installed
+        .iter()
+        .filter(|other| {
+            !same(other, manifest)
+                && installed.iter().any(|it| {
+                    same(it, other)
+                        && (is_replaced_by(manifest, it)
+                            || is_replaced_by(it, manifest))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
 /// `@repo/name[:sub]`.
 #[must_use]
 pub fn package_id(repo: &str, name: &str, sub: Option<&str>) -> String {

@@ -279,12 +279,11 @@ pub fn activate_services(
 ) -> Result<()> {
     let content = read_temp_input(&cmd.manifest_json)?;
     let manifest: types::InstallManifest = serde_json::from_str(&content)?;
-    if let Some(previous) = &cmd.previous_json {
-        let previous: types::InstallManifest =
-            serde_json::from_str(&read_temp_input(previous)?)?;
-        return zoi_core::service::upgrade(&manifest, &previous);
-    }
-    zoi_core::service::activate(&manifest, cmd.fresh)
+    let before = match &cmd.before_json {
+        Some(path) => serde_json::from_str(&read_temp_input(path)?)?,
+        None => zoi_install::service::Before::default()
+    };
+    zoi_install::service::activate(&manifest, &before, cmd.fresh)
 }
 
 /// Uninstalls a package with elevated privileges: the same removal as an

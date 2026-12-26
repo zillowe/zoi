@@ -3032,12 +3032,12 @@ pub(crate) fn replaced_manifests(
         .collect()
 }
 
-/// The installed packages whose configuration files `metadata` takes over,
-/// besides its own earlier build: those it replaces with any of its
+/// The installed packages whose configuration files and services `metadata`
+/// takes over, besides its own earlier build: those it replaces with any of its
 /// sub-packages (a file can move to one that is only needed by the one that
-/// replaces the package), and one that replaced it, when an undo brings it
-/// back.
-fn predecessors(
+/// replaces the package), and one that replaced it, with all of its
+/// sub-packages, when an undo brings it back.
+pub(crate) fn predecessors(
     metadata: &types::Package,
     sub: Option<&str>,
     registry_handle: &str,
@@ -3047,6 +3047,32 @@ fn predecessors(
     let version = metadata.version.as_deref().unwrap_or_default();
     let mut found =
         local::get_installed_manifests_in_scope(scope).unwrap_or_default();
+    let id = |m: &types::InstallManifest| {
+        (m.registry_handle.clone(), m.repo.clone(), m.name.clone())
+    };
+    let successors: HashSet<_> = found
+        .iter()
+        .filter(|m| {
+            m.replaces
+                .iter()
+                .flatten()
+                .filter_map(|e| {
+                    zoi_resolver::moved::PackageMatcher::parse(e).ok()
+                })
+                .any(|matcher| {
+                    matcher.names(
+                        registry_handle,
+                        Some(&metadata.repo),
+                        &metadata.name,
+                        sub
+                    ) && crate::pubgrub::version_in_range(
+                        version,
+                        matcher.version_req.as_deref()
+                    )
+                })
+        })
+        .map(id)
+        .collect();
     found.retain(|m| {
         replaces.iter().any(|entry| {
             entry.matcher.names(
@@ -3058,22 +3084,7 @@ fn predecessors(
                 &m.version,
                 entry.matcher.version_req.as_deref()
             )
-        }) || m
-            .replaces
-            .iter()
-            .flatten()
-            .filter_map(|e| zoi_resolver::moved::PackageMatcher::parse(e).ok())
-            .any(|matcher| {
-                matcher.names(
-                    registry_handle,
-                    Some(&metadata.repo),
-                    &metadata.name,
-                    sub
-                ) && crate::pubgrub::version_in_range(
-                    version,
-                    matcher.version_req.as_deref()
-                )
-            })
+        }) || successors.contains(&id(m))
     });
     found
 }

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zoi_core::service::{self, Services, Shipped, Target, Unit, UnitStatus};
 use zoi_core::types::{self, InstallManifest, Scope};
 use zoi_resolver::local;
@@ -526,20 +526,44 @@ fn owners(
     owners
 }
 
-/// Sets up an installed package's services (see
-/// `zoi_core::service::activate`, and `upgrade` when it replaced the version
-/// `previous`), reporting a failure as a warning: the package is installed
-/// either way.
+/// What a package that is installed takes the place of.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Before {
+    /// Its version that was installed.
+    pub previous: Option<InstallManifest>,
+    /// The packages it replaces, which are still installed.
+    pub replaced: Vec<InstallManifest>
+}
+
+/// Sets up an installed package's services: `zoi_core::service::upgrade` when
+/// there was a version of it, else `activate`, or `activate_in_place` when it
+/// replaces packages.
+///
+/// # Errors
+///
+/// Returns an error if a service cannot be set up.
+pub fn activate(
+    manifest: &InstallManifest,
+    before: &Before,
+    fresh: bool
+) -> Result<()> {
+    if let Some(previous) = &before.previous {
+        service::upgrade(manifest, previous)
+    } else if fresh {
+        service::activate_in_place(manifest, &before.replaced)
+    } else {
+        service::activate(manifest, false)
+    }
+}
+
+/// Sets up an installed package's services (see [`activate`]), reporting a
+/// failure as a warning: the package is installed either way.
 pub fn activate_or_warn(
     manifest: &types::InstallManifest,
-    previous: Option<&types::InstallManifest>,
+    before: &Before,
     fresh: bool
 ) {
-    let result = match previous {
-        Some(previous) => service::upgrade(manifest, previous),
-        None => service::activate(manifest, fresh)
-    };
-    if let Err(e) = result {
+    if let Err(e) = activate(manifest, before, fresh) {
         eprintln!(
             "Warning: could not set up the service of '{}': {e}",
             manifest.name

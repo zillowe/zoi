@@ -135,10 +135,10 @@ pub struct ActivateServicesCommand {
     /// Path to the JSON file containing the serialized `InstallManifest`
     #[arg(long)]
     pub manifest_json: std::path::PathBuf,
-    /// Path to the JSON file containing the serialized `InstallManifest` of
-    /// the version this one replaced
+    /// Path to the JSON file containing what the package takes the place of
+    /// (`zoi_install::service::Before`)
     #[arg(long)]
-    pub previous_json: Option<std::path::PathBuf>,
+    pub before_json: Option<std::path::PathBuf>,
     /// A first install: enable `run_at_load` services
     #[arg(long)]
     pub fresh: bool

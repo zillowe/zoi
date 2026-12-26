@@ -70,7 +70,7 @@ pub fn deactivate_services(
 }
 
 /// [`deactivate_services`] for a package that another one replaced: the
-/// services that one has too stay.
+/// services that one has too stay, as the user left them.
 ///
 /// # Errors
 ///
@@ -78,12 +78,13 @@ pub fn deactivate_services(
 fn deactivate_replaced_services(
     manifest: &types::InstallManifest
 ) -> anyhow::Result<()> {
-    if manifest.service.is_none() {
-        return Ok(());
-    }
     let installed = local::get_installed_manifests_in_scope(manifest.scope)?;
-    if let Err(e) = zoi_core::service::deactivate_replaced(manifest, &installed)
-    {
+    let successors = zoi_resolver::moved::counterparts(manifest, &installed);
+    if let Err(e) = zoi_core::service::deactivate_replaced(
+        manifest,
+        &installed,
+        &successors
+    ) {
         eprintln!(
             "Warning: could not hand over the service of '{}': {e}",
             manifest.name
