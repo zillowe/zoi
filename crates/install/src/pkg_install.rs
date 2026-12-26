@@ -736,6 +736,7 @@ pub fn run(
         mut journal
     } = place(
         package_file,
+        None,
         scope_override,
         registry_handle,
         version_override,
@@ -763,11 +764,15 @@ pub struct Placed {
 /// [`run`], for a caller that writes the manifest next. If that fails, or Zoi
 /// is killed first, the files do not stay.
 ///
+/// `wanted` is the package the archive has to be of, if the caller knows.
+///
 /// # Errors
 ///
-/// Returns an error in the cases named there.
+/// Returns an error in the cases named there, or if the archive is of another
+/// package.
 pub fn place(
     package_file: &Path,
+    wanted: Option<&types::Package>,
     scope_override: Option<types::Scope>,
     registry_handle: &str,
     version_override: Option<&str>,
@@ -860,6 +865,9 @@ pub fn place(
         let metadata =
             read_definition(&definition, version_override, scope, &own_subs)?;
         drop(definition_dir);
+        if let Some(wanted) = wanted {
+            crate::archive_trust::check_package(&metadata, wanted)?;
+        }
         return extract_pooled_zpa(
             PoolSource::Archive(package_file),
             &pooled_manifest,
@@ -877,6 +885,7 @@ pub fn place(
 
     run_unpacked(
         package_file,
+        wanted,
         scope,
         registry_handle,
         version_override,
@@ -969,6 +978,33 @@ fn read_definition(
     Ok(metadata)
 }
 
+/// Checks that `archive` is of the package `wanted`, for an install that does
+/// not read its definition otherwise.
+///
+/// # Errors
+///
+/// Returns an error if it is of another one, or cannot be read.
+pub(crate) fn check_archive(
+    archive: &Path,
+    wanted: &types::Package
+) -> Result<()> {
+    let trust = scan_trust_entries(archive)?;
+    let Some((name, bytes)) = trust.single_pkg_lua()? else {
+        return Ok(());
+    };
+    utils::validate_path_component(name)?;
+    let dir = Builder::new().prefix("zoi-install-").tempdir()?;
+    let definition = dir.path().join(name);
+    fs::write(&definition, bytes)?;
+    let found = read_definition(
+        &definition,
+        wanted.version.as_deref(),
+        wanted.scope,
+        &[]
+    )?;
+    crate::archive_trust::check_package(&found, wanted)
+}
+
 /// A temporary directory for unpacking a whole archive, on the store's
 /// filesystem rather than in `/tmp` (often a small tmpfs): in
 /// `<store>/.zoi-tmp/`, which store scans skip. Falls back to the system
@@ -990,6 +1026,7 @@ fn unpack_dir(scope: types::Scope) -> Result<tempfile::TempDir> {
 /// archives, and pooled ones without a package definition at their root.
 fn run_unpacked(
     package_file: &Path,
+    wanted: Option<&types::Package>,
     scope: types::Scope,
     registry_handle: &str,
     version_override: Option<&str>,
@@ -1119,6 +1156,9 @@ fn run_unpacked(
 
     let metadata =
         read_definition(&pkg_lua_path, version_override, scope, own_subs)?;
+    if let Some(wanted) = wanted {
+        crate::archive_trust::check_package(&metadata, wanted)?;
+    }
 
     // Only the root `manifest.json` recorded during extraction counts; a file
     // that merely ended up at that path some other way is ignored.

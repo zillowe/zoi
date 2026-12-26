@@ -19,7 +19,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Result, anyhow};
 use zoi_core::hash::{HashAlgorithm, calculate_reader_hash};
-use zoi_core::pgp;
+use zoi_core::{pgp, types};
 /// Key under which builds record the bundled `.pkg.lua` digest inside the
 /// pooled `manifest.json`.
 pub use zoi_package::build::{
@@ -363,6 +363,37 @@ pub fn check_identity(
          {version}-{revision}",
         label(is_name, is_sub),
         label(name, sub_package.unwrap_or_default())
+    ))
+}
+
+/// Checks that the package definition in an archive, `found`, is of the
+/// package that is installed from it, `wanted`. Two packages with the same
+/// name in different repositories can have archives with the same file name,
+/// and share one place in the archive cache.
+///
+/// A definition that names no repository passes: the registry's path says it
+/// then.
+///
+/// # Errors
+///
+/// Returns an error naming both when it is of another one.
+pub fn check_package(
+    found: &types::Package,
+    wanted: &types::Package
+) -> Result<()> {
+    if found.name.eq_ignore_ascii_case(&wanted.name)
+        && (found.repo.is_empty()
+            || found.repo.eq_ignore_ascii_case(&wanted.repo))
+    {
+        return Ok(());
+    }
+    let id = |pkg: &types::Package| {
+        zoi_resolver::moved::package_id(&pkg.repo, &pkg.name, None)
+    };
+    Err(anyhow!(
+        "the archive is of {}, not of {}. Nothing of it was installed",
+        id(found),
+        id(wanted)
     ))
 }
 

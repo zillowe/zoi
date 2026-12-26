@@ -164,6 +164,7 @@ pub fn install(
 ) -> Result<Placed> {
     let scope = node.pkg.scope;
     let (manifest, pool) = zoi_package::delta::read_manifest_and_pool(archive)?;
+    crate::pkg_install::check_archive(archive, &node.pkg)?;
     let dir = private_dir(scope)?;
     let mut journal = Journal::open(scope)?;
     fs::create_dir_all(&dir)?;

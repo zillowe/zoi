@@ -196,6 +196,7 @@ pub fn elevate_install_node(
         }
         crate::pkg::install::pkg_install::place(
             &cmd.archive,
+            Some(pkg),
             Some(pkg.scope),
             handle,
             Some(&node.version),

@@ -2038,3 +2038,166 @@ fn system_lua_may_have_the_old_name() {
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(ids(true), new);
 }
+
+/// Serves the bytes of `files` whose path is asked for, and their checksum
+/// for the path with `.hash` after it.
+fn serve(files: BTreeMap<String, Vec<u8>>) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let reader = BufReader::new(stream.try_clone().expect("clone"));
+            // Up to the empty line that ends the request.
+            let lines: Vec<String> = reader
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let mut request =
+                lines.first().map_or("", String::as_str).split(' ');
+            let method = request.next().unwrap_or_default();
+            let path = request.next().unwrap_or_default();
+            let body = match path.strip_suffix(".hash") {
+                Some(of) => files.get(of).map(|bytes| {
+                    zoi_core::hash::bytes_digest(bytes)
+                        .trim_start_matches("sha512-")
+                        .as_bytes()
+                        .to_vec()
+                }),
+                None => files.get(path).cloned()
+            };
+            let status = if body.is_some() {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let body = body.unwrap_or_default();
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: \
+                 close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(&body);
+            }
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Two packages of one name, in two repositories and at the same version,
+/// have archives of the same name. In one transaction the second download
+/// takes the place of the first in the cache, after that was checked: this is
+/// noticed, and neither gets the files of the other.
+#[test]
+fn an_archive_of_another_package_is_not_installed() {
+    let fixture = Fixture::new();
+    let platform = zoi_core::utils::get_platform().expect("platform");
+    let file = format!("nftables-1.1.3-1-{platform}.zpa");
+    let cached = zoi_core::cache::get_archive_cache_root()
+        .expect("cache")
+        .join(&file);
+    let mut served = BTreeMap::new();
+    for (repo, dest) in [("core", TOOL), ("core/python", MODULE)] {
+        let files = [("", dest, repo)];
+        fixture.publish_in(repo, "nftables", "1.1.3", "", "", &files);
+        let archive = fs::read(&cached).expect("archive");
+        served.insert(format!("/{repo}/{file}"), archive);
+        fs::remove_file(&cached).expect("remove");
+    }
+    let of_python = served.get(&format!("/core/python/{file}")).cloned();
+    let address = serve(served);
+    let url = format!(
+        "{address}/{{repo}}/{{name}}-{{full_version}}-{{platform}}.zpa"
+    );
+    fs::write(
+        fixture
+            .tmp
+            .path()
+            .join("db")
+            .join(REGISTRY)
+            .join("repo.yaml"),
+        format!(
+            "name: {REGISTRY}\nhandle: {REGISTRY}\ndescription: test\npkg:\n  \
+             - type: main\n    url: \"{url}\"\n    hash: \"{url}.hash\"\n"
+        )
+    )
+    .expect("repo.yaml");
+    zoi_core::utils::invalidate_run_caches();
+    common::TestContextGuard::set_offline(false);
+    let sources =
+        ["@core/nftables", "@core/python/nftables"].map(str::to_string);
+    let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+        &sources,
+        Some(Scope::User),
+        true,
+        true,
+        false,
+        None,
+        true,
+        None
+    )
+    .expect("resolves");
+    let plan =
+        zoi_install::plan::create_install_plan(&graph.nodes, None, false)
+            .expect("plan");
+    let prepare = |repo: &str| {
+        let (id, node) = graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.pkg.repo == repo)
+            .expect("its node");
+        let action = plan.get(id).expect("its action");
+        let prepared = zoi_install::installer::prepare_node(
+            node, action, None, None, false, false
+        )
+        .expect("downloaded and checked");
+        (node, prepared)
+    };
+    let install_it = |(node, prepared): &(
+        &zoi_install::resolver::InstallNode,
+        zoi_install::installer::PreparedNode
+    )| {
+        zoi_install::installer::install_prepared_node(
+            node, prepared, None, true, true, true, false
+        )
+    };
+
+    let first = prepare("core");
+    let second = prepare("core/python");
+
+    // The first was right when it was checked, and is the second one now.
+    assert_eq!(first.1.archive_path, second.1.archive_path);
+    assert_eq!(fs::read(&first.1.archive_path).ok(), of_python);
+    // Before anything is changed.
+    let error = zoi_install::file_conflicts::check_prepared(
+        [&first, &second].map(|(node, prepared)| (*node, prepared)),
+        true
+    )
+    .expect_err("one of them is missing");
+    assert!(
+        error.to_string().contains("archives of the same name"),
+        "{error}"
+    );
+    // And by the archive itself, if that was not asked.
+    let error = install_it(&first).expect_err("it is another package");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("of @core/python/nftables, not of @core/nftables"),
+        "{error}"
+    );
+    assert_eq!(installed(), Vec::<String>::new());
+    assert_eq!((read(TOOL), read(MODULE)), (None, None));
+
+    // One after the other works, although only one is in the cache.
+    for source in &sources {
+        install(source);
+    }
+    assert_eq!(ids(false), sources);
+    assert_eq!(read(TOOL).as_deref(), Some("core"));
+    assert_eq!(read(MODULE).as_deref(), Some("core/python"));
+}

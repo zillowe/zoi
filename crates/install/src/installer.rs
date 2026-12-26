@@ -2232,6 +2232,7 @@ fn install_prepared(
         } else {
             let placed = crate::pkg_install::place(
                 archive_path,
+                Some(pkg),
                 Some(pkg.scope),
                 &node.registry_handle,
                 Some(&node.version),
