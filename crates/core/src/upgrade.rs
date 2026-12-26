@@ -715,7 +715,10 @@ pub fn run(
     };
 
     println!("Replacing current executable...");
+    // Asked before: afterwards it can name the old file.
+    let program = env::current_exe()?;
     self_replace::self_replace(&new_binary_path)?;
+    crate::utils::refresh_shims(&program);
     Ok(())
 }
 

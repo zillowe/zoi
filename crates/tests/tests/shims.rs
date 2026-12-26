@@ -98,3 +98,40 @@ fn test_shim_resolution_logic() {
         resolved_v2.canonicalize().unwrap_or(resolved_v2.clone());
     assert!(canonical_v2.to_string_lossy().contains(v2));
 }
+
+/// Where links are not allowed, as on Windows, a shim is a copy of Zoi, which
+/// an upgrade of Zoi does not change.
+#[test]
+fn copies_of_an_older_zoi_are_replaced() {
+    use zoi_core::utils::{is_zoi_shim, refresh_shim_copies};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).expect("mkdir");
+    let zoi = |version: &str| {
+        format!("\0ZOI_SKIP_LOCK\0{version}\0on_resolve_shim_version\0")
+    };
+    let program = tmp.path().join("zoi.exe");
+    std::fs::write(&program, zoi("1.40.0")).expect("write");
+    let write = |name: &str, content: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, content).expect("write");
+        path
+    };
+    let old = write("rg.exe", &zoi("1.39.0"));
+    let current = write("fd.exe", &zoi("1.40.0"));
+    let own = write("zoi-mini.exe", &zoi("1.39.0"));
+    let tool = write("bat.exe", "it only names ZOI_SKIP_LOCK");
+    // One that is not refreshed is still known, to be removed with its tool.
+    assert_eq!(is_zoi_shim(&old), cfg!(windows));
+    assert!(!is_zoi_shim(&tool));
+
+    assert_eq!(refresh_shim_copies(&bin, &program), 1);
+
+    let read = |path| std::fs::read_to_string(path).expect("read");
+    assert_eq!(read(&old), zoi("1.40.0"));
+    assert_eq!(read(&current), zoi("1.40.0"));
+    assert_eq!(read(&own), zoi("1.39.0"), "a program of its own");
+    assert_eq!(read(&tool), "it only names ZOI_SKIP_LOCK");
+    assert_eq!(refresh_shim_copies(&bin, &program), 0, "once is enough");
+}

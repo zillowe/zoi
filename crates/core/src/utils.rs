@@ -2072,10 +2072,13 @@ pub fn shim_would_replace_a_file(link_path: &Path) -> bool {
 
 /// Whether `path` is a shim: a symbolic link to a Zoi executable (`zoi`,
 /// `zoi-mini`, ...), as [`symlink_file`] creates for a package's `bins`. On
-/// Windows, where that needs a privilege, also a copy of this executable.
+/// Windows, where that needs a privilege, also a copy of this executable or
+/// of another version of it.
 #[must_use]
 pub fn is_zoi_shim(path: &Path) -> bool {
-    if cfg!(windows) && is_this_program(path).unwrap_or(false) {
+    if cfg!(windows)
+        && (is_this_program(path).unwrap_or(false) || is_shim_copy(path))
+    {
         return true;
     }
     fs::read_link(path).is_ok_and(|target| {
@@ -2092,11 +2095,83 @@ pub fn is_zoi_shim(path: &Path) -> bool {
 ///
 /// Returns an error if one of them cannot be read.
 fn is_this_program(path: &Path) -> std::io::Result<bool> {
-    let program = std::env::current_exe()?;
-    if fs::metadata(path)?.len() != fs::metadata(&program)?.len() {
+    is_same_file(path, &std::env::current_exe()?)
+}
+
+/// Whether the files `one` and `other` have the same content.
+///
+/// # Errors
+///
+/// Returns an error if one of them cannot be read.
+fn is_same_file(one: &Path, other: &Path) -> std::io::Result<bool> {
+    if fs::metadata(one)?.len() != fs::metadata(other)?.len() {
         return Ok(false);
     }
-    Ok(fs::read(path)? == fs::read(program)?)
+    Ok(fs::read(one)? == fs::read(other)?)
+}
+
+/// Texts that every `zoi` and `zoi-mini` has in its file, those released
+/// before this was looked at too, and no other program.
+const IN_EVERY_ZOI: [&str; 2] = ["ZOI_SKIP_LOCK", "on_resolve_shim_version"];
+
+/// Whether the file at `path` is a copy of Zoi, of whatever version, that
+/// stands in for a tool. Zoi's own programs under their names are none.
+fn is_shim_copy(path: &Path) -> bool {
+    let is_own = path.file_name().is_none_or(|name| {
+        name.to_string_lossy().to_lowercase().starts_with("zoi")
+    });
+    if is_own || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    fs::read(path).is_ok_and(|content| {
+        IN_EVERY_ZOI.iter().all(|text| {
+            content
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        })
+    })
+}
+
+/// Replaces the shims in `dir` that are copies of another version of Zoi
+/// than `program` with new ones, and returns how many. One that cannot be
+/// replaced is named in a warning.
+pub fn refresh_shim_copies(dir: &Path, program: &Path) -> usize {
+    let mut refreshed = 0;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let shim = entry.path();
+        if is_same_file(&shim, program).unwrap_or(true) || !is_shim_copy(&shim)
+        {
+            continue;
+        }
+        match symlink_file(program, &shim) {
+            Ok(()) => refreshed += 1,
+            Err(e) => eprintln!(
+                "{} Could not replace the old shim {}: {e}",
+                "Warning:".yellow(),
+                shim.display()
+            )
+        }
+    }
+    refreshed
+}
+
+/// Brings the shims of this user, and of the system for an administrator, to
+/// the Zoi at `program` (see [`refresh_shim_copies`]). Only on Windows are
+/// there copies: elsewhere a shim is a link, which leads to the new Zoi.
+pub fn refresh_shims(program: &Path) {
+    if !cfg!(windows) {
+        return;
+    }
+    let system = is_admin().then(get_system_bin_dir);
+    let refreshed: usize = get_user_bin_dir()
+        .ok()
+        .into_iter()
+        .chain(system)
+        .map(|dir| refresh_shim_copies(&dir, program))
+        .sum();
+    if refreshed > 0 {
+        println!("Brought {refreshed} shim(s) of tools to this Zoi.");
+    }
 }
 
 /// Quotes `value` as one word for `PowerShell`, which expands nothing in it.

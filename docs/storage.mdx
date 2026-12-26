@@ -34,6 +34,9 @@ paths individually:
 - Windows: `%LOCALAPPDATA%\zoi\pkgs\bin` (user) or
   `C:\ProgramData\zoi\pkgs\bin` (system)
 
+Where Windows allows no links, a shim is a copy of Zoi. `zoi upgrade` and
+`zoi update --all` replace the copies of an older Zoi (since Zoi 1.40.0).
+
 On most distributions `~/.local/bin` is already on `PATH`. If it is not, run
 `zoi shell <shell>` to add it automatically, or export it manually:
 

@@ -2591,6 +2591,10 @@ fn run_update_all_logic(
         let plan = plan_all(scope, dry_run, interactive)?;
         return ux::emit_plan_json_v1("update", plan);
     }
+    // A Zoi that something else upgraded finds the old one's shims.
+    if !dry_run && let Ok(program) = zoi_core::utils::shim_target() {
+        zoi_core::utils::refresh_shims(&program);
+    }
     let (mut candidates, left_out) = scan_updates(scope, false)?;
 
     // Re-executed after updating Zoi itself (see `self_update_first`): the
