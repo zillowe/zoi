@@ -23,6 +23,25 @@ pub enum Outcome {
     Planned
 }
 
+/// Whether the source `dep` is a Zoi package, not one of another package
+/// manager.
+fn is_zoi_package(dep: &str) -> bool {
+    !zoi_deps::parse_dependency_string(dep)
+        .is_ok_and(|parsed| parsed.manager != "zoi")
+}
+
+/// The source to install for `dep`, a dependency as a recipe has it: a Zoi
+/// package without its `zoi:`, as a user would name it.
+fn source_of(dep: &str) -> String {
+    match zoi_deps::parse_dependency_string(dep) {
+        Ok(parsed) if parsed.manager == "zoi" => match &parsed.version_str {
+            Some(version) => format!("{}@{version}", parsed.package),
+            None => parsed.package.to_string()
+        },
+        _ => dep.to_string()
+    }
+}
+
 /// The primary high-level orchestration for the `zoi install` command.
 ///
 /// Returns how it ended: the user declining the install is not an error.
@@ -112,25 +131,22 @@ pub fn run(
                     }
                 );
             }
-            all_build_deps.extend(deps);
+            all_build_deps.extend(deps.iter().map(|dep| source_of(dep)));
         }
         // Dependencies, so a name several packages match is met by one of
         // them.
         let names: Vec<String> = all_build_deps
             .iter()
-            .filter_map(|dep| dep.strip_prefix("zoi:"))
-            .map(ToString::to_string)
+            .filter(|dep| is_zoi_package(dep))
+            .cloned()
             .collect();
         for dep in &mut all_build_deps {
-            if let Some(source) = dep.strip_prefix("zoi:") {
-                *dep = format!(
-                    "zoi:{}",
-                    zoi_install::resolver::exact_dependency(
-                        source,
-                        &names,
-                        Some(scope),
-                        yes
-                    )
+            if is_zoi_package(dep) {
+                *dep = zoi_install::resolver::exact_dependency(
+                    dep,
+                    &names,
+                    Some(scope),
+                    yes
                 );
             }
         }
@@ -174,4 +190,30 @@ pub fn run(
 
     let orchestrator = orchestrator::Orchestrator::new(options);
     orchestrator.run(&effective_sources, repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `zoi:@core/gcc` would be the sub-package `@core/gcc` of `zoi`.
+    #[test]
+    fn a_build_dependency_is_installed_as_the_package_it_names() {
+        for (dep, source) in [
+            ("zoi:@core/gcc", "@core/gcc"),
+            ("zoi:@core/glibc:dev", "@core/glibc:dev"),
+            ("zoi:make", "make"),
+            ("native:make", "native:make")
+        ] {
+            assert_eq!(source_of(dep), source);
+            assert_eq!(is_zoi_package(source), dep.starts_with("zoi:"));
+        }
+        let request = zoi_resolver::resolve::parse_source_string(&source_of(
+            "zoi:@core/glibc:dev"
+        ))
+        .expect("a source");
+        assert_eq!(request.name, "glibc");
+        assert_eq!(request.repo.as_deref(), Some("core"));
+        assert_eq!(request.sub_package.as_deref(), Some("dev"));
+    }
 }
