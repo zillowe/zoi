@@ -57,6 +57,8 @@ pub enum Fault {
     Rot(u64),
     /// It is another drive by the time it is opened.
     BecomesOnOpen(Box<Identity>),
+    /// The system asks for the password this long before it is opened.
+    AsksFor(Duration),
     /// It cannot be opened.
     RefuseOpen(DriveError),
     /// The user stops this job at the write with this number.
@@ -222,6 +224,13 @@ impl Drives for FakeDrives {
         &self,
         wanted: &Identity
     ) -> Result<Box<dyn OpenDrive>, DriveError> {
+        let asks = lock(&self.0).find(&wanted.path).and_then(|drive| {
+            drive.faults.iter().find_map(|fault| match fault {
+                Fault::AsksFor(time) => Some(*time),
+                _ => None
+            })
+        });
+        std::thread::sleep(asks.unwrap_or_default());
         let mut shared = lock(&self.0);
         shared.done.push(Done::Open(wanted.path.clone()));
         let drive = shared.find(&wanted.path).ok_or(DriveError::Gone)?;

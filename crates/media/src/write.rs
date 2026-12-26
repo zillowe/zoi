@@ -302,6 +302,9 @@ pub fn flash(
     }
     let _awake = drives.stay_awake();
     let mut open = open(drives, order.drive)?;
+    // In this order: whoever stops the job before this step does not wait for
+    // it, and relies on that nothing is written then.
+    job.begin(Step::Writing, size);
     if job.is_stopped() {
         return Err(WriteError::Cancelled);
     }
@@ -334,7 +337,6 @@ fn write_and_check(
     job: &Job
 ) -> Result<(), WriteError> {
     let lost = |e: std::io::Error| failed(drives, order.drive, e);
-    job.begin(Step::Writing, size);
     wipe(open, order.drive.size).map_err(lost)?;
 
     let (full_out, full_in) = sync_channel::<Piece>(WAITING);
@@ -428,10 +430,11 @@ pub fn restore(
     let drive = confirmed(drives, wanted, None)?;
     let _awake = drives.stay_awake();
     let mut open = open(drives, wanted)?;
+    // In this order, as in `flash`.
+    job.begin(Step::Writing, 0);
     if job.is_stopped() {
         return Err(WriteError::Cancelled);
     }
-    job.begin(Step::Writing, 0);
     wipe(open.as_mut(), drive.identity.size)
         .map_err(|e| failed(drives, wanted, e))?;
     drop(open);

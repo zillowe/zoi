@@ -10,6 +10,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::drive::{DriveError, Drives, Identity};
-use crate::job::{Job, Progress};
+use crate::job::{Job, Progress, Step};
 use crate::write::{Order, WriteError, flash, restore};
 
 /// The longest line, in bytes.
@@ -85,17 +86,42 @@ pub fn perform(
 
 /// Does `request`, here or in a process that may.
 ///
+/// Stopping does not wait for the system's question for a password: a drive
+/// that is opened after that is closed again as it was.
+///
 /// # Errors
 ///
 /// As [`perform`].
 pub fn run(
-    drives: &dyn Drives,
+    drives: Arc<dyn Drives>,
     request: &Request,
     job: &Job
 ) -> Result<(), WriteError> {
-    drives
-        .elsewhere(request, job)
-        .unwrap_or_else(|| perform(drives, request, job))
+    if let Some(result) = drives.elsewhere(request, job) {
+        return result;
+    }
+    let (out, done) = channel();
+    let (request, working) = (request.clone(), job.clone());
+    std::thread::spawn(move || {
+        out.send(perform(drives.as_ref(), &request, &working)).ok();
+    });
+    loop {
+        match done.recv_timeout(TICK) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(broken(&"writing ended unexpectedly"));
+            }
+            // The thread looks whether it was stopped once more after this
+            // step, before it writes anything.
+            Err(RecvTimeoutError::Timeout)
+                if job.is_stopped()
+                    && job.progress().step == Step::Preparing =>
+            {
+                return Err(WriteError::Cancelled);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 /// The error of a conversation that broke off.
@@ -211,12 +237,11 @@ pub fn ask(
 mod tests {
     use std::io::Cursor;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
+    use std::time::Instant;
 
     use sha2::{Digest as _, Sha512};
 
     use super::*;
-    use crate::job::Step;
     use crate::testing::{Done, FakeDrives, Fault, stick};
 
     /// The drives of a window that may not write.
@@ -264,7 +289,7 @@ mod tests {
     }
 
     /// A stick, a window, and a request to write 9 MiB to it.
-    fn stage() -> (Window, Request, tempfile::NamedTempFile, Vec<u8>) {
+    fn stage() -> (Arc<Window>, Request, tempfile::NamedTempFile, Vec<u8>) {
         let drives = FakeDrives::new();
         let drive = stick("a", "Some", "Stick", 64 << 20);
         drives.plug(drive.clone());
@@ -276,7 +301,7 @@ mod tests {
             sha512: hex::encode(Sha512::digest(&image)),
             drive: drive.identity
         };
-        (Window(Arc::new(drives)), request, file, image)
+        (Arc::new(Window(Arc::new(drives))), request, file, image)
     }
 
     #[test]
@@ -285,7 +310,7 @@ mod tests {
         let slow = Fault::Slow(Duration::from_millis(150));
         window.0.fault("/dev/fake-a", slow);
         let job = Job::new();
-        assert_eq!(run(&window, &request, &job), Ok(()));
+        assert_eq!(run(window.clone(), &request, &job), Ok(()));
         assert!(window.0.bytes("/dev/fake-a", 0, image.len()) == image);
         // The window saw how far it was.
         assert_eq!(job.progress().step, Step::ReadingBack);
@@ -297,7 +322,7 @@ mod tests {
             drive,
             label: "USB".to_string()
         };
-        assert_eq!(run(&window, &restore, &Job::new()), Ok(()));
+        assert_eq!(run(window.clone(), &restore, &Job::new()), Ok(()));
         let done = window.0.done();
         assert_eq!(done.last(), Some(&Done::Format("USB".to_string())));
     }
@@ -307,7 +332,7 @@ mod tests {
         let (window, request, _file, _) = stage();
         window.0.change("/dev/fake-a", |drive| drive.system = true);
         assert_eq!(
-            run(&window, &request, &Job::new()),
+            run(window.clone(), &request, &Job::new()),
             Err(WriteError::Refused(crate::drive::Refusal::System))
         );
         window.0.change("/dev/fake-a", |drive| {
@@ -315,7 +340,7 @@ mod tests {
             drive.identity.serial = "another".to_string();
         });
         assert_eq!(
-            run(&window, &request, &Job::new()),
+            run(window.clone(), &request, &Job::new()),
             Err(WriteError::Changed)
         );
         assert_eq!(window.0.done(), Vec::new());
@@ -328,10 +353,39 @@ mod tests {
         window.0.fault("/dev/fake-a", slow);
         let job = Job::new();
         job.stop();
-        assert_eq!(run(&window, &request, &job), Err(WriteError::Cancelled));
+        assert_eq!(
+            run(window.clone(), &request, &job),
+            Err(WriteError::Cancelled)
+        );
         // As it was, or empty: that depends on how far it came.
         let start = window.0.bytes("/dev/fake-a", 0, 4096);
         assert_ne!(Some(start.as_slice()), image.get(..4096));
+    }
+
+    #[test]
+    fn stopping_does_not_wait_for_the_password() {
+        let (window, request, _file, _) = stage();
+        let asks = Fault::AsksFor(Duration::from_secs(2));
+        window.0.fault("/dev/fake-a", asks);
+        let Request::Write { drive, .. } = &request else {
+            unreachable!("it is one to write");
+        };
+        let restore = Request::Restore {
+            drive: drive.clone(),
+            label: "USB".to_string()
+        };
+        for request in [&request, &restore] {
+            let job = Job::new();
+            job.stop();
+            let begun = Instant::now();
+            let result = run(window.0.clone(), request, &job);
+            assert_eq!(result, Err(WriteError::Cancelled));
+            assert!(begun.elapsed() < Duration::from_secs(1));
+        }
+        // The password was given all the same.
+        std::thread::sleep(Duration::from_secs(3));
+        let opened = Done::Open("/dev/fake-a".to_string());
+        assert_eq!(window.0.done(), [opened.clone(), opened]);
     }
 
     #[test]

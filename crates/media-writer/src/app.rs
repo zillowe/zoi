@@ -955,7 +955,6 @@ impl MediaWriter {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let drives = drives.as_ref();
                     let request =
                         match checked.filter(|_| purpose == Purpose::Write) {
                             Some(checked) => Request::Write {
