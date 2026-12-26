@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Context, FocusHandle, KeyDownEvent, PathPromptOptions, ScrollHandle,
-    Subscription, Window
+    Context, FocusHandle, KeyDownEvent, KeyUpEvent, PathPromptOptions,
+    ScrollHandle, Subscription, Window
 };
 use jiff::civil::Date;
 use napled::ThemeMode;
@@ -225,6 +225,9 @@ pub struct MediaWriter {
     before: Option<FocusHandle>,
     /// Whether the focus is where it should be.
     placed: bool,
+    /// The key that did something in [`Self::on_key`] and was not let go
+    /// since.
+    held: Option<String>,
     /// Listens to the desktop's theme.
     _subscription: Subscription
 }
@@ -276,6 +279,7 @@ impl MediaWriter {
             no: cx.focus_handle().tab_stop(true),
             before: None,
             placed: true,
+            held: None,
             _subscription: subscription
         };
         this.apply_appearance(window, cx);
@@ -346,6 +350,11 @@ impl MediaWriter {
     /// The keys that work everywhere.
     pub fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keys = &event.keystroke;
+        // A key that is held down closes a question or goes back once, not
+        // both. X11 does not say which presses are repeated.
+        if event.is_held || self.held.as_ref() == Some(&keys.key) {
+            return;
+        }
         match keys.key.as_str() {
             "escape" if self.question.is_some() => self.answer_no(cx),
             // Nothing under the question is reached.
@@ -354,7 +363,15 @@ impl MediaWriter {
             "left" if keys.modifiers.alt => self.back(cx),
             _ => return
         }
+        self.held = Some(keys.key.clone());
         cx.stop_propagation();
+    }
+
+    /// A key was let go.
+    pub fn on_key_up(&mut self, event: &KeyUpEvent) {
+        if self.held.as_ref() == Some(&event.keystroke.key) {
+            self.held = None;
+        }
     }
 
     /// Puts the focus on the button that says no when a question is new, and

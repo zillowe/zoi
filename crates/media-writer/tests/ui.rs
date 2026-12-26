@@ -11,8 +11,9 @@ use gpui_kit::base::Root;
 use gpui_kit::base::test_support::snapshots;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Context, ElementId, Entity, Role, SharedString,
-    TestAppContext, VisualTestContext, Window, WindowHandle, px, size
+    AppContext as _, Context, ElementId, Entity, KeyDownEvent, KeyUpEvent,
+    Keystroke, Role, SharedString, TestAppContext, VisualTestContext, Window,
+    WindowHandle, px, size
 };
 use napled::ThemeMode;
 use zoi_media::drive::DriveError;
@@ -867,6 +868,34 @@ fn the_settings_are_kept(cx: &mut TestAppContext) {
     // What would be written is gone.
     opened.click(cx, "back");
     assert_eq!(opened.screen(cx), Screen::Start);
+}
+
+#[gpui_kit::test]
+fn escape_held_down_only_closes_the_question(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let opened = open(&stage, cx);
+    opened.go_to_drives(cx);
+    opened.choose(cx, "drives", 0);
+    opened.click(cx, "write");
+    let keystroke = Keystroke::parse("escape").expect("a key");
+    let down = |is_held| KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held,
+        prefer_character_input: false
+    };
+    // Wayland marks the repeated ones, X11 does not.
+    for is_held in [false, true, false] {
+        opened.update_only(cx, |w, _, cx| w.on_key(&down(is_held), cx));
+        assert_eq!(opened.read(cx, |w| w.question), None);
+        assert_eq!(opened.screen(cx), Screen::Drive);
+    }
+    // Let go in the window, it works again.
+    let up = KeyUpEvent {
+        keystroke: keystroke.clone()
+    };
+    VisualTestContext::from_window(opened.window.into(), cx).simulate_event(up);
+    opened.update_only(cx, |w, _, cx| w.on_key(&down(false), cx));
+    assert_eq!(opened.screen(cx), Screen::Check);
 }
 
 #[gpui_kit::test]

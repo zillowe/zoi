@@ -189,6 +189,9 @@ impl Render for MediaWriter {
             .on_key_down(cx.listener(|this, event, _, cx| {
                 this.on_key(event, cx);
             }))
+            .on_key_up(cx.listener(|this, event, _, _| {
+                this.on_key_up(event);
+            }))
             .when(!writing && self.question.is_none(), |el| {
                 el.on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                     let first: Option<PathBuf> = paths.paths().first().cloned();
