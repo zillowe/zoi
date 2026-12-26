@@ -900,7 +900,7 @@ pub fn enter_ephemeral_shell(
     // lock is held while they are resolved and installed. It is released
     // before the user's program runs: holding it for the lifetime of an
     // interactive session would block every other Zoi command.
-    let install_lock = crate::pkg::lock::acquire_lock()?;
+    let install_lock = crate::cmd::transaction::lock_store(false)?;
     // Ctrl-C must not kill Zoi before it removed what it installed.
     let interrupts = InterruptGuard::install();
     // Nor may its messages when nobody reads them any more.

@@ -104,7 +104,7 @@ Zoi can install dependencies via over 40 external package managers (APT, Homebre
 
 ### Manual Cleanup
 
-If Zoi is killed or the machine loses power, the next command that installs, updates or removes packages undoes the unfinished transaction first. When that needs a download, it warns instead and names the command to run.
+If Zoi is killed or the machine loses power, the next command that installs, updates or removes packages undoes the unfinished transaction first; so do `zoi exec`, `zoi shell -p`, `zoi dev`, `zoi-mini` and programs that use the library. When that needs a download, it warns instead and names the command to run.
 
 `zoi doctor` finds broken symlinks and inconsistent records, and `zoi doctor --rebuild-db` rebuilds the database of installed packages from the store.
 

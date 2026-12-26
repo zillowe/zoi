@@ -297,6 +297,8 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
         return Ok(());
     }
 
+    // Before looking: an interrupted update is undone first.
+    let _lock = zoi_cli::cmd::transaction::lock_store(false)?;
     let installed = zoi_cli::pkg::local::is_package_installed(
         &pkg_name,
         Some(repo.as_str()),
@@ -386,7 +388,7 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
 
 /// Uninstalls an installed package.
 fn uninstall(package_name: &str, yes: bool) -> Result<()> {
-    let _lock = zoi_cli::lock::acquire_lock()?;
+    let _lock = zoi_cli::cmd::transaction::lock_store(false)?;
     let _unattended = zoi_cli::unattended::start();
     let _interrupts = zoi_cli::interrupt::start_change();
     zoi_cli::pkg::uninstall::run(

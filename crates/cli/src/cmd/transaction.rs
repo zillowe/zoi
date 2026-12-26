@@ -430,6 +430,28 @@ pub fn recover_interrupted() {
     zoi_core::progress::phase(zoi_core::progress::Phase::Resolve);
 }
 
+/// Takes Zoi's lock for something that installs or removes packages without
+/// being one of the commands that take it at the start (`zoi exec`, the
+/// library), and undoes or finishes what was interrupted first (see
+/// [`recover_interrupted`]). With `dry_run`, only warns of that.
+///
+/// Within something that holds the lock already, nothing was interrupted.
+///
+/// # Errors
+///
+/// Returns an error if the lock cannot be taken.
+pub fn lock_store(dry_run: bool) -> Result<crate::pkg::lock::LockGuard> {
+    let guard = crate::pkg::lock::acquire_lock()?;
+    if guard.is_first() {
+        if dry_run {
+            warn_interrupted();
+        } else {
+            recover_interrupted();
+        }
+    }
+    Ok(guard)
+}
+
 /// Brings the lockfiles up to date with what `tx` changed: they are written
 /// at the end of a transaction (see [`recorder::Batch`]), so one that was
 /// killed left them as they were before it. Its project, if it changed one's

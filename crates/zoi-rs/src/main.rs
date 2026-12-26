@@ -59,7 +59,7 @@ fn main() {
             };
             // The install writes to the store, so it holds the store lock
             // like `zoi install` does; it is released before the tool runs.
-            let _lock = zoi_cli::lock::acquire_lock()?;
+            let _lock = zoi_cli::cmd::transaction::lock_store(false)?;
             let _unattended = zoi_cli::unattended::start();
             zoi_cli::cmd::install::run(
                 &[spec],

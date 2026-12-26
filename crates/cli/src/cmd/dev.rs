@@ -120,7 +120,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
     // Packages are installed into the store under its lock, which is
     // released before the shell starts: holding it for the whole session
     // would block every other Zoi command.
-    let install_lock = crate::pkg::lock::acquire_lock()?;
+    let install_lock = crate::cmd::transaction::lock_store(false)?;
     // A closed terminal must not end Zoi while it installs.
     let unattended = crate::unattended::start();
 

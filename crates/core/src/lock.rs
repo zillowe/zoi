@@ -201,6 +201,13 @@ impl LockGuard {
         }
     }
 
+    /// Whether this guard took the lock: this thread did not hold it already,
+    /// nor does the Zoi that started this one (see [`is_skipped`]).
+    #[must_use]
+    pub fn is_first(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Creates a recursive lock guard.
     pub fn recursive() -> Self {
         Self {

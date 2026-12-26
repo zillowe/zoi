@@ -18,6 +18,9 @@
 //!   disk.
 //! - `build_with_options`: Create distributable `.zpa` archives.
 //!
+//! The functions that install, update or remove packages take Zoi's lock, and
+//! first undo or finish what an earlier Zoi was doing when it was killed.
+//!
 //! ## Getting Started
 //!
 //! To use Zoi as a library, add it using `cargo` or as a dependency in your
@@ -244,7 +247,7 @@ pub fn build_with_options(
     package_file: &Path,
     options: &BuildOptions<'_>
 ) -> Result<()> {
-    let _lock = zoi_core::lock::acquire_lock()?;
+    let _lock = zoi_cli::cmd::transaction::lock_store(false)?;
     if options.install_deps {
         for platform in &options.platforms {
             let current_platform = if platform == "current" {
@@ -314,7 +317,7 @@ pub fn install_package_with_options(
     package_file: &Path,
     options: &PackageInstallOptions
 ) -> Result<Vec<String>> {
-    let _lock = zoi_core::lock::acquire_lock()?;
+    let _lock = zoi_cli::cmd::transaction::lock_store(false)?;
     let (installed_files, _file_digests) = zoi_install::pkg_install::run(
         package_file,
         options.scope_override,
@@ -343,7 +346,7 @@ pub fn install_sources(
     sources: &[String],
     options: &SourceInstallOptions
 ) -> Result<InstallOutcome> {
-    let _lock = zoi_core::lock::acquire_lock()?;
+    let _lock = zoi_cli::cmd::transaction::lock_store(options.dry_run)?;
     let plugin_manager = if zoi_core::utils::is_mini_mode() {
         None
     } else {
@@ -395,7 +398,7 @@ pub fn update_packages(
     package_names: &[String],
     yes: bool
 ) -> Result<()> {
-    let _lock = zoi_core::lock::acquire_lock()?;
+    let _lock = zoi_cli::cmd::transaction::lock_store(false)?;
     zoi_cli::cmd::update::run(
         all,
         package_names,
@@ -653,7 +656,7 @@ pub fn uninstall_package(
     package_name: &str,
     scope_override: Option<Scope>
 ) -> Result<()> {
-    let _lock = zoi_core::lock::acquire_lock()?;
+    let _lock = zoi_cli::cmd::transaction::lock_store(false)?;
     zoi_uninstall::run(package_name, scope_override, false, false, false)
         .map(|_| ())
 }

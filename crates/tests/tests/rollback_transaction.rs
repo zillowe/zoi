@@ -625,3 +625,88 @@ fn a_journal_in_a_checkout_is_not_read() {
         assert!(victim.join("key").is_file());
     }
 }
+
+/// What installs or removes packages without being `zoi install` or the like
+/// recovers first too. Whether it then finds the package does not matter.
+#[test]
+fn everything_that_changes_packages_recovers_first() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    ctx.set_current_dir(&root);
+    fs::write(
+        root.join("zoi.lua"),
+        "project({ name = \"p\" })\npackages({ \"@core/nowhere\" })\n"
+    )
+    .expect("zoi.lua");
+
+    let nowhere = "@core/nowhere";
+    let sources = [nowhere.to_string()];
+    let dry_run = zoi::SourceInstallOptions {
+        yes: true,
+        dry_run: true,
+        ..Default::default()
+    };
+    let real = zoi::SourceInstallOptions {
+        dry_run: false,
+        ..dry_run.clone()
+    };
+    let interrupt = || {
+        let mut tx = transaction::begin().expect("begin");
+        transaction::record_pending(&mut tx, pending_install("lib"))
+            .expect("pending");
+        install(&manifest("lib", &[]), &root);
+        tx.id
+    };
+    let interrupted = || transaction::interrupted().expect("logs").len();
+
+    let id = interrupt();
+    let _ = zoi::install_sources(&sources, &dry_run);
+    assert!(is_installed("lib"), "a dry run changes nothing");
+    {
+        let _held = zoi_core::lock::acquire_lock().expect("lock");
+        let _ = zoi::install_sources(&sources, &real);
+        assert!(is_installed("lib"), "it belongs to who holds the lock");
+    }
+    transaction::rollback(&id).expect("undone");
+
+    let ways: [(&str, &dyn Fn() -> bool); 8] = [
+        ("exec", &|| {
+            cmd::exec::run(nowhere, None, &[], false).is_err()
+        }),
+        ("shell", &|| {
+            let run = Some("true".to_string());
+            cmd::shell::enter_ephemeral_shell(&sources, run, false, None)
+                .is_err()
+        }),
+        ("dev", &|| {
+            cmd::dev::run(Some("true".to_string()), None).is_err()
+        }),
+        ("install_sources", &|| {
+            zoi::install_sources(&sources, &real).is_err()
+        }),
+        ("update_packages", &|| {
+            zoi::update_packages(false, &sources, true).is_err()
+        }),
+        ("uninstall_package", &|| {
+            zoi::uninstall_package(nowhere, None).is_err()
+        }),
+        ("install_package", &|| {
+            let archive = root.join("nowhere.zpa");
+            zoi::install_package(&archive, None, "local", true, None).is_err()
+        }),
+        ("build", &|| {
+            let options = zoi::BuildOptions::default();
+            zoi::build_with_options(&root.join("nowhere.pkg.lua"), &options)
+                .is_err()
+        })
+    ];
+    for (name, way) in ways {
+        interrupt();
+        assert_eq!(interrupted(), 1);
+        assert!(way(), "{name}: there is no such package");
+        assert_eq!(interrupted(), 0, "{name}");
+        assert!(!is_installed("lib"), "{name}");
+    }
+}
