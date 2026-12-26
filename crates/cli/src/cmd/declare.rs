@@ -17,7 +17,7 @@ use zoi_core::progress::Code;
 use zoi_core::types::Scope;
 use zoi_system::edit::{self, Change, File, same_package};
 use zoi_system::home::{HomeConfig, apply_home_config, parse_home_lua};
-use zoi_uninstall::plan::asks_for;
+use zoi_uninstall::plan::{self, asked_for};
 
 /// What `zoi home` writes at the top of a `home.lua` it creates.
 const NEW_HOME: &str = "-- This user's packages, dotfiles and \
@@ -565,24 +565,28 @@ fn dropped_packages(
     before: &HomeConfig,
     after: &HomeConfig
 ) -> Result<Vec<zoi_core::types::InstallManifest>> {
-    let listed =
-        |config: &HomeConfig, manifest: &zoi_core::types::InstallManifest| {
-            config
-                .packages
-                .iter()
-                .filter_map(|p| {
-                    zoi_resolver::resolve::parse_source_string(p).ok()
-                })
-                .any(|request| asks_for(&request, manifest))
-        };
-    Ok(zoi_resolver::local::get_installed_packages()?
-        .into_iter()
+    let installed = zoi_resolver::local::get_installed_packages()?;
+    let own = installed.iter().filter(|m| m.scope == Scope::User);
+    let listed = |config: &HomeConfig| -> Vec<_> {
+        config
+            .packages
+            .iter()
+            .filter_map(|p| zoi_resolver::resolve::parse_source_string(p).ok())
+            .flat_map(|request| asked_for(&request, own.clone()))
+            .collect()
+    };
+    let (known, kept) = (listed(before), listed(after));
+    Ok(own
+        .clone()
         .filter(|m| {
-            m.scope == Scope::User
-                && matches!(m.reason, zoi_core::types::InstallReason::Direct)
-                && listed(before, m)
-                && !listed(after, m)
+            let is_in = |list: &[&zoi_core::types::InstallManifest]| {
+                list.iter().any(|listed| plan::same_package(listed, m))
+            };
+            matches!(m.reason, zoi_core::types::InstallReason::Direct)
+                && is_in(&known)
+                && !is_in(&kept)
         })
+        .cloned()
         .collect())
 }
 

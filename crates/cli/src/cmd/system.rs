@@ -17,7 +17,7 @@ use zoi_system::config::load_system_lua;
 use zoi_system::dns::DnsSetting;
 #[cfg(unix)]
 use zoi_system::protocol::{Request, Response};
-use zoi_uninstall::plan::{Installed, asks_for};
+use zoi_uninstall::plan::{Installed, asked_for, same_package};
 use zoi_uninstall::unversioned_manifest_source;
 
 /// The root system management command.
@@ -1197,9 +1197,10 @@ pub(crate) fn installed_for<'a>(
         version_spec: None,
         ..zoi_resolver::resolve::parse_source_string(spec).ok()?
     };
-    installed.iter().find(|m| {
-        m.scope == zoi_core::types::Scope::System && asks_for(&request, m)
-    })
+    let system = installed
+        .iter()
+        .filter(|m| m.scope == zoi_core::types::Scope::System);
+    asked_for(&request, system).first().copied()
 }
 
 /// The version the entry `spec` of `packages({...})` resolves to when it is
@@ -1308,13 +1309,15 @@ pub fn undeclared_system_packages(
         })
         .collect();
 
-    installed
-        .into_iter()
-        .filter(|m| m.scope == Scope::System)
+    let system = installed.iter().filter(|m| m.scope == Scope::System);
+    let listed: Vec<_> = requests
+        .iter()
+        .flat_map(|request| asked_for(request, system.clone()))
+        .collect();
+    system
         .filter(|m| matches!(m.reason, InstallReason::Direct))
-        .filter(|manifest| {
-            !requests.iter().any(|request| asks_for(request, manifest))
-        })
+        .filter(|m| !listed.iter().any(|listed| same_package(listed, m)))
+        .cloned()
         .collect()
 }
 

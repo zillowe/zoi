@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use zoi_core::types::{InstallManifest, InstallReason};
-use zoi_resolver::{local, resolve};
+use zoi_resolver::{local, moved, resolve};
 
 /// Whether `a` and `b` are the same installed (sub-)package, whatever their
 /// versions.
@@ -58,6 +58,42 @@ pub fn asks_for(
         }
         (asked, sub) => asked == sub
     }
+}
+
+/// The packages among `installed` that `request` asks for (see [`asks_for`]).
+///
+/// When there are none, it can be the name a package had before it was moved,
+/// which lists keep until somebody changes them: then those that replaced it,
+/// with all of their sub-packages, as the manifests do not say which one took
+/// its place.
+#[must_use]
+pub fn asked_for<'a>(
+    request: &resolve::PackageRequest,
+    installed: impl Iterator<Item = &'a InstallManifest> + Clone
+) -> Vec<&'a InstallManifest> {
+    let own: Vec<_> =
+        installed.clone().filter(|m| asks_for(request, m)).collect();
+    if !own.is_empty() {
+        return own;
+    }
+    installed
+        .filter(|m| {
+            let handle = request.handle.as_ref().unwrap_or(&m.registry_handle);
+            m.replaces
+                .iter()
+                .flatten()
+                .filter_map(|e| moved::PackageMatcher::parse(e).ok())
+                .any(|old| {
+                    old.names(
+                        handle,
+                        request.repo.as_deref(),
+                        &request.name,
+                        request.sub_package.as_deref()
+                    )
+                })
+                && handle.eq_ignore_ascii_case(&m.registry_handle)
+        })
+        .collect()
 }
 
 /// Which installed packages need which others.

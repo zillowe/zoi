@@ -97,7 +97,7 @@ fn a_package_stays_until_its_replacement_is_installed() {
         &old,
         &replacement,
         None,
-        true,
+        &[],
         true,
         None
     )

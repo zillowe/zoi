@@ -56,7 +56,10 @@ struct Moves {
     gone: Vec<(types::InstallManifest, Option<String>)>,
     /// The packages that another one replaces or that are obsolete, but that
     /// stay.
-    kept: Vec<types::InstallManifest>
+    kept: Vec<types::InstallManifest>,
+    /// The sources of those in `kept` that become a part of a package that is
+    /// not split yet, which its own update does.
+    waiting: Vec<String>
 }
 
 /// Whether `request` names the installed package `m`, whichever of its
@@ -237,6 +240,10 @@ fn apply_moves_and_obsoletes(
             if download_only() {
                 continue;
             }
+            if keeps_locked(&m, &old_id, "is obsolete")? {
+                done.kept.push(m);
+                continue;
+            }
             println!(
                 "{} {} {} is obsolete{}: {}",
                 "::".bold().yellow(),
@@ -301,6 +308,12 @@ fn apply_moves_and_obsoletes(
                 Some((pkg, entry.new_sub(sub)))
             })
             .collect();
+        if !replacements.is_empty()
+            && keeps_locked(&m, &old_id, "was moved to another package")?
+        {
+            done.kept.push(m);
+            continue;
+        }
         let (new_pkg, new_sub) = match replacements.as_slice() {
             [] => continue,
             [replacement] => *replacement,
@@ -349,6 +362,20 @@ fn apply_moves_and_obsoletes(
             }
             continue;
         }
+        if new_sub.is_some()
+            && installed_replacement(&m, new_pkg, None)?
+                .iter()
+                .any(|new| new.sub_package.is_none())
+        {
+            println!(
+                "   It waits for the update of {}, which is installed in one \
+                 piece.",
+                package_id(&new_pkg.repo, &new_pkg.name, None)
+            );
+            done.waiting.push(unversioned_manifest_source(&m));
+            done.kept.push(m);
+            continue;
+        }
         if !crate::pkg::utils::ask_for_confirmation(
             &format!("Replace {old_id} with {new_id}?"),
             yes
@@ -382,6 +409,33 @@ fn apply_moves_and_obsoletes(
         done.problems.extend(batch.finish());
     }
     Ok(done)
+}
+
+/// Whether a lock (`zoi pin`) keeps `m`, whose ID is `id`, although it
+/// `fate`: then says so. A lock has the name of its package, so it would not
+/// hold what takes its place.
+///
+/// # Errors
+///
+/// Returns an error if the locks cannot be read.
+fn keeps_locked(
+    m: &types::InstallManifest,
+    id: &str,
+    fate: &str
+) -> Result<bool> {
+    let Some(lock) = pin::lock_for_scope(&m.name, m.scope)? else {
+        return Ok(false);
+    };
+    println!(
+        "{} {} {} {fate}, but stays: it is {}. '{}' lets the next update \
+         change it.",
+        "::".bold().yellow(),
+        id.cyan(),
+        m.version,
+        lock.describe(),
+        lock.unpin_command()
+    );
+    Ok(true)
 }
 
 /// Replaces the installed package `m` with `new_pkg` (sub-package
@@ -467,7 +521,7 @@ fn replace_moved(
     }
     let transaction = installs.get(&key).map(String::as_str);
 
-    finish_replacement(m, new_pkg, new_sub, before.is_empty(), yes, transaction)
+    finish_replacement(m, new_pkg, new_sub, &before, yes, transaction)
 }
 
 /// The installed packages that are the replacement `new_pkg` (`new_sub`, or
@@ -492,9 +546,9 @@ fn installed_replacement(
 }
 
 /// Hands the dependents of `m` over to its installed replacement, and its
-/// install reason too when the replacement is newly installed (`fresh`),
-/// then removes `m`: in `transaction`, the unfinished one that installed the
-/// replacement, or in one of its own.
+/// install reason too, unless that was installed `before` and is there for a
+/// reason of its own, then removes `m`: in `transaction`, the unfinished one
+/// that installed the replacement, or in one of its own.
 ///
 /// Returns `false`, changing nothing, when the replacement is not installed:
 /// an install the user declines is not an error, and removing `m` then would
@@ -508,7 +562,7 @@ pub fn finish_replacement(
     m: &types::InstallManifest,
     new_pkg: &types::Package,
     new_sub: Option<&str>,
-    fresh: bool,
+    before: &[types::InstallManifest],
     yes: bool,
     transaction: Option<&str>
 ) -> Result<bool> {
@@ -529,8 +583,21 @@ pub fn finish_replacement(
     for dependent in local::get_dependents(&package_dir)? {
         local::add_dependent(&new_dir, &dependent)?;
     }
-    if fresh && !matches!(m.reason, types::InstallReason::Direct) {
-        for new_manifest in &replacement {
+    let is_direct = |m: &types::InstallManifest| {
+        matches!(m.reason, types::InstallReason::Direct)
+    };
+    for new_manifest in &replacement {
+        let sub = new_manifest.sub_package.as_deref();
+        let takes_reason =
+            if before.iter().any(|new| new.sub_package.as_deref() == sub) {
+                // What the user asked for stays that under its new name.
+                is_direct(m)
+                    && !is_direct(new_manifest)
+                    && (new_sub.is_some() || split::is_main(new_pkg, sub))
+            } else {
+                !is_direct(m)
+            };
+        if takes_reason {
             local::update_manifest_reason(new_manifest, m.reason.clone())?;
             if let Ok(conn) = db::open_connection("local") {
                 let mut db_pkg = new_pkg.clone();
@@ -1638,7 +1705,7 @@ pub fn run_scoped(
     let _kept_manifests = local::keep_manifests();
     // Packages that were moved, renamed or retired are dealt with first, so
     // the update below sees their replacements.
-    let moves = if plan_json {
+    let mut moves = if plan_json {
         Moves::default()
     } else {
         apply_moves_and_obsoletes(
@@ -1659,6 +1726,13 @@ pub fn run_scoped(
             verbose,
             interactive
         )?;
+        // What became a part of a package that was split just now.
+        if !moves.waiting.is_empty() {
+            let waiting = std::mem::take(&mut moves.waiting);
+            let rest =
+                apply_moves_and_obsoletes(scope, Some(&waiting), yes, dry_run)?;
+            moves.problems.extend(rest.problems);
+        }
     } else {
         let names = names_after_moves(package_names, &moves, scope, yes)?;
         // Nothing is left when all of them were dealt with.
@@ -3842,9 +3916,9 @@ impl UpgradeGroup {
 }
 
 /// The packages of `graph` (node IDs) that cannot be installed as they are:
-/// new builds an installed package that stays does not accept, and those that
-/// need a newer build of a package whose update is `held_back`. Each with the
-/// reason.
+/// new builds an installed package that stays does not accept, those that
+/// need a newer build of a package whose update is `held_back`, and those
+/// that would replace a locked package. Each with the reason.
 fn misfits(
     graph: &install::resolver::DependencyGraph,
     installed: &[types::InstallManifest],
@@ -3876,6 +3950,10 @@ fn misfits(
                 dep.name()
             );
             (dep.parent.clone(), reason)
+        }))
+        .chain(graph.nodes.iter().filter_map(|(id, node)| {
+            install::preflight::replaces_locked(node, installed)
+                .map(|reason| (id.clone(), reason))
         }))
         .collect()
 }

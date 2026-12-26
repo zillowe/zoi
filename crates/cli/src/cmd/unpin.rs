@@ -21,11 +21,20 @@ pub fn run(source: &str, yes: bool) -> Result<()> {
         resolve::resolve_package_and_version(source, None, true, yes)
             .ok()
             .map(|(pkg, ..)| pkg);
-    let name = match &resolved {
-        Some(pkg) => pkg.name.clone(),
-        None => resolve::parse_source_string(source)?.name
-    };
     let mut pinned_packages = pin::get_pinned_packages()?;
+    // A pin keeps the name the package had when it was made. One that was
+    // moved since resolves to what took its place.
+    let asked = resolve::parse_source_string(source).map(|r| r.name);
+    let name = match (&resolved, asked) {
+        (Some(pkg), Ok(asked))
+            if !pinned_packages.iter().any(|p| p.is_for(&pkg.name))
+                && pinned_packages.iter().any(|p| p.is_for(&asked)) =>
+        {
+            asked
+        }
+        (Some(pkg), _) => pkg.name.clone(),
+        (None, asked) => asked?
+    };
 
     let Some(removed) =
         pinned_packages.iter().find(|p| p.is_for(&name)).cloned()

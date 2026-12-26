@@ -54,7 +54,7 @@ metadata({
 })
 ```
 
-Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and the old ID resolves to it. If an old package is named in both, `sub_replaces` decides. Older Zoi reads only `replaces`, so listing the old package there too moves systems that still run it to the whole package instead of leaving them with an ID that no longer exists.
+Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and the old ID resolves to it. Where `@core/lvm2` is still installed in one piece, from before it was split, `zoi update --all` updates it first and then moves `@core/device-mapper` (since Zoi 1.40.1). If an old package is named in both, `sub_replaces` decides. Older Zoi reads only `replaces`, so listing the old package there too moves systems that still run it to the whole package instead of leaving them with an ID that no longer exists.
 
 ### What Zoi Does
 
@@ -65,7 +65,7 @@ Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and
   Replace @core/perl-error with @core/perl/error? [y/N]:
   ```
 
-  It installs the new package into the same scope, hands over the old one's dependents and install reason (a dependency stays a dependency), then removes the old package. Files the new package installs over the old one's are not conflicts; they are kept when the old package is removed. `--dry-run` shows what would be moved, and `-y` agrees to every move.
+  It installs the new package into the same scope, hands over the old one's dependents and install reason (a dependency stays a dependency, and a package you asked for stays one), then removes the old package. Files the new package installs over the old one's are not conflicts; they are kept when the old package is removed. `--dry-run` shows what would be moved, and `-y` agrees to every move.
 
   `zoi update @core/perl-error` does the same for that package only, whether or not the registry still has the old recipe (since Zoi 1.40.0; before, it could fail with "is not installed" after it had replaced the package).
 
@@ -74,6 +74,9 @@ Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and
   ```text
   :: @core/perl-error was moved to @core/perl/error.
   ```
+
+- **Pins** (`zoi pin`) hold a package under the name they were made with. A pinned package is not moved, and what needs its replacement is held back or refused with the pin as the reason, until `zoi unpin` (since Zoi 1.40.1; before, the package was replaced and the pin lost its meaning). The same goes for obsolete packages.
+- **`system.lua` and `home.lua`** may list the old ID: it stands for the packages that replaced it, so applying them neither installs nor removes anything (since Zoi 1.40.1; before, `zoi system apply` removed the new package as one that is not listed). Write the new ID there when you edit the file next.
 
 ### Configuration, Services and Hooks
 

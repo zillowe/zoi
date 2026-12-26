@@ -97,16 +97,29 @@ impl Fixture {
         Self { ctx, tmp }
     }
 
-    /// The directory of the recipe of `name`.
-    fn recipe_dir(&self, name: &str) -> PathBuf {
+    /// The directory of the recipe of `name` in `repo`.
+    fn recipe_dir(&self, repo: &str, name: &str) -> PathBuf {
         let registry = self.tmp.path().join("db").join(REGISTRY);
-        registry.join("core").join(name)
+        registry.join(repo).join(name)
+    }
+
+    /// [`Self::publish_in`] the repository `core`.
+    fn publish(
+        &self,
+        name: &str,
+        version: &str,
+        fields: &str,
+        rest: &str,
+        files: &[File<'_>]
+    ) {
+        self.publish_in("core", name, version, fields, rest, files);
     }
 
     /// Publishes `name` at `version`: a recipe with the metadata fields
     /// `fields` and what follows it (`rest`), and an archive with `files`.
-    fn publish(
+    fn publish_in(
         &self,
+        repo: &str,
         name: &str,
         version: &str,
         fields: &str,
@@ -116,7 +129,7 @@ impl Fixture {
         let recipe = format!(
             r#"metadata({{
   name = "{name}",
-  repo = "core",
+  repo = "{repo}",
   version = "{version}",
   description = "{name}",
   maintainer = {{ name = "t", email = "t@example.com" }},
@@ -126,7 +139,7 @@ impl Fixture {
 {rest}
 "#
         );
-        let dir = self.recipe_dir(name);
+        let dir = self.recipe_dir(repo, name);
         fs::create_dir_all(&dir).expect("package directory");
         let path = dir.join(format!("{name}.pkg.lua"));
         fs::write(&path, &recipe).expect("recipe");
@@ -177,7 +190,7 @@ impl Fixture {
 
     /// Takes the recipe of `name` out of the registry, as a move does.
     fn retire(&self, name: &str) {
-        fs::remove_dir_all(self.recipe_dir(name)).expect("remove");
+        fs::remove_dir_all(self.recipe_dir("core", name)).expect("remove");
     }
 }
 
@@ -1488,7 +1501,7 @@ fn a_package_an_earlier_zoi_lost_is_found_again() {
         libs.file_digests = None;
         fs::write(place_of(LIB), "libacl 2").expect("write");
         local::write_manifest(&libs).expect("manifest");
-        let recipe = fixture.recipe_dir("acl").join("acl.pkg.lua");
+        let recipe = fixture.recipe_dir("core", "acl").join("acl.pkg.lua");
         local::persist_package_source(&libs, &recipe).expect("recipe");
         assert_eq!(installed(), ["acl:libs", "app"], "acl is lost");
 
@@ -1598,4 +1611,430 @@ fn the_service_of_a_package_that_was_split_is_as_the_user_left_it() {
         assert_eq!(installed(), ["daemon"], "{verb}");
         assert_eq!(at_boot("app.service"), state, "{verb}, undone");
     }
+}
+
+/// The ID of the installed `manifest`.
+fn id(manifest: &types::InstallManifest) -> String {
+    let sub = manifest.sub_package.as_deref();
+    zoi_resolver::moved::package_id(&manifest.repo, &manifest.name, sub)
+}
+
+/// The IDs of the installed packages, or (`direct`) of those the user asked
+/// for.
+fn ids(direct: bool) -> Vec<String> {
+    let mut ids: Vec<String> = local::get_installed_packages()
+        .expect("installed packages")
+        .iter()
+        .filter(|m| !direct || matches!(m.reason, types::InstallReason::Direct))
+        .map(id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The IDs in the lockfile.
+fn recorded() -> Vec<String> {
+    let mut ids: Vec<String> = zoi_core::recorder::get_recorded_packages()
+        .expect("lockfile")
+        .iter()
+        .map(|p| {
+            let sub = p.sub_package.as_deref();
+            zoi_resolver::moved::package_id(&p.repo, &p.name, sub)
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The installed packages nothing needs any more, which `zoi autoremove`
+/// removes.
+fn unused() -> Vec<String> {
+    let installed = local::get_installed_packages().expect("installed");
+    let plan = zoi::pkg::uninstall::plan::Installed::new(installed);
+    plan.expect("dependents").unused().iter().map(id).collect()
+}
+
+/// Runs `zoi update --all -y` when there is nothing left to do.
+fn update_again() {
+    let before = transaction::get_last_transaction_id().expect("log");
+    update_all();
+    let after = transaction::get_last_transaction_id().expect("log");
+    assert_eq!(before, after, "nothing was left to do");
+}
+
+/// The programs of `alsa-utils` and `python-lib`, and the library of
+/// `alsa-lib`.
+const PLAY: &str = "${usrhome}/bin/aplay";
+/// See [`PLAY`].
+const MODULE: &str = "${usrhome}/lib/python/lib.py";
+/// See [`PLAY`].
+const SOUND: &str = "${usrhome}/lib/libasound.so";
+/// The header of `alsa-lib`, which nothing needs.
+const HEADER: &str = "${usrhome}/include/asoundlib.h";
+
+impl Fixture {
+    /// Publishes packages under the names they had: `alsa-lib`, which
+    /// `alsa-utils`, `app` and `stays` need, and `python-lib`.
+    fn publish_old_names(&self) {
+        let files = [("", SOUND, "1"), ("", HEADER, "1"), ("", CONF, DEFAULT)];
+        self.publish("alsa-lib", "1.2.1", &backup(CONF), "", &files);
+        let lib = needs(&["@core/alsa-lib"]);
+        self.publish("alsa-utils", "1.2.0", "", &lib, &[("", PLAY, "1")]);
+        self.publish("python-lib", "3.0.0", "", "", &[("", MODULE, "1")]);
+        for name in ["app", "stays"] {
+            let file = format!("${{usrhome}}/bin/{name}");
+            let files = [("", file.as_str(), "1")];
+            self.publish(name, "1.0.0", "", &lib, &files);
+        }
+    }
+
+    /// Publishes them under their new names, two of which are the same in
+    /// two repositories. `alsa-lib` is split as well. `app` needs the new
+    /// name, and `stays` is as it was.
+    fn publish_new_names(&self) {
+        for name in ["alsa-lib", "alsa-utils", "python-lib"] {
+            self.retire(name);
+        }
+        let fields = format!(
+            "sub_packages = {{ \"main\", \"libs\", \"dev\" }}, main_subs = {{ \
+             \"main\" }}, backup = {{ \"{CONF}\" }}, replaces = {{ \
+             \"@core/alsa-lib<=1.2.1\" }},"
+        );
+        let rest = "dependencies({ runtime = { sub_packages = { main = { \
+                    required = { \"zoi:@core/alsa/lib:libs\" } } } } })";
+        let files = [
+            ("main", CONF, NEW_DEFAULT),
+            ("libs", SOUND, "2"),
+            ("dev", HEADER, "2")
+        ];
+        let (alsa, python) = ("core/alsa", "core/python");
+        self.publish_in(alsa, "lib", "1.2.2", &fields, rest, &files);
+        let lib = needs(&["@core/alsa/lib:libs"]);
+        let fields = "replaces = { \"@core/alsa-utils<=1.2.0\" },";
+        let files = [("", PLAY, "2")];
+        self.publish_in(alsa, "utils", "1.2.2", fields, &lib, &files);
+        let fields = "replaces = { \"@core/python-lib<=3.0.0\" },";
+        let files = [("", MODULE, "2")];
+        self.publish_in(python, "lib", "3.0.1", fields, "", &files);
+        let files = [("", "${usrhome}/bin/app", "2")];
+        self.publish("app", "2.0.0", "", &lib, &files);
+    }
+}
+
+/// Several packages get a new name in one update, one of which is split as
+/// well and needed by others, whether those know the new name or not.
+#[test]
+fn an_update_renames_packages_and_what_needs_them() {
+    for edit in [None, Some(EDITED)] {
+        let fixture = Fixture::new();
+        fixture.publish_old_names();
+        for name in ["alsa-utils", "python-lib", "app", "stays"] {
+            install(&format!("@core/{name}"));
+        }
+        assert!(!is_direct("alsa-lib"));
+        if let Some(edit) = edit {
+            fs::write(place_of(CONF), edit).expect("edit");
+        }
+        fixture.publish_new_names();
+
+        update_all();
+
+        let all = [
+            "@core/alsa/lib:libs",
+            "@core/alsa/lib:main",
+            "@core/alsa/utils",
+            "@core/app",
+            "@core/python/lib",
+            "@core/stays"
+        ];
+        assert_eq!(ids(false), all);
+        assert_eq!(recorded(), all);
+        let asked = [
+            "@core/alsa/utils",
+            "@core/app",
+            "@core/python/lib",
+            "@core/stays"
+        ];
+        assert_eq!(ids(true), asked);
+        assert_eq!(build_of("app").version, "2.0.0");
+        assert_eq!(build_of("stays").version, "1.0.0");
+        for file in [PLAY, MODULE, SOUND] {
+            assert_eq!(read(file).as_deref(), Some("2"), "{file}");
+        }
+        assert_eq!(read(HEADER), None, "only the old build has it");
+        let texts = match edit {
+            Some(edit) => [Some(edit), Some(NEW_DEFAULT), None],
+            None => [Some(NEW_DEFAULT), None, None]
+        };
+        assert_eq!(files_of(CONF), expected(texts));
+        assert!(unused().is_empty(), "{:?}", unused());
+        update_again();
+        // What asks for the old name gets the new one.
+        install("@core/alsa-utils");
+        assert_eq!(ids(false), all);
+        assert_eq!(ids(true), asked);
+        for name in ["stays", "app", "alsa/utils"] {
+            uninstall(&format!("@core/{name}"));
+        }
+        // Nothing needs its parts any more, whoever they were installed for.
+        cmd::autoremove::run(true, false).expect("autoremove");
+        assert_eq!(ids(false), ["@core/python/lib"]);
+        assert_eq!(read(SOUND), None);
+        assert_eq!(read(MODULE).as_deref(), Some("2"));
+    }
+}
+
+/// `zoi update <old name>` and an old name in an installation do the same.
+#[test]
+fn a_renamed_package_can_be_updated_by_either_name() {
+    for name in ["@core/alsa-utils", "@core/alsa-lib"] {
+        let fixture = Fixture::new();
+        fixture.publish_old_names();
+        install("@core/alsa-utils");
+        install("@core/app");
+        fixture.publish_new_names();
+
+        let names = [name.to_string()];
+        cmd::update::run(
+            false, &names, true, false, false, false, false, false
+        )
+        .expect("update");
+
+        assert!(!ids(false).contains(&name.to_string()), "{name}");
+        assert_eq!(build_of("app").version, "1.0.0");
+        assert_eq!(read(SOUND).as_deref(), Some("2"));
+        assert!(owners(SOUND).contains(&"lib:libs".to_string()));
+        update_all();
+        assert_eq!(
+            ids(false),
+            [
+                "@core/alsa/lib:libs",
+                "@core/alsa/lib:main",
+                "@core/alsa/utils",
+                "@core/app"
+            ]
+        );
+        assert_eq!(ids(true), ["@core/alsa/utils", "@core/app"]);
+        update_again();
+    }
+}
+
+/// A split package that gets a new name keeps the sub-packages that are
+/// installed, and gets no others.
+#[test]
+fn a_renamed_split_package_keeps_its_sub_packages() {
+    let fixture = Fixture::new();
+    let split = "sub_packages = { \"main\", \"libs\", \"docs\" }, main_subs = \
+                 { \"main\" },";
+    let docs = "${usrhome}/share/alsa/manual";
+    let files = |text| {
+        [
+            ("main", TOOL, text),
+            ("libs", SOUND, text),
+            ("docs", docs, text)
+        ]
+    };
+    fixture.publish("alsa-lib", "1.0.0", split, "", &files("1"));
+    let rest = needs(&["@core/alsa-lib:libs"]);
+    let app = [("", "${usrhome}/bin/app", "1")];
+    fixture.publish("app", "1.0.0", "", &rest, &app);
+    install("@core/app");
+    install("@core/alsa-lib:docs");
+    assert_eq!(installed(), ["alsa-lib:docs", "alsa-lib:libs", "app"]);
+    fixture.retire("alsa-lib");
+    let fields = format!("{split} replaces = {{ \"@core/alsa-lib<=1.0.0\" }},");
+    fixture.publish_in("core/alsa", "lib", "1.0.1", &fields, "", &files("2"));
+
+    update_all();
+
+    let all = ["@core/alsa/lib:docs", "@core/alsa/lib:libs", "@core/app"];
+    assert_eq!(ids(false), all);
+    assert_eq!(recorded(), all);
+    assert_eq!(ids(true), ["@core/alsa/lib:docs", "@core/app"]);
+    assert_eq!(read(SOUND).as_deref(), Some("2"));
+    assert_eq!(read(docs).as_deref(), Some("2"));
+    assert_eq!(read(TOOL), None);
+    assert!(unused().is_empty(), "{:?}", unused());
+    update_again();
+}
+
+/// A package becomes a sub-package of another one, which is not installed,
+/// installed in one piece, or split already. `replaces` names it as well,
+/// for versions of Zoi that do not know `sub_replaces`.
+#[test]
+fn a_package_becomes_a_part_of_another_one() {
+    let certs = "${usrhome}/share/certs";
+    for before in ["", "whole", "split"] {
+        for direct in [true, false] {
+            let fixture = Fixture::new();
+            fixture.publish("certs", "1.0.0", "", "", &[("", certs, "1")]);
+            let app = [("", "${usrhome}/bin/app", "1")];
+            let rest = needs(&["@core/certs"]);
+            fixture.publish("app", "1.0.0", "", &rest, &app);
+            if direct {
+                install("@core/certs");
+            }
+            install("@core/app");
+            let split = "sub_packages = { \"main\", \"certs\" }, main_subs = \
+                         { \"main\" },";
+            match before {
+                "whole" => {
+                    fixture.publish("nss", "1.0.0", "", "", &[("", TOOL, "1")]);
+                }
+                "split" => fixture.publish(
+                    "nss",
+                    "1.0.0",
+                    "sub_packages = { \"main\" },",
+                    "",
+                    &[("main", TOOL, "1")]
+                ),
+                _ => {}
+            }
+            if !before.is_empty() {
+                install("@core/nss");
+            }
+            fixture.retire("certs");
+            let fields = format!(
+                "{split} replaces = {{ \"@core/certs<=1.0.0\" }}, \
+                 sub_replaces = {{ certs = {{ \"@core/certs<=1.0.0\" }} }},"
+            );
+            let files = [("main", TOOL, "2"), ("certs", certs, "2")];
+            fixture.publish("nss", "2.0.0", &fields, "", &files);
+
+            update_all();
+
+            let what = format!("{before} {direct}");
+            let mut all = vec!["@core/app", "@core/nss:certs"];
+            let mut asked = vec!["@core/app"];
+            if direct {
+                asked.push("@core/nss:certs");
+            }
+            if !before.is_empty() {
+                all.push("@core/nss:main");
+                asked.push("@core/nss:main");
+            }
+            assert_eq!(ids(false), all, "{what}");
+            assert_eq!(recorded(), all, "{what}");
+            assert_eq!(ids(true), asked, "{what}");
+            assert_eq!(read(certs).as_deref(), Some("2"), "{what}");
+            assert_eq!(owners(certs), ["nss:certs"], "{what}");
+            let tool = (!before.is_empty()).then_some("2");
+            assert_eq!(read(TOOL).as_deref(), tool, "{what}");
+            assert!(unused().is_empty(), "{what}: {:?}", unused());
+            update_again();
+        }
+    }
+}
+
+/// What the user asked for stays that when its successor was installed as a
+/// dependency before.
+#[test]
+fn a_replacement_that_is_there_already_takes_the_reason() {
+    let fixture = Fixture::new();
+    fixture.publish("old", "1.0.0", "", "", &[("", TOOL, "1")]);
+    install("@core/old");
+    fixture.publish("new", "1.0.0", "", "", &[("", LIB, "1")]);
+    let app = [("", "${usrhome}/bin/app", "1")];
+    fixture.publish("app", "1.0.0", "", &needs(&["@core/new"]), &app);
+    install("@core/app");
+    assert!(!is_direct("new"));
+    fixture.retire("old");
+    let files = [("", LIB, "2"), ("", TOOL, "2")];
+    fixture.publish("new", "2.0.0", REPLACES, "", &files);
+
+    update_all();
+
+    assert_eq!(installed(), ["app", "new"]);
+    assert!(is_direct("new"));
+    assert_eq!(read(TOOL).as_deref(), Some("2"));
+}
+
+/// A pinned package keeps its name, too, and holds back what needs the new
+/// one. Without the pin all of them are updated.
+#[test]
+fn a_pinned_package_is_not_renamed() {
+    let fixture = Fixture::new();
+    fixture.publish_old_names();
+    for name in ["alsa-utils", "python-lib", "app"] {
+        install(&format!("@core/{name}"));
+    }
+    cmd::pin::run("@core/alsa-lib", "1.2.1", true).expect("pin");
+    fixture.publish_new_names();
+
+    // `alsa-utils` cannot be replaced: its successor needs the new library.
+    let error =
+        cmd::update::run(true, &[], true, false, false, false, false, false)
+            .expect_err("it says so");
+
+    let error = format!("{error:#}");
+    assert!(error.contains("which is pinned to 1.2.1"), "{error}");
+    assert_eq!(
+        ids(false),
+        [
+            "@core/alsa-lib",
+            "@core/alsa-utils",
+            "@core/app",
+            "@core/python/lib"
+        ]
+    );
+    assert_eq!(build_of("app").version, "1.0.0");
+    assert_eq!(read(SOUND).as_deref(), Some("1"));
+    assert_eq!(read(PLAY).as_deref(), Some("1"));
+
+    cmd::unpin::run("@core/alsa-lib", true).expect("unpin");
+    update_all();
+    assert_eq!(build_of("app").version, "2.0.0");
+    assert_eq!(read(SOUND).as_deref(), Some("2"));
+    assert!(!installed().contains(&"alsa-lib".to_string()));
+}
+
+/// `system.lua` still has the old names after an update: what they stand for
+/// now is not removed as something it does not list, nor installed again.
+#[test]
+fn system_lua_may_have_the_old_name() {
+    let fixture = Fixture::new();
+    let scopes = "scopes = { \"system\" },";
+    let file = "${usrroot}/usr/bin/tool";
+    for name in ["old", "other"] {
+        let own = format!("${{usrroot}}/usr/bin/{name}");
+        let files = [("", own.as_str(), "1")];
+        fixture.publish(name, "1.0.0", scopes, "", &files);
+        install_in(&format!("@core/{name}"), InstallScope::System);
+    }
+    fixture.retire("old");
+    let fields = format!(
+        "{scopes} sub_packages = {{ \"main\", \"libs\" }}, main_subs = {{ \
+         \"main\", \"libs\" }}, replaces = {{ \"@core/old<=1.0.0\" }},"
+    );
+    let library = "${usrroot}/usr/lib/libtool.so";
+    let files = [("main", file, "2"), ("libs", library, "2")];
+    fixture.publish_in("core/tool", "new", "2.0.0", &fields, "", &files);
+    let config = zoi_system::config::SystemConfig {
+        packages: vec!["@core/old".to_string()],
+        ..Default::default()
+    };
+
+    update_all();
+
+    let new = ["@core/tool/new:libs", "@core/tool/new:main"];
+    assert_eq!(ids(true), [&["@core/other"], &new[..]].concat());
+    let going: Vec<_> = cmd::system::undeclared_system_packages(&config)
+        .iter()
+        .map(id)
+        .collect();
+    assert_eq!(going, ["@core/other"]);
+    let mut plan = zoi_system::plan::Plan::default();
+    cmd::system_plan::add_packages(&config, &mut plan);
+    let changes = plan.section(zoi_system::plan::PACKAGES);
+    let kinds: Vec<_> = changes.iter().map(|c| c.kind).collect();
+    assert!(
+        !kinds.contains(&zoi_system::plan::Kind::Add)
+            && plan.problems.is_empty(),
+        "{changes:?} {:?}",
+        plan.problems
+    );
+    cmd::system::install_system_packages(&config, true).expect("installed");
+    let problems = cmd::system::remove_undeclared_packages(&config);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(ids(true), new);
 }

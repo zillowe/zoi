@@ -807,8 +807,8 @@ pub fn check_graph_with_updates(
 
 /// The checks of [`check_graph`] that refuse a graph outright, without a
 /// prompt or any download: the policy, `ZoiOS`-only packages on another
-/// system and allowed scopes. A dry run makes these, so it never reports a
-/// plan the real install would refuse.
+/// system, allowed scopes and locks on what it replaces. A dry run makes these,
+/// so it never reports a plan the real install would refuse.
 ///
 /// # Errors
 ///
@@ -818,7 +818,60 @@ pub fn check_refusals(graph: &crate::resolver::DependencyGraph) -> Result<()> {
     // Before the scope check: a ZoiOS package on another system is the
     // reason a system-only package (filesystem) is in the graph.
     check_zoios_compliance(graph)?;
-    check_scope_compliance(graph)
+    check_scope_compliance(graph)?;
+    let installed = zoi_resolver::local::get_installed_packages()?;
+    match graph
+        .nodes
+        .values()
+        .find_map(|node| replaces_locked(node, &installed))
+    {
+        Some(reason) => Err(Code::Conflict.mark(anyhow!(reason))),
+        None => Ok(())
+    }
+}
+
+/// Why `node` cannot be installed next to the packages `installed`: it would
+/// take the place of one that a lock (`zoi pin`) keeps, under another name.
+/// The lock is on the old name, so the solver does not see it.
+#[must_use]
+pub fn replaces_locked(
+    node: &InstallNode,
+    installed: &[types::InstallManifest]
+) -> Option<String> {
+    let is_node = |m: &types::InstallManifest| {
+        m.name.eq_ignore_ascii_case(&node.pkg.name)
+            && m.repo.eq_ignore_ascii_case(&node.pkg.repo)
+    };
+    let entries = zoi_resolver::moved::replaces_entries(&node.pkg);
+    let mut own = installed.iter().filter(|m| m.scope == node.pkg.scope);
+    if entries.is_empty() || own.clone().any(is_node) {
+        return None;
+    }
+    own.find_map(|m| {
+        let is_replaced = entries.iter().any(|entry| {
+            entry.matcher.names(
+                &m.registry_handle,
+                Some(&m.repo),
+                &m.name,
+                m.sub_package.as_deref()
+            ) && crate::pubgrub::version_in_range(
+                &m.version,
+                entry.matcher.version_req.as_deref()
+            )
+        });
+        let lock = is_replaced
+            .then(|| zoi_core::pin::lock_for_scope(&m.name, m.scope))?
+            .ok()??;
+        Some(format!(
+            "@{}/{} would replace @{}/{}, which is {} ({} allows it)",
+            node.pkg.repo,
+            node.pkg.name,
+            m.repo,
+            m.name,
+            lock.describe(),
+            lock.unpin_command()
+        ))
+    })
 }
 
 /// Checks if the dependency graph complies with the system-wide policy.
