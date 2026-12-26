@@ -393,3 +393,33 @@ fn a_real_release_is_signed_with_the_keys_that_are_built_in() {
         SignatureCheck::Good
     );
 }
+
+/// The file was written by `release/release.sh manifest` of Parlex's images
+/// repository.
+#[test]
+fn what_parlex_writes_is_read() {
+    let publisher = Publisher::new();
+    let id = "2027.01.15";
+    publisher.signed(id, "release.json", include_bytes!("data/release.json"));
+    let offers = publisher.source().offers().expect("the release");
+    let release = offers.best;
+    assert_eq!(release.id.as_str(), id);
+    assert_eq!(release.channel, "beta");
+    assert_eq!(release.date, release.id.date());
+    let mut profiles: Vec<&str> =
+        release.images.iter().map(|i| i.profile.as_str()).collect();
+    profiles.sort_unstable();
+    assert_eq!(profiles, ["gnome", "minimal", "plasma"]);
+    let image = release.image("plasma", "amd64").expect("the image");
+    assert_eq!(image.file, "parlex-plasma-2027.01.15-amd64.iso");
+    assert_eq!(image.size, Some(1_500_000_006));
+    assert_eq!(image.min_drive, 2_000_000_000);
+    assert_eq!(
+        image.urls,
+        [format!(
+        "https://gitlab.com/api/v4/projects/1/packages/generic/parlex-iso/\
+         {id}/{}",
+        image.file
+    )]
+    );
+}

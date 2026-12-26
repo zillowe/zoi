@@ -123,8 +123,12 @@ impl Disks {
     ///
     /// # Errors
     ///
-    /// Returns an error if a mounted device cannot be found.
+    /// Returns an error if a mounted device cannot be found, or `/` is not
+    /// among the mounts: only a part of the system is seen then.
     pub(super) fn of_system(&self) -> Result<BTreeSet<String>> {
+        if !self.mounts.iter().any(|m| m.place == Path::new("/")) {
+            return Err(Error::new(ErrorKind::NotFound, "nothing is at /"));
+        }
         let mut found = BTreeSet::new();
         for mount in &self.mounts {
             if !is_media(&mount.place) {

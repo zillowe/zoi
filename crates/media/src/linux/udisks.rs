@@ -273,10 +273,10 @@ impl Udisks {
             .filter_map(|b| {
                 let device = path(b.about.get("Device")?)?;
                 let name = device.file_name()?.to_string_lossy().into_owned();
-                let object = object(b.about, "Drive")?;
+                let drive = object(b.about, "Drive")?;
                 let about = objects
                     .iter()
-                    .find(|(path, _)| path.as_str() == object)
+                    .find(|(path, _)| path.as_str() == drive)
                     .and_then(|(_, i)| i.get(&format!("{SERVICE}.Drive")))?;
                 let bus = match text(about, "ConnectionBus").as_str() {
                     _ if get(about, "Optical").unwrap_or(false) => Bus::Other,
@@ -292,7 +292,11 @@ impl Udisks {
                 };
                 let on_it = on_drive(&all, b.object);
                 let in_use = on_it.iter().any(|part| {
-                    get(part.about, "HintSystem").unwrap_or(true)
+                    // Of what is behind an encryption udisks2 always says
+                    // so, whatever disk that is on.
+                    let hint =
+                        object(part.about, "CryptoBackingDevice").is_none();
+                    (hint && get(part.about, "HintSystem").unwrap_or(true))
                         || part.get("Swapspace").is_some_and(|swap| {
                             get(swap, "Active").unwrap_or(true)
                         })
@@ -336,7 +340,7 @@ impl Udisks {
                     },
                     number: get(b.about, "DeviceNumber")?,
                     block: b.object.to_string(),
-                    object
+                    object: drive
                 })
             })
             .collect();
@@ -439,6 +443,7 @@ fn labels(blocks: &[&Block<'_>]) -> Vec<String> {
             labels.push(label);
         }
     }
+    labels.sort();
     labels
 }
 

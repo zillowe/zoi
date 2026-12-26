@@ -404,6 +404,8 @@ fn stick() -> State {
                 behind: Some("sdb2"),
                 label: "SECRET",
                 places: vec!["/run/media/me/SECRET"],
+                // As the real one says of everything encrypted.
+                hint_system: true,
                 ..part("dm-1")
             },
         ],
@@ -566,12 +568,9 @@ fn a_stick_is_listed_with_what_is_on_it() {
             sector: 512,
             system: false,
             holds_image: false,
-            contents: drive.contents.clone()
+            contents: vec!["PHOTOS".to_string(), "SECRET".to_string()]
         }
     );
-    let mut contents = drive.contents;
-    contents.sort();
-    assert_eq!(contents, ["PHOTOS", "SECRET"]);
     assert_eq!(world.calls(), Vec::<String>::new());
 }
 
@@ -579,7 +578,7 @@ fn a_stick_is_listed_with_what_is_on_it() {
 /// on it is unmounted.
 #[test]
 fn a_drive_the_system_uses_is_never_touched() {
-    let cases: [(&str, fn(&World)); 7] = [
+    let cases: [(&str, fn(&World)); 8] = [
         ("a live system", |w| {
             w.write(
                 "proc/self/mountinfo",
@@ -609,6 +608,12 @@ fn a_drive_the_system_uses_is_never_touched() {
         }),
         ("mounts that cannot be read", |w| {
             w.write("proc/self/mountinfo", "");
+        }),
+        ("only a part of the mounts", |w| {
+            w.write(
+                "proc/self/mountinfo",
+                "1 1 8:0 / /home rw - ext4 /dev/sda rw\n"
+            );
         }),
         ("a root that cannot be found", |w| {
             w.write(

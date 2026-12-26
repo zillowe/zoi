@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "id": "parlex",
+  "name": "Parlex Linux",
+  "version": "2027.01.15",
+  "release": "2027.01.15",
+  "date": "2027-01-15",
+  "channel": "beta",
+  "images": [
+    {
+      "type": "iso",
+      "profile": "gnome",
+      "arch": "amd64",
+      "file": "parlex-gnome-2027.01.15-amd64.iso",
+      "url": "https://gitlab.com/api/v4/projects/1/packages/generic/parlex-iso/2027.01.15/parlex-gnome-2027.01.15-amd64.iso",
+      "size": 1500000005,
+      "sha512": "3d43002a168632677a1e721bd3d0ac34fd3e26c1d1d36230077caa81870b9122b3f081fe3a03d9be4d49100a5c6c011eb78cd78b98ec018875879f59b9eae276",
+      "sha256": "7efe6b06e7c7b87884712e76487b83b1db46564cca67e5639b02c95535e5ab1a",
+      "min_usb_size": 2000000000
+    },
+    {
+      "type": "iso",
+      "profile": "minimal",
+      "arch": "amd64",
+      "file": "parlex-minimal-2027.01.15-amd64.iso",
+      "url": "https://gitlab.com/api/v4/projects/1/packages/generic/parlex-iso/2027.01.15/parlex-minimal-2027.01.15-amd64.iso",
+      "size": 1500000007,
+      "sha512": "be967af270cf81c827fa9a8f7806754de66a89963400fe644211fa77f42ac05b897b3cd88be7be6d0746f5acb4ef80d90741f46b8c0b63ffeb509c8797e6fa59",
+      "sha256": "a703788f832056626d71b7db4d8055243ceafe416d1798cd634b9143c9074b54",
+      "min_usb_size": 2000000000
+    },
+    {
+      "type": "iso",
+      "profile": "plasma",
+      "arch": "amd64",
+      "file": "parlex-plasma-2027.01.15-amd64.iso",
+      "url": "https://gitlab.com/api/v4/projects/1/packages/generic/parlex-iso/2027.01.15/parlex-plasma-2027.01.15-amd64.iso",
+      "size": 1500000006,
+      "sha512": "88ea504627d9a194a667d9878ed41815781d083b0ce490ec20e76bb630844202f04cab4ccf4f60aea1f297cebb92b8eaf58b87ff69adb615ad365e04b0f9f167",
+      "sha256": "0c4ac837abc0830c9da02f051ec60711ac97d5b1aa55b181e6416779a182614f",
+      "min_usb_size": 2000000000
+    }
+  ]
+}
