@@ -917,7 +917,8 @@ instead of writing.
   that fails is made again a few times; an archive that still cannot be
   looked up is left out, for clients to look up themselves. Without the
   previous index's file lists the command fails, unless *--refresh-all*
-  looks everything up again.
+  looks everything up again. Offline, unchanged recipes are kept as they are
+  and the archives of all others are left out, with a warning.
 
 *check*, *lint*, *audit*::
   Validate registry integrity and package definitions.

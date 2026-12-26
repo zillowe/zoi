@@ -862,6 +862,8 @@ pub struct PlatformReport {
     pub reused: usize,
     /// Recipes evaluated and looked up again.
     pub looked_up: usize,
+    /// Archives left out because they could not be looked up.
+    pub left_out: usize,
     /// Recipes whose metadata depends on the host.
     pub host_dependent: usize,
     /// The file-lists file written, when there is one.
@@ -882,6 +884,10 @@ pub struct PlatformReport {
 /// lookups keeps failing is left out: clients look it up themselves, and so
 /// does the next run.
 ///
+/// Offline nothing can be looked up: unchanged recipes are carried over as
+/// they are, with the file lists of the previous index, and the archives of
+/// all others are left out.
+///
 /// # Errors
 ///
 /// Returns an error if the registry cannot be read, the file lists of the
@@ -890,6 +896,20 @@ pub struct PlatformReport {
 pub fn generate(
     registry_root: &Path,
     opts: &IndexOptions
+) -> Result<Vec<PlatformReport>> {
+    generate_with(registry_root, opts, core_utils::get_http_client().ok())
+}
+
+/// [`generate`], looking archives up with `client`; without one (offline)
+/// nothing is looked up.
+///
+/// # Errors
+///
+/// As [`generate`].
+pub(crate) fn generate_with(
+    registry_root: &Path,
+    opts: &IndexOptions,
+    client: Option<&reqwest::blocking::Client>
 ) -> Result<Vec<PlatformReport>> {
     let repo_config = config::read_repo_config(registry_root)?;
     let mut recipes: Vec<PathBuf> = WalkDir::new(registry_root)
@@ -909,7 +929,6 @@ pub fn generate(
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(LOOKUP_JOBS)
         .build()?;
-    let client = core_utils::get_http_client().ok();
     let retries = Retries::new(Policy::GENERATE);
 
     let mut reports = Vec::new();
@@ -924,8 +943,9 @@ pub fn generate(
             recorded: None
         };
         let previous = read_index(registry_root, platform, true);
+        let offline = cannot_look_up(&ctx);
         let previous_lists = match &previous {
-            Some(p) if !opts.refresh_all => {
+            Some(p) if !opts.refresh_all && !offline => {
                 previous_file_lists(registry_root, platform, p, &retries)?
             }
             _ => HashMap::new()
@@ -969,13 +989,20 @@ pub fn generate(
             if entry.host_keys.as_ref().is_none_or(|k| !k.is_empty()) {
                 report.host_dependent += 1;
             }
+            report.left_out += archive_keys(&entry.package)
+                .iter()
+                .filter(|key| !entry.archives.contains_key(*key))
+                .count();
             entries.push(entry);
             lists.extend(list);
         }
 
         let index_dir = registry_root.join(INDEX_DIR);
         fs::create_dir_all(&index_dir)?;
-        let filelists = if lists.is_empty() {
+        let filelists = if offline {
+            // No list is new, and each names the version it is for.
+            previous.and_then(|p| p.header.filelists)
+        } else if lists.is_empty() {
             None
         } else {
             let (reference, written) =
@@ -995,6 +1022,15 @@ pub fn generate(
             0o644
         )?;
         reports.push(report);
+    }
+    let left_out: usize = reports.iter().map(|r| r.left_out).sum();
+    if left_out > 0 {
+        let reason = if client.is_none() { " offline" } else { "" };
+        eprintln!(
+            "{} {left_out} archive(s) could not be looked up{reason} and are \
+             left out of the index; run the command again to add them.",
+            "Warning:".yellow()
+        );
     }
     Ok(reports)
 }
@@ -1091,6 +1127,12 @@ fn builds_for(pkg: &types::Package, platform: &str) -> bool {
     })
 }
 
+/// Whether the registry publishes files about its archives, but there is no
+/// client to look them up with (Zoi is offline).
+fn cannot_look_up(ctx: &IndexContext) -> bool {
+    ctx.client.is_none() && crate::publishes_archive_info(ctx)
+}
+
 /// Whether everything the registry publishes about each archive of `entry`
 /// is in it and in its file lists. The `.deps` is not asked for: archives
 /// built without detection have none.
@@ -1132,7 +1174,8 @@ fn index_entry(
         && entry.recipe == recipe
     {
         let built = builds_for(&entry.package, ctx.platform);
-        if !built || is_whole(ctx, entry, lists) {
+        // Offline, what an earlier run looked up is the best there is.
+        if !built || cannot_look_up(ctx) || is_whole(ctx, entry, lists) {
             return Some((entry.clone(), lists.cloned(), true));
         }
     }
@@ -1148,6 +1191,9 @@ fn index_entry(
     for key in archive_keys(&pkg) {
         if !built {
             archives.insert(key, None);
+            continue;
+        }
+        if cannot_look_up(ctx) {
             continue;
         }
         let sub = Some(key.as_str()).filter(|k| !k.is_empty());

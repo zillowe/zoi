@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use crate::index::{
-    ArchiveInfo, IndexOptions, PlatformReport, generate, index_rel_path,
-    parse_index
+    ArchiveInfo, IndexOptions, PlatformReport, generate, generate_with,
+    index_rel_path, parse_index
 };
 use crate::{IndexSource, refresh_registry_db};
 
@@ -439,4 +439,55 @@ fn an_index_is_not_made_without_its_previous_file_lists() {
         .expect("made from scratch");
     assert_eq!((report.reused, report.looked_up), (0, 1));
     registry.assert_whole("one", "");
+}
+
+#[test]
+fn an_index_made_offline_leaves_out_what_it_cannot_look_up() {
+    let registry = Registry::new(&ALL);
+    registry.package("old", &[]);
+    registry.package("late", &[]);
+    let late = format!("late-1.0-1-{}.zpa", registry.platform);
+    registry
+        .state
+        .lock()
+        .expect("state")
+        .files
+        .retain(|name, _| !name.starts_with(&late));
+    // The file lists are where nothing answers offline.
+    let options = IndexOptions {
+        platforms: vec![registry.platform.clone()],
+        filelists_url: Some(format!("{}/{{file}}", registry.base)),
+        filelists_out: Some(registry.tmp.path().join("lists")),
+        ..IndexOptions::default()
+    };
+    generate(&registry.root(), &options).expect("made online");
+    let before = registry.index();
+    registry.heal();
+    let offline = |options: &IndexOptions| {
+        generate_with(&registry.root(), options, None)
+            .expect("made offline")
+            .pop()
+            .expect("a report")
+    };
+
+    // Nothing changed: what was looked up online stays, with its lists.
+    assert_eq!(offline(&options).left_out, 0);
+    assert_eq!(registry.index(), before);
+
+    registry.package("new", &["bin", "dev"]);
+    let report = offline(&options);
+    assert_eq!((report.reused, report.left_out), (2, 2));
+    assert_eq!(registry.archives("new"), BTreeMap::new());
+    registry.assert_whole("old", "");
+    assert_eq!(registry.archives("late").get(""), Some(&None));
+    assert_eq!(registry.index().lines().next(), before.lines().next());
+
+    // An archive to be looked up again may be another one by now.
+    let refresh = IndexOptions {
+        refresh: vec!["main/old/old.pkg.lua".into()],
+        ..options
+    };
+    assert_eq!(offline(&refresh).left_out, 3);
+    assert_eq!(registry.archives("old"), BTreeMap::new());
+    assert_eq!(registry.heal(), Vec::<String>::new());
 }

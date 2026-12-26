@@ -597,6 +597,8 @@ Commit `index/` with the recipes (or include it in the `.zrepo` snapshot): it is
 
 Since Zoi 1.40.0, a lookup that fails (the server is overloaded or limits requests, or the connection breaks) is made again up to four times, after a pause or the time the server asks for (`Retry-After`, up to a minute). An archive one of whose lookups still fails is left out of the index, never written with only a part of its data: clients look it up themselves, and so does the next run. The file lists of the previous index are needed to carry anything over. When they cannot be loaded, the command stops with an error and leaves the index as it is; run it again later, or with `--refresh-all`, which looks every archive up again and needs none.
 
+Offline (`zoi --offline`), `packages.json` and `advisories.json` are made as usual. In the index, unchanged recipes stay as they are, and the archives of new and changed ones (or of those given to `--refresh`) are left out, because nothing can be looked up; a warning tells how many. Run the command again online to add them.
+
 A client syncing a registry with an index for its platform:
 
 - takes a package from the index when its recipe is the one the entry was made from, it read nothing about the host while its metadata was evaluated (`host_keys` is empty), and the index was made by a Zoi at least as new as the client; otherwise it evaluates the recipe itself;
