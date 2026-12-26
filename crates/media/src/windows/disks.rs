@@ -411,6 +411,7 @@ impl Drives for Disks {
 mod tests {
     use std::fmt::Write as _;
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::attached::{
@@ -419,13 +420,15 @@ mod tests {
     };
     use crate::windows::system::Process;
 
-    /// An image that `diskpart` attaches as a disk. With a fixed size its
-    /// file begins with the disk's bytes.
+    /// An image that Windows attaches as a disk. With a fixed size its file
+    /// begins with the disk's bytes.
     struct Vhd {
         /// The folder with it.
         _dir: tempfile::TempDir,
         /// Its file.
-        file: PathBuf
+        file: PathBuf,
+        /// It, while it is attached.
+        attached: Mutex<Option<system::Attached>>
     }
 
     impl Vhd {
@@ -433,19 +436,12 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().expect("a folder");
             let file = dir.path().join("disk.vhd");
-            let made = Self { _dir: dir, file };
-            made.tell(&format!(
-                "create vdisk file=FILE maximum={SIZE} type=fixed"
-            ));
-            assert!(made.file.exists(), "diskpart made no disk");
-            made
-        }
-
-        /// Has `diskpart` do `command`, where `FILE` is the image.
-        fn tell(&self, command: &str) {
-            let file = format!("\"{}\"", self.file.display());
-            let script = format!("{command}\r\nexit\r\n");
-            run_diskpart(&script.replace("FILE", &file)).expect("it runs");
+            system::make_vhd(&file, (SIZE as u64) << 20).expect("an image");
+            Self {
+                _dir: dir,
+                file,
+                attached: Mutex::new(None)
+            }
         }
     }
 
@@ -455,17 +451,19 @@ mod tests {
         }
 
         fn attach(&self) {
-            self.tell("select vdisk file=FILE\r\nattach vdisk");
+            let attached = system::Attached::new(&self.file);
+            *self.attached.lock().expect("nobody has it") =
+                Some(attached.expect("it is attached"));
         }
 
         fn detach(&self) {
-            for _ in 0..10 {
-                self.tell("select vdisk file=FILE\r\ndetach vdisk");
-                // Until that is done, nobody else may write the file.
+            self.attached.lock().expect("nobody has it").take();
+            // Until that is done, nobody else may write the file.
+            for _ in 0..40 {
                 if OpenOptions::new().write(true).open(&self.file).is_ok() {
                     return;
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(250));
             }
             println!("{} is still attached", self.file.display());
         }
@@ -532,9 +530,23 @@ mod tests {
         let path = attach(&drives, &vhd);
         be_a_stick(Some(&path));
         let all = drives.list(None).expect("the drives");
+        // The account may look into the folder of CI's user, as everybody may
+        // look into their own.
+        let home = std::env::home_dir().expect("a home");
+        let user = system::User::new();
+        let result = Command::new("icacls")
+            .arg(home)
+            .args(["/grant", &format!("{}:(RX)", system::User::NAME)])
+            .output();
+        assert!(result.expect("it runs").status.success());
         step("asking without special rights");
-        let (seen, text, opened) = system::as_a_normal_user(|| {
-            let text = format!("{:#?}\n{:#?}\n", used(), volumes());
+        let (seen, text, opened) = user.does(|| {
+            let text = format!(
+                "{:#?}\n{:#?}\n{:#?}\n",
+                used(),
+                volumes(),
+                system::dos_devices(None).map(|names| disk_numbers(&names))
+            );
             (drives.list(None), text, open(&path, 0).is_ok())
         });
         println!("{text}");
@@ -630,8 +642,8 @@ mod tests {
                 &helper::arguments(end)
             )
         });
-        let refused = WriteError::Refused(crate::drive::Refusal::Internal);
-        assert_eq!(result, Err(refused));
+        // How a drive is connected is a part of which one it is.
+        assert_eq!(result, Err(WriteError::Changed));
         assert!(start(&vhd, 1 << 20) == vec![0; 1 << 20]);
 
         // This test program, which does.

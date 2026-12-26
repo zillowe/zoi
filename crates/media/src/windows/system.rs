@@ -503,60 +503,195 @@ pub(super) fn other_side(pipe: &File, server: bool) -> Result<u32> {
     Ok(id)
 }
 
-/// Does `what` in this thread with the rights that the window has when
-/// nobody gave it more.
+/// The kind of images that [`make_vhd`] makes.
 #[cfg(test)]
-pub(super) fn as_a_normal_user<T>(what: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::Security::{
-        CreateRestrictedToken, ImpersonateLoggedOnUser, LUA_TOKEN,
-        RevertToSelf, TOKEN_ALL_ACCESS
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcessToken
-    };
+const VHD: windows_sys::Win32::Storage::Vhd::VIRTUAL_STORAGE_TYPE = {
+    use windows_sys::Win32::Storage::Vhd as vhd;
+    vhd::VIRTUAL_STORAGE_TYPE {
+        DeviceId: vhd::VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
+        VendorId: vhd::VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT
+    }
+};
 
-    /// Gives the thread its rights back.
-    struct Back;
+/// The error `code`, if it is one.
+#[cfg(test)]
+fn succeeded(code: u32) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    Err(Error::from_raw_os_error(code.cast_signed()))
+}
 
-    impl Drop for Back {
-        fn drop(&mut self) {
-            // SAFETY: it takes nothing.
-            unsafe { RevertToSelf() };
+/// Makes the image `file` of a disk of `size` bytes, with room for all of it.
+#[cfg(test)]
+pub(super) fn make_vhd(file: &Path, size: u64) -> Result<()> {
+    use windows_sys::Win32::Storage::Vhd as vhd;
+    let file = wide(file);
+    let about = vhd::CREATE_VIRTUAL_DISK_PARAMETERS {
+        Version: vhd::CREATE_VIRTUAL_DISK_VERSION_1,
+        Anonymous: vhd::CREATE_VIRTUAL_DISK_PARAMETERS_0 {
+            Version1: vhd::CREATE_VIRTUAL_DISK_PARAMETERS_0_0 {
+                MaximumSize: size,
+                SectorSizeInBytes: 512,
+                ..Default::default()
+            }
         }
+    };
+    let mut handle = null_mut();
+    // SAFETY: the name ends with a zero, the parameters are of the version
+    // they say, and there is room for the handle.
+    succeeded(unsafe {
+        vhd::CreateVirtualDisk(
+            &VHD,
+            file.as_ptr(),
+            vhd::VIRTUAL_DISK_ACCESS_ALL,
+            null_mut(),
+            vhd::CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION,
+            0,
+            &raw const about,
+            null(),
+            &raw mut handle
+        )
+    })?;
+    // SAFETY: the handle was made just now, and nothing else has it.
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    Ok(())
+}
+
+/// An image that is attached as a disk until this is dropped.
+#[cfg(test)]
+pub(super) struct Attached(OwnedHandle);
+
+#[cfg(test)]
+impl Attached {
+    /// Attaches the image `file`.
+    pub(super) fn new(file: &Path) -> Result<Self> {
+        use windows_sys::Win32::Storage::Vhd as vhd;
+        let file = wide(file);
+        let mut handle = null_mut();
+        // SAFETY: the name ends with a zero, and there is room for the
+        // handle.
+        succeeded(unsafe {
+            vhd::OpenVirtualDisk(
+                &VHD,
+                file.as_ptr(),
+                vhd::VIRTUAL_DISK_ACCESS_ALL,
+                vhd::OPEN_VIRTUAL_DISK_FLAG_NONE,
+                null(),
+                &raw mut handle
+            )
+        })?;
+        // SAFETY: the handle was made just now, and nothing else has it.
+        let disk = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        // SAFETY: the handle is open, and nothing else is passed.
+        succeeded(unsafe {
+            vhd::AttachVirtualDisk(
+                disk.0.as_raw_handle(),
+                null_mut(),
+                vhd::ATTACH_VIRTUAL_DISK_FLAG_NONE,
+                0,
+                null(),
+                null()
+            )
+        })?;
+        Ok(disk)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Attached {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Storage::Vhd as vhd;
+        // It can be detached already, as it was ejected.
+        // SAFETY: the handle is open.
+        let result = succeeded(unsafe {
+            vhd::DetachVirtualDisk(
+                self.0.as_raw_handle(),
+                vhd::DETACH_VIRTUAL_DISK_FLAG_NONE,
+                0
+            )
+        });
+        println!("detaching the disk: {result:?}");
+    }
+}
+
+/// An account without special rights, on a computer that is thrown away.
+#[cfg(test)]
+pub(super) struct User(OwnedHandle);
+
+#[cfg(test)]
+impl User {
+    /// What it is called.
+    pub(super) const NAME: &str = "zoi-media-test";
+
+    /// Makes it, with a password that nobody knows.
+    pub(super) fn new() -> Self {
+        use std::hash::{BuildHasher as _, RandomState};
+
+        use windows_sys::Win32::Security::{
+            LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW
+        };
+        // Longer ones make `net` ask a question.
+        let secret = RandomState::new().hash_one(0) >> 32;
+        let secret = format!("Zoi-{secret:08x}");
+        let made = std::process::Command::new("net")
+            .args(["user", Self::NAME, &secret, "/add"])
+            .output()
+            .expect("it runs");
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let (name, here) = (wide(Self::NAME), wide("."));
+        let secret = wide(&secret);
+        let mut handle = null_mut();
+        // SAFETY: the texts end with zeros, and there is room for the handle.
+        check(unsafe {
+            LogonUserW(
+                name.as_ptr(),
+                here.as_ptr(),
+                secret.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &raw mut handle
+            )
+        })
+        .expect("the account can be used");
+        // SAFETY: the handle was made just now, and nothing else has it.
+        Self(unsafe { OwnedHandle::from_raw_handle(handle) })
     }
 
-    let (mut own, mut less) = (null_mut(), null_mut());
-    // SAFETY: there is room for the handle.
-    let result = unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut own)
-    };
-    check(result).expect("the rights of this process");
-    // SAFETY: the handle is open, the empty lists have no entries, and there
-    // is room for the new handle.
-    let result = unsafe {
-        CreateRestrictedToken(
-            own,
-            LUA_TOKEN,
-            0,
-            null(),
-            0,
-            null(),
-            0,
-            null(),
-            &raw mut less
-        )
-    };
-    check(result).expect("fewer rights");
-    // SAFETY: both handles were made above, and nothing else has them.
-    let (_own, less) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(own),
-            OwnedHandle::from_raw_handle(less)
-        )
-    };
-    let _back = Back;
-    // SAFETY: the handle is open.
-    check(unsafe { ImpersonateLoggedOnUser(less.as_raw_handle()) })
-        .expect("the thread has fewer rights");
-    what()
+    /// Does `what` in this thread, with the rights of the account.
+    pub(super) fn does<T>(&self, what: impl FnOnce() -> T) -> T {
+        use windows_sys::Win32::Security::{
+            ImpersonateLoggedOnUser, RevertToSelf
+        };
+
+        /// Gives the thread its rights back.
+        struct Back;
+
+        impl Drop for Back {
+            fn drop(&mut self) {
+                // SAFETY: it takes nothing.
+                unsafe { RevertToSelf() };
+            }
+        }
+
+        let _back = Back;
+        // SAFETY: the handle is open.
+        check(unsafe { ImpersonateLoggedOnUser(self.0.as_raw_handle()) })
+            .expect("the thread has the rights of the account");
+        what()
+    }
+}
+
+#[cfg(test)]
+impl Drop for User {
+    fn drop(&mut self) {
+        std::process::Command::new("net")
+            .args(["user", Self::NAME, "/delete"])
+            .output()
+            .ok();
+    }
 }
