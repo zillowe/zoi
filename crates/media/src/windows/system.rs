@@ -40,9 +40,6 @@ use windows_sys::Win32::System::Power::{
 use windows_sys::Win32::System::ProcessStatus::{
     ENUM_PAGE_FILE_INFORMATION, K32EnumPageFilesW
 };
-use windows_sys::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW
-};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GetSystemWindowsDirectoryW
 };
@@ -56,6 +53,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows_sys::core::{BOOL, PCWSTR};
+use winreg::RegKey;
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE};
 
 /// Room for a path, in UTF-16 units: Windows has none that are longer.
 const PATH: usize = 32 * 1024;
@@ -292,25 +291,9 @@ pub(super) fn page_files() -> Result<Vec<String>> {
 
 /// The device this computer starts from.
 pub(super) fn system_partition() -> Result<String> {
-    let mut buffer = [0_u16; 1024];
-    let mut size = u32::try_from(size_of_val(&buffer)).unwrap_or(0);
-    let (key, value) = (wide(r"SYSTEM\Setup"), wide("SystemPartition"));
-    // SAFETY: the names end with a zero, and the buffer has `size` bytes.
-    let result = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            buffer.as_mut_ptr().cast(),
-            &raw mut size
-        )
-    };
-    if result != 0 {
-        return Err(Error::from_raw_os_error(result.cast_signed()));
-    }
-    Ok(narrow(&buffer).to_string_lossy().into_owned())
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SYSTEM\Setup", KEY_QUERY_VALUE)?
+        .get_value("SystemPartition")
 }
 
 /// Whether this process may write drives.
