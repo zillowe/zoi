@@ -1253,14 +1253,46 @@ pub enum ExtensionCommands {
     Add {
         /// The name of the extension to add
         #[arg(required = true)]
-        name: String
+        name: String,
+        /// Only show what it changes
+        #[arg(long)]
+        dry_run: bool,
+        /// Show that as JSON
+        #[arg(long, requires = "dry_run")]
+        json: bool
     },
     /// Remove an extension
     Remove {
         /// The name of the extension to remove
         #[arg(required = true)]
         name: String
+    },
+    /// List the extensions that were added, and the plugins there are
+    #[command(alias = "ls")]
+    List {
+        /// List them as JSON
+        #[arg(long)]
+        json: bool
+    },
+    /// Have Zoi run a plugin from now on, as its file is now
+    Trust {
+        /// The name of the plugin
+        #[arg(required = true)]
+        name: String
     }
+}
+
+/// Whether `command` only looks at plugins and extensions, or decides which
+/// plugins are trusted: no plugin runs then, and none is asked about.
+fn is_about_plugins(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Extension(ExtensionCommand {
+            command: ExtensionCommands::List { .. }
+                | ExtensionCommands::Trust { .. }
+                | ExtensionCommands::Add { dry_run: true, .. }
+        })
+    )
 }
 
 /// The available sync subcommands.
@@ -1281,7 +1313,7 @@ pub enum SyncCommands {
     List,
     /// Set the default registry URL
     Set {
-        /// URL or keyword (default, github, gitlab, codeberg)
+        /// URL, handle of a built-in registry, or `default`
         url: String
     }
 }
@@ -1817,7 +1849,9 @@ fn run_command_line() -> anyhow::Result<()> {
     }
 
     let plugin_manager = crate::pkg::plugin::PluginManager::new()?;
-    if let Err(e) = plugin_manager.load_all(cli.yes) {
+    if !cli.command.as_ref().is_some_and(is_about_plugins)
+        && let Err(e) = plugin_manager.load_all(cli.yes)
+    {
         eprintln!("{}: Failed to load plugins: {}", "Warning".yellow(), e);
     }
 

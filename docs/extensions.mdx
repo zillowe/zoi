@@ -304,6 +304,32 @@ When you add an extension, Zoi:
 
 Adding an extension that is already added is refused: remove it first (`zoi extension remove <name>`), then add it again. Re-applying it on top would overwrite the record of what it replaced.
 
+To only see what an extension would change, use `--dry-run`. Everything that adding it checks is checked, and nothing is changed. `--json` prints it for scripts, as `zoi.extension.v1`:
+
+```sh
+zoi extension add corp-bundle --dry-run
+```
+
+### Listing Extensions
+
+`zoi extension list` shows the extensions that were added, with what each changed, and the plugins in Zoi's plugin directory, with whether Zoi runs them:
+
+```sh
+zoi extension list
+```
+
+With `--json` it prints `zoi.extensions.v1`: `extensions` (each with `name`, `source`, `version`, `description` and `changes`, a `type` and an `about` each) and `plugins` (each with `name`, `path` and `trust`: `trusted`, `changed` since it was trusted, or `new`). No plugin is loaded by this command.
+
+### Trusting a Plugin
+
+A plugin that an extension brings is only run once you have trusted it. Zoi asks the next time it runs in a terminal, or you say so yourself:
+
+```sh
+zoi extension trust hello-cmd
+```
+
+It says where the plugin's code is and asks; `--yes` skips the question.
+
 ### Removing an Extension
 
 To remove an extension and revert its changes, use `zoi extension remove`:

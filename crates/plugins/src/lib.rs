@@ -788,27 +788,11 @@ impl PluginManager {
     /// Returns an error if the plugin directory cannot be read, if a plugin
     /// script cannot be loaded, or if a plugin execution fails.
     pub fn load_all(&self, yes: bool) -> Result<()> {
-        let plugin_dir = get_plugin_dir()?;
-        if !plugin_dir.exists() {
+        let plugin_paths = plugin_paths()?;
+        if plugin_paths.is_empty() {
             return Ok(());
         }
-        let mut plugin_paths = Vec::new();
-        for entry in fs::read_dir(plugin_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("lua") {
-                plugin_paths.push(path);
-            }
-        }
-        plugin_paths.sort();
-
-        let trusted_path = get_plugin_dir()?.join("trusted_hashes.json");
-        let mut trusted: HashMap<String, String> = if trusted_path.exists() {
-            let content = fs::read_to_string(&trusted_path)?;
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let mut trusted = read_trusted()?;
         let mut trusted_changed = false;
         let mut errors = Vec::new();
 
@@ -827,9 +811,7 @@ impl PluginManager {
                 .to_string();
 
             let known_hash = trusted.get(&plugin_name);
-            let is_trusted = known_hash.is_some_and(|known| {
-                zoi_core::hash::bytes_match_hex(script.as_bytes(), known)
-            });
+            let is_trusted = trust_of(&script, known_hash) == Trust::Trusted;
             // Trust recorded as SHA-256 by an earlier version: keep it and
             // record the SHA-512 from now on.
             if is_trusted && known_hash != Some(&hash) {
@@ -845,10 +827,11 @@ impl PluginManager {
                 // shell hook) reads.
                 if yes {
                     eprintln!(
-                        "\n{}: Skipping untrusted plugin: {}. Run Zoi \
-                         interactively to trust it.",
+                        "\n{}: Skipping untrusted plugin: {}. To trust it, \
+                         run 'zoi extension trust {}'.",
                         "Warning".yellow().bold(),
-                        shown_name.cyan()
+                        shown_name.cyan(),
+                        utils::shell_quote(shown_name.trim_end_matches(".lua"))
                     );
 
                     continue;
@@ -898,8 +881,7 @@ impl PluginManager {
         // Saved even when a plugin failed to load: the user's answer still
         // stands, and they would otherwise be asked again on every run.
         if trusted_changed {
-            let content = serde_json::to_string_pretty(&trusted)?;
-            zoi_core::atomic::write(&trusted_path, content, 0o644)?;
+            write_trusted(&trusted)?;
         }
 
         if !errors.is_empty() {
@@ -1072,6 +1054,155 @@ impl PluginManager {
 /// Returns an error if the user home directory cannot be found.
 pub fn get_plugin_dir() -> Result<PathBuf> {
     Ok(utils::get_user_data_dir()?.join("plugins"))
+}
+
+/// Whether Zoi runs a plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trust {
+    /// The user trusted it as it is.
+    Trusted,
+    /// It is another one than the user trusted: it is not run.
+    Changed,
+    /// The user was not asked yet, or declined: it is not run.
+    New
+}
+
+/// A plugin in the plugin directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PluginFile {
+    /// Its name: that of its file, without `.lua`.
+    pub name: String,
+    /// Its file.
+    pub path: PathBuf,
+    /// Whether Zoi runs it.
+    pub trust: Trust
+}
+
+/// Where the hashes of the trusted plugins are kept.
+fn trusted_path() -> Result<PathBuf> {
+    Ok(get_plugin_dir()?.join("trusted_hashes.json"))
+}
+
+/// The hashes of the trusted plugins, by the names of their files.
+fn read_trusted() -> Result<HashMap<String, String>> {
+    let path = trusted_path()?;
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    Ok(serde_json::from_str(&fs::read_to_string(path)?).unwrap_or_default())
+}
+
+/// Records the hashes of the trusted plugins.
+fn write_trusted(trusted: &HashMap<String, String>) -> Result<()> {
+    let content = serde_json::to_string_pretty(trusted)?;
+    zoi_core::atomic::write(&trusted_path()?, content, 0o644)
+}
+
+/// The files of the plugins, in the order they are loaded.
+fn plugin_paths() -> Result<Vec<PathBuf>> {
+    let dir = get_plugin_dir()?;
+    let mut paths = Vec::new();
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("lua") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Whether `script` is what the user trusted, whose hash is `known`.
+fn trust_of(script: &str, known: Option<&String>) -> Trust {
+    match known {
+        None => Trust::New,
+        Some(known)
+            if zoi_core::hash::bytes_match_hex(script.as_bytes(), known) =>
+        {
+            Trust::Trusted
+        }
+        Some(_) => Trust::Changed
+    }
+}
+
+/// The plugins there are, and which of them Zoi runs. None of them is run.
+///
+/// # Errors
+///
+/// Returns an error if the plugin directory or a plugin cannot be read.
+pub fn plugin_files() -> Result<Vec<PluginFile>> {
+    let trusted = read_trusted()?;
+    plugin_paths()?
+        .into_iter()
+        .map(|path| {
+            let script = fs::read_to_string(&path)?;
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            Ok(PluginFile {
+                name: file.trim_end_matches(".lua").to_string(),
+                trust: trust_of(&script, trusted.get(file.as_ref())),
+                path
+            })
+        })
+        .collect()
+}
+
+/// Has Zoi run the plugin `name` from now on, as its file is now. Unless
+/// `yes` is set, it says what that means and asks first.
+///
+/// # Errors
+///
+/// Returns an error if there is no such plugin, if there is no terminal to
+/// ask on, or if the answer cannot be written down.
+pub fn trust_plugin(name: &str, yes: bool) -> Result<()> {
+    let wanted = name.trim_end_matches(".lua");
+    let plugin = plugin_files()?
+        .into_iter()
+        .find(|plugin| plugin.name == wanted)
+        .ok_or_else(|| {
+            anyhow!(
+                "There is no plugin '{name}'. 'zoi extension list' shows \
+                 those there are."
+            )
+        })?;
+    // Read once: what is asked about is what is trusted.
+    let script = fs::read_to_string(&plugin.path)?;
+    let mut trusted = read_trusted()?;
+    let file = format!("{}.lua", plugin.name);
+    if trust_of(&script, trusted.get(&file)) == Trust::Trusted {
+        println!("The plugin '{}' is trusted already.", plugin.name);
+        return Ok(());
+    }
+    if !yes {
+        println!(
+            "Plugins can execute arbitrary commands and modify your system. \
+             Its code is in {}",
+            plugin.path.display()
+        );
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return Err(anyhow!(
+                "Trusting a plugin needs a confirmation, but there is no \
+                 terminal to ask on. Nothing was changed. Use --yes (-y) to \
+                 go on without being asked."
+            ));
+        }
+        if !ask_trust("Do you trust this plugin?") {
+            println!("Nothing was changed.");
+            return Ok(());
+        }
+    }
+    trusted.insert(
+        file,
+        zoi_core::hash::calculate_string_hash(
+            &script,
+            zoi_core::hash::DEFAULT_ALGORITHM
+        )
+    );
+    write_trusted(&trusted)?;
+    println!("Zoi runs the plugin '{}' from now on.", plugin.name);
+    Ok(())
 }
 
 /// Unpacks the archive at `source` into `dest`, without the first `strip`

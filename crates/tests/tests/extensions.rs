@@ -828,3 +828,79 @@ fn test_extension_add_asks_first() {
     extension::add(source, true, None).expect("add");
     assert!(plugin.exists());
 }
+
+/// An extension with a plugin is looked at, added, listed and removed, and
+/// its plugin runs only once it is trusted.
+#[test]
+fn an_extension_is_looked_at_before_and_listed_after() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let recipe = root.join("looked-ext.pkg.lua");
+    fs::write(
+        &recipe,
+        r#"
+metadata({
+    name = "looked-ext", repo = "community", type = "extension",
+    version = "1.0", description = "Says hello",
+    maintainer = { name = "test", email = "test@test.com" },
+    extension = { type = "zoi", changes = {
+        { type = "plugin", name = "hello", script = "HELLO = 1" }
+    } }
+})
+"#
+    )
+    .expect("recipe");
+    let recipe = recipe.to_str().expect("a path");
+
+    let looked = extension::look_at(recipe, true).expect("it can be added");
+    assert_eq!(looked.name, "looked-ext");
+    let change = looked.changes.first().expect("a change");
+    assert_eq!(change.kind, "plugin");
+    assert!(change.about.contains("hello"), "{}", change.about);
+    assert!(
+        extension::added().expect("read").is_empty(),
+        "only looked at"
+    );
+    assert_eq!(plugin::plugin_files().expect("read"), []);
+
+    extension::add(recipe, true, None).expect("added");
+    let added = extension::added().expect("read");
+    let [one] = added.as_slice() else {
+        panic!("one: {added:?}");
+    };
+    assert_eq!(one.changes, looked.changes);
+    assert!(extension::look_at(recipe, true).is_err(), "it is there");
+
+    let trust = || {
+        let files = plugin::plugin_files().expect("read");
+        files.first().map(|file| (file.name.clone(), file.trust))
+    };
+    let runs = || {
+        let pm = plugin::PluginManager::new().expect("a manager");
+        pm.load_all(true).expect("loaded");
+        pm.lua
+            .globals()
+            .get::<Option<i32>>("HELLO")
+            .expect("a global")
+            .is_some()
+    };
+    let named = |trust| Some(("hello".to_string(), trust));
+    assert_eq!(trust(), named(plugin::Trust::New));
+    assert!(!runs());
+    plugin::trust_plugin("hello", true).expect("trusted");
+    assert_eq!(trust(), named(plugin::Trust::Trusted));
+    assert!(runs());
+    let file = plugin::get_plugin_dir().expect("dir").join("hello.lua");
+    fs::write(file, "HELLO = 2").expect("changed");
+    assert_eq!(trust(), named(plugin::Trust::Changed));
+    assert!(!runs());
+    assert!(plugin::trust_plugin("nobody", true).is_err());
+
+    // What the list says names it to be removed.
+    extension::remove(&one.source, true, None).expect("removed");
+    assert_eq!(extension::added().expect("read"), []);
+}

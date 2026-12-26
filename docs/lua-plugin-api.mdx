@@ -16,7 +16,7 @@ Plugins are distributed via **Extensions**. When an extension containing a `plug
 
 A plugin runs with your permissions, so Zoi only runs plugins you have trusted. The first time Zoi sees a plugin, or after the plugin's file changed, it shows a security warning and asks whether to trust it; a plugin you decline is skipped for that run. The SHA-512 hashes of trusted plugins are kept in `zoi/plugins/trusted_hashes.json`, next to the plugins.
 
-With `-y`/`--yes` nothing is asked: an untrusted plugin is skipped with a warning (it is never trusted implicitly). Run Zoi once interactively to trust it.
+With `-y`/`--yes` nothing is asked: an untrusted plugin is skipped with a warning (it is never trusted implicitly). Trust it with `zoi extension trust <name>`, or run Zoi once interactively. `zoi extension list` shows which plugins are trusted.
 
 The warnings and the trust prompt go to stderr. Plugins are not loaded at all by what the shell runs by itself, at every prompt (`zoi env --export-shell`, `zoi shell --hook`), when you press Tab or for a missing command, so a plugin can never print into, or prompt from, the script the shell evaluates.
 

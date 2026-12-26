@@ -634,7 +634,7 @@ Registry management subcommands: *add* _URL_:: Add a registry. A URL to a
 `repo.yaml` document is resolved immediately to its handle and metadata;
 built-in handles are also accepted. *remove* _HANDLE_:: Remove a registry.
 *list*, *ls*:: List configured registries. *set* _URL_:: Set the default
-registry URL (accepts `default`, `github`, `gitlab`, `codeberg`, or a URL).
+registry URL (accepts a URL, the handle of a built-in registry, or `default`).
 
 *upgrade*, *ug* [_OPTIONS_]::
   Upgrade the Zoi binary itself to the latest release, using a delta
@@ -1162,7 +1162,17 @@ a sysroot chroot with automatic mounts.
 
 *extension*, *ext* (*add* | *remove*) _NAME_::
   Add or remove a Zoi extension. *add* lists what the extension changes and
-  asks first; without a terminal it needs *--yes*.
+  asks first; without a terminal it needs *--yes*. *add* *--dry-run* only
+  lists the changes, with *--json* as JSON (`zoi.extension.v1`).
+
+*extension* *list* (*ls*) [*--json*]::
+  List the extensions that were added with what they changed, and the plugins
+  there are with whether Zoi runs them. The JSON is `zoi.extensions.v1`.
+
+*extension* *trust* _PLUGIN_::
+  Have Zoi run a plugin from now on, as its file is now. It asks first;
+  without a terminal it needs *--yes*. A plugin that changes has to be
+  trusted again.
 
 *helper* _SUBCOMMAND_::
   Small utilities. *get-hash* _SOURCE_ [*--hash*=_sha512|sha256_]:: Hash

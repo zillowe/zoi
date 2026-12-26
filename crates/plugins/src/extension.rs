@@ -317,6 +317,111 @@ fn describe_change(change: &types::ExtensionChange) -> String {
     }
 }
 
+/// Something an extension does, in words.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Change {
+    /// The type its recipe gives it, such as `repo-add`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// What it does.
+    pub about: String
+}
+
+/// An extension and what it does.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Extension {
+    /// Its name.
+    pub name: String,
+    /// What names it to `zoi extension`.
+    pub source: String,
+    /// Its version.
+    pub version: String,
+    /// A line about it.
+    pub description: String,
+    /// What it changes.
+    pub changes: Vec<Change>
+}
+
+/// The `changes` of an extension in words.
+fn in_words(changes: &[types::ExtensionChange]) -> Vec<Change> {
+    changes
+        .iter()
+        .map(|change| Change {
+            kind: serde_json::to_value(change)
+                .ok()
+                .and_then(|value| {
+                    Some(value.get("type")?.as_str()?.to_string())
+                })
+                .unwrap_or_default(),
+            about: describe_change(change)
+        })
+        .collect()
+}
+
+/// The extensions that were added. No recipe is run.
+///
+/// # Errors
+///
+/// Returns an error if what is installed cannot be read.
+pub fn added() -> Result<Vec<Extension>> {
+    let mut found: Vec<Extension> = local::get_installed_packages()?
+        .into_iter()
+        .filter(|manifest| {
+            manifest.package_type == types::PackageType::Extension
+        })
+        .map(|manifest| {
+            let changes = read_extension_state(&manifest)
+                .ok()
+                .flatten()
+                .and_then(|state| state.installed_extension)
+                .map(|info| in_words(&info.changes))
+                .unwrap_or_default();
+            Extension {
+                source: local::installed_manifest_source(&manifest),
+                name: manifest.name,
+                version: manifest.version,
+                description: manifest.description,
+                changes
+            }
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// What adding the extension `ext_name` would change. Everything adding it
+/// checks is checked, and nothing is changed.
+///
+/// # Errors
+///
+/// Returns an error if it could not be added.
+pub fn look_at(ext_name: &str, yes: bool) -> Result<Extension> {
+    let checked = check(ext_name, yes)?;
+    Ok(Extension {
+        name: checked.pkg.name,
+        source: ext_name.to_string(),
+        version: checked.pkg.version.unwrap_or_default(),
+        description: checked.pkg.description,
+        changes: in_words(&checked.info.changes)
+    })
+}
+
+/// An extension that can be added.
+struct Checked {
+    /// Its package.
+    pkg: types::Package,
+    /// Its recipe.
+    recipe: PathBuf,
+    /// The handle of the registry it is from.
+    registry_handle: Option<String>,
+    /// The type of the repository it is from.
+    repo_type: Option<String>,
+    /// What it changes.
+    info: types::ExtensionInfo,
+    /// The names of its keys that are there already.
+    previous_keys: Vec<String>
+}
+
 /// Lists what an extension from the recipe at `recipe` changes and asks
 /// whether to go on.
 ///
@@ -347,22 +452,14 @@ fn confirm_changes(
     ))
 }
 
-/// Installs an extension, applying its declared changes to the system and
-/// registry configuration. Unless `yes` is set, it lists them and asks first.
+/// Finds the extension `ext_name` and checks that it can be added.
 ///
 /// # Errors
 ///
-/// Returns an error if there is no terminal to ask on, if the extension
-/// package cannot be resolved, if it's not an extension package, or if
-/// applying any of the changes fails.
-pub fn add(
-    ext_name: &str,
-    yes: bool,
-    plugin_manager: Option<&PluginManager>
-) -> Result<()> {
-    println!("Adding extension: {ext_name}");
-
-    let (pkg, _, _, pkg_lua_path, registry_handle, repo_type, _) =
+/// Returns an error if the package cannot be resolved or is no extension, if
+/// it was added already, or if it names something that is there or cannot be.
+fn check(ext_name: &str, yes: bool) -> Result<Checked> {
+    let (pkg, _, _, recipe, registry_handle, repo_type, _) =
         resolve::resolve_package_and_version(ext_name, None, false, yes)?;
 
     if pkg.package_type != types::PackageType::Extension {
@@ -392,21 +489,21 @@ pub fn add(
         }
     }
 
-    let Some(extension_info) = pkg.extension.clone() else {
+    let Some(info) = pkg.extension.clone() else {
         return Err(anyhow!(
             "'{ext_name}' is an extension package but contains no extension \
              data."
         ));
     };
-    if extension_info.extension_type != "zoi" {
+    if info.extension_type != "zoi" {
         return Err(anyhow!(
             "Unsupported extension type: {}",
-            extension_info.extension_type
+            info.extension_type
         ));
     }
     // Checked before anything is applied, so a bad name changes nothing.
     let mut previous_keys = Vec::new();
-    for change in &extension_info.changes {
+    for change in &info.changes {
         match change {
             types::ExtensionChange::Plugin { name, .. } => {
                 validate_change_name("plugin", name)?;
@@ -429,6 +526,39 @@ pub fn add(
             _ => {}
         }
     }
+    Ok(Checked {
+        pkg,
+        recipe,
+        registry_handle,
+        repo_type,
+        info,
+        previous_keys
+    })
+}
+
+/// Installs an extension, applying its declared changes to the system and
+/// registry configuration. Unless `yes` is set, it lists them and asks first.
+///
+/// # Errors
+///
+/// Returns an error if there is no terminal to ask on, if the extension
+/// package cannot be resolved, if it's not an extension package, or if
+/// applying any of the changes fails.
+pub fn add(
+    ext_name: &str,
+    yes: bool,
+    plugin_manager: Option<&PluginManager>
+) -> Result<()> {
+    println!("Adding extension: {ext_name}");
+
+    let Checked {
+        pkg,
+        recipe: pkg_lua_path,
+        registry_handle,
+        repo_type,
+        info: extension_info,
+        previous_keys
+    } = check(ext_name, yes)?;
     if !yes && !confirm_changes(&extension_info.changes, &pkg_lua_path)? {
         println!("Nothing was changed.");
         return Ok(());
