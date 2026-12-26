@@ -489,6 +489,8 @@ When Zoi executes your script, it provides a rich environment of global variable
 | `UTILS.FS.chmod(path, mode)`              | Changes a file's permissions right away (Unix only); `mode` as for `zchmod`.                                                                                                                                                                                                           |
 | `UTILS.PARSE.checksumFile(content, file)` | Returns the checksum a checksum file (e.g. the content of `SHA256SUMS`) lists for `file`, or nil. Accepts `<hash>  <file>`, `<hash> *<file>`, `./<file>` and BSD `SHA256 (<file>) = <hash>` lines.                                                                                     |
 
+`cmd` returns text: bytes in the output that are not UTF-8 are shown and returned as `�`. Before Zoi 1.40.0 they ended the build with "stream did not contain valid UTF-8".
+
 ### Staging Files with `zcp`
 
 The `zcp(source, destination)` function is used to copy files from your build environment into the final package archive.

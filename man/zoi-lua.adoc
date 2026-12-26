@@ -432,7 +432,8 @@ immediately.
   call starts a fresh session. Commands do not inherit secret-looking
   environment variables (*KEY*, *TOKEN*, *SECRET*, *PASSWORD*, *GPG_* and
   similar); pass values a build needs with *env*. Commands read
-  stdin from `/dev/null`, so nothing waits for input. Returns
+  stdin from `/dev/null`, so nothing waits for input. Bytes in its output
+  that are not UTF-8 become replacement characters. Returns
   *stdout*, *stderr*, and
   *exit_code*; without *check*, a nonzero exit does not abort the
   script, so check *exit_code*.

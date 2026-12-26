@@ -7,6 +7,7 @@
 //! the boot files) has to finish instead: Zoi finishes the running package
 //! as well, and then undoes what it did.
 
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -161,11 +162,32 @@ pub fn wait_for_answer() -> bool {
     }
 }
 
+/// The lines a program writes to `output`, without their ends, until it
+/// closes it. A byte that is not UTF-8 becomes a replacement character: to
+/// stop reading there would lose the rest, and break the pipe of a program
+/// that is still running.
+pub fn output_lines(output: impl Read) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(output);
+    std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        if line.ends_with(b"\n") {
+            line.pop();
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+        }
+        Some(String::from_utf8_lossy(&line).into_owned())
+    })
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::process::Command;
 
-    use super::{outlive_hangup, outlive_terminal};
+    use super::{outlive_hangup, outlive_terminal, output_lines};
 
     /// Which of `SIGHUP` (bit 0) and `SIGINT` (bit 1) the program of `cmd`,
     /// a `cat` of its own status, ignores.
@@ -190,5 +212,12 @@ mod tests {
         let usual = ignored(&mut cat());
         assert_eq!(ignored(outlive_terminal(&mut cat())), 0b11);
         assert_eq!(ignored(outlive_hangup(&mut cat())), usual | 0b01);
+    }
+
+    #[test]
+    fn output_in_another_encoding_is_read_to_its_end() {
+        let output: &[u8] = b"caf\xc3\xa9\r\n\nbad \xff byte\nlast";
+        let lines: Vec<String> = output_lines(output).collect();
+        assert_eq!(lines, ["caf\u{e9}", "", "bad \u{fffd} byte", "last"]);
     }
 }

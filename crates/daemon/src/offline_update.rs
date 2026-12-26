@@ -13,7 +13,6 @@
 //! then boots the system normally, and the results tell the desktop what
 //! happened.
 
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -225,9 +224,7 @@ fn run_zoi(
     // stderr is drained on its own thread, so neither pipe fills up.
     let stderr = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
-            BufReader::new(stderr)
-                .lines()
-                .map_while(Result::ok)
+            zoi_core::process::output_lines(stderr)
                 .inspect(|line| eprintln!("{line}"))
                 .collect::<Vec<String>>()
         })
@@ -235,7 +232,7 @@ fn run_zoi(
     let mut shown = 0;
     let mut changed = None;
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in zoi_core::process::output_lines(stdout) {
             let Some(line) = Line::parse(&line) else {
                 continue;
             };

@@ -1729,7 +1729,6 @@ fn run_zoi_with(
     registries: Option<&std::path::Path>,
     reporter: &Reporter
 ) -> Result<()> {
-    use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
 
@@ -1771,7 +1770,7 @@ fn run_zoi_with(
     let messages = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
             let mut captured = String::new();
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in zoi_core::process::output_lines(stderr) {
                 eprintln!("{}", line.dimmed());
                 captured.push_str(&line);
                 captured.push('\n');
@@ -1783,7 +1782,7 @@ fn run_zoi_with(
     let outcome = child
         .stdout
         .take()
-        .and_then(|stdout| follow(BufReader::new(stdout), doing, reporter));
+        .and_then(|stdout| follow(stdout, doing, reporter));
     // Its process ID is another program's once it was waited for.
     let _ = reporter.change(|state| {
         state.running = None;
@@ -1839,13 +1838,13 @@ struct Outcome {
 /// line, until it ends. Returns how it says it ended; `None` when it does
 /// not, as it was ended.
 fn follow(
-    output: impl std::io::BufRead,
+    output: impl std::io::Read,
     doing: &str,
     reporter: &Reporter
 ) -> Option<Outcome> {
     let default_registry = default_registry_handle();
     let mut outcome = None;
-    for line in output.lines().map_while(Result::ok) {
+    for line in zoi_core::process::output_lines(output) {
         let Some(line) = Line::parse(&line) else {
             continue;
         };

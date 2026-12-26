@@ -417,6 +417,37 @@ fn cmd_returns_all_of_stderr() {
     assert!(err.lines().any(|line| line == "err"), "{err}");
 }
 
+/// Output that is not UTF-8 ends neither the command nor the session. Text
+/// that is comes back as it was printed.
+#[cfg(unix)]
+#[test]
+fn cmd_takes_output_in_any_encoding() {
+    let build = tempfile::tempdir().expect("tempdir");
+    let lua = env(build.path(), None);
+    let script = r"
+        printf 'caf\303\251 \377 out\nmore\n'
+        printf 'caf\303\251 \377 err\n' >&2
+        echo last >&2
+        exit 3
+    ";
+    lua.globals().set("SCRIPT", script).expect("set");
+    let (out, err, code): (String, String, i32) = lua
+        .load("return cmd('(' .. SCRIPT .. ')')")
+        .eval()
+        .expect("cmd");
+    assert_eq!(out, "caf\u{e9} \u{fffd} out\nmore");
+    assert_eq!(err.trim_end(), "caf\u{e9} \u{fffd} err\nlast");
+    assert_eq!(code, 3);
+
+    let error = lua
+        .load(r"cmd([[printf '\377 why\n' >&2; false]], { check = true })")
+        .exec()
+        .expect_err("it failed");
+    assert!(error.to_string().contains("why"), "{error}");
+    let after: String = lua.load("return (cmd('echo on'))").eval().expect("on");
+    assert_eq!(after, "on");
+}
+
 /// A patch that does not apply says which part failed.
 #[cfg(target_os = "linux")]
 #[test]
