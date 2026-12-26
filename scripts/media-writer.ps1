@@ -1,11 +1,17 @@
-# Builds the Media Writer for Windows and starts it, for CI's trial jobs. When
-# it does not start, this says why. GPUI compiles its shaders with fxc.exe,
-# which only runs on Windows.
+# Builds the ZoiOS Media Writer for Windows and starts it. When it does not
+# start, this says why. GPUI compiles its shaders with fxc.exe, which only
+# runs on Windows.
 #
-#   media-writer-trial.ps1 prepare|build|trim TARGET
+#   media-writer.ps1 prepare|trial|release|trim TARGET
+#
+# - prepare: what building needs, on a CI machine.
+# - trial: builds it quickly, and tests writing on virtual disks.
+# - release: builds it for a release, into scripts/release/media-writer: one
+#   .exe, which is not signed.
+# - trim: leaves what is worth keeping for the next job.
 
 param(
-    [Parameter(Mandatory)][ValidateSet("prepare", "build", "trim")]
+    [Parameter(Mandatory)][ValidateSet("prepare", "trial", "release", "trim")]
     [string]$Step,
     [Parameter(Mandatory)][string]$Target
 )
@@ -15,7 +21,15 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $llvm = "C:\Program Files\LLVM\bin"
-$exe = "target\$Target\debug\zoios-media-writer.exe"
+$app = "zoios-media-writer"
+$data = "crates\media-writer\data"
+if ($Step -eq "release") {
+    $exe = "target\$Target\release\$app.exe"
+    $options = @("--release", "--locked")
+} else {
+    $exe = "target\$Target\debug\$app.exe"
+    $options = @("--config", ".config/media-writer-trial.toml", "--locked")
+}
 
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)
@@ -52,7 +66,7 @@ function Install-Arm64Tools {
     }
 }
 
-# CI gives every job all its variables. A trial build has no business seeing
+# CI gives every job all its variables. These builds have no business seeing
 # the keys that releases are signed with, and Windows starts no process with
 # more than 64 KiB of variables. Only names are shown, never what is in them.
 function Remove-Secrets {
@@ -129,21 +143,34 @@ function Start-Program {
     "0x{0:X8}" -f $LASTEXITCODE
 }
 
-# Starts a copy of the program $Path that surely has a manifest. Without one,
-# a function of the common controls is missing (0xC0000139).
-function Start-WithManifest {
+# Gives the program $Path our manifest instead of GPUI's, and checks it.
+# Without one, a function of the common controls is missing (0xC0000139).
+function Set-Manifest {
     param([string]$Path)
     $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" |
         Select-Object -Last 1
-    if (-not $mt) {
-        Write-Host "There is no mt.exe"
-        return
+    if (-not $mt) { throw "there is no mt.exe" }
+    Invoke-Checked $mt.FullName @(
+        "-nologo", "-manifest", "$data\windows.manifest",
+        "-outputresource:$Path;#1") | Out-Host
+    $check = Join-Path $env:TEMP "check.manifest"
+    Invoke-Checked $mt.FullName @(
+        "-nologo", "-inputresource:$Path;#1", "-out:$check") | Out-Host
+    $manifest = Get-Content -Raw $check
+    foreach ($part in 'level="asInvoker"', "Common-Controls", "PerMonitorV2") {
+        if (-not $manifest.Contains($part)) {
+            throw "the manifest of $Path has no $part"
+        }
     }
+}
+
+# Starts a copy of the program $Path that surely has a manifest.
+function Start-WithManifest {
+    param([string]$Path)
     $copy = $Path -replace '\.exe$', '-manifest.exe'
     Copy-Item -Force $Path $copy
-    & $mt.FullName -nologo -manifest crates\software-center\data\windows.manifest `
-        "-outputresource:$copy;#1" | Out-Host
-    Write-Host "With the manifest of the Software Center it ends with $(Start-Program $copy)"
+    Set-Manifest $copy
+    Write-Host "With our manifest it ends with $(Start-Program $copy)"
 }
 
 # Says why the program did not start. If that is only because this Windows has
@@ -175,10 +202,8 @@ function Test-WithoutDesktop {
     Write-Host "--- Without $($missing -join ', ') until it is used"
     $link = @("-C", "link-arg=delayimp.lib")
     foreach ($name in $missing) { $link += "-C", "link-arg=/DELAYLOAD:$name" }
-    Invoke-Checked "cargo" (@(
-        "rustc", "--config", ".config/media-writer-trial.toml",
-        "-p", "zoios-media-writer", "--bin", "zoios-media-writer",
-        "--target", $Target, "--") + $link)
+    Invoke-Checked "cargo" (@("rustc") + $options + @(
+        "-p", $app, "--bin", $app, "--target", $Target, "--") + $link)
     $second = Start-Program ".\$exe"
     Write-Host "It ends with $second"
     if ($second -ne "0x00000000") {
@@ -189,6 +214,27 @@ function Test-WithoutDesktop {
     Write-Host ("The program starts. As it is released it does not start on " +
         "this Windows Server without a desktop, which has no " +
         "$($missing -join ', '). Windows 10 and 11 have them.")
+}
+
+# What Cargo needs to build the program.
+function Use-BuildTools {
+    $env:LIBCLANG_PATH = $llvm
+    $env:Path = "C:\Strawberry\perl\bin;C:\Program Files\NASM;$llvm;" +
+        "$env:USERPROFILE\.cargo\bin;$env:Path"
+    # Only what is in the project's folder can be kept for the next job.
+    $env:CARGO_HOME = "$PWD\.cargo"
+    $env:RUSTFLAGS = "-C target-feature=+crt-static"
+}
+
+# Starts the program, where the processor can.
+function Test-Start {
+    if ($Target -notlike "x86_64-*") {
+        Write-Host "A program for another processor cannot be started here."
+        return
+    }
+    $code = Start-Program ".\$exe"
+    Write-Host "It ends with $code"
+    if ($code -ne "0x00000000") { Test-WithoutDesktop $code }
 }
 
 Remove-Secrets
@@ -212,28 +258,54 @@ switch ($Step) {
         Invoke-Checked ".\rustup-init.exe" @(
             "-y", "--profile", "minimal", "--target", $Target)
     }
-    "build" {
-        $env:LIBCLANG_PATH = $llvm
-        $env:Path = "C:\Strawberry\perl\bin;C:\Program Files\NASM;$llvm;" +
-            "$env:USERPROFILE\.cargo\bin;$env:Path"
-        # Only what is in the project's folder can be kept for the next job.
-        $env:CARGO_HOME = "$PWD\.cargo"
-        $env:RUSTFLAGS = "-C target-feature=+crt-static"
-        Invoke-Checked "cargo" @(
-            "build", "--config", ".config/media-writer-trial.toml",
-            "-p", "zoios-media-writer", "--target", $Target)
-        if ($Target -notlike "x86_64-*") {
-            Write-Host "A program for another processor cannot be started here."
-            return
+    "trial" {
+        Use-BuildTools
+        Invoke-Checked "cargo" (@("build") + $options + @(
+            "-p", $app, "--target", $Target))
+        Test-Start
+        if ($Target -notlike "x86_64-*") { return }
+        # Also those that write virtual disks, one of them through the
+        # program itself. What Windows answers is kept.
+        $env:ZOI_MEDIA_WRITER = (Resolve-Path $exe).Path
+        $env:ZOI_MEDIA_ANSWERS = "$PWD\answers"
+        Invoke-Checked "cargo" (@("test") + $options + @(
+            "-p", "zoi-media", "--all-features", "--lib", "--target", $Target,
+            "--", "--include-ignored", "--nocapture"))
+    }
+    "release" {
+        Use-BuildTools
+        # The runner has two slow cores: they are spent on building, not on
+        # the last few percent of speed.
+        $env:CARGO_PROFILE_RELEASE_LTO = "off"
+        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
+        $env:CARGO_PROFILE_RELEASE_DEBUG = "0"
+        Invoke-Checked "cargo" (@("build") + $options + @(
+            "-p", $app, "--target", $Target))
+
+        $output = "scripts\release\media-writer"
+        $short = if ($Target -like "x86_64-*") { "amd64" } else { "arm64" }
+        $file = "$output\$app-windows-$short.exe"
+        New-Item -ItemType Directory -Force -Path $output | Out-Null
+        Copy-Item -Force $exe $file
+        Set-Manifest $file
+        $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+        $about = (Get-Item $file).VersionInfo
+        if ($about.ProductName -ne "ZoiOS Media Writer" -or
+            -not "$($about.FileVersion)".StartsWith($version)) {
+            throw "the program says it is $($about.ProductName) $($about.FileVersion)"
         }
-        $code = Start-Program ".\$exe"
-        Write-Host "It ends with $code"
-        if ($code -ne "0x00000000") { Test-WithoutDesktop $code }
+        # After that: it can build the program again, in another way.
+        Test-Start
+        Write-Host "Built $file, $([int]((Get-Item $file).Length / 1048576)) MiB"
     }
     "trim" {
         # As .trim_target in .gitlab-ci.yml: Zoi's own crates are built again
         # each time, and what became too large starts again.
-        foreach ($folder in "target\debug", "target\$Target\debug") {
+        $folders = foreach ($kind in "debug", "release") {
+            "target\$kind", "target\$Target\$kind"
+        }
+        foreach ($folder in $folders) {
             if (-not (Test-Path "$folder\build")) { continue }
             Remove-Item -Recurse -Force "$folder\build\zoi*"
             Get-ChildItem -File $folder | Where-Object Name -ne ".cargo-lock" |

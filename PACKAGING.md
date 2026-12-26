@@ -241,16 +241,19 @@ At run time it needs:
 ### The Media Writer
 
 `crates/media-writer` builds `zoios-media-writer`, a graphical program (GPUI,
-through gpui-kit) that writes Parlex Linux or an ISO file to a USB drive. It is
-for Linux so far. Zoi's releases ship it since 1.40.0:
+through gpui-kit) that writes Parlex Linux or an ISO file to a USB drive, on
+Linux, macOS and Windows. Zoi's releases ship it since 1.40.0:
 
 | File | What it is |
 | --- | --- |
 | `zoios-media-writer-linux-{amd64,arm64}.tar.zst` | the program, and its desktop entry, metadata and icon under `share/` |
 | `zoios-media-writer-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
 | `zoios-media-writer_VERSION_{amd64,arm64}.deb`, `zoios-media-writer-VERSION.{x86_64,aarch64}.rpm` | packages, which do not need `zoi` |
+| `zoios-media-writer-macos-{amd64,arm64}.zip` | `ZoiOS Media Writer.app`, not notarized by Apple |
+| `zoios-media-writer-windows-{amd64,arm64}.exe` | the program in one file, not signed |
 
-`scripts/media-writer.sh` builds them. It needs the same development files as
+`scripts/media-writer.sh` builds them, and `scripts/media-writer.ps1` those for
+Windows, on Windows only. On Linux it needs the same development files as
 the graphical installer, which `./configure --with-bin=zoios-media-writer`
 checks for:
 

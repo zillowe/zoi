@@ -607,8 +607,7 @@ software-center:zsync:
       - scripts/release/software-center/*.zsync
     expire_in: 1 day
 
-# The ZoiOS Media Writer, for Linux only so far, built as the Software Center
-# is.
+# The ZoiOS Media Writer, built as the Software Center is.
 .media_writer:
   stage: build
   retry:
@@ -678,8 +677,65 @@ media-writer:zsync:
       - scripts/release/media-writer/*.zsync
     expire_in: 1 day
 
-# Whether the Media Writer builds and starts on macOS and Windows, where it
-# finds no drives yet. Started by hand, and nothing waits for it.
+.media_writer_macos:
+  extends: .media_writer
+  tags:
+    - saas-macos-medium-m1
+  image: macos-15-xcode-16
+  before_script:
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    - source ~/.cargo/env
+
+media-writer:macos-amd64:
+  extends: .media_writer_macos
+  script:
+    - ./scripts/media-writer.sh macos-amd64
+
+media-writer:macos-arm64:
+  extends: .media_writer_macos
+  script:
+    - ./scripts/media-writer.sh macos-arm64
+
+# Two slow cores, and GitLab has no larger Windows runner: what was built is
+# kept for the next time, also when a job fails.
+.media_writer_on_windows:
+  timeout: 3h
+  tags:
+    - saas-windows-medium-amd64
+  cache:
+    key: target-$CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
+    fallback_keys:
+      - target-$CI_JOB_NAME_SLUG-main
+    paths:
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - target/
+    policy: pull-push
+    when: always
+  before_script:
+    - .\scripts\media-writer.ps1 prepare $env:TARGET
+  after_script:
+    - .\scripts\media-writer.ps1 trim $env:TARGET
+
+media-writer:windows-amd64:
+  extends:
+    - .media_writer
+    - .media_writer_on_windows
+  # A release does not wait for the tests.
+  needs: []
+  variables:
+    TARGET: x86_64-pc-windows-msvc
+  script:
+    - .\scripts\media-writer.ps1 release $env:TARGET
+
+media-writer:windows-arm64:
+  extends: media-writer:windows-amd64
+  variables:
+    TARGET: aarch64-pc-windows-msvc
+
+# The Media Writer on macOS and Windows with virtual disks: it finds one,
+# writes it, reads it back and makes it a normal drive again, and refuses the
+# system's own. Started by hand.
 .media_writer_trial:
   stage: build
   # Not the tests, which take longer than some of these.
@@ -687,6 +743,12 @@ media-writer:zsync:
   timeout: 3h
   variables:
     CARGO_PROFILE_DEV_DEBUG: "0"
+  artifacts:
+    # What the systems say about their drives, as the tests' samples have it.
+    paths:
+      - answers/
+    when: always
+    expire_in: 1 week
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -700,43 +762,24 @@ media-writer:trial-macos:
     - saas-macos-medium-m1
   image: macos-15-xcode-16
   before_script:
+    # A trial has no business seeing the keys that releases are signed with.
+    - unset $(compgen -e | grep -E 'KEY|TOKEN|SECRET|PASS|PRIVATE|CERT|SIGN|_B32$')
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     - source ~/.cargo/env
   script:
-    - rustup target add aarch64-apple-darwin x86_64-apple-darwin
-    - cargo build -p zoios-media-writer --target aarch64-apple-darwin
-    - target/aarch64-apple-darwin/debug/zoios-media-writer --version
-    - cargo build -p zoios-media-writer --target x86_64-apple-darwin
+    - cargo build -p zoios-media-writer
+    - target/debug/zoios-media-writer --version
+    - export ZOI_MEDIA_ANSWERS="$PWD/answers"
+    - cargo test -p zoi-media --all-features --lib -- --include-ignored --nocapture
 
-# Two slow cores, and GitLab has no larger Windows runner: what was built is
-# kept for the next try, also when this one fails.
 media-writer:trial-windows-amd64:
-  extends: .media_writer_trial
-  tags:
-    - saas-windows-medium-amd64
+  extends:
+    - .media_writer_trial
+    - .media_writer_on_windows
   variables:
     TARGET: x86_64-pc-windows-msvc
-  cache:
-    key: target-$CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
-    fallback_keys:
-      - target-$CI_JOB_NAME_SLUG-main
-    paths:
-      - .cargo/registry/index/
-      - .cargo/registry/cache/
-      - target/
-    policy: pull-push
-    when: always
-  before_script:
-    - .\scripts\media-writer-trial.ps1 prepare $env:TARGET
   script:
-    - .\scripts\media-writer-trial.ps1 build $env:TARGET
-  after_script:
-    - .\scripts\media-writer-trial.ps1 trim $env:TARGET
-
-media-writer:trial-windows-arm64:
-  extends: media-writer:trial-windows-amd64
-  variables:
-    TARGET: aarch64-pc-windows-msvc
+    - .\scripts\media-writer.ps1 trial $env:TARGET
 
 package:deb:
   stage: package
@@ -802,6 +845,10 @@ package:archive:
     - software-center:zsync
     - media-writer:linux-amd64
     - media-writer:linux-arm64
+    - media-writer:macos-amd64
+    - media-writer:macos-arm64
+    - media-writer:windows-amd64
+    - media-writer:windows-arm64
     - media-writer:zsync
   before_script:
     - apt-get update -y && apt-get install -y p7zip-full tar zstd curl git jq

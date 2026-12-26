@@ -232,7 +232,7 @@ in the wiki.
 
 Since Zoi 1.40.0 every release also has the ZoiOS Media Writer
 (`zoios-media-writer`), which writes Parlex Linux or an ISO file to a USB
-drive. It is for Linux so far, and does not need Zoi. All files are on the
+drive, on Linux, macOS and Windows. It does not need Zoi. All files are on the
 [latest release](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases).
 
 **Debian / Ubuntu and Fedora / RHEL:**
@@ -250,8 +250,18 @@ chmod +x zoios-media-writer-linux-amd64.AppImage
 ```
 
 `zoios-media-writer-linux-amd64.tar.zst` has the same files to install by hand,
-as the Software Center's does. It needs `udisks2`, a Vulkan driver, and a
-Wayland or X11 session.
+as the Software Center's does. On Linux it needs `udisks2`, a Vulkan driver,
+and a Wayland or X11 session.
+
+**macOS:** unzip `zoios-media-writer-macos-arm64.zip` (Apple silicon) or
+`zoios-media-writer-macos-amd64.zip` (Intel) and move `ZoiOS Media Writer.app`
+to Applications. It is not notarized by Apple, so the first time, open
+**System Settings > Privacy & Security** and choose **Open Anyway**.
+
+**Windows 10 and 11:** `zoios-media-writer-windows-amd64.exe` (or `arm64`) is
+the whole program: save it anywhere and open it. It is not signed, so Windows
+may say that it protected your PC: choose **More info**, then **Run anyway**.
+Compare the file with the release's signed `SHA512SUMS` first.
 
 ## Build from Source
 

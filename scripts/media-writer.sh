@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 
-# Builds the ZoiOS Media Writer for a release, for Linux, into
-# scripts/release/media-writer: a .tar.zst with the program and its files
-# under share/, a .deb and an .rpm (cargo-deb and cargo-generate-rpm), and an
-# .AppImage.
+# Builds the ZoiOS Media Writer for a release, for Linux and macOS, into
+# scripts/release/media-writer (scripts/media-writer.ps1 does for Windows):
 #
-# Usage: scripts/media-writer.sh linux-amd64|linux-arm64
+# - Linux: a .tar.zst with the program and its files under share/, a .deb and
+#   an .rpm (cargo-deb and cargo-generate-rpm), and an .AppImage.
+# - macOS: a .zip with "ZoiOS Media Writer.app".
+#
+# Usage: scripts/media-writer.sh linux-amd64|linux-arm64|macos-amd64|macos-arm64
 
 set -euo pipefail
 
@@ -18,8 +20,10 @@ PLATFORM=${1:-}
 case "$PLATFORM" in
 linux-amd64) TARGET="x86_64-unknown-linux-gnu" ;;
 linux-arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+macos-amd64) TARGET="x86_64-apple-darwin" ;;
+macos-arm64) TARGET="aarch64-apple-darwin" ;;
 *)
-  echo -e "${RED}Usage: $0 linux-amd64|linux-arm64${NC}"
+  echo -e "${RED}Usage: $0 linux-amd64|linux-arm64|macos-amd64|macos-arm64${NC}"
   exit 1
   ;;
 esac
@@ -107,17 +111,45 @@ appimage() {
   rm -f "$file.zsync"
 }
 
-install -Dm755 "$BINARY" "$STAGE/$NAME"
-install -Dm644 "$DATA/$ID.desktop" "$STAGE/share/applications/$ID.desktop"
-install -Dm644 "$DATA/$ID.metainfo.xml" "$STAGE/share/metainfo/$ID.metainfo.xml"
-install -Dm644 "$DATA/$ID.svg" "$STAGE/share/icons/hicolor/scalable/apps/$ID.svg"
-ARCHIVE="$OUTPUT_DIR/${NAME}-${PLATFORM}.tar.zst"
-tar -C "$STAGE" -cf - "$NAME" share | zstd -T0 -19 -q -f -o "$ARCHIVE"
-cargo deb -p "$NAME" --target "$TARGET" --no-build --no-strip --output "$OUTPUT_DIR/"
-cargo generate-rpm -p crates/media-writer --target "$TARGET" --output "$OUTPUT_DIR/"
 case "$PLATFORM" in
-linux-amd64) appimage x86_64 "$ID" 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
-linux-arm64) appimage aarch64 "$ID" 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+linux-*)
+  install -Dm755 "$BINARY" "$STAGE/$NAME"
+  install -Dm644 "$DATA/$ID.desktop" "$STAGE/share/applications/$ID.desktop"
+  install -Dm644 "$DATA/$ID.metainfo.xml" "$STAGE/share/metainfo/$ID.metainfo.xml"
+  install -Dm644 "$DATA/$ID.svg" "$STAGE/share/icons/hicolor/scalable/apps/$ID.svg"
+  ARCHIVE="$OUTPUT_DIR/${NAME}-${PLATFORM}.tar.zst"
+  tar -C "$STAGE" -cf - "$NAME" share | zstd -T0 -19 -q -f -o "$ARCHIVE"
+  cargo deb -p "$NAME" --target "$TARGET" --no-build --no-strip --output "$OUTPUT_DIR/"
+  cargo generate-rpm -p crates/media-writer --target "$TARGET" --output "$OUTPUT_DIR/"
+  case "$PLATFORM" in
+  linux-amd64) appimage x86_64 "$ID" 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+  linux-arm64) appimage aarch64 "$ID" 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+  esac
+  ;;
+macos-*)
+  APP="$STAGE/ZoiOS Media Writer.app"
+  mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+  install -m 755 "$BINARY" "$APP/Contents/MacOS/$NAME"
+  sed "s/@VERSION@/${VERSION}/g" "$DATA/Info.plist.in" >"$APP/Contents/Info.plist"
+  ICONS="$STAGE/icon.iconset"
+  mkdir "$ICONS"
+  for size in 16 32 128 256 512; do
+    sips -z $size $size "$DATA/icon.png" --out "$ICONS/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z $double $double "$DATA/icon.png" --out "$ICONS/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONS" -o "$APP/Contents/Resources/icon.icns"
+  # Signed for this computer only (there is no Apple developer account):
+  # Apple silicon runs nothing unsigned.
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --strict "$APP"
+  plutil -lint "$APP/Contents/Info.plist"
+  if [ "$PLATFORM" = macos-arm64 ]; then
+    "$APP/Contents/MacOS/$NAME" --version
+  fi
+  ARCHIVE="$OUTPUT_DIR/${NAME}-${PLATFORM}.zip"
+  ditto -c -k --keepParent "$APP" "$ARCHIVE"
+  ;;
 esac
 
 echo -e "${GREEN}Built $(basename "$ARCHIVE") ($(du -h "$ARCHIVE" | cut -f1))${NC}"
