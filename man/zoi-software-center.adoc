@@ -76,7 +76,8 @@ this computer, each of which is sent or deleted by hand. They set the user's
 shell up to find the commands that are installed for the user only, as *zoi
 shell* does, which is also offered once after the first of them.
 
-The search finds packages by name and by what they are for. It can also look
+The search finds packages by name, by what they are for and by the
+applications in them, which a package's page names when it has several. It can also look
 for the package that has a command or a file, as *zoi provides* does. A
 package's page leads to its manual, also before it is installed.
 

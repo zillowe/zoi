@@ -2246,3 +2246,27 @@ fn a_manual_is_read_page_by_page(cx: &mut TestAppContext) {
     opened.click(cx, "back");
     assert_eq!(opened.view(cx), View::Details(source("main/ripgrep")));
 }
+
+#[gpui_kit::test]
+fn a_page_names_the_apps_of_a_package(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    for (name, several) in [("main/libreoffice", true), ("main/kate", false)] {
+        opened.update(cx, |c, _, cx| c.go(View::Details(source(name)), cx));
+        assert_eq!(shows(&opened, cx, "apps".into()), several, "{name}");
+    }
+    // An update names the main part, not the package.
+    let part = format!("{}:main", source("main/libreoffice"));
+    let other = format!("{}:sdk", source("main/libreoffice"));
+    opened.update(cx, |c, _, _| {
+        let update = c.updates.ready().and_then(|all| all.first()).cloned();
+        for update_source in [part, other] {
+            let update = Update {
+                source: update_source.clone(),
+                ..update.clone().expect("an update")
+            };
+            c.updates = Load::Ready(vec![update]);
+            let found = c.update_of(&source("main/libreoffice"));
+            assert!(found.is_some(), "{update_source}");
+        }
+    });
+}

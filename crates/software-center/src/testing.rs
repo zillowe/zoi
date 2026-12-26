@@ -81,6 +81,15 @@ const SAMPLES: &[Sample] = &[
     Sample { source: "core/openssl", title: "openssl", summary: "Encryption for other software", kind: Kind::Library, category: Category::System, version: "3.6.1-1", shots: &[], installed: Some(("3.6.0-1", Scope::System)) }
 ];
 
+/// The applications in `LibreOffice`.
+const OFFICE: [&str; 5] = [
+    "LibreOffice Base",
+    "LibreOffice Calc",
+    "LibreOffice Draw",
+    "LibreOffice Impress",
+    "LibreOffice Writer"
+];
+
 /// Inkscape's long description, as Markdown.
 const INKSCAPE: &str = "\
 Inkscape draws **vector graphics**: shapes and curves instead of pixels, so \
@@ -131,6 +140,16 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
                     INKSCAPE.to_string()
                 } else {
                     format!("{}.", sample.summary)
+                },
+                apps: if name == "libreoffice" {
+                    OFFICE.map(String::from).to_vec()
+                } else {
+                    Vec::new()
+                },
+                parts: if name == "libreoffice" {
+                    vec!["main".to_string()]
+                } else {
+                    Vec::new()
                 },
                 icon: here.then_some(icon),
                 screenshots: sample

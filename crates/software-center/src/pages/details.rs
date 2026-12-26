@@ -529,6 +529,20 @@ impl SoftwareCenter {
                         .text_color(theme::foreground())
                         .child(markdown(software.description.clone()))
                 )
+            })
+            .when(!software.apps.is_empty(), |about| {
+                about.child(
+                    column()
+                        .id("apps")
+                        .gap(px(6.))
+                        .child(heading("The apps in it", 18.))
+                        .child(text(
+                            software.apps.join(", "),
+                            15.,
+                            theme::foreground()
+                        ))
+                        .test_support()
+                )
             });
         let tags: Vec<_> = software
             .categories

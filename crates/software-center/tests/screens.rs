@@ -770,6 +770,9 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         testing::read_manual(c);
         cx.notify();
     });
+    shots.shot("24c-details-apps", wide, |c, _, cx| {
+        c.go(View::Details("#zoidberg@main/libreoffice".to_string()), cx);
+    });
     shots.shot("24-details-try", wide, |c, _, cx| {
         c.go(View::Details("#zoidberg@main/neovim".to_string()), cx);
     });

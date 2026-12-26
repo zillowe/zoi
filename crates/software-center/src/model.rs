@@ -166,6 +166,11 @@ pub struct Software {
     pub summary: String,
     /// All about it, as Markdown.
     pub description: String,
+    /// The names of the applications in it, when it has several.
+    pub apps: Vec<String>,
+    /// The parts of a split package that installing it by its name brings,
+    /// each of which stands for it too (`main` of `#zoidberg@core/zoi`).
+    pub parts: Vec<String>,
     /// Its icon.
     pub icon: Option<Picture>,
     /// Its screenshots.

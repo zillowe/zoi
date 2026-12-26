@@ -197,28 +197,10 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
             {
                 continue;
             }
-            let own = components.remove(&entry.package.name);
-            // Applications a split package ships in a sub-package of
-            // their own are listed by themselves.
-            for sub in entry.package.sub_packages.iter().flatten() {
-                let name = format!("{}:{sub}", entry.package.name);
-                if let Some(component) = components.remove(&name) {
-                    knowledge.software.push(software(
-                        &entry.package,
-                        Some(sub),
-                        None,
-                        Some(component),
-                        catalogued,
-                        &registry.handle,
-                        &installed
-                    ));
-                }
-            }
-            knowledge.software.push(software(
+            knowledge.software.extend(offered(
                 &entry.package,
-                None,
                 entry.sizes,
-                own,
+                &mut components,
                 catalogued,
                 &registry.handle,
                 &installed
@@ -297,9 +279,91 @@ pub fn fetch_catalogues(cache: &Path) -> bool {
     changed
 }
 
-/// Whether `component` stands for its whole package: it has the same name.
-fn is_named_like_its_package(component: &Component) -> bool {
-    let name = component.package.rsplit(':').next().unwrap_or_default();
+/// The parts of a split package that installing it by its name alone brings:
+/// they are the package itself, for which the catalogue names them
+/// (`libreoffice:main`).
+fn main_parts(package: &Package) -> Vec<&str> {
+    let split = package.sub_packages.as_ref().is_some_and(|s| !s.is_empty());
+    match package.main_subs.as_deref() {
+        Some(main) if !main.is_empty() => {
+            main.iter().map(String::as_str).collect()
+        }
+        _ if split => vec!["main"],
+        _ => Vec::new()
+    }
+}
+
+/// What `package` offers: itself, and by themselves the applications it ships
+/// in a sub-package that has to be asked for. Takes their entries out of
+/// `components`.
+fn offered(
+    package: &Package,
+    sizes: Option<(u64, u64)>,
+    components: &mut HashMap<String, Vec<Component>>,
+    catalogued: bool,
+    registry: &str,
+    installed: &[InstallManifest]
+) -> Vec<Software> {
+    let main = main_parts(package);
+    let mut own = components.remove(&package.name).unwrap_or_default();
+    let mut found = Vec::new();
+    for sub in package.sub_packages.iter().flatten() {
+        let Some(shipped) =
+            components.remove(&format!("{}:{sub}", package.name))
+        else {
+            continue;
+        };
+        if main.contains(&sub.as_str()) {
+            own.extend(shipped);
+            continue;
+        }
+        let one = software(
+            package,
+            Some(sub),
+            None,
+            representative(&shipped, sub),
+            catalogued,
+            registry,
+            installed
+        );
+        found.push(with_apps(one, &shipped));
+    }
+    let whole = software(
+        package,
+        None,
+        sizes,
+        representative(&own, &package.name),
+        catalogued,
+        registry,
+        installed
+    );
+    found.push(with_apps(whole, &own));
+    found
+}
+
+/// `software` with what its applications `shipped` are found by, when there
+/// are several: only one of them gives it its description.
+fn with_apps(mut software: Software, shipped: &[Component]) -> Software {
+    if shipped.len() < 2 {
+        return software;
+    }
+    if shipped.iter().any(|c| c.graphical) {
+        software.kind = Kind::App;
+    }
+    for word in shipped.iter().flat_map(|c| &c.keywords) {
+        if !software.tags.contains(word) {
+            software.tags.push(word.clone());
+        }
+    }
+    software.apps = shipped.iter().map(|c| c.title.clone()).collect();
+    software.apps.sort_by_key(|title| title.to_lowercase());
+    software.apps.dedup();
+    software
+}
+
+/// Whether `component` stands for all of what is called `name`: it has the
+/// same name.
+fn is_named(component: &Component, name: &str) -> bool {
     let entry = component.launch.as_deref().unwrap_or_default();
     let entry = entry.strip_suffix(".desktop").unwrap_or(entry);
     component.title.eq_ignore_ascii_case(name)
@@ -309,18 +373,24 @@ fn is_named_like_its_package(component: &Component) -> bool {
             .is_some_and(|last| last.eq_ignore_ascii_case(name))
 }
 
-/// `components` by the package that installs each. Of several in one package
-/// it is the one named like the package, else the first.
-fn by_package(components: Vec<Component>) -> HashMap<String, Component> {
-    let mut found: HashMap<String, Component> = HashMap::new();
+/// The one of `components` that describes what installs them all: the one
+/// with its `name`, else the first.
+fn representative(components: &[Component], name: &str) -> Option<Component> {
+    components
+        .iter()
+        .find(|component| is_named(component, name))
+        .or_else(|| components.first())
+        .cloned()
+}
+
+/// `components` by the package that installs each.
+fn by_package(components: Vec<Component>) -> HashMap<String, Vec<Component>> {
+    let mut found: HashMap<String, Vec<Component>> = HashMap::new();
     for component in components {
-        let better = found.get(&component.package).is_none_or(|kept| {
-            !is_named_like_its_package(kept)
-                && is_named_like_its_package(&component)
-        });
-        if better {
-            found.insert(component.package.clone(), component);
-        }
+        found
+            .entry(component.package.clone())
+            .or_default()
+            .push(component);
     }
     found
 }
@@ -421,12 +491,7 @@ fn software(
     }
     let main: Vec<&str> = match sub {
         Some(sub) => vec![sub.as_str()],
-        None => package
-            .main_subs
-            .iter()
-            .flatten()
-            .map(String::as_str)
-            .collect()
+        None => main_parts(package)
     };
     let mut copies: Vec<Installed> = Vec::new();
     let mut shipped = None;
@@ -471,6 +536,12 @@ fn software(
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| summary.clone()),
         summary,
+        apps: Vec::new(),
+        parts: if own {
+            main.iter().map(ToString::to_string).collect()
+        } else {
+            Vec::new()
+        },
         icon,
         screenshots,
         categories,
@@ -543,6 +614,8 @@ fn orphans(
             name: manifest.name.clone(),
             summary: manifest.description.clone(),
             description: manifest.description.clone(),
+            apps: Vec::new(),
+            parts: Vec::new(),
             icon: None,
             screenshots: Vec::new(),
             categories: Vec::new(),
@@ -2322,12 +2395,64 @@ mod tests {
         let named = component("Painting", "org.kde.krita.desktop");
         let last = component("Viewer", "org.kde.viewer.desktop");
         let chosen = |all: &[&Component]| {
-            by_package(all.iter().map(|c| (*c).clone()).collect())
-                .remove("krita")
-                .map(|c| c.title)
+            let all: Vec<_> = all.iter().map(|c| (*c).clone()).collect();
+            representative(&all, "krita").map(|c| c.title)
         };
         assert_eq!(chosen(&[&first, &named, &last]), Some("Painting".into()));
         assert_eq!(chosen(&[&first, &last]), Some("Brushes".into()));
+    }
+
+    /// The catalogue names what the main part of a split package installs
+    /// `name:main`.
+    #[test]
+    fn the_main_part_is_the_package() {
+        let component = |package: &str, title: &str| Component {
+            package: package.into(),
+            title: title.into(),
+            keywords: vec![title.to_lowercase()],
+            graphical: true,
+            ..Component::default()
+        };
+        let parts = |names: &[&str]| {
+            Some(names.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        let mut package = Package {
+            name: "office".into(),
+            repo: "main".into(),
+            title: Some("Office".into()),
+            sub_packages: parts(&["main", "sdk", "viewer"]),
+            main_subs: parts(&["main"]),
+            ..Package::default()
+        };
+        let list = |package: &Package| {
+            let mut components = by_package(vec![
+                component("office:main", "Office Writer"),
+                component("office:main", "Office Calc"),
+                component("office:viewer", "Viewer"),
+            ]);
+            let found = offered(package, None, &mut components, true, "z", &[]);
+            assert!(components.is_empty(), "{components:?}");
+            found
+        };
+
+        for main_subs in [parts(&["main"]), None] {
+            package.main_subs = main_subs;
+            let found = list(&package);
+            let sources: Vec<_> =
+                found.iter().map(|s| s.source.as_str()).collect();
+            assert_eq!(sources, ["#z@main/office:viewer", "#z@main/office"]);
+            let [viewer, office] = found.as_slice() else {
+                panic!("two");
+            };
+            assert_eq!(viewer.title, "Viewer");
+            assert!(viewer.apps.is_empty() && viewer.parts.is_empty());
+            // What the recipe says is about it.
+            assert_eq!(office.title, "Office");
+            assert_eq!(office.kind, Kind::App);
+            assert_eq!(office.apps, ["Office Calc", "Office Writer"]);
+            assert!(office.tags.contains(&"office calc".to_string()));
+            assert_eq!(office.parts, ["main"]);
+        }
     }
 
     #[test]

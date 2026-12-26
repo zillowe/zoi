@@ -824,7 +824,7 @@ impl SoftwareCenter {
     fn belongs_to(&self, part: &str, source: &str) -> bool {
         part == source
             || (zoi::whole_package(part) == source
-                && self.software(part).is_none())
+                && self.software(part).is_none_or(|s| s.source == source))
     }
 
     /// The update there is for `source`. Updating one sub-package updates the

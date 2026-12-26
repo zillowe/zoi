@@ -118,11 +118,19 @@ impl Catalogue {
     pub fn new(mut software: Vec<Software>) -> Self {
         software
             .sort_by_cached_key(|s| (s.title.to_lowercase(), s.repo.clone()));
-        let by_source = software
+        let mut by_source: HashMap<String, usize> = software
             .iter()
             .enumerate()
             .map(|(i, s)| (s.source.clone(), i))
             .collect();
+        // A package's main part is the package.
+        for (i, one) in software.iter().enumerate() {
+            for part in &one.parts {
+                by_source
+                    .entry(format!("{}:{part}", one.source))
+                    .or_insert(i);
+            }
+        }
         let categories = Category::ALL
             .into_iter()
             .filter(|category| {
@@ -144,7 +152,7 @@ impl Catalogue {
         &self.software
     }
 
-    /// The software `source` names.
+    /// The software `source` names, also by its main part.
     #[must_use]
     pub fn get(&self, source: &str) -> Option<&Software> {
         self.by_source
@@ -153,7 +161,8 @@ impl Catalogue {
     }
 
     /// The software with the package name `name` (`btop`, `main/btop` or
-    /// `#zoidberg@main/btop`, with a version or without).
+    /// `#zoidberg@main/btop`, with a version or without), also by its main
+    /// part (`zoi:main`), as application catalogues name it.
     #[must_use]
     pub fn named(&self, name: &str) -> Option<&Software> {
         self.software
@@ -161,6 +170,13 @@ impl Catalogue {
             .find(|s| s.name == name || s.short_source() == name)
             .or_else(|| {
                 self.software.iter().find(|s| same_package(name, &s.source))
+            })
+            .or_else(|| {
+                self.software.iter().find(|s| {
+                    s.parts.iter().any(|part| {
+                        same_package(name, &format!("{}:{part}", s.source))
+                    })
+                })
             })
     }
 
@@ -310,13 +326,23 @@ fn score(software: &Software, query: &str, words: &[&str]) -> Option<u32> {
     let title = software.title.to_lowercase();
     let name = software.name.to_lowercase();
     let summary = software.summary.to_lowercase();
+    let apps: Vec<String> =
+        software.apps.iter().map(|app| app.to_lowercase()).collect();
     let mut total = 0;
     for word in words {
         total += if name == *word || title == *word {
             60
-        } else if name.starts_with(word) || title.starts_with(word) {
+        } else if name.starts_with(word)
+            || title.starts_with(word)
+            || apps
+                .iter()
+                .any(|a| a.split_whitespace().any(|w| w == *word))
+        {
             40
-        } else if name.contains(word) || title.contains(word) {
+        } else if name.contains(word)
+            || title.contains(word)
+            || apps.iter().any(|app| app.contains(word))
+        {
             25
         } else if software.tags.iter().any(|t| t.eq_ignore_ascii_case(word)) {
             18
@@ -334,7 +360,7 @@ fn score(software: &Software, query: &str, words: &[&str]) -> Option<u32> {
             return None;
         };
     }
-    if name == query || title == query {
+    if name == query || title == query || apps.iter().any(|a| a == query) {
         total += 100;
     } else if summary.contains(query) {
         total += 12;
@@ -358,6 +384,26 @@ mod tests {
     /// The titles of `found`.
     fn titles(found: &[&Software]) -> Vec<String> {
         found.iter().map(|s| s.title.clone()).collect()
+    }
+
+    /// `LibreOffice` is found by what is in it, and by the name application
+    /// catalogues have for its main part.
+    #[test]
+    fn a_package_is_found_by_its_apps_and_its_main_part() {
+        let catalogue = testing::catalogue();
+        for query in ["Writer", "calc", "LibreOffice Impress"] {
+            let found = catalogue.search(query, Filter::default());
+            let first = found.first().map(|s| s.name.as_str());
+            assert_eq!(first, Some("libreoffice"), "{query}");
+        }
+        let whole = "#zoidberg@main/libreoffice";
+        for name in ["libreoffice:main", "main/libreoffice:main", whole] {
+            let found = catalogue.named(name).map(|s| s.source.as_str());
+            assert_eq!(found, Some(whole), "{name}");
+        }
+        assert!(catalogue.get(&format!("{whole}:main")).is_some());
+        assert!(catalogue.get(&format!("{whole}:sdk")).is_none());
+        assert!(catalogue.named("libreoffice:sdk").is_none());
     }
 
     #[test]
