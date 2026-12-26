@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.zillowe.MediaWriter</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>ZoiOS Media Writer</name>
+  <summary>Write Parlex Linux or an ISO file to a USB drive</summary>
+  <description>
+    <p>
+      ZoiOS Media Writer makes a USB drive that a computer can start from, to
+      try a system or to install it. It downloads Parlex Linux for you, or
+      takes an ISO file that you have.
+    </p>
+    <p>
+      It checks who signed the image before anything is written, only offers
+      USB drives and memory cards that the running system does not use, and
+      reads everything back afterwards. It can also make the drive a normal
+      one again.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.zillowe.MediaWriter.desktop</launchable>
+  <url type="homepage">https://zillowe.qzz.io/zds/zoi</url>
+  <url type="vcs-browser">https://gitlab.com/zillowe/zillwen/zusty/zoi</url>
+  <url type="bugtracker">https://gitlab.com/zillowe/zillwen/zusty/zoi/-/issues</url>
+  <developer id="org.zillowe">
+    <name>Zillowe Foundation</name>
+  </developer>
+  <categories>
+    <category>System</category>
+  </categories>
+  <keywords>
+    <keyword>usb</keyword>
+    <keyword>iso</keyword>
+    <keyword>install</keyword>
+  </keywords>
+  <provides>
+    <binary>zoios-media-writer</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -80,6 +80,8 @@ pub struct ReleaseSource {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signatures {
+    /// Who signs, as people know them.
+    pub signer: String,
     /// The post-quantum one, which is asked for first.
     #[serde(default)]
     pub post_quantum: Option<Signature>,
@@ -152,6 +154,7 @@ impl Distribution {
         must(self.schema == 1, "schema is not 1")?;
         must(is_plain_name(&self.id), "id is not a plain name")?;
         must(!self.name.trim().is_empty(), "name is empty")?;
+        must(!self.signatures.signer.trim().is_empty(), "signer is empty")?;
         for url in [&self.website, &release.host]
             .into_iter()
             .chain(&release.mirrors)

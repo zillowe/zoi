@@ -11722,6 +11722,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "zoios-media-writer"
+version = "1.40.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dirs 7.0.0",
+ "gpui-kit",
+ "jiff 1.1.1",
+ "napled",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zoi-media",
+]
+
+[[package]]
 name = "zopfli"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

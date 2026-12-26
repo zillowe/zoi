@@ -28,6 +28,9 @@ members = [
     "crates/installer-gui",
     # The engine of the ZoiOS Media Writer, without its window.
     "crates/media",
+    # Its window: not a default member, and released by CI jobs of its own.
+    # `just writer` builds it.
+    "crates/media-writer",
     # The graphical software center: not a default member, and released by CI
     # jobs of its own. `just center` builds it.
     "crates/software-center",
@@ -297,8 +300,8 @@ yescrypt = { version = "0.1.0", default-features = false, features = [
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The graphical installer's toolkit (GPUI with its component library and
-# Lucide icons), for Wayland and X11. Only zoios-installer-gui and
-# zoi-software-center use it.
+# Lucide icons), for Wayland and X11. Only zoios-installer-gui,
+# zoi-software-center and zoios-media-writer use it.
 gpui-kit = { version = "1.1.0", default-features = false, features = [
     "gpui-pre",
     "component",

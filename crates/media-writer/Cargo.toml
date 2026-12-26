@@ -1,0 +1,76 @@
+[package]
+name = "zoios-media-writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Writes Parlex Linux and other images to USB drives"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+publish = false
+
+[package.metadata.deb]
+name = "zoios-media-writer"
+maintainer = "Zillowe Foundation <contact@zillowe.qzz.io>"
+copyright = "2026 Zillowe Foundation"
+license-file = ["../../LICENSE", "4"]
+# GPUI loads the Vulkan loader when it starts. udisks2 opens the drives.
+depends = "$auto, libvulkan1, udisks2"
+recommends = "mesa-vulkan-drivers"
+section = "admin"
+priority = "optional"
+assets = [
+  { source = "target/release/zoios-media-writer", dest = "/usr/bin/zoios-media-writer", mode = "755" },
+  { source = "data/org.zillowe.MediaWriter.desktop", dest = "/usr/share/applications/org.zillowe.MediaWriter.desktop", mode = "644" },
+  { source = "data/org.zillowe.MediaWriter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.MediaWriter.metainfo.xml", mode = "644" },
+  { source = "data/org.zillowe.MediaWriter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.MediaWriter.svg", mode = "644" },
+]
+
+[package.metadata.generate-rpm]
+name = "zoios-media-writer"
+assets = [
+  { source = "target/release/zoios-media-writer", dest = "/usr/bin/zoios-media-writer", mode = "755" },
+  { source = "data/org.zillowe.MediaWriter.desktop", dest = "/usr/share/applications/org.zillowe.MediaWriter.desktop", mode = "644" },
+  { source = "data/org.zillowe.MediaWriter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.MediaWriter.metainfo.xml", mode = "644" },
+  { source = "data/org.zillowe.MediaWriter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.MediaWriter.svg", mode = "644" },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/zoios-media-writer/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+udisks2 = "*"
+# The Vulkan loader, which GPUI loads when it starts, is named differently in
+# each distribution.
+"libvulkan.so.1()(64bit)" = "*"
+
+[lib]
+name = "zoios_media_writer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zoios-media-writer"
+path = "src/main.rs"
+
+[[test]]
+name = "screens"
+path = "tests/screens.rs"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+zoi-media.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+gpui-kit.workspace = true
+jiff.workspace = true
+napled.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+zoi-media = { workspace = true, features = ["testing"] }

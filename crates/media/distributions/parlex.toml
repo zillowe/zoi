@@ -6,7 +6,8 @@ id = "parlex"
 name = "Parlex Linux"
 description = "A ZoiOS distribution that keeps itself up to date."
 website = "https://zillowe.qzz.io"
-logo = "parlex.svg"
+logo = "parlex-light.svg"
+logo_dark = "parlex.svg"
 order = 10
 # Advice when a release has no manifest.
 min_drive_bytes = 4_000_000_000
@@ -26,6 +27,9 @@ channels = ["stable", "beta"]
 sums = "SHA512SUMS"
 image = "parlex-{profile}-{release}-{arch}.iso"
 mirrors = []
+
+[signatures]
+signer = "Zillowe"
 
 [signatures.post_quantum]
 suffix = ".sig.pq"

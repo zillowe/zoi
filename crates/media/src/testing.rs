@@ -710,6 +710,12 @@ impl Publisher {
         self.file(id, &format!("{file}.asc"), self.pgp.sign(data));
     }
 
+    /// Takes the release `id` back: the server does not list it any more.
+    pub fn withdraw(&self, id: &str) {
+        lock(&self.releases).remove(id);
+        self.publish();
+    }
+
     /// Makes the release `id` of `channel` with `images`, as Parlex's own
     /// release job does.
     pub fn release(&self, id: &str, channel: &str, images: &[FakeImage<'_>]) {

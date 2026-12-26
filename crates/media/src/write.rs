@@ -131,6 +131,12 @@ pub fn padded(size: u64) -> u64 {
     size.next_multiple_of(ALIGN as u64)
 }
 
+/// How large a drive must be for an image of `size` bytes.
+#[must_use]
+pub fn needed(size: u64) -> u64 {
+    padded(size).max(2 * HEAD)
+}
+
 /// The drive `wanted` as it is now, if it is still the same and may be
 /// written.
 fn confirmed(
@@ -285,7 +291,7 @@ pub fn flash(
     }
 
     let drive = confirmed(drives, order.drive, Some(order.image))?;
-    if drive.identity.size < padded(size).max(2 * HEAD) {
+    if drive.identity.size < needed(size) {
         return Err(WriteError::TooSmall {
             drive: drive.identity.size,
             image: size

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ZoiOS Media Writer
+GenericName=USB Drive Writer
+Comment=Write Parlex Linux or an ISO file to a USB drive
+Exec=zoios-media-writer %f
+Icon=org.zillowe.MediaWriter
+Terminal=false
+Categories=System;
+Keywords=usb;drive;stick;iso;image;boot;install;linux;parlex;zoios;write;flash;
+MimeType=application/vnd.efi.iso;application/x-cd-image;application/x-raw-disk-image;application/vnd.efi.img;
+StartupNotify=true
+StartupWMClass=org.zillowe.MediaWriter
