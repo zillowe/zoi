@@ -276,7 +276,7 @@ core/<name>/
 
 - **`patches/`:** `NNNN-short-description.patch` files, applied in order. An official upstream patch series keeps upstream's names (`patches/bash53-001`, ...). A patchset downloaded from a trusted release (section 5.5) is not committed here.
 - **`keys/pgp/`:** One `<FINGERPRINT>.asc` per signing key (full fingerprint, uppercase).
-- **`hooks/`:** Hook definitions, staged with `zcp("${pkgluadir}/hooks/<file>", "${pkgstore}/hooks/<file>")`.
+- **`hooks/`:** Hook definitions, staged with `zcp("${pkgluadir}/hooks/<file>", "${pkgstore}/hooks/<file>")`. A hook that makes what programs need to work gets `pure: true`, so that [pure builds](/docs/zds/zoi/guides/transaction-hooks#pure-builds) have it too.
 - **`files/`:** Everything else: systemd units, PAM files, `tmpfiles`/`sysusers` files (named `<name>.tmpfiles`, `<name>.sysusers`), configuration files, scripts, kernel configs, READMEs, and license texts committed because upstream ships none (`LICENSE.<SPDX-id>`).
 - Recipes refer to these paths explicitly (`"$PKGLUADIR/patches/0001-fix.patch"`, `"${pkgluadir}/files/sshd.pam"`). Files that no recipe uses **MUST NOT** be committed.
 

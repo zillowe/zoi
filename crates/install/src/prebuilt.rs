@@ -100,19 +100,22 @@ pub fn build_archive(
         }
         let processed = std::sync::Mutex::new(std::collections::HashSet::new());
         let mut installed = Vec::new();
-        for dep_str in all_build_deps {
-            let dep = dependencies::parse_dependency_string(&dep_str)?;
-            dep_install::install_dependency(
-                &dep,
-                dep_install::FOR_BUILD,
-                pkg.scope,
-                true,
-                false,
-                &processed,
-                &mut installed,
-                None
-            )?;
-        }
+        crate::build_deps::with_steps(pkg.scope, || {
+            for dep_str in &all_build_deps {
+                let dep = dependencies::parse_dependency_string(dep_str)?;
+                dep_install::install_dependency(
+                    &dep,
+                    dep_install::FOR_BUILD,
+                    pkg.scope,
+                    true,
+                    false,
+                    &processed,
+                    &mut installed,
+                    None
+                )?;
+            }
+            Ok(())
+        })?;
     }
 
     if let Some(p) = pb {

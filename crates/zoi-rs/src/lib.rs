@@ -273,19 +273,23 @@ pub fn build_with_options(
                 let processed =
                     std::sync::Mutex::new(std::collections::HashSet::new());
                 let mut installed = Vec::new();
-                for dep_str in dep_strings {
-                    let dep = zoi_deps::parse_dependency_string(&dep_str)?;
-                    zoi_install::dep_install::install_dependency(
-                        &dep,
-                        zoi_install::dep_install::FOR_BUILD,
-                        zoi_core::types::Scope::User,
-                        true,
-                        false,
-                        &processed,
-                        &mut installed,
-                        None
-                    )?;
-                }
+                let scope = zoi_core::types::Scope::User;
+                zoi_install::build_deps::with_steps(scope, || {
+                    for dep_str in &dep_strings {
+                        let dep = zoi_deps::parse_dependency_string(dep_str)?;
+                        zoi_install::dep_install::install_dependency(
+                            &dep,
+                            zoi_install::dep_install::FOR_BUILD,
+                            scope,
+                            true,
+                            false,
+                            &processed,
+                            &mut installed,
+                            None
+                        )?;
+                    }
+                    Ok(())
+                })?;
             }
         }
     }

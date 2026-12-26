@@ -465,10 +465,62 @@ fn rollback_targets(undone: &types::Transaction) -> Vec<HookTargets> {
     targets
 }
 
+/// What build dependencies left for the steps after the transaction they
+/// were installed for (see [`after_build_dependencies`]).
+static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
+
+/// An entry of [`LEFT`].
+struct Left {
+    /// The scope of what was installed.
+    scope: Scope,
+    /// What the steps still have to run for.
+    targets: Vec<HookTargets>,
+    /// What failed when they ran, for the command to fail with at its end.
+    problems: Vec<String>
+}
+
+/// Runs the post-transaction steps for build dependencies that were installed
+/// for a package about to be built, at once: the build uses what they make.
+///
+/// Not in a sysroot, whose packages are built with the host's programs, and
+/// which may not have what the hooks need yet: there they run with those of
+/// the transaction.
+pub fn after_build_dependencies(targets: Vec<HookTargets>, scope: Scope) {
+    let (targets, problems) = if zoi_core::sysroot::get_sysroot().is_some() {
+        (targets, Vec::new())
+    } else {
+        (Vec::new(), run_now(targets, scope))
+    };
+    LEFT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Left {
+            scope,
+            targets,
+            problems
+        });
+}
+
+/// Runs the post-transaction steps for `targets` and for what build
+/// dependencies left in `scope`, and returns what failed (see [`run`]).
+fn run_targets(mut targets: Vec<HookTargets>, scope: Scope) -> Vec<String> {
+    progress::phase(Phase::Finish);
+    let mut problems = Vec::new();
+    LEFT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain_mut(|left| {
+            if left.scope == scope {
+                targets.append(&mut left.targets);
+                problems.append(&mut left.problems);
+            }
+            left.scope != scope
+        });
+    problems.extend(run_now(targets, scope));
+    problems
+}
+
 /// Runs the post-transaction steps for `targets`, as root through the
 /// helper when the system scope needs it (see [`run`]).
-fn run_targets(targets: Vec<HookTargets>, scope: Scope) -> Vec<String> {
-    progress::phase(Phase::Finish);
+fn run_now(targets: Vec<HookTargets>, scope: Scope) -> Vec<String> {
     let mut problems = Vec::new();
     if targets
         .iter()

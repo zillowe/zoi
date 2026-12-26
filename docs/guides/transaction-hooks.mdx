@@ -56,6 +56,7 @@ action:
 | `name`              | `string` | A unique name for the hook.                                                                                                                                                                                                                               |
 | `description`       | `string` | A short summary of what the hook does.                                                                                                                                                                                                                    |
 | `platforms`         | `list`   | (Optional) List of supported platforms (e.g. `["linux"]`).                                                                                                                                                                                                |
+| `pure`              | `bool`   | (Optional, since Zoi 1.40.0) Also run the hook in the environment of a pure build (default: `false`). See [Pure builds](#pure-builds).                                                                                                                    |
 | `trigger.dirs`      | `list`   | A list of directory paths. If any modified file is inside one of these directories, the hook triggers. Accepts `${usrroot}`, `${usrhome}`, `${pkgstore}`, `${applications}` placeholders as well as absolute (`/usr/...`) and relative (`usr/...`) forms. |
 | `trigger.paths`     | `list`   | A list of glob patterns. If any modified file matches, the hook triggers. Also supports Arch-style directory paths ending in `/`. Accepts the same placeholders and path forms as `trigger.dirs` (e.g. `${usrroot}/usr/share/fonts/**`).                  |
 | `trigger.packages`  | `list`   | A list of package names. If any of these packages are installed, upgraded, or removed, the hook triggers.                                                                                                                                                 |
@@ -76,6 +77,33 @@ Each operation of the transaction is matched on its own against `trigger.operati
 Commands made of several transactions run the hooks once for all of them, after the last one: `zoi update a b c` (each package is upgraded in its own transaction), `zoi system apply` (installs, updates and removals) and `zoi system distro build` (whose hooks run after the system settings are written, so the initramfs hook sees the console keymap and locale). Each `PreTransaction` hook of such a command runs once, before the first transaction that triggers it.
 
 `zoi update` and `zoi uninstall` also run `PreTransaction` hooks once per transaction, before anything is replaced or removed, with the paths they matched on standard input like `PostTransaction` hooks. They match against the files and names of the packages being upgraded or removed, as recorded when those were installed, while the files (and the hooks those packages bundle) are still on disk: use them to clean up what a package's own tools generated, such as a cache, before the package goes. A fresh `zoi install` has nothing on disk to match yet, so it runs no `PreTransaction` hooks.
+
+### Build dependencies
+
+When `zoi install` builds a package from source, or `zoi package build` is run with `--install-deps`, the build dependencies it installs count as a transaction of their own (since Zoi 1.40.0). Their `PostTransaction` hooks run once for all of them, before the build, which can then use what the hooks make. They also run when a build dependency fails to install, for those that were installed until then, as these stay. Installing into another root (`--root`) is different: packages are built with the host's programs there, so the hooks wait for those of the transaction.
+
+### Pure builds
+
+`zoi package build --pure` installs the build dependencies into a temporary environment. Most hooks would only cost time there (a manual page index, a font cache), so just those with `pure: true` run (since Zoi 1.40.0), once, after all build dependencies are installed, and only if a file or package that triggers them was among those. Set it for a hook that makes something programs do not work without, such as the compiled GSettings schemas or the MIME database:
+
+```yaml
+name: glib-compile-schemas
+description: Compiling GSettings XML schema files...
+platforms: ["linux"]
+pure: true
+trigger:
+  paths:
+    - "${usrroot}/usr/share/glib-2.0/schemas/*.xml"
+  operation: ["install", "upgrade", "remove"]
+action:
+  when: PostTransaction
+  exec: "/usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas"
+```
+
+- Only builtin hooks and hooks bundled with the installed packages run, not those in `/etc/zoi/hooks/` or the user data directory of the machine. Of the builtin hooks, `ldconfig` does.
+- They run in the same sandbox as the build and are not asked about (see [Hook Trust](#hook-trust)).
+- A hook that fails is reported with a warning, and the build goes on.
+- Older versions of Zoi ignore the field and run no global hooks in pure builds.
 
 ---
 

@@ -854,7 +854,8 @@ fn install_graph(
             .get(id)
             .ok_or_else(|| anyhow!("Package not found in graph: {id}"))
     };
-    let installed_count = crate::pipeline::run(
+    let done = Mutex::new(Vec::new());
+    let result = crate::pipeline::run(
         &tasks,
         gate,
         crate::pipeline::Workers::from_config(),
@@ -906,10 +907,19 @@ fn install_graph(
             if let Some(bar) = &install_bar {
                 bar.inc(1);
             }
+            done.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(node);
             Ok(())
         }
-    )
-    .map_err(crate::pipeline::failures_to_error)?;
+    );
+    crate::build_deps::installed(
+        done.into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_iter(),
+        &installed
+    );
+    let installed_count = result.map_err(crate::pipeline::failures_to_error)?;
 
     for bar in [ready_bar, install_bar].into_iter().flatten() {
         bar.finish_and_clear();

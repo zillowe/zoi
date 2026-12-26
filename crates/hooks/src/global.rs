@@ -34,6 +34,12 @@ pub struct GlobalHook {
     pub trigger: HookTrigger,
     /// The action to perform when the hook is triggered.
     pub action: HookAction,
+    /// Whether the hook also runs in the environment of a pure build
+    /// (`zoi package build --pure`), once the build dependencies are
+    /// installed there: for hooks that make what programs need to work, such
+    /// as compiled `GSettings` schemas.
+    #[serde(default)]
+    pub pure: bool,
     /// Whether this is a builtin hook provided by Zoi.
     #[serde(skip)]
     pub is_builtin: bool,
@@ -242,6 +248,17 @@ enum HookSource {
 ///
 /// Returns an error if a hooks directory cannot be determined or created.
 pub fn load_hooks_for_privilege(as_root: bool) -> Result<Vec<GlobalHook>> {
+    load_hooks(as_root, false)
+}
+
+/// Does the work of [`load_hooks_for_privilege`], or with `pure` loads those
+/// for the environment of a pure build ([`run_pure_hooks`]): the hooks marked
+/// for it, among the builtin ones and those of the packages in its store.
+///
+/// # Errors
+///
+/// Returns an error if a hooks directory cannot be determined or created.
+fn load_hooks(as_root: bool, pure: bool) -> Result<Vec<GlobalHook>> {
     let mut hook_map = HashMap::new();
 
     for (name, content) in BUILTIN_HOOKS {
@@ -259,12 +276,15 @@ pub fn load_hooks_for_privilege(as_root: bool) -> Result<Vec<GlobalHook>> {
 
     let builtin_names: HashSet<String> = hook_map.keys().cloned().collect();
 
-    let mut dirs = vec![(get_system_hooks_dir()?, HookSource::Configured)];
-    if !as_root {
+    let mut dirs = Vec::new();
+    if !pure {
+        dirs.push((get_system_hooks_dir()?, HookSource::Configured));
+    }
+    if !as_root && !pure {
         dirs.push((get_user_hooks_dir()?, HookSource::Configured));
     }
 
-    let store_scopes: &[types::Scope] = if as_root {
+    let store_scopes: &[types::Scope] = if as_root || pure {
         &[types::Scope::System]
     } else {
         &[
@@ -345,7 +365,10 @@ pub fn load_hooks_for_privilege(as_root: bool) -> Result<Vec<GlobalHook>> {
         }
     }
 
-    let mut hooks: Vec<GlobalHook> = hook_map.into_values().collect();
+    let mut hooks: Vec<GlobalHook> = hook_map
+        .into_values()
+        .filter(|hook| hook.pure || !pure)
+        .collect();
     hooks.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(hooks)
 }
@@ -865,12 +888,6 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
     let as_root = utils::is_effective_root();
     let current_platform = utils::get_platform()?;
 
-    let scope_str = format!("{scope:?}").to_lowercase();
-    let when_str = match when {
-        HookWhen::PreTransaction => "PreTransaction",
-        HookWhen::PostTransaction => "PostTransaction"
-    };
-
     for hook in hooks {
         if hook.action.when != when || already_ran.contains(&hook.name) {
             continue;
@@ -895,75 +912,7 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
             continue;
         }
 
-        println!(
-            "{} Running global hook: {} ({})",
-            "::".blue().bold(),
-            hook.name.cyan(),
-            hook.description.dimmed()
-        );
-
-        let mut envs = HashMap::new();
-        envs.insert("ZOI_SCOPE".to_string(), scope_str.clone());
-        envs.insert("ZOI_HOOK_WHEN".to_string(), when_str.to_string());
-        envs.insert(
-            "ZOI_HOOK_PATH_COUNT".to_string(),
-            matched.paths.len().to_string()
-        );
-        envs.insert(
-            "ZOI_HOOK_OPERATIONS".to_string(),
-            matched.operations.join(" ")
-        );
-        if scope == types::Scope::System {
-            envs.insert("ZOI_KERNEL_PIPELINE".to_string(), "1".to_string());
-        }
-
-        #[cfg(target_os = "linux")]
-        let mut command = {
-            let sysroot = zoi_core::sysroot::get_sysroot();
-            if let Some(root) = sysroot {
-                let mut envs = envs.clone();
-                // Hooks usually expect a basic PATH inside the root
-                envs.insert(
-                    "PATH".to_string(),
-                    "/usr/bin:/bin:/usr/sbin:/sbin".to_string()
-                );
-
-                // Run through a shell inside the root so multi-line
-                // scripts (e.g. the icon-cache hook with `if`/`for`) and
-                // quoted commands (e.g. ldconfig's absolute path) work
-                // exactly like they do on the host path below.
-                zoi_sandbox::wrap_command_in_root(
-                    &root,
-                    Path::new("/bin/bash"),
-                    &["-c".to_string(), hook.action.exec.clone()],
-                    &envs,
-                    &[], // No extra binds for standard hooks
-                    false
-                )?
-            } else {
-                let mut c = Command::new("bash");
-                c.arg("-c").arg(&hook.action.exec);
-                c.envs(&envs);
-                c
-            }
-        };
-
-        #[cfg(not(target_os = "linux"))]
-        let mut command = {
-            let mut c = if cfg!(target_os = "windows") {
-                let mut cmd = Command::new("pwsh");
-                cmd.arg("-Command").arg(&hook.action.exec);
-                cmd
-            } else {
-                let mut cmd = Command::new("bash");
-                cmd.arg("-c").arg(&hook.action.exec);
-                cmd
-            };
-            c.envs(&envs);
-            c
-        };
-
-        let status = run_with_stdin(&mut command, &matched.stdin())?;
+        let status = run_hook(hook, &matched, when, scope, false)?;
 
         if !status.success() {
             eprintln!(
@@ -975,6 +924,155 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
     }
 
     Ok(())
+}
+
+/// Runs the `PostTransaction` hooks marked `pure: true` that `targets`
+/// trigger, each once, in the environment of a pure build (the sysroot).
+///
+/// Only builtin hooks and those of the packages installed there count, not
+/// the ones of the machine it is built on. They run as the build does, with
+/// neither the host's devices nor its settings, so nobody is asked whether to
+/// trust them.
+///
+/// One that fails is reported and does not stop the build, as after a
+/// transaction.
+///
+/// # Errors
+///
+/// Returns an error if the store of the environment or the current platform
+/// cannot be determined.
+pub fn run_pure_hooks(targets: &[HookTargets]) -> Result<()> {
+    let current_platform = utils::get_platform()?;
+    for hook in load_hooks(false, true)? {
+        if hook.action.when != HookWhen::PostTransaction
+            || hook.platforms.as_ref().is_some_and(|platforms| {
+                !utils::is_platform_compatible(&current_platform, platforms)
+            })
+        {
+            continue;
+        }
+        let Some(matched) = match_hook(&hook, targets) else {
+            continue;
+        };
+        let failure = match run_hook(
+            &hook,
+            &matched,
+            HookWhen::PostTransaction,
+            types::Scope::System,
+            true
+        ) {
+            Ok(status) if status.success() => continue,
+            Ok(status) => status.to_string(),
+            Err(e) => format!("{e:#}")
+        };
+        eprintln!(
+            "{}: Global hook '{}' failed in the build environment \
+             ({failure}). The build goes on without what it makes.",
+            "Warning".yellow().bold(),
+            hook.name
+        );
+    }
+    Ok(())
+}
+
+/// Runs the command of `hook`, which `matched` triggered, and waits for it.
+/// With `pure` it runs in the sysroot as a build does.
+///
+/// # Errors
+///
+/// Returns an error if the command cannot be started.
+fn run_hook(
+    hook: &GlobalHook,
+    matched: &HookMatch,
+    when: HookWhen,
+    scope: types::Scope,
+    pure: bool
+) -> Result<std::process::ExitStatus> {
+    println!(
+        "{} Running global hook: {} ({})",
+        "::".blue().bold(),
+        hook.name.cyan(),
+        hook.description.dimmed()
+    );
+
+    let mut envs = HashMap::new();
+    envs.insert("ZOI_SCOPE".to_string(), scope.to_string());
+    envs.insert(
+        "ZOI_HOOK_WHEN".to_string(),
+        match when {
+            HookWhen::PreTransaction => "PreTransaction",
+            HookWhen::PostTransaction => "PostTransaction"
+        }
+        .to_string()
+    );
+    envs.insert(
+        "ZOI_HOOK_PATH_COUNT".to_string(),
+        matched.paths.len().to_string()
+    );
+    envs.insert(
+        "ZOI_HOOK_OPERATIONS".to_string(),
+        matched.operations.join(" ")
+    );
+    if scope == types::Scope::System {
+        envs.insert("ZOI_KERNEL_PIPELINE".to_string(), "1".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let sysroot = zoi_core::sysroot::get_sysroot();
+        if let Some(root) = sysroot {
+            let mut envs = envs.clone();
+            // Hooks usually expect a basic PATH inside the root
+            envs.insert(
+                "PATH".to_string(),
+                "/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+            );
+
+            // Run through a shell inside the root so multi-line
+            // scripts (e.g. the icon-cache hook with `if`/`for`) and
+            // quoted commands (e.g. ldconfig's absolute path) work
+            // exactly like they do on the host path below.
+            zoi_sandbox::wrap_command_in_root_with_profile(
+                &root,
+                Path::new("/bin/bash"),
+                &["-c".to_string(), hook.action.exec.clone()],
+                &envs,
+                &[], // No extra binds for standard hooks
+                // Root there, as in a system: real root is it already.
+                pure && !utils::is_effective_root(),
+                if pure {
+                    zoi_sandbox::RootProfile::Build
+                } else {
+                    zoi_sandbox::RootProfile::System
+                }
+            )?
+        } else {
+            let mut c = Command::new("bash");
+            c.arg("-c").arg(&hook.action.exec);
+            c.envs(&envs);
+            c
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let mut c = if cfg!(target_os = "windows") {
+            let mut cmd = Command::new("pwsh");
+            cmd.arg("-Command").arg(&hook.action.exec);
+            cmd
+        } else {
+            let mut cmd = Command::new("bash");
+            cmd.arg("-c").arg(&hook.action.exec);
+            cmd
+        };
+        c.envs(&envs);
+        c
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = pure;
+
+    run_with_stdin(&mut command, &matched.stdin())
 }
 
 /// Runs the hook `command` with `input` on its standard input and waits for

@@ -32,6 +32,7 @@ fn icon_hook(exec: &str, when: HookWhen, operations: &[&str]) -> GlobalHook {
             when,
             exec: exec.to_string()
         },
+        pure: false,
         is_builtin: true,
         from_verified_package: false
     }

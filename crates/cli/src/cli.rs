@@ -1686,6 +1686,9 @@ pub fn run() -> anyhow::Result<()> {
 ///
 /// Returns an error in the cases named there.
 fn run_command_line() -> anyhow::Result<()> {
+    crate::pkg::install::build_deps::set_steps(
+        cmd::post_transaction::after_build_dependencies
+    );
     let styles = styling::Styles::styled()
         .header(
             styling::AnsiColor::Yellow.on_default() | styling::Effects::BOLD

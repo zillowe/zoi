@@ -824,22 +824,24 @@ fn install_dependency_sets(
     } else {
         dep_sets
     };
-    for dep_strings in sets {
-        let strings: Vec<&str> = root
-            .into_iter()
-            .chain(dep_strings.iter().map(String::as_str))
-            .collect();
-        let deps = strings
-            .iter()
-            .map(|dep_str| {
-                crate::pkg::dependencies::parse_dependency_string(dep_str)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        crate::pkg::install::dep_install::install_zoi_dependencies(
-            &deps, "build", scope, true, verbose
-        )?;
-    }
-    Ok(())
+    crate::pkg::install::build_deps::with_steps(scope, || {
+        for dep_strings in sets {
+            let strings: Vec<&str> = root
+                .into_iter()
+                .chain(dep_strings.iter().map(String::as_str))
+                .collect();
+            let deps = strings
+                .iter()
+                .map(|dep_str| {
+                    crate::pkg::dependencies::parse_dependency_string(dep_str)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            crate::pkg::install::dep_install::install_zoi_dependencies(
+                &deps, "build", scope, true, verbose
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Collect the build (and optionally test) dependency strings declared by the

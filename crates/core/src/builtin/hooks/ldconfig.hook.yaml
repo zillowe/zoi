@@ -1,6 +1,7 @@
 name: ldconfig
 description: Configuring dynamic linker run-time bindings...
 platforms: ["linux"]
+pure: true
 trigger:
   dirs: ["${usrroot}/usr/lib"]
   paths:

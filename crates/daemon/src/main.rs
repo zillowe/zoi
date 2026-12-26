@@ -75,6 +75,9 @@ fn main() -> Result<()> {
     // may take the directory it was started in for a project.
     std::env::set_current_dir("/")?;
     zoi_core::project_trust::ignore_projects();
+    zoi::pkg::install::build_deps::set_steps(
+        zoi::cmd::post_transaction::after_build_dependencies
+    );
 
     match cli.command {
         Commands::OfflineUpdate => offline_update::run()?,

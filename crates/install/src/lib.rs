@@ -7,6 +7,8 @@
 pub mod abi_check;
 /// Shared rules for the trust-relevant entries of package archives.
 pub mod archive_trust;
+/// What follows the installation of packages that a build needs.
+pub mod build_deps;
 /// Dependencies a host system provides itself.
 pub mod compat;
 /// Module for creating package installations.
