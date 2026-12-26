@@ -144,6 +144,18 @@ pub enum Dialog {
         /// What is done then.
         action: Action
     },
+    /// Asking before a change is undone that brings back versions with known
+    /// security problems.
+    Undo {
+        /// The question.
+        title: String,
+        /// What it does.
+        text: String,
+        /// The problems, a sentence each.
+        problems: Vec<String>,
+        /// What is done then.
+        action: Action
+    },
     /// Something went wrong.
     Failure(Failure),
     /// Zoi stopped to ask, before it changed anything.

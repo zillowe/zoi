@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, TestSupportExt as _, px
+    SharedString, Styled, TestSupportExt as _, Window, px
 };
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -12,6 +12,7 @@ use jiff::{Timestamp, ZonedDateTime};
 use zoi_core::types::Scope;
 
 use crate::app::{Dialog, Load, SoftwareCenter};
+use crate::asks::problems_brought_back;
 use crate::model::{Action, Change, Moved, Purpose, Task, Unfinished};
 use crate::pages::browse::scope_tag;
 use crate::pages::setup::setting;
@@ -60,21 +61,35 @@ fn some(lines: impl ExactSizeIterator<Item = String>) -> String {
     shown.join("\n")
 }
 
-/// The question whether to undo `change`, with what that does.
-fn undoing(change: &Change) -> Dialog {
+/// The question whether to undo `change`, with what that does and the known
+/// security `problems` it brings back.
+#[must_use]
+pub fn undoing(change: &Change, problems: Vec<String>) -> Dialog {
     // The last one is undone first.
     let steps = some(change.moved.iter().rev().map(Moved::undone));
-    Dialog::Confirm {
-        title: "Undo this change?".to_string(),
-        text: if steps.is_empty() {
-            format!("{}. What was begun is taken back.", change.title)
-        } else {
-            format!("{}. Undoing it does this:\n{steps}", change.title)
-        },
-        yes: "Undo".to_string(),
-        action: Action::Undo {
-            id: change.id.clone(),
-            scope: change.scope
+    let title = "Undo this change?".to_string();
+    let text = if steps.is_empty() {
+        format!("{}. What was begun is taken back.", change.title)
+    } else {
+        format!("{}. Undoing it does this:\n{steps}", change.title)
+    };
+    let action = Action::Undo {
+        id: change.id.clone(),
+        scope: change.scope
+    };
+    if problems.is_empty() {
+        Dialog::Confirm {
+            title,
+            text,
+            yes: "Undo".to_string(),
+            action
+        }
+    } else {
+        Dialog::Undo {
+            title,
+            text,
+            problems,
+            action
         }
     }
 }
@@ -111,6 +126,35 @@ fn details(change: &Change) -> Dialog {
 }
 
 impl SoftwareCenter {
+    /// Asks whether to undo `change`, once it is known which security
+    /// problems that brings back.
+    fn ask_to_undo(
+        &mut self,
+        change: &Change,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        if change.returns.is_empty() {
+            self.open_dialog(undoing(change, Vec::new()), window, cx);
+            return;
+        }
+        let change = change.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let returns = change.returns.clone();
+            let problems = cx
+                .background_executor()
+                .spawn(async move { problems_brought_back(&returns) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Something else was opened meanwhile.
+                if this.dialog.is_none() {
+                    this.open_dialog(undoing(&change, problems), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The changes that were interrupted, and what can be done about them.
     fn render_unfinished(
         &self,
@@ -146,7 +190,7 @@ impl SoftwareCenter {
                     change.scope,
                     Purpose::Change
                 );
-                let ask = undoing(change);
+                let ask = change.clone();
                 let buttons = row()
                     .gap(px(7.))
                     .flex_shrink_0()
@@ -180,7 +224,7 @@ impl SoftwareCenter {
                             .disabled(busy)
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.open_dialog(ask.clone(), window, cx);
+                                    this.ask_to_undo(&ask, window, cx);
                                 }
                             ))
                         )
@@ -222,7 +266,7 @@ impl SoftwareCenter {
         } else {
             (IconName::User, "User")
         };
-        let undo = undoing(change);
+        let undo = change.clone();
         let about = details(change);
         let failed = !change.failed_steps.is_empty();
         let snapshot = change.snapshot.map(|number| Dialog::Confirm {
@@ -324,7 +368,7 @@ impl SoftwareCenter {
                     .aria_label(format!("Undo: {}", change.title))
                     .on_click(cx.listener(
                         move |this, _, window, cx| {
-                            this.open_dialog(undo.clone(), window, cx);
+                            this.ask_to_undo(&undo, window, cx);
                         }
                     ))
                 )

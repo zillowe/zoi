@@ -13,7 +13,9 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{PendingOperation, Transaction, TransactionOperation};
+use crate::types::{
+    InstallManifest, PendingOperation, Transaction, TransactionOperation
+};
 
 /// The extension of a transaction log file (`<transaction id>.jsonl`).
 pub const EXTENSION: &str = "jsonl";
@@ -198,6 +200,40 @@ fn parse(content: &[u8]) -> Result<Transaction> {
 }
 
 /// Writing, reading and repairing a log.
+/// The builds that undoing `transaction` brings back: those it replaced or
+/// removed first of each package.
+#[must_use]
+pub fn brought_back(transaction: &Transaction) -> Vec<&InstallManifest> {
+    let is_same = |a: &InstallManifest, b: &InstallManifest| {
+        a.scope == b.scope
+            && a.registry_handle == b.registry_handle
+            && a.repo == b.repo
+            && a.name == b.name
+            && a.sub_package == b.sub_package
+    };
+    // The first change of a package tells what was there before.
+    let mut changed: Vec<&InstallManifest> = Vec::new();
+    let mut back = Vec::new();
+    for operation in &transaction.operations {
+        let (manifest, returns) = match operation {
+            TransactionOperation::Install { manifest } => (manifest, false),
+            TransactionOperation::Uninstall { manifest }
+            | TransactionOperation::Upgrade {
+                old_manifest: manifest,
+                ..
+            } => (manifest, true)
+        };
+        if changed.iter().any(|known| is_same(known, manifest)) {
+            continue;
+        }
+        changed.push(manifest);
+        if returns {
+            back.push(&**manifest);
+        }
+    }
+    back
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +309,48 @@ mod tests {
         fs::write(&path, &content).expect("damage");
         append(&path, &transaction(), &installing("b")).expect("append");
         assert!(read(&path).is_err());
+    }
+
+    #[test]
+    fn undoing_brings_back_what_was_there_first() {
+        let tool = |name: &str, version: &str| -> Box<InstallManifest> {
+            let manifest = serde_json::json!({
+                "name": name, "version": version, "revision": "1",
+                "repo": "core", "repo_type": "official",
+                "registry_handle": "reg", "package_type": "package",
+                "description": "", "reason": "Direct", "scope": "user",
+                "bins": null, "conflicts": null, "replaces": null,
+                "provides": null, "backup": null,
+                "installed_dependencies": [], "chosen_options": [],
+                "chosen_optionals": [], "install_method": null,
+                "service": null, "installed_files": []
+            });
+            serde_json::from_value(manifest).expect("a manifest")
+        };
+        let upgrade = |old: &str, new: &str| TransactionOperation::Upgrade {
+            old_manifest: tool("a", old),
+            new_manifest: tool("a", new)
+        };
+        let transaction = Transaction {
+            operations: vec![
+                upgrade("1", "2"),
+                upgrade("2", "3"),
+                TransactionOperation::Install {
+                    manifest: tool("b", "1")
+                },
+                TransactionOperation::Uninstall {
+                    manifest: tool("b", "1")
+                },
+                TransactionOperation::Uninstall {
+                    manifest: tool("c", "1")
+                },
+            ],
+            ..transaction()
+        };
+        let back: Vec<_> = brought_back(&transaction)
+            .into_iter()
+            .map(|m| (m.name.as_str(), m.version.as_str()))
+            .collect();
+        assert_eq!(back, [("a", "1"), ("c", "1")]);
     }
 }

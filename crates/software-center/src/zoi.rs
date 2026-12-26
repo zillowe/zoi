@@ -28,7 +28,8 @@ use crate::asks;
 use crate::launch::is_ready;
 use crate::model::{
     Action, Category, Change, Choices, HeldBack, Installed, Kind, Launch,
-    Moved, NewZoi, Picture, Purpose, Shot, Software, Task, Unfinished, Update
+    Moved, NewZoi, Picture, Purpose, Returning, Shot, Software, Task,
+    Unfinished, Update
 };
 use crate::plan::{self, Planned};
 
@@ -1168,6 +1169,7 @@ fn read_changes(
                     },
                     detail: String::new(),
                     moved: Vec::new(),
+                    returns: Vec::new(),
                     id: transaction.id.clone(),
                     time: transaction.start_time.clone(),
                     scope,
@@ -1304,6 +1306,14 @@ pub fn describe<S: BuildHasher>(
         scope: if system { Scope::System } else { Scope::User },
         snapshot: None,
         moved,
+        returns: transaction_log::brought_back(transaction)
+            .into_iter()
+            .map(|manifest| Returning {
+                source: crate::inside::source_of(manifest),
+                build: manifest.store_version(),
+                scope: manifest.scope
+            })
+            .collect(),
         unfinished: None,
         failed_steps: transaction.failed_steps.clone(),
         undoable: system == (scope == Scope::System)

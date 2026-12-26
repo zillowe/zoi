@@ -334,6 +334,7 @@ pub fn history() -> Vec<Change> {
             old: None,
             new: Some("1.0-1".to_string())
         }],
+        returns: Vec::new(),
         unfinished: None,
         failed_steps: Vec::new(),
         undoable: true

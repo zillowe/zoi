@@ -29,9 +29,9 @@ use zoi_software_center::config::{Config, Section};
 use zoi_software_center::failure::{Failure, Tried};
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
-    Action, Category, Change, Choices, Kind, Update
+    Action, Category, Change, Choices, Kind, Moved, Update
 };
-use zoi_software_center::pages::{maintenance, sources};
+use zoi_software_center::pages::{history, maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::{self, Knowledge};
@@ -504,6 +504,37 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         c.chosen = Some(Vec::new());
         c.choose("#zoidberg@main/kate", true, cx);
         c.choose("#zoidberg@main/btop", true, cx);
+    });
+    shots.shot("08d-history-undo-problems", wide, |c, window, cx| {
+        c.go_top(View::History, window, cx);
+        let Some(change) = testing::history().into_iter().nth(2) else {
+            return;
+        };
+        let change = Change {
+            title: "Updated 2 packages".to_string(),
+            moved: vec![
+                Moved {
+                    title: "libxml2".to_string(),
+                    old: Some("2.14.1-1".to_string()),
+                    new: Some("2.14.2-1".to_string())
+                },
+                Moved {
+                    title: "GIMP".to_string(),
+                    old: Some("3.0.4-1".to_string()),
+                    new: Some("3.0.6-1".to_string())
+                },
+            ],
+            ..change
+        };
+        let problems = [
+            "GIMP 3.0.4-1 has a known security problem: A crafted PSD file \
+             can run code (ZSA-2026-21, high). Fixed in 3.0.6.",
+            "libxml2 2.14.1-1 has a known security problem: A crafted file \
+             can run code (ZSA-2026-14, high). Fixed in 2.14.2."
+        ];
+        let dialog =
+            history::undoing(&change, problems.map(str::to_string).to_vec());
+        c.open_dialog(dialog, window, cx);
     });
     shots.shot("09-sources", wide, |c, window, cx| {
         c.go_top(View::Sources(sources::Tab::Registries), window, cx);

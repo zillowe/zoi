@@ -308,6 +308,8 @@ pub struct Change {
     pub snapshot: Option<u32>,
     /// The packages it changed, in the order it did.
     pub moved: Vec<Moved>,
+    /// The builds that undoing it brings back.
+    pub returns: Vec<Returning>,
     /// Whether it was interrupted, and how far it was.
     pub unfinished: Option<Unfinished>,
     /// The steps after the packages that failed: the computer may not start
@@ -326,6 +328,17 @@ pub enum Unfinished {
     Halfway,
     /// All its packages are in place, only the steps after them are missing.
     InPlace
+}
+
+/// A build that comes back when a change is undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Returning {
+    /// The package (`#zoidberg@core/gcc:libs`).
+    pub source: String,
+    /// The build (`1.4.5-1`).
+    pub build: String,
+    /// Where it was installed.
+    pub scope: Scope
 }
 
 /// A package that a change installed, removed or replaced.

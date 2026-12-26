@@ -62,16 +62,61 @@ pub(super) fn line(name: IconName, good: bool, content: String) -> Div {
         .child(text(content, 14., theme::foreground()))
 }
 
+/// The known security `problems` that come back, and what to do about them.
+fn returning_problems(problems: &[String]) -> impl IntoElement {
+    let lines = problems
+        .iter()
+        .map(|line| text(line.clone(), 14., theme::foreground()));
+    column()
+        .id("returning-problems")
+        .gap(px(10.))
+        .mb(px(20.))
+        .child(
+            row()
+                .gap(px(9.))
+                .child(icon(IconName::TriangleAlert, 18., theme::error_text()))
+                .child(
+                    text(
+                        "This brings back known security problems",
+                        14.5,
+                        theme::foreground()
+                    )
+                    .flex_1()
+                    .min_w_0()
+                )
+        )
+        .child(
+            column()
+                .id("returning-lines")
+                .flex_shrink_0()
+                .max_h(px(200.))
+                .overflow_y_scroll()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(12.))
+                .rounded(theme::radius())
+                .bg(theme::code())
+                .children(lines)
+        )
+        .child(text(
+            "Update again once the reason for undoing is gone.",
+            14.,
+            theme::muted_foreground()
+        ))
+        .test_support()
+}
+
 impl SoftwareCenter {
     /// A question before `action`.
     fn render_confirm(
         title: String,
         about: String,
+        problems: &[String],
         yes: String,
         action: Action,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        sheet(450.)
+        sheet(if problems.is_empty() { 450. } else { 560. })
             .id("question")
             .role(Role::AlertDialog)
             .aria_label(SharedString::from(title.clone()))
@@ -81,6 +126,9 @@ impl SoftwareCenter {
                     .mt(px(8.))
                     .mb(px(20.))
             )
+            .when(!problems.is_empty(), |sheet| {
+                sheet.child(returning_problems(problems))
+            })
             .child(
                 buttons()
                     .child(button("cancel", "Cancel", Look::Plain).on_click(
@@ -619,7 +667,20 @@ impl SoftwareCenter {
                 text,
                 yes,
                 action
-            } => Self::render_confirm(title, text, yes, action, cx),
+            } => Self::render_confirm(title, text, &[], yes, action, cx),
+            Dialog::Undo {
+                title,
+                text,
+                problems,
+                action
+            } => Self::render_confirm(
+                title,
+                text,
+                &problems,
+                "Undo".to_string(),
+                action,
+                cx
+            ),
             Dialog::Failure(failure) => self.render_failure(failure, cx),
             Dialog::Asked { title, asked, .. } => {
                 Self::render_asked(&title, asked, cx)

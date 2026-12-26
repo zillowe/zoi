@@ -19,10 +19,10 @@ use zoi_software_center::asks::Asked;
 use zoi_software_center::config::Config;
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
-    Action, Category, Choices, Kind, Purpose, Task, Update
+    Action, Category, Choices, Kind, Purpose, Returning, Task, Update
 };
 use zoi_software_center::moving::Brought;
-use zoi_software_center::pages::{maintenance, sources};
+use zoi_software_center::pages::{history, maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::questions::Question;
 use zoi_software_center::reads::Known;
@@ -1936,6 +1936,44 @@ fn a_change_tells_what_it_did_and_what_undoing_does(cx: &mut TestAppContext) {
         panic!("it asks: {dialog:?}");
     };
     assert!(text.contains("GIMP is removed"), "{text}");
+}
+
+#[gpui_kit::test]
+fn undoing_names_the_security_problems_it_brings_back(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-history");
+    let change = opened.update(cx, |c, _, _| {
+        let Load::Ready(changes) = &mut c.history else {
+            panic!("the history is there");
+        };
+        let change = changes.first_mut().expect("a change");
+        change.returns = vec![Returning {
+            source: "#no-such-registry@main/gimp".to_string(),
+            build: "0.9-1".to_string(),
+            scope: Scope::System
+        }];
+        change.clone()
+    });
+    // Nothing is known of this one: the plain question.
+    opened.click(cx, "undo-4");
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    assert!(matches!(dialog, Some(Dialog::Confirm { .. })), "{dialog:?}");
+    assert!(!shows(&opened, cx, "returning-problems".into()));
+
+    opened.update(cx, |c, window, cx| {
+        c.close_dialog(cx);
+        let problems = vec!["GIMP 0.9-1 has a known problem.".to_string()];
+        c.open_dialog(history::undoing(&change, problems), window, cx);
+    });
+    assert!(shows(&opened, cx, "returning-problems".into()));
+    opened.click(cx, "confirm");
+    assert_eq!(
+        opened.actions(cx),
+        [Action::Undo {
+            id: "4".to_string(),
+            scope: Scope::System
+        }]
+    );
 }
 
 #[gpui_kit::test]

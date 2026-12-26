@@ -168,7 +168,7 @@ fn copy_of(dir: &Path, manifests: &[InstallManifest]) -> Option<Copy> {
 }
 
 /// What Zoi names the installed package `manifest` by, without its version.
-fn source_of(manifest: &InstallManifest) -> String {
+pub(crate) fn source_of(manifest: &InstallManifest) -> String {
     let sub = manifest
         .sub_package
         .as_ref()

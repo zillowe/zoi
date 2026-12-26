@@ -283,37 +283,11 @@ pub fn undo(id: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
 pub fn problems_brought_back(
     tx: &types::Transaction
 ) -> Result<Vec<zoi_core::progress::KnownProblem>> {
-    let is_same = |a: &types::InstallManifest, b: &types::InstallManifest| {
-        a.scope == b.scope
-            && a.registry_handle == b.registry_handle
-            && a.repo == b.repo
-            && a.name == b.name
-            && a.sub_package == b.sub_package
-    };
-    // The first change of a package tells what was there before.
-    let mut changed: Vec<&types::InstallManifest> = Vec::new();
-    let mut back: Vec<&types::InstallManifest> = Vec::new();
-    for operation in &tx.operations {
-        let (manifest, returns) = match operation {
-            types::TransactionOperation::Install { manifest } => {
-                (manifest, false)
-            }
-            types::TransactionOperation::Uninstall { manifest }
-            | types::TransactionOperation::Upgrade {
-                old_manifest: manifest,
-                ..
-            } => (manifest, true)
-        };
-        if changed.iter().any(|known| is_same(known, manifest)) {
-            continue;
-        }
-        changed.push(manifest);
-        if returns {
-            back.push(manifest);
-        }
-    }
     let builds: Vec<install::preflight::NewBuild<'_>> =
-        back.into_iter().map(Into::into).collect();
+        zoi_core::transaction_log::brought_back(tx)
+            .into_iter()
+            .map(Into::into)
+            .collect();
     Ok(install::preflight::problems_brought(
         &builds,
         &local::get_installed_packages()?

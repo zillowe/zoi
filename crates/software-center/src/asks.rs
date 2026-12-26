@@ -16,7 +16,7 @@ use zoi_core::version::{
     FullVersion, split_epoch, split_revision, version_in_range
 };
 
-use crate::model::{Action, Task};
+use crate::model::{Action, Returning, Task};
 use crate::zoi::{Cancelled, Said};
 
 /// What the notices of a recipe begin with. A question follows that `--yes`
@@ -241,27 +241,70 @@ pub fn parts(source: &str) -> Option<(&str, &str, &str, Option<&str>)> {
 /// `source`, a sentence each.
 #[must_use]
 pub fn known_problems(source: &str, build: &str) -> Vec<String> {
-    let Some((registry, repo, name, sub)) = parts(source) else {
+    let Some((epoch, package)) = Planned::of(source, build) else {
         return Vec::new();
-    };
-    let (epoch, rest) = split_epoch(build);
-    let (version, revision) = split_revision(rest);
-    let package = Planned {
-        registry: registry.to_string(),
-        repo: repo.to_string(),
-        name: name.to_string(),
-        sub: sub.map(str::to_string),
-        version: version.to_string(),
-        revision: revision.unwrap_or("1").to_string()
     };
     package
         .problems(epoch, &package.advisories())
         .iter()
-        .map(|problem| told(name, problem))
+        .map(|problem| told(&package.name, problem))
         .collect()
 }
 
+/// The known security problems that come back with `builds`, a sentence
+/// each: those that what is installed now does not have.
+#[must_use]
+pub fn problems_brought_back(builds: &[Returning]) -> Vec<String> {
+    returning(
+        builds,
+        &zoi_resolver::local::get_installed_packages().unwrap_or_default()
+    )
+}
+
+/// The known security problems of `builds` that `installed` does not have, a
+/// sentence each.
+fn returning(
+    builds: &[Returning],
+    installed: &[InstallManifest]
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for back in builds {
+        let Some((epoch, package)) = Planned::of(&back.source, &back.build)
+        else {
+            continue;
+        };
+        let mut advisories = package.advisories();
+        advisories.retain(|advisory| {
+            !package.has_already(advisory, back.scope, installed)
+        });
+        for problem in package.problems(epoch, &advisories) {
+            let line = told(&package.name, &problem);
+            // Two parts of a package have the same ones.
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    lines
+}
+
 impl Planned {
+    /// The build `build` (`1.4.5-1`) of the package `source`, and its epoch.
+    fn of(source: &str, build: &str) -> Option<(u32, Self)> {
+        let (registry, repo, name, sub) = parts(source)?;
+        let (epoch, rest) = split_epoch(build);
+        let (version, revision) = split_revision(rest);
+        let package = Self {
+            registry: registry.to_string(),
+            repo: repo.to_string(),
+            name: name.to_string(),
+            sub: sub.map(str::to_string),
+            version: version.to_string(),
+            revision: revision.unwrap_or("1").to_string()
+        };
+        Some((epoch, package))
+    }
+
     /// Reads one of a plan's packages.
     fn read(package: &Value) -> Option<Self> {
         let field = |name: &str| package.get(name).and_then(Value::as_str);
@@ -310,6 +353,10 @@ impl Planned {
 
     /// What its registry knows of security problems in any version of it.
     fn advisories(&self) -> Vec<Advisory> {
+        // Opening a database that does not exist would create an empty one.
+        if !zoi_db::get_db_path(&self.registry).is_ok_and(|p| p.is_file()) {
+            return Vec::new();
+        }
         zoi_db::get_advisories_for_package_in_repo(
             &self.registry,
             Some(&self.repo),
@@ -606,5 +653,64 @@ mod tests {
         assert!(!hears(&watch, "Important Updates:"));
         assert!(watch.hear(&Said::Progress(change)));
         assert_eq!(Watch::default().asked(&Cancelled.into()), None);
+    }
+
+    /// `core/tool` as it is installed at `version`.
+    fn tool(version: &str) -> InstallManifest {
+        serde_json::from_value(json!({
+            "name": "tool", "version": version, "revision": "1",
+            "repo": "core", "repo_type": "official",
+            "registry_handle": "undo-reg", "package_type": "package",
+            "description": "", "reason": "Direct", "scope": "user",
+            "bins": null, "conflicts": null, "replaces": null,
+            "provides": null, "backup": null, "installed_dependencies": [],
+            "chosen_options": [], "chosen_optionals": [],
+            "install_method": null, "service": null, "installed_files": []
+        }))
+        .expect("a manifest")
+    }
+
+    #[test]
+    fn undoing_names_the_problems_that_come_back() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let back = |build: &str| {
+            [Returning {
+                source: "#undo-reg@core/tool".to_string(),
+                build: build.to_string(),
+                scope: Scope::User
+            }]
+        };
+        zoi_core::utils::set_db_dir_override(Some(dir.path().into()));
+        assert_eq!(returning(&back("1.0-1"), &[]), [] as [String; 0]);
+        assert!(!dir.path().join("undo-reg.db").exists(), "it only reads");
+
+        let advisory = Advisory {
+            id: "ZSA-2026-7".to_string(),
+            package: "tool".to_string(),
+            sub_package: None,
+            summary: "A bug".to_string(),
+            severity: Severity::High,
+            cvss: None,
+            affected_range: "<2.0".to_string(),
+            fixed_in: Some("2.0".to_string()),
+            description: String::new(),
+            references: None
+        };
+        let conn = zoi_db::open_connection("undo-reg").expect("a database");
+        zoi_db::update_advisory(&conn, &advisory, "core", "undo-reg")
+            .expect("an advisory");
+        let twice = [back("1.0-1"), back("1.0-1")].concat();
+        let lines = returning(&twice, &[tool("2.0")]);
+        let fixed = returning(&back("2.0-1"), &[tool("2.1")]);
+        let had = returning(&back("1.0-1"), &[tool("1.1")]);
+        zoi_core::utils::set_db_dir_override(None);
+
+        assert_eq!(
+            lines,
+            ["tool 1.0 has a known security problem: A bug (ZSA-2026-7, \
+              high). Fixed in 2.0."]
+        );
+        assert!(fixed.is_empty(), "2.0 is not affected: {fixed:?}");
+        assert!(had.is_empty(), "1.1 has it too: {had:?}");
     }
 }
