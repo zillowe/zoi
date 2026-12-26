@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha512};
 
@@ -24,17 +24,65 @@ static STICK: Mutex<Option<String>> = Mutex::new(None);
 /// Held by a test that attaches disks: they see each other's.
 static ONE: Mutex<()> = Mutex::new(());
 
+/// What the test that runs is doing, and since when.
+static NOW: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// How long one step of a test may take. Most take a second.
+const LIMIT: Duration = Duration::from_mins(3);
+
+/// Says that `what` begins. When it does not end, because the system waits
+/// for an answer that nobody gives, that ends all tests: CI would wait for
+/// hours, and not say for what.
+pub(crate) fn step(what: &str) {
+    println!("step: {what}");
+    let mut now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_watched = now.is_some();
+    *now = Some((what.to_string(), Instant::now()));
+    drop(now);
+    if is_watched {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((what, since)) = &*now
+                && since.elapsed() > LIMIT
+            {
+                eprintln!("this did not end: {what}");
+                std::process::exit(70);
+            }
+        }
+    });
+}
+
+/// Held by a test that attaches disks. The time between two such tests does
+/// not count.
+pub(crate) struct Alone(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        let mut now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, since)) = &mut *now {
+            // Nothing is waited for in the next year.
+            *since += Duration::from_hours(24 * 365);
+        }
+    }
+}
+
 /// The size of the disks, in MiB.
 pub(crate) const SIZE: usize = 64;
 
 /// Waits for the other tests that attach disks, and makes sure that this is
 /// a computer that is thrown away afterwards.
-pub(crate) fn alone() -> MutexGuard<'static, ()> {
+pub(crate) fn alone() -> Alone {
     assert!(
         std::env::var_os("CI").is_some(),
         "these tests write disks: they are for CI's machines"
     );
-    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    let alone = Alone(ONE.lock().unwrap_or_else(PoisonError::into_inner));
+    step(std::thread::current().name().unwrap_or("a test"));
+    alone
 }
 
 /// Lets the disk `path` count as a USB stick; none without one.
@@ -93,6 +141,7 @@ fn drive(drives: &dyn Drives, path: &str) -> Drive {
 
 /// Attaches `disk`, and returns its path once it is there.
 pub(crate) fn attach(drives: &dyn Drives, disk: &dyn VirtualDisk) -> String {
+    step("attaching the disk");
     let before = all(drives);
     disk.attach();
     for _ in 0..40 {
@@ -208,14 +257,17 @@ pub(crate) fn the_system_is_refused(drives: &dyn Drives) {
 pub(crate) fn from_first_to_last(drives: &dyn Drives, disk: &dyn VirtualDisk) {
     let image = Image::new();
     let path = attach(drives, disk);
+    step("asking about the disks");
     disk.keep_answers();
     println!("{:#?}", all(drives));
+    step("refusing it");
 
     // As it is in the released program. It is not of the system, or that
     // would be the reason: so the system's own drives were found.
     is_refused(drives, &image, &drive(drives, &path), Refusal::Internal);
     assert!(start(disk, 1 << 20) == vec![0; 1 << 20]);
 
+    step("making it a normal drive");
     be_a_stick(Some(&path));
     let stick = drive(drives, &path);
     assert_eq!(refusal(&stick), None);
@@ -228,6 +280,7 @@ pub(crate) fn from_first_to_last(drives: &dyn Drives, disk: &dyn VirtualDisk) {
     assert_eq!(named.identity, stick.identity);
 
     // An image that is on the drive itself, and a file on it that is open.
+    step("using a file on it");
     let own = disk.place("BEFORE").join("own.iso");
     fs::write(&own, b"an image").expect("it can be used for files");
     let listed = drives.list(Some(&own)).expect("the drives");
@@ -248,6 +301,7 @@ pub(crate) fn from_first_to_last(drives: &dyn Drives, disk: &dyn VirtualDisk) {
     assert_eq!(fs::read(&own).expect("it is still there"), b"an image");
 
     // The image, compared with the disk's file once the disk is gone.
+    step("writing the image");
     let job = Job::new();
     assert_eq!(perform(drives, &image.to(&stick), &job), Ok(()));
     assert_eq!(job.progress().step, Step::Finishing);
@@ -257,6 +311,7 @@ pub(crate) fn from_first_to_last(drives: &dyn Drives, disk: &dyn VirtualDisk) {
 
     // Another image than the one that was checked: no computer starts.
     let path = attach(drives, disk);
+    step("writing an image that is not the one that was checked");
     be_a_stick(Some(&path));
     let stick = drive(drives, &path);
     let Request::Write {
@@ -282,12 +337,14 @@ pub(crate) fn from_first_to_last(drives: &dyn Drives, disk: &dyn VirtualDisk) {
 
     // The image once more, so that a written drive becomes a normal one.
     let path = attach(drives, disk);
+    step("writing the image again");
     be_a_stick(Some(&path));
     let stick = drive(drives, &path);
     assert_eq!(perform(drives, &image.to(&stick), &Job::new()), Ok(()));
     be_a_stick(None);
     disk.detach();
     let path = attach(drives, disk);
+    step("making the written drive a normal one");
     be_a_stick(Some(&path));
     let stick = drive(drives, &path);
     assert_eq!(perform(drives, &normal(&stick, "USB"), &Job::new()), Ok(()));

@@ -770,7 +770,7 @@ media-writer:trial-macos:
     - cargo build -p zoios-media-writer
     - target/debug/zoios-media-writer --version
     - export ZOI_MEDIA_ANSWERS="$PWD/answers"
-    - cargo test -p zoi-media --all-features --lib -- --include-ignored --nocapture
+    - cargo test -p zoi-media --all-features --lib -- --include-ignored --nocapture --test-threads=1
 
 media-writer:trial-windows-amd64:
   extends:

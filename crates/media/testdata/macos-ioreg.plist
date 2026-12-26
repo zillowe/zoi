@@ -1,0 +1,539 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+	<dict>
+		<key>Device Characteristics</key>
+		<dict>
+			<key>Medium Type</key>
+			<string>Solid State</string>
+		</dict>
+		<key>IOObjectClass</key>
+		<string>AppleVirtIODiskStorageDevice</string>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>IOObjectClass</key>
+				<string>IOBlockStorageDriver</string>
+				<key>IORegistryEntryChildren</key>
+				<array>
+					<dict>
+						<key>BSD Major</key>
+						<integer>1</integer>
+						<key>BSD Minor</key>
+						<integer>0</integer>
+						<key>BSD Name</key>
+						<string>disk0</string>
+						<key>Ejectable</key>
+						<false/>
+						<key>IOObjectClass</key>
+						<string>IOMedia</string>
+						<key>IORegistryEntryChildren</key>
+						<array>
+							<dict>
+								<key>IOObjectClass</key>
+								<string>IOGUIDPartitionScheme</string>
+								<key>IORegistryEntryChildren</key>
+								<array>
+									<dict>
+										<key>BSD Major</key>
+										<integer>1</integer>
+										<key>BSD Minor</key>
+										<integer>1</integer>
+										<key>BSD Name</key>
+										<string>disk0s1</string>
+										<key>Ejectable</key>
+										<false/>
+										<key>IOObjectClass</key>
+										<string>IOMedia</string>
+										<key>IORegistryEntryChildren</key>
+										<array>
+											<dict>
+												<key>IOObjectClass</key>
+												<string>AppleAPFSContainerScheme</string>
+												<key>IORegistryEntryChildren</key>
+												<array>
+													<dict>
+														<key>BSD Major</key>
+														<integer>1</integer>
+														<key>BSD Minor</key>
+														<integer>3</integer>
+														<key>BSD Name</key>
+														<string>disk1</string>
+														<key>Ejectable</key>
+														<false/>
+														<key>IOObjectClass</key>
+														<string>AppleAPFSMedia</string>
+														<key>IORegistryEntryChildren</key>
+														<array>
+															<dict>
+																<key>IOObjectClass</key>
+																<string>AppleAPFSContainer</string>
+																<key>IORegistryEntryChildren</key>
+																<array>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>5</integer>
+																		<key>BSD Name</key>
+																		<string>disk1s1</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967814</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>524288000</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>4</integer>
+																		<key>BSD Name</key>
+																		<string>disk1s2</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967815</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>524288000</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>7</integer>
+																		<key>BSD Name</key>
+																		<string>disk1s3</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967816</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>524288000</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>6</integer>
+																		<key>BSD Name</key>
+																		<string>disk1s4</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967817</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>524288000</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																</array>
+																<key>IORegistryEntryID</key>
+																<integer>4294967804</integer>
+															</dict>
+														</array>
+														<key>IORegistryEntryID</key>
+														<integer>4294967796</integer>
+														<key>Preferred Block Size</key>
+														<integer>4096</integer>
+														<key>Removable</key>
+														<false/>
+														<key>Size</key>
+														<integer>524288000</integer>
+														<key>Whole</key>
+														<true/>
+														<key>Writable</key>
+														<true/>
+													</dict>
+												</array>
+												<key>IORegistryEntryID</key>
+												<integer>4294967792</integer>
+											</dict>
+										</array>
+										<key>IORegistryEntryID</key>
+										<integer>4294967784</integer>
+										<key>Preferred Block Size</key>
+										<integer>512</integer>
+										<key>Removable</key>
+										<false/>
+										<key>Size</key>
+										<integer>524288000</integer>
+										<key>Whole</key>
+										<false/>
+										<key>Writable</key>
+										<true/>
+									</dict>
+									<dict>
+										<key>BSD Major</key>
+										<integer>1</integer>
+										<key>BSD Minor</key>
+										<integer>2</integer>
+										<key>BSD Name</key>
+										<string>disk0s2</string>
+										<key>Ejectable</key>
+										<false/>
+										<key>IOObjectClass</key>
+										<string>IOMedia</string>
+										<key>IORegistryEntryChildren</key>
+										<array>
+											<dict>
+												<key>IOObjectClass</key>
+												<string>AppleAPFSContainerScheme</string>
+												<key>IORegistryEntryChildren</key>
+												<array>
+													<dict>
+														<key>BSD Major</key>
+														<integer>1</integer>
+														<key>BSD Minor</key>
+														<integer>8</integer>
+														<key>BSD Name</key>
+														<string>disk2</string>
+														<key>Ejectable</key>
+														<false/>
+														<key>IOObjectClass</key>
+														<string>AppleAPFSMedia</string>
+														<key>IORegistryEntryChildren</key>
+														<array>
+															<dict>
+																<key>IOObjectClass</key>
+																<string>AppleAPFSContainer</string>
+																<key>IORegistryEntryChildren</key>
+																<array>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>10</integer>
+																		<key>BSD Name</key>
+																		<string>disk2s1</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryChildren</key>
+																		<array>
+																			<dict>
+																				<key>BSD Major</key>
+																				<integer>1</integer>
+																				<key>BSD Minor</key>
+																				<integer>15</integer>
+																				<key>BSD Name</key>
+																				<string>disk2s1s1</string>
+																				<key>Ejectable</key>
+																				<false/>
+																				<key>IOObjectClass</key>
+																				<string>AppleAPFSSnapshot</string>
+																				<key>IORegistryEntryID</key>
+																				<integer>4294967845</integer>
+																				<key>Preferred Block Size</key>
+																				<integer>4096</integer>
+																				<key>Removable</key>
+																				<false/>
+																				<key>Size</key>
+																				<integer>128475672576</integer>
+																				<key>Whole</key>
+																				<false/>
+																				<key>Writable</key>
+																				<false/>
+																			</dict>
+																		</array>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967826</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>128475672576</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>9</integer>
+																		<key>BSD Name</key>
+																		<string>disk2s2</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967827</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>128475672576</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>12</integer>
+																		<key>BSD Name</key>
+																		<string>disk2s3</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967828</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>128475672576</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>13</integer>
+																		<key>BSD Name</key>
+																		<string>disk2s4</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967829</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>128475672576</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>11</integer>
+																		<key>BSD Name</key>
+																		<string>disk2s5</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967830</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>128475672576</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																	<dict>
+																		<key>BSD Major</key>
+																		<integer>1</integer>
+																		<key>BSD Minor</key>
+																		<integer>14</integer>
+																		<key>BSD Name</key>
+																		<string>disk2s6</string>
+																		<key>Ejectable</key>
+																		<false/>
+																		<key>IOObjectClass</key>
+																		<string>AppleAPFSVolume</string>
+																		<key>IORegistryEntryID</key>
+																		<integer>4294967831</integer>
+																		<key>Preferred Block Size</key>
+																		<integer>4096</integer>
+																		<key>Removable</key>
+																		<false/>
+																		<key>Size</key>
+																		<integer>128475672576</integer>
+																		<key>Whole</key>
+																		<false/>
+																		<key>Writable</key>
+																		<true/>
+																	</dict>
+																</array>
+																<key>IORegistryEntryID</key>
+																<integer>4294967813</integer>
+															</dict>
+														</array>
+														<key>IORegistryEntryID</key>
+														<integer>4294967805</integer>
+														<key>Preferred Block Size</key>
+														<integer>4096</integer>
+														<key>Removable</key>
+														<false/>
+														<key>Size</key>
+														<integer>128475672576</integer>
+														<key>Whole</key>
+														<true/>
+														<key>Writable</key>
+														<true/>
+													</dict>
+												</array>
+												<key>IORegistryEntryID</key>
+												<integer>4294967794</integer>
+											</dict>
+										</array>
+										<key>IORegistryEntryID</key>
+										<integer>4294967785</integer>
+										<key>Preferred Block Size</key>
+										<integer>512</integer>
+										<key>Removable</key>
+										<false/>
+										<key>Size</key>
+										<integer>128475672576</integer>
+										<key>Whole</key>
+										<false/>
+										<key>Writable</key>
+										<true/>
+									</dict>
+								</array>
+								<key>IORegistryEntryID</key>
+								<integer>4294967741</integer>
+							</dict>
+						</array>
+						<key>IORegistryEntryID</key>
+						<integer>4294967732</integer>
+						<key>Preferred Block Size</key>
+						<integer>512</integer>
+						<key>Removable</key>
+						<false/>
+						<key>Size</key>
+						<integer>129000000000</integer>
+						<key>Whole</key>
+						<true/>
+						<key>Writable</key>
+						<true/>
+					</dict>
+				</array>
+				<key>IORegistryEntryID</key>
+				<integer>4294967730</integer>
+			</dict>
+		</array>
+		<key>IORegistryEntryID</key>
+		<integer>4294967729</integer>
+		<key>Protocol Characteristics</key>
+		<dict>
+			<key>Physical Interconnect Location</key>
+			<string>Internal</string>
+		</dict>
+	</dict>
+	<dict>
+		<key>Device Characteristics</key>
+		<dict>
+			<key>Product Name</key>
+			<string>Disk Image</string>
+			<key>Product Revision Level</key>
+			<string>671.140.2</string>
+			<key>Vendor Name</key>
+			<string>Apple</string>
+		</dict>
+		<key>IOObjectClass</key>
+		<string>IODiskImageBlockStorageDeviceOutKernel</string>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>IOObjectClass</key>
+				<string>IOBlockStorageDriver</string>
+				<key>IORegistryEntryChildren</key>
+				<array>
+					<dict>
+						<key>BSD Major</key>
+						<integer>1</integer>
+						<key>BSD Minor</key>
+						<integer>16</integer>
+						<key>BSD Name</key>
+						<string>disk3</string>
+						<key>Ejectable</key>
+						<true/>
+						<key>IOObjectClass</key>
+						<string>IOMedia</string>
+						<key>IORegistryEntryID</key>
+						<integer>4294968193</integer>
+						<key>Preferred Block Size</key>
+						<integer>512</integer>
+						<key>Removable</key>
+						<true/>
+						<key>Size</key>
+						<integer>67108864</integer>
+						<key>Whole</key>
+						<true/>
+						<key>Writable</key>
+						<true/>
+					</dict>
+				</array>
+				<key>IORegistryEntryID</key>
+				<integer>4294968192</integer>
+			</dict>
+		</array>
+		<key>IORegistryEntryID</key>
+		<integer>4294968191</integer>
+		<key>Protocol Characteristics</key>
+		<dict>
+			<key>Physical Interconnect</key>
+			<string>Virtual Interface</string>
+			<key>Physical Interconnect Location</key>
+			<string>File</string>
+		</dict>
+	</dict>
+</array>
+</plist>

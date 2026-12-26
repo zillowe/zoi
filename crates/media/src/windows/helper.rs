@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::{Error, ErrorKind};
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
@@ -30,6 +30,10 @@ pub const ARGUMENT: &str = "--elevated-writer";
 /// How often to look whether the writing process is there.
 const PAUSE: Duration = Duration::from_millis(50);
 
+/// How long the writing process may take to open the pipes. It starts when
+/// the user has answered Windows, so nobody has to hurry.
+const LIMIT: Duration = Duration::from_mins(1);
+
 /// The names of the pipes: what the window says, and what it hears.
 fn names(end: &str) -> (String, String) {
     let name = format!(r"\\.\pipe\zoios-media-writer-{end}");
@@ -41,11 +45,15 @@ fn failed(error: Error) -> WriteError {
     WriteError::Drive(DriveError::from(error))
 }
 
-/// Waits until `process` has opened `pipe`.
+/// Waits until `process` has opened `pipe`, but not for ever.
 fn wait_for(process: &Process, pipe: &File) -> Result<(), Error> {
+    let since = Instant::now();
     while !system::is_connected(pipe)? {
         if !process.is_running() {
             return Err(Error::other("the writing process ended"));
+        }
+        if since.elapsed() > LIMIT {
+            return Err(Error::other("the writing process does not answer"));
         }
         std::thread::sleep(PAUSE);
     }
@@ -79,8 +87,12 @@ pub(super) fn write(
     job: &Job,
     start: impl FnOnce(&str) -> Result<Process, Error>
 ) -> Result<(), WriteError> {
-    // The other process looks again. This is so that nobody is asked for
-    // nothing.
+    // Both processes look, and neither may leave it to the other. A user who
+    // is no administrator allows this with the account of one. The writing
+    // process then runs as that account and sees its home: only here is it
+    // known that the drive does not hold the home of the user. The other one
+    // looks again because it must not trust who started it, and because time
+    // passed while Windows asked. So it is told nothing about homes.
     let request = match request {
         Request::Write {
             image,

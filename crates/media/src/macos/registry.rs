@@ -188,6 +188,7 @@ fn disk(device: &Value) -> Option<Disk> {
     let about = device.get("Device Characteristics").unwrap_or(&empty);
     let protocol = device.get("Protocol Characteristics").unwrap_or(&empty);
     let how = protocol.text("Physical Interconnect");
+    let place = protocol.text("Physical Interconnect Location");
     let bus = match how {
         "USB" => Bus::Usb,
         "Secure Digital" => Bus::Card,
@@ -199,7 +200,11 @@ fn disk(device: &Value) -> Option<Disk> {
             .iter()
             .filter_map(|entry| number_of(entry.text("BSD Name")))
             .collect(),
-        image: how.is_empty() || how == "Virtual Interface",
+        // The disk of a virtual Mac does not say how it is connected, only
+        // that it is inside.
+        image: how == "Virtual Interface"
+            || place == "File"
+            || (how.is_empty() && place != "Internal"),
         identity: Identity {
             path: format!("/dev/{name}"),
             // It is what tells two sticks of a kind apart.
@@ -380,41 +385,23 @@ mod tests {
         )
     }
 
-    /// The whole answer of `ioreg`.
-    fn answer(devices: &[String]) -> String {
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist \
-             PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
-             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist \
-             version=\"1.0\"><array>{}</array></plist>",
-            devices.concat()
-        )
+    /// What `ioreg` said on a virtual Mac with macOS 15, without what is not
+    /// read. The system is on `disk0`, whose APFS containers are `disk1` and
+    /// `disk2`; `disk3` is an image that `hdiutil` attached.
+    const REAL: &str = include_str!("../../testdata/macos-ioreg.plist");
+
+    /// [`REAL`], with `more` devices after its own.
+    fn with(more: &[String]) -> String {
+        let (start, end) = REAL.rsplit_once("</array>").expect("a list");
+        format!("{start}{}</array>{end}", more.concat())
     }
 
-    /// A Mac: its disk with an APFS container (`disk3`), an image (`disk5`)
-    /// and a stick (`disk4`).
+    /// The Mac of [`REAL`] with a stick (`disk4`), and a reader without a
+    /// card. Those two are made up.
     fn mac() -> Vec<Disk> {
-        let volumes =
-            entry("disk3s1", 7, false, "") + &entry("disk3s5", 8, false, "");
-        let container = entry("disk3", 6, true, &volumes);
-        let store = entry("disk0s2", 2, false, &container);
-        read(&answer(&[
-            storage(
-                "Apple Fabric",
-                "APPLE SSD",
-                &entry("disk0", 0, true, &store)
-            ),
-            storage(
-                "USB",
-                "Stick",
-                &entry("disk4", 9, true, &entry("disk4s1", 10, false, ""))
-            ),
-            storage(
-                "Virtual Interface",
-                "Image",
-                &entry("disk5", 11, true, "")
-            ),
-            // A reader without a card.
+        let stick = entry("disk4", 17, true, &entry("disk4s1", 18, false, ""));
+        read(&with(&[
+            storage("USB", "Stick", &stick),
             storage("USB", "Reader", "")
         ]))
         .expect("it is an answer")
@@ -431,11 +418,19 @@ mod tests {
     /// The mounts of [`mac`].
     fn mounts() -> Vec<Mount> {
         vec![
-            mount("/dev/disk3s1s1", "/"),
+            // What the same Mac said.
+            mount("/dev/disk2s1s1", "/"),
             mount("devfs", "/dev"),
-            mount("/dev/disk3s5", "/System/Volumes/Data"),
+            mount("/dev/disk2s6", "/System/Volumes/VM"),
+            mount("/dev/disk2s2", "/System/Volumes/Preboot"),
+            mount("/dev/disk2s4", "/System/Volumes/Update"),
+            mount("/dev/disk1s2", "/System/Volumes/xarts"),
+            mount("/dev/disk1s1", "/System/Volumes/iSCPreboot"),
+            mount("/dev/disk1s3", "/System/Volumes/Hardware"),
+            mount("/dev/disk2s5", "/System/Volumes/Data"),
             mount("map auto_home", "/System/Volumes/Data/home"),
-            mount("/dev/disk5", "/private/var/run/cryptex"),
+            // And what is made up.
+            mount("/dev/disk3", "/private/var/run/cryptex"),
             mount("/dev/disk4s1", "/Volumes/PHOTOS"),
             mount("//me@nas/share", "/Volumes/share"),
         ]
@@ -456,7 +451,7 @@ mod tests {
     }
 
     /// Where the user's files are on [`mac`].
-    const HOME: Option<&str> = Some("/dev/disk3s5");
+    const HOME: Option<&str> = Some("/dev/disk2s5");
 
     #[test]
     fn only_the_stick_may_be_written() {
@@ -468,10 +463,10 @@ mod tests {
         };
         let drives = judge(&mac(), &places);
         let found: Vec<_> = drives.iter().map(refusal).collect();
-        assert_eq!(found, [Some(Refusal::System), None, Some(Refusal::System)]);
-        let stick = drives.get(1).expect("the stick");
+        assert_eq!(found, [Some(Refusal::System), Some(Refusal::System), None]);
+        let stick = drives.get(2).expect("the stick");
         assert_eq!(stick.identity.name(), "Some Stick");
-        assert_eq!(stick.identity.sequence, Some(4_294_970_009));
+        assert_eq!(stick.identity.sequence, Some(4_294_970_017));
         assert_eq!(stick.identity.size, 16_000_000_000);
         assert_eq!(stick.contents, ["PHOTOS"]);
         assert!(stick.removable && !stick.read_only);
@@ -481,7 +476,7 @@ mod tests {
     fn an_image_and_what_is_not_known_are_no_sticks() {
         // Nothing uses the image, as nobody mounted it.
         let mut mounts = mounts();
-        mounts.retain(|mount| mount.source != "/dev/disk5");
+        mounts.retain(|mount| mount.source != "/dev/disk3");
         assert_eq!(free(&mounts, HOME), ["/dev/disk4"]);
     }
 
@@ -496,7 +491,7 @@ mod tests {
         assert_eq!(free(&mounts(), home), Vec::<String>::new());
         // A Mac that was started from it.
         let mut started = mounts();
-        started.push(mount("/dev/disk3s1s1", "/Volumes/Macintosh HD"));
+        started.push(mount("/dev/disk2s1s1", "/Volumes/Macintosh HD"));
         started.first_mut().expect("the root").source =
             "/dev/disk4s1".to_string();
         assert_eq!(free(&started, HOME), Vec::<String>::new());
@@ -509,7 +504,7 @@ mod tests {
         assert_eq!(free(&mounts(), None), none);
         // No root, one that is on no disk, and one on an image.
         assert_eq!(free(mounts().get(1..).expect("more"), HOME), none);
-        for source in ["/dev/disk9s1", "apfs", "/dev/disk5"] {
+        for source in ["/dev/disk9s1", "apfs", "/dev/disk3"] {
             let mut strange = mounts();
             strange.first_mut().expect("the root").source = source.to_string();
             assert_eq!(free(&strange, HOME), none, "{source}");
@@ -521,7 +516,7 @@ mod tests {
         // The network and snapshots are no reason.
         let mut fine = mounts();
         fine.push(mount("//me@nas/home", "/opt/home"));
-        fine.push(mount("com.apple.os@/dev/disk3s5", "/opt/before"));
+        fine.push(mount("com.apple.os@/dev/disk2s5", "/opt/before"));
         assert_eq!(free(&fine, Some("//me@nas/home")), ["/dev/disk4"]);
     }
 
@@ -540,7 +535,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(holding(Image::None), [false; 3]);
-        assert_eq!(holding(Image::On("/dev/disk4s1")), [false, true, false]);
+        assert_eq!(holding(Image::On("/dev/disk4s1")), [false, false, true]);
         assert_eq!(holding(Image::On("//me@nas/share")), [false; 3]);
         assert_eq!(holding(Image::Unknown), [true; 3]);
     }
@@ -558,12 +553,36 @@ mod tests {
             assert!(read(text).is_err(), "{text}");
         }
         // One that cannot be told apart from another is left out.
-        let text = answer(&[storage(
-            "USB",
-            "Stick",
-            &entry("disk4", 9, true, "").replace("IORegistryEntryID", "No")
-        )]);
-        assert!(read(&text).is_err());
+        let stick = entry("disk4", 17, true, "");
+        let known = |stick| {
+            let text = with(&[storage("USB", "Stick", stick)]);
+            read(&text).expect("the others").len()
+        };
+        assert_eq!(known(&stick), 3);
+        assert_eq!(known(&stick.replace("IORegistryEntryID", "No")), 2);
+    }
+
+    #[test]
+    fn an_image_is_told_from_a_disk() {
+        let images = |text: &str| {
+            let disks = read(text).expect("it is an answer");
+            disks.iter().map(|disk| disk.image).collect::<Vec<_>>()
+        };
+        assert_eq!(images(REAL), [false, true]);
+        // One that says neither how nor where it is connected may be one.
+        let strange = REAL.replace("<string>Internal</string>", "<true/>");
+        assert_eq!(images(&strange), [true, true]);
+        for part in ["Virtual Interface", "File"] {
+            let half = REAL.replace(part, "Internal");
+            assert_eq!(images(&half), [false, true], "{part}");
+        }
+        // A Mac that is no virtual one.
+        let disk = [storage(
+            "Apple Fabric",
+            "APPLE SSD",
+            &entry("disk4", 17, true, "")
+        )];
+        assert_eq!(images(&with(&disk)), [false, true, false]);
     }
 
     #[test]

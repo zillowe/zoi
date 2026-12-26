@@ -268,9 +268,12 @@ switch ($Step) {
         # program itself. What Windows answers is kept.
         $env:ZOI_MEDIA_WRITER = (Resolve-Path $exe).Path
         $env:ZOI_MEDIA_ANSWERS = "$PWD\answers"
-        Invoke-Checked "cargo" (@("test") + $options + @(
-            "-p", "zoi-media", "--all-features", "--lib", "--target", $Target,
-            "--", "--include-ignored", "--nocapture"))
+        $test = @("test") + $options + @(
+            "-p", "zoi-media", "--all-features", "--lib", "--target", $Target)
+        Invoke-Checked "cargo" ($test + "--no-run")
+        Write-Host "--- The tests are built, now they run"
+        Invoke-Checked "cargo" ($test + @(
+            "--", "--include-ignored", "--nocapture", "--test-threads=1"))
     }
     "release" {
         Use-BuildTools

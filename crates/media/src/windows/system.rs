@@ -278,7 +278,8 @@ unsafe extern "system" fn add_page_file(
     1
 }
 
-/// The page files, by the names of their devices.
+/// The names of the page files. [`super::facts::page_file`] knows what they
+/// mean.
 pub(super) fn page_files() -> Result<Vec<String>> {
     let mut files = Vec::<String>::new();
     // SAFETY: the function fits the list it is given, which outlives the
@@ -500,4 +501,62 @@ pub(super) fn other_side(pipe: &File, server: bool) -> Result<u32> {
         return Err(ErrorKind::NotFound.into());
     }
     Ok(id)
+}
+
+/// Does `what` in this thread with the rights that the window has when
+/// nobody gave it more.
+#[cfg(test)]
+pub(super) fn as_a_normal_user<T>(what: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, LUA_TOKEN,
+        RevertToSelf, TOKEN_ALL_ACCESS
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken
+    };
+
+    /// Gives the thread its rights back.
+    struct Back;
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            // SAFETY: it takes nothing.
+            unsafe { RevertToSelf() };
+        }
+    }
+
+    let (mut own, mut less) = (null_mut(), null_mut());
+    // SAFETY: there is room for the handle.
+    let result = unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut own)
+    };
+    check(result).expect("the rights of this process");
+    // SAFETY: the handle is open, the empty lists have no entries, and there
+    // is room for the new handle.
+    let result = unsafe {
+        CreateRestrictedToken(
+            own,
+            LUA_TOKEN,
+            0,
+            null(),
+            0,
+            null(),
+            0,
+            null(),
+            &raw mut less
+        )
+    };
+    check(result).expect("fewer rights");
+    // SAFETY: both handles were made above, and nothing else has them.
+    let (_own, less) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(own),
+            OwnedHandle::from_raw_handle(less)
+        )
+    };
+    let _back = Back;
+    // SAFETY: the handle is open.
+    check(unsafe { ImpersonateLoggedOnUser(less.as_raw_handle()) })
+        .expect("the thread has fewer rights");
+    what()
 }

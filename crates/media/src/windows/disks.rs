@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::facts::{
     About, Disk, Place, Used, Volume, device_number, disk_numbers, diskpart,
-    extents, geometry, is_formatted, judge, number_of, path, place
+    extents, geometry, is_formatted, judge, number_of, page_file, path, place
 };
 use super::{helper, system};
 use crate::drive::{Drive, DriveError, Drives, Identity, OpenDrive, refusal};
@@ -175,11 +175,15 @@ fn used_by(path: &Path) -> Used {
 fn used() -> Vec<Used> {
     let mut used = vec![
         system::windows_folder().map_or(Used::Unknown, |path| used_by(&path)),
+        // In the writing process this can be the home of another account:
+        // see `helper::write`, which looked before.
         std::env::home_dir().map_or(Used::Unknown, |path| used_by(&path)),
         system::system_partition().map_or(Used::Unknown, Used::Device),
     ];
     match system::page_files() {
-        Ok(files) => used.extend(files.into_iter().map(Used::Device)),
+        Ok(files) => {
+            used.extend(files.iter().map(|name| page_file(name, used_by)));
+        }
         Err(_) => used.push(Used::Unknown)
     }
     used
@@ -307,7 +311,12 @@ fn run_diskpart(script: &str) -> Result<(), DriveError> {
     let mut child = Command::new(program)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        // The tests show what it says.
+        .stdout(if cfg!(test) {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null())
         .spawn()?;
     // Closed right after, which ends it if it still listens.
@@ -406,7 +415,7 @@ mod tests {
     use super::*;
     use crate::attached::{
         Image, SIZE, VirtualDisk, alone, attach, be_a_stick,
-        from_first_to_last, keep_answer, start, the_system_is_refused
+        from_first_to_last, keep_answer, start, step, the_system_is_refused
     };
     use crate::windows::system::Process;
 
@@ -450,7 +459,15 @@ mod tests {
         }
 
         fn detach(&self) {
-            self.tell("select vdisk file=FILE\r\ndetach vdisk");
+            for _ in 0..10 {
+                self.tell("select vdisk file=FILE\r\ndetach vdisk");
+                // Until that is done, nobody else may write the file.
+                if OpenOptions::new().write(true).open(&self.file).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            println!("{} is still attached", self.file.display());
         }
 
         fn place(&self, label: &str) -> PathBuf {
@@ -504,11 +521,55 @@ mod tests {
         from_first_to_last(&drives, &Vhd::new());
     }
 
+    /// The window has no special rights, unlike CI's user. What it is told
+    /// must be enough to offer a stick, and to refuse the system's drive.
+    #[test]
+    #[ignore = "attaches a disk: for CI's machines"]
+    fn a_normal_user_is_offered_the_stick() {
+        let _alone = alone();
+        let vhd = Vhd::new();
+        let drives = Disks::new();
+        let path = attach(&drives, &vhd);
+        be_a_stick(Some(&path));
+        let all = drives.list(None).expect("the drives");
+        step("asking without special rights");
+        let (seen, text, opened) = system::as_a_normal_user(|| {
+            let text = format!("{:#?}\n{:#?}\n", used(), volumes());
+            (drives.list(None), text, open(&path, 0).is_ok())
+        });
+        println!("{text}");
+        keep_answer("windows-user.txt", text.as_bytes());
+        assert!(!opened, "it still has special rights");
+        let seen = seen.expect("the drives");
+        assert_eq!(seen, all);
+        for drive in seen {
+            assert_eq!(refusal(&drive).is_none(), drive.identity.path == path);
+        }
+    }
+
     #[test]
     #[ignore = "asks to write the system's disk: for CI's machines"]
     fn the_systems_own_drive_is_refused() {
         let _alone = alone();
-        the_system_is_refused(&Disks::new());
+        let drives = Disks::new();
+        the_system_is_refused(&drives);
+        step("refusing it before Windows asks");
+        // The window refuses it itself, and Windows asks nobody. What the
+        // user's own files are on is known only there.
+        let system = drives.list(None).expect("the drives");
+        let system = system.iter().find(|drive| drive.system);
+        let drive = system.expect("the system's drive");
+        let restore = Request::Restore {
+            drive: drive.identity.clone(),
+            label: "NEVER".to_string()
+        };
+        for request in [Image::new().to(drive), restore] {
+            let result = helper::write(drives, &request, &Job::new(), |_| {
+                panic!("the writing process was started")
+            });
+            let refused = WriteError::Refused(crate::drive::Refusal::System);
+            assert_eq!(result, Err(refused));
+        }
     }
 
     #[test]
@@ -560,6 +621,7 @@ mod tests {
         let request = image.to(&drive);
 
         // The program itself, which knows of no such sticks.
+        step("starting the program as the writing process");
         let program = std::env::var_os("ZOI_MEDIA_WRITER")
             .expect("ZOI_MEDIA_WRITER names the program");
         let result = helper::write(drives, &request, &Job::new(), |end| {
@@ -573,6 +635,7 @@ mod tests {
         assert!(start(&vhd, 1 << 20) == vec![0; 1 << 20]);
 
         // This test program, which does.
+        step("starting this test as the writing process");
         let job = Job::new();
         let result = helper::write(drives, &request, &job, |end| {
             let id = std::process::id();
@@ -605,6 +668,7 @@ mod tests {
         if window == std::process::id() {
             return;
         }
+        step("writing for the other process");
         be_a_stick(Some(&path));
         assert!(helper::run(&end, window).expect("it can talk"));
     }

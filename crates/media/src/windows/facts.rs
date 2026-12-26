@@ -5,6 +5,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use crate::drive::{Bus, Drive, Identity};
 
@@ -164,6 +165,31 @@ pub(super) fn place(place: &str) -> Place {
         Some(server) => format!(r"\\{server}"),
         None => rest.to_string()
     })
+}
+
+/// What the page file `name` is on, which `used_by` says of a path.
+///
+/// Windows calls it `C:\pagefile.sys`, although its documentation promises
+/// the name of the device.
+pub(super) fn page_file(
+    name: &str,
+    used_by: impl FnOnce(&Path) -> Used
+) -> Used {
+    if is_on(name, r"\Device") {
+        return Used::Device(name.to_string());
+    }
+    let path = name.strip_prefix(r"\??\").unwrap_or(name);
+    match path.as_bytes() {
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => {
+            match used_by(Path::new(path)) {
+                // No page file is on the network: the letter means something
+                // else to this user than to Windows.
+                Used::Elsewhere => Used::Unknown,
+                used => used
+            }
+        }
+        _ => Used::Unknown
+    }
 }
 
 /// Whether the file or device `path` is on the device `device`.
@@ -357,6 +383,71 @@ mod tests {
         assert_eq!(short.expect("whole").model, "");
     }
 
+    /// What Windows Server 2022 said about the disk of a virtual computer,
+    /// and about an attached image: the start of a
+    /// `STORAGE_DEVICE_DESCRIPTOR`, after which there are only zeros.
+    const REAL: [&str; 2] = [
+        "280000008c010000000000012800000031000000420000004700000\
+         00a0000000000000000000000476f6f676c6520200050657273697374656e74446973\
+         6b2020003120202000",
+        "280000008c010000000000012800000031000000420000000000000\
+         00f00000000000000000000004d73667420202020005669727475616c204469736b20\
+         20202000312e3020"
+    ];
+
+    #[test]
+    fn real_disks_describe_themselves() {
+        let read = |text: &str| {
+            let mut bytes = hex::decode(text).expect("bytes");
+            bytes.resize(396, 0);
+            About::read(&bytes).expect("whole")
+        };
+        let about = |vendor: &str, model: &str| About {
+            vendor: vendor.to_string(),
+            model: model.to_string(),
+            serial: String::new(),
+            bus: Bus::Other,
+            removable: false
+        };
+        assert_eq!(
+            REAL.map(read),
+            [
+                about("Google", "PersistentDisk"),
+                about("Msft", "Virtual Disk")
+            ]
+        );
+        // The start of the first one's DISK_GEOMETRY_EX, and its
+        // STORAGE_DEVICE_NUMBER.
+        let bytes = hex::decode(
+            "3e260000000000000c000000ff0000003f00000000020000000000c012000000"
+        );
+        assert_eq!(
+            geometry(&bytes.expect("bytes")),
+            Some((512, 80_530_636_800))
+        );
+        let bytes = hex::decode("070000000100000000000000").expect("bytes");
+        assert_eq!(device_number(&bytes), Some(1));
+    }
+
+    #[test]
+    fn page_files_are_found() {
+        let used_by = |path: &Path| {
+            assert_eq!(path, Path::new(r"C:\pagefile.sys"));
+            Used::Volume("it".to_string())
+        };
+        // As Windows says it, and as it may.
+        for name in [r"C:\pagefile.sys", r"\??\C:\pagefile.sys"] {
+            let found = page_file(name, used_by);
+            assert_eq!(found, Used::Volume("it".to_string()), "{name}");
+        }
+        let device = r"\Device\HarddiskVolume3\pagefile.sys";
+        let found = page_file(device, used_by);
+        assert_eq!(found, Used::Device(device.to_string()));
+        for name in ["", "pagefile.sys", r"\pagefile.sys", r"\\nas\x", "C:"] {
+            assert_eq!(page_file(name, used_by), Used::Unknown, "{name}");
+        }
+    }
+
     #[test]
     fn numbers_are_read_where_they_are() {
         let mut bytes = vec![0; 32];
@@ -488,6 +579,21 @@ mod tests {
             let mut system = system();
             system.push(used.clone());
             assert_eq!(free(&system), [], "{used:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_file_that_is_not_found_leaves_nothing_free() {
+        let free_with = |letter: Used| {
+            let mut system = system();
+            system.push(page_file(r"C:\pagefile.sys", |_| letter));
+            free(&system)
+        };
+        let volume = |number| Used::Volume(format!(r"\\?\Volume{{{number}}}\"));
+        assert_eq!(free_with(volume(12)), [Some(1), Some(2)]);
+        assert_eq!(free_with(volume(3)), [Some(2)]);
+        for letter in [Used::Unknown, Used::Elsewhere, volume(9)] {
+            assert_eq!(free_with(letter.clone()), [], "{letter:?}");
         }
     }
 
