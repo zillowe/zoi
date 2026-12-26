@@ -57,6 +57,11 @@ const NOT_FOR_KERNEL: i32 = 77;
 /// firmware's `db`. Linux itself does not.
 const TRUSTS_FIRMWARE_KEYS: &str = "CONFIG_MODULE_SIG_PLATFORM_KEYRING=y";
 
+/// The options of a kernel that under Secure Boot refuses modules without a
+/// signature it trusts, whatever its command line says.
+const LOCKED_BY_FIRMWARE: [&str; 2] =
+    [crate::security::LOCKS_ITSELF, "CONFIG_IMA_ARCH_POLICY=y"];
+
 /// Runs `dkms` with an action, a module and a kernel version, and returns
 /// its exit code.
 type Runner<'a> = &'a mut dyn FnMut(&str, &Source, &str) -> Result<Option<i32>>;
@@ -119,13 +124,15 @@ pub(crate) fn transaction_touched(files: &[String]) -> bool {
 /// where they are missing or out of date, and removes those whose package is
 /// gone. They are signed with `key`.
 ///
-/// `cmdline` is the kernel command line: under lockdown Linux only loads
-/// modules signed with a key it trusts itself, so there a module it would
-/// refuse is left out, rather than used in place of the kernel's own.
+/// `cmdline` is the kernel command line and `secure_boot` whether the system
+/// starts under Secure Boot: under lockdown Linux only loads modules signed
+/// with a key it trusts itself, so there a module it would refuse is left
+/// out, rather than used in place of the kernel's own.
 pub(crate) fn sync(
     root: &Path,
     kernels: &[String],
     cmdline: &str,
+    secure_boot: bool,
     key: Option<&SigningKey>
 ) -> Outcome {
     if !root.join(TREE).is_dir() && sources(root).is_empty() {
@@ -136,6 +143,7 @@ pub(crate) fn sync(
         root,
         kernels,
         cmdline,
+        secure_boot,
         key,
         available,
         &mut |action, source, kernel| {
@@ -181,13 +189,24 @@ fn sync_with(
     root: &Path,
     kernels: &[String],
     cmdline: &str,
+    secure_boot: bool,
     key: Option<&SigningKey>,
     available: bool,
     run: Runner<'_>
 ) -> Outcome {
     let mut outcome = Outcome::default();
     let sources = sources(root);
-    let locked = locks_modules(cmdline);
+    let by_cmdline = locks_modules(cmdline);
+    let by_firmware = |kernel: &str| {
+        secure_boot
+            && LOCKED_BY_FIRMWARE
+                .iter()
+                .any(|option| crate::kernel::has_option(root, kernel, option))
+    };
+    let is_locked_out = |kernel: &str| {
+        (by_cmdline || by_firmware(kernel))
+            && !trusts_modules(root, kernel, key)
+    };
 
     // --- What goes ---
     for built in all_built(root) {
@@ -196,7 +215,7 @@ fn sync_with(
         let kept = is_kept(root, &built.kernel);
         let source_gone = !sources.iter().any(|s| s.name == built.name)
             && !version_dir(root, &built).join("source").is_dir();
-        let refused = locked && !trusts_modules(root, &built.kernel, key);
+        let refused = is_locked_out(&built.kernel);
         if source_gone || refused || !(has_kernel || kept) {
             remove(root, &built, &mut outcome);
         }
@@ -216,15 +235,27 @@ fn sync_with(
         {
             continue;
         }
-        if locked && !trusts_modules(root, kernel, key) {
-            outcome.warnings.push(format!(
-                "kernel {kernel} runs locked down (lockdown= on its command \
-                 line, which Secure Boot turns on) and only loads modules \
-                 signed with a key built into it, so {} is not used with it. \
-                 To use it, set lockdown = \"off\" in security({{...}}) in \
-                 system.lua",
-                names(&wanted)
-            ));
+        if is_locked_out(kernel) {
+            let names = names(&wanted);
+            outcome.warnings.push(if by_firmware(kernel) {
+                format!(
+                    "Secure Boot is on, so kernel {kernel} only loads modules \
+                     signed with a key it trusts, which this machine's is \
+                     not: {names} is not used with it. To use it, take a \
+                     kernel that accepts the machine's key \
+                     ({TRUSTS_FIRMWARE_KEYS}, as @core/linux has since \
+                     7.3.10.parlex.2), or turn Secure Boot off in the \
+                     firmware's settings"
+                )
+            } else {
+                format!(
+                    "kernel {kernel} runs locked down (lockdown= or \
+                     module.sig_enforce on its command line) and only loads \
+                     modules signed with a key built into it, so {names} is \
+                     not used with it. To use it, set lockdown = \"off\" in \
+                     security({{...}}) in system.lua"
+                )
+            });
             continue;
         }
         let outdated: Vec<(&Source, Option<String>)> = wanted
@@ -546,9 +577,8 @@ fn trusts_modules(root: &Path, kernel: &str, key: Option<&SigningKey>) -> bool {
             .flatten()
             .flatten()
             .any(|file| has_line(&file.path(), &own_key));
-    let config = root.join(MODULES_DIR).join(kernel).join("build/.config");
     own || (key.is_some()
-        && has_line(&config, &|line| line == TRUSTS_FIRMWARE_KEYS))
+        && crate::kernel::has_option(root, kernel, TRUSTS_FIRMWARE_KEYS))
 }
 
 /// The module sources of the system under `root`, the newest version of
@@ -1057,12 +1087,24 @@ mod tests {
     /// Runs [`sync_with`] for kernel `K`, with builds failing when `fail`.
     /// Returns what it did and the actions `dkms` was run with.
     fn run(root: &Path, cmdline: &str, fail: bool) -> (Outcome, Vec<String>) {
+        run_with(root, cmdline, false, None, fail)
+    }
+
+    /// [`run`], under Secure Boot or not and with the machine's `key`.
+    fn run_with(
+        root: &Path,
+        cmdline: &str,
+        secure_boot: bool,
+        key: Option<&SigningKey>,
+        fail: bool
+    ) -> (Outcome, Vec<String>) {
         let mut ran = Vec::new();
         let outcome = sync_with(
             root,
             &["K".to_string()],
             cmdline,
-            None,
+            secure_boot,
+            key,
             true,
             &mut |action, source, kernel| {
                 ran.push(format!("{action} {}", source.version));
@@ -1143,6 +1185,7 @@ mod tests {
                     root,
                     &["K".to_string()],
                     "",
+                    false,
                     None,
                     true,
                     &mut |action, source, kernel| {
@@ -1236,6 +1279,43 @@ mod tests {
 
         assert!(!locks_modules("quiet lockdown=integrity lockdown=none"));
         assert!(locks_modules("module.sig_enforce=1"));
+    }
+
+    #[test]
+    fn under_secure_boot_only_the_kernels_configuration_counts() {
+        let key = SigningKey {
+            key: PathBuf::from("/k"),
+            cert: PathBuf::from("/c")
+        };
+        let built = ["build 3.1.1", "install 3.1.1"];
+        for locks in LOCKED_BY_FIRMWARE {
+            let root = system("3.1.1");
+            let root = root.path();
+            let config = "usr/lib/modules/K/config";
+            put(root, config, &format!("{locks}\n"));
+            // It locks itself down, and does not take the machine's key.
+            let (outcome, ran) = run_with(root, "", true, Some(&key), false);
+            assert_eq!(ran, Vec::<String>::new());
+            assert!(
+                outcome.warnings.iter().any(|w| w.contains("firmware")),
+                "{outcome:?}"
+            );
+            // Without Secure Boot any module loads.
+            let (outcome, ran) = run_with(root, "", false, Some(&key), false);
+            assert_eq!(ran, built);
+            assert!(outcome.warnings.is_empty(), "{outcome:?}");
+            // It goes when Secure Boot is turned on...
+            run_with(root, "", true, Some(&key), false);
+            assert_eq!(read(root, ADDED), None);
+            // ...unless the kernel takes the machine's key.
+            put(root, config, &format!("{locks}\n{TRUSTS_FIRMWARE_KEYS}\n"));
+            let (outcome, ran) = run_with(root, "", true, Some(&key), false);
+            assert_eq!(ran, built);
+            assert!(outcome.warnings.is_empty(), "{outcome:?}");
+            // Not signed at all it is refused all the same.
+            run_with(root, "", true, None, false);
+            assert_eq!(read(root, ADDED), None);
+        }
     }
 
     #[test]

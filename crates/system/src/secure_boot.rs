@@ -288,7 +288,6 @@ pub struct Policy {
     pub sign: bool,
     /// Secure Boot is (or is to be) enforced for the system: asked for
     /// with `enabled = true`, or reported by the firmware it runs on.
-    /// `lockdown = "auto"` follows it.
     pub enforced: bool,
     /// Signing is required: Secure Boot is enforced on the running system,
     /// so a boot file left unsigned would not boot. A missing key and
@@ -347,6 +346,18 @@ impl Policy {
             sign,
             enforced,
             required
+        }
+    }
+
+    /// Whether the system under `root` starts under Secure Boot: the running
+    /// one when the firmware says so, another one when it is to be enforced
+    /// there.
+    #[must_use]
+    pub fn starts_secured(&self, root: &Path) -> bool {
+        if root == Path::new("/") {
+            self.state == SecureBootState::Enabled
+        } else {
+            self.enforced
         }
     }
 

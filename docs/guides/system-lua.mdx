@@ -202,7 +202,7 @@ kernel lockdown.
 | :--------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `access_control` | `string`  | `"selinux"`, `"apparmor"` or `"none"` (since Zoi 1.40). Optional: `"selinux"` for Parlex Linux (`ID=parlex` in `os-release`), nothing elsewhere.               |
 | `apparmor`       | `boolean` | The setting before Zoi 1.40, still read when `access_control` is not there: `true` is `"apparmor"`, `false` is `"none"`.                                       |
-| `lockdown`       | `string`  | `"auto"` (the default): `lockdown=integrity` when Secure Boot is enforced, nothing otherwise. `"off"`, `"integrity"` or `"confidentiality"` set it explicitly. |
+| `lockdown`       | `string`  | `"auto"` (the default): on (integrity) when Secure Boot is, off otherwise. `"integrity"` or `"confidentiality"` turn it on always. `"off"` see below.         |
 
 ```lua
 security({
@@ -246,10 +246,19 @@ Lockdown keeps root from changing the running kernel (`integrity`: no unsigned
 modules, no `/dev/mem`, no kexec of unsigned kernels, no hibernation) or also
 from reading its memory (`confidentiality`). It is only worth it with Secure
 Boot, which keeps the kernel and its command line from being replaced, so
-`"auto"` turns it on exactly when Secure Boot is enforced (see below).
-Hibernation does not work under lockdown, and
-[modules built with DKMS](/docs/zds/zoi/zoios#modules-built-with-dkms) are usually not
-used.
+`"auto"` turns it on exactly when Secure Boot is on in the firmware. Hibernation
+does not work under lockdown, and
+[modules built with DKMS](/docs/zds/zoi/zoios#modules-built-with-dkms) need a key
+the kernel trusts.
+
+Parlex's kernels since `7.3.10.parlex.2` lock themselves down under Secure Boot
+(`CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT=y`), as Fedora's do, so `"auto"` adds
+nothing to their command line. For other kernels it adds `lockdown=integrity`.
+
+`"off"` puts no `lockdown=` on the command line. It cannot undo the lockdown of a
+kernel that locks itself down: `zoi system apply` and
+`zoi system secure-boot status` warn about that. To run such a kernel without
+lockdown, turn Secure Boot off in the firmware's settings.
 
 Parameters already in `kernel_params` win: an `lsm=`, `apparmor=`, `selinux=` or
 `lockdown=` there is never doubled or overridden.

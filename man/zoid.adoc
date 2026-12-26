@@ -202,8 +202,8 @@ Zoidberg's dracut hook leaves the work to it. The pipeline is:
   installed kernel with *dkms*(8), into `updates/dkms` of its module tree, where
   they are missing or out of date, and remove those whose package is gone. They
   are signed when the boot chain is. A build that fails is a warning: the kernel
-  keeps the version before, or its own module. Under kernel lockdown a module is
-  left out unless the kernel trusts its key.
+  keeps the version before, or its own module. Under Secure Boot or
+  kernel lockdown a module is left out unless the kernel trusts its key.
 - Regenerate the initramfs with whichever generator is installed: *dracut*,
   *mkinitcpio* or *booster*. On the running system one is kept when nothing it is
   made from has changed (the record is in `/var/lib/zoi/initramfs`).

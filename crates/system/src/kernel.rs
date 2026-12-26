@@ -1772,6 +1772,16 @@ pub fn kernels_with_modules(root: &Path) -> Result<Vec<KernelImage>> {
     Ok(kernels)
 }
 
+/// Whether kernel `version` was built with the line `option` in its
+/// configuration, which its package or its headers' has.
+pub(crate) fn has_option(root: &Path, version: &str, option: &str) -> bool {
+    let tree = root.join(MODULES_DIR).join(version);
+    ["config", "build/.config"].iter().any(|file| {
+        fs::read_to_string(tree.join(file))
+            .is_ok_and(|text| text.lines().any(|line| line.trim() == option))
+    })
+}
+
 /// Returns true when the program `binary` exists under `root` or on the host
 /// `PATH`.
 pub(crate) fn has_binary(root: &Path, binary: &str) -> bool {
@@ -2134,6 +2144,8 @@ pub struct BootSettings {
     pub bootloader: Option<crate::config::BootloaderConfig>,
     /// The `secure_boot({...})` block, when the configuration has one.
     pub secure_boot: Option<crate::config::SecureBootConfig>,
+    /// The `lockdown` of `security({...})`.
+    pub lockdown: crate::config::Lockdown,
     /// Why these are not the system's settings, when they cannot be read:
     /// the boot files must stay as they are then, as a menu written without
     /// them does not start the system.
@@ -2153,6 +2165,7 @@ impl BootSettings {
             cmdline: crate::security::cmdline_for(root, config),
             bootloader: config.bootloader.clone(),
             secure_boot: config.secure_boot.clone(),
+            lockdown: crate::security::lockdown_setting(config),
             problem: None,
             denied: false
         }
@@ -2414,8 +2427,13 @@ fn regenerate_with(
     };
 
     // --- modules built on this machine ---
-    let modules =
-        crate::dkms::sync(root, &versions, &boot.cmdline, signing.as_ref());
+    let modules = crate::dkms::sync(
+        root,
+        &versions,
+        &boot.cmdline,
+        policy.starts_secured(root),
+        signing.as_ref()
+    );
     report.modules_built = modules.built;
     report.warnings.extend(modules.warnings);
     let changed: Vec<String> = modules.changed.into_iter().collect();

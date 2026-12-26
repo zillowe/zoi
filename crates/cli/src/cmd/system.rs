@@ -1912,6 +1912,11 @@ fn print_secure_boot_status() {
     {
         println!("{} {}", "Lockdown:".bold(), lockdown.trim());
     }
+    if let Some(note) =
+        zoi_system::security::lockdown_note(&root, boot.lockdown, &policy)
+    {
+        println!("{} {note}", "Warning:".yellow());
+    }
     let no_settings = if boot.denied {
         Some("not known, this needs root")
     } else {

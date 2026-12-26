@@ -278,7 +278,7 @@ Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
 
 UEFI Secure Boot with the machine owner's keys (see [Secure Boot](#secure-boot)).
 
-- **`zoi system secure-boot status`**: the firmware's state (enabled, disabled, setup mode, or not supported), whether the boot chain is signed and whether that is required, the key, the running LSMs and lockdown, the kernel command line, and each boot file that has to be signed (the bootloader's, the unified kernel images, fwupd's) with its signature: signed, unsigned or missing.
+- **`zoi system secure-boot status`**: the firmware's state (enabled, disabled, setup mode, or not supported), whether the boot chain is signed and whether that is required, the key, the running LSMs and lockdown (with a warning when `lockdown = "off"` has no effect), the kernel command line, and each boot file that has to be signed (the bootloader's, the unified kernel images, fwupd's) with its signature: signed, unsigned or missing.
   Without root it shows what everybody can read, and says which parts need root.
 - **`zoi system secure-boot sign`**: runs the kernel pipeline and signs everything again: the unified kernel images are rebuilt and signed, and the bootloader's files are signed. Use it after enrolling keys on an installed system. Needs root.
 
@@ -1023,16 +1023,17 @@ is made. It needs `dkms` and the headers of each kernel (`@core/linux:headers` f
   key, or with `mok_signing_key` and `mok_certificate` when `/etc/dkms/framework.conf`
   sets them.
 
-**With Secure Boot.** A kernel that is locked down (`lockdown=integrity`, which is on
-whenever Secure Boot is, or `module.sig_enforce=1`) only loads modules signed with
-a key it trusts, and Linux does not trust the keys in the firmware's `db` for that.
-There Zoi leaves the module out, with a warning, and the kernel uses its own. It
-is used when:
+**With Secure Boot.** While Secure Boot is on, Parlex's kernels only load modules
+signed with a key they trust, whatever their command line says. Parlex's kernels
+since `7.3.10.parlex.2` trust the keys in the firmware's `db`
+(`CONFIG_MODULE_SIG_PLATFORM_KEYRING=y`), and so the modules Zoi signs with the
+machine's key. For a kernel that does not, Zoi leaves the module out, with a
+warning, and the kernel uses its own, unless `/etc/dkms/framework.conf` names a
+key which you have made the kernel trust. `security({ lockdown = "off" })` does
+not change this; turning Secure Boot off in the firmware does.
 
-- the kernel is built to accept those keys (`CONFIG_MODULE_SIG_PLATFORM_KEYRING=y`);
-- `/etc/dkms/framework.conf` names a key which you have made the kernel trust; or
-- lockdown is turned off with `security({ lockdown = "off" })`, which also lets
-  root load any other module.
+Without Secure Boot any module loads, signed or not, unless lockdown is asked for
+(`lockdown = "integrity"`, or `module.sig_enforce=1` in `kernel_params`).
 
 On another distribution than ZoiOS, Zoi does not build modules: its own `dkms` hooks
 do.
@@ -1075,8 +1076,10 @@ Zoi signed before. Files signed by their vendor stay as they are.
 Whether to sign follows the firmware: with a key present everything is signed,
 and when the firmware enforces Secure Boot signing is required, so a missing key
 or a failed signature fails the command instead of leaving a system that does
-not start. Kernel lockdown (`lockdown=integrity`) is on whenever Secure Boot is
-([`security({...})`](/docs/zds/zoi/guides/system-lua)). With systemd-boot and
+not start. Kernel lockdown is on whenever Secure Boot is
+([`security({...})`](/docs/zds/zoi/guides/system-lua)), and off when it is not:
+ZoiOS does not need Secure Boot, and with it off nothing is locked, any module
+loads and hibernation works. With systemd-boot and
 GRUB, snapshot boot entries start a separate kernel and initramfs, so they do not
 boot under Secure Boot, except the one that undoes the last
 [rollback](#snapshots), which is a signed image.

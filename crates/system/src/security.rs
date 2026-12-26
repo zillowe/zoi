@@ -18,10 +18,12 @@
 //! Parameters already in `kernel_params` win: an `lsm=`, `apparmor=`,
 //! `selinux=` or `lockdown=` there is never doubled.
 //!
-//! `lockdown = "auto"` is `lockdown=integrity` exactly when Secure Boot is
-//! enforced for the system ([`crate::secure_boot::Policy::enforced`]);
-//! lockdown without Secure Boot protects nothing an attacker with the disk
-//! cannot undo. Lockdown disables hibernation.
+//! `lockdown = "auto"` is lockdown (integrity) exactly when Secure Boot is
+//! on; without it, lockdown protects nothing an attacker with the disk
+//! cannot undo. Lockdown disables hibernation. A kernel built to lock itself
+//! down under Secure Boot ([`LOCKS_ITSELF`]) needs no parameter for it, and
+//! none takes it back ([`lockdown_note`]); for others `lockdown=integrity`
+//! is put on the command line.
 
 use std::collections::HashMap;
 use std::fs;
@@ -32,6 +34,8 @@ use anyhow::{Context, Result, anyhow};
 use zoi_core::selinux;
 
 use crate::config::{AccessControl, Lockdown, SecurityConfig, SystemConfig};
+use crate::kernel;
+use crate::secure_boot::Policy;
 
 /// The LSMs, in order, when `SELinux` is on: the kernel's usual stack with
 /// it as the one major (exclusive) LSM.
@@ -41,6 +45,9 @@ pub const LSM_WITH_SELINUX: &str =
 /// The LSMs, in order, when `AppArmor` is on.
 pub const LSM_WITH_APPARMOR: &str =
     "landlock,lockdown,yama,integrity,apparmor,bpf";
+
+/// The option of a kernel that locks itself down under UEFI Secure Boot.
+pub(crate) const LOCKS_ITSELF: &str = "CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT=y";
 
 /// The unit loading the `AppArmor` profiles at boot.
 pub const APPARMOR_SERVICE: &str = "apparmor.service";
@@ -106,16 +113,60 @@ pub fn access_control(
         })
 }
 
-/// The `lockdown=` mode for `setting`, given whether the boot chain is
-/// signed for an enforcing Secure Boot; `None` puts none on the command
+/// The `lockdown` of the `security({...})` of `config`.
+pub(crate) fn lockdown_setting(config: &SystemConfig) -> Lockdown {
+    config
+        .security
+        .as_ref()
+        .and_then(|security| security.lockdown)
+        .unwrap_or_default()
+}
+
+/// The kernels of the system under `root`, those kept from earlier updates
+/// as well, that lock themselves down under Secure Boot, and those that do
+/// not. By their module trees: during an installation `/boot` is still
+/// empty.
+fn kernels_by_lockdown(root: &Path) -> (Vec<String>, Vec<String>) {
+    kernel::installed_versions(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|version| {
+            kernel::kernel_image_of(root, version).is_some()
+                || kernel::only_retains(root, version)
+        })
+        .partition(|version| kernel::has_option(root, version, LOCKS_ITSELF))
+}
+
+/// What to say when `setting` turns lockdown off for the system under
+/// `root`, but the Secure Boot of `policy` is on and a kernel locks itself
+/// down then.
+#[must_use]
+pub fn lockdown_note(
+    root: &Path,
+    setting: Lockdown,
+    policy: &Policy
+) -> Option<String> {
+    if setting != Lockdown::Off || !policy.starts_secured(root) {
+        return None;
+    }
+    let (locking, _) = kernels_by_lockdown(root);
+    (!locking.is_empty()).then(|| {
+        format!(
+            "lockdown = \"off\" has no effect while Secure Boot is on: kernel \
+             {} locks itself down then. Turn Secure Boot off in the \
+             firmware's settings to run without lockdown",
+            locking.join(", ")
+        )
+    })
+}
+
+/// The `lockdown=` mode for `setting`, given whether the kernel has to be
+/// told to lock itself down for Secure Boot; `None` puts none on the command
 /// line.
 #[must_use]
-pub fn lockdown_mode(
-    setting: Lockdown,
-    secure_boot: bool
-) -> Option<&'static str> {
+pub fn lockdown_mode(setting: Lockdown, needed: bool) -> Option<&'static str> {
     match setting {
-        Lockdown::Auto if secure_boot => Some("integrity"),
+        Lockdown::Auto if needed => Some("integrity"),
         Lockdown::Auto | Lockdown::Off => None,
         Lockdown::Integrity => Some("integrity"),
         Lockdown::Confidentiality => Some("confidentiality")
@@ -179,15 +230,16 @@ pub fn kernel_cmdline(
 pub fn cmdline_for(root: &Path, config: &SystemConfig) -> String {
     let user = config.system.kernel_params.as_deref().unwrap_or_default();
     let security = config.security.as_ref();
-    let policy =
-        crate::secure_boot::Policy::for_root(root, config.secure_boot.as_ref());
+    let policy = Policy::for_root(root, config.secure_boot.as_ref());
+    // `enabled = true` alone is not enough on the running system: with
+    // Secure Boot off in the firmware nothing is to be locked.
+    let secured = policy.enforced && policy.starts_secured(root);
+    let (locking, others) = kernels_by_lockdown(root);
+    let needed = secured && (locking.is_empty() || !others.is_empty());
     kernel_cmdline(
         user,
         access_control(root, security),
-        lockdown_mode(
-            security.and_then(|s| s.lockdown).unwrap_or_default(),
-            policy.enforced
-        )
+        lockdown_mode(lockdown_setting(config), needed)
     )
 }
 
@@ -358,6 +410,7 @@ fn unlabelled_mounts(root: &Path, mounts: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secure_boot::SecureBootState;
 
     #[test]
     fn apparmor_adds_the_lsm_list_and_lockdown() {
@@ -416,6 +469,80 @@ mod tests {
             lockdown_mode(Lockdown::Integrity, false),
             Some("integrity")
         );
+    }
+
+    /// The policy of a machine whose firmware is in `state`.
+    fn policy(state: SecureBootState, enforced: bool) -> Policy {
+        Policy {
+            state,
+            source: crate::secure_boot::KeySource::from_config(None),
+            key: None,
+            sign: false,
+            enforced,
+            required: false
+        }
+    }
+
+    #[test]
+    fn the_running_system_is_secured_only_by_its_firmware() {
+        let live = Path::new("/");
+        for state in [
+            SecureBootState::Disabled,
+            SecureBootState::SetupMode,
+            SecureBootState::Unsupported
+        ] {
+            assert!(!policy(state, true).starts_secured(live), "{state:?}");
+        }
+        let on = SecureBootState::Enabled;
+        assert!(policy(on, false).starts_secured(live));
+        // Another system: the firmware says nothing about it.
+        let other = Path::new("/mnt");
+        assert!(!policy(on, false).starts_secured(other));
+        assert!(
+            policy(SecureBootState::Unsupported, true).starts_secured(other)
+        );
+    }
+
+    #[test]
+    fn a_kernel_that_locks_itself_needs_no_parameter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let add = |version: &str, config: &str| {
+            let tree = root.join("usr/lib/modules").join(version);
+            fs::create_dir_all(tree.join("kernel")).expect("tree");
+            fs::write(tree.join("vmlinuz"), "kernel").expect("image");
+            fs::write(tree.join("config"), config).expect("config");
+        };
+        let mut config = SystemConfig {
+            secure_boot: Some(crate::config::SecureBootConfig {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let on = policy(SecureBootState::Unsupported, true);
+        let off = policy(SecureBootState::Unsupported, false);
+
+        add("7.3.10", &format!("CONFIG_X=y\n{LOCKS_ITSELF}\n"));
+        assert!(!cmdline_for(root, &config).contains("lockdown="));
+        let note = |setting, policy: &Policy| {
+            lockdown_note(root, setting, policy).unwrap_or_default()
+        };
+        assert!(note(Lockdown::Off, &on).contains("7.3.10"));
+        assert_eq!(note(Lockdown::Off, &off), "");
+        assert_eq!(note(Lockdown::Auto, &on), "");
+
+        // One that does not needs it, and heeds "off".
+        add(
+            "7.3.9",
+            "# CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT is not set\n"
+        );
+        assert!(cmdline_for(root, &config).contains("lockdown=integrity"));
+        assert!(!note(Lockdown::Off, &on).contains("7.3.9"));
+
+        // No Secure Boot, no lockdown.
+        config.secure_boot = None;
+        assert!(!cmdline_for(root, &config).contains("lockdown="));
     }
 
     #[test]

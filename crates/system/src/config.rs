@@ -146,7 +146,8 @@ pub enum Lockdown {
     /// `integrity` when Secure Boot is on, else none.
     #[default]
     Auto,
-    /// No `lockdown=` on the command line.
+    /// No `lockdown=` on the command line. A kernel that locks itself down
+    /// under Secure Boot still does.
     Off,
     /// `lockdown=integrity`: nothing may modify the running kernel.
     Integrity,

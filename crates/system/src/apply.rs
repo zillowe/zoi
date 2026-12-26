@@ -428,6 +428,15 @@ pub fn apply_configuration(
         }
     }
 
+    outcome.warnings.extend(crate::security::lockdown_note(
+        root,
+        crate::security::lockdown_setting(config),
+        &crate::secure_boot::Policy::for_root(
+            root,
+            config.secure_boot.as_ref()
+        )
+    ));
+
     if let Some(desktop) = &config.system.desktop {
         outcome.warnings.push(format!(
             "system.desktop = \"{desktop}\" is not acted on: list the \
