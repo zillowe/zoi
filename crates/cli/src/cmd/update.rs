@@ -45,6 +45,109 @@ struct RegistryMoves {
     obsolete: Vec<zoi_resolver::moved::Obsolete>
 }
 
+/// What [`apply_moves_and_obsoletes`] did.
+#[derive(Default)]
+struct Moves {
+    /// What went wrong with single packages, each already printed.
+    problems: Vec<String>,
+    /// The packages that are gone (or would be, in a dry run), each with the
+    /// source of the installed package that took its place, if one did.
+    gone: Vec<(types::InstallManifest, Option<String>)>,
+    /// The packages that another one replaces or that are obsolete, but that
+    /// stay.
+    kept: Vec<types::InstallManifest>
+}
+
+/// Whether `request` names the installed package `m`, whichever of its
+/// sub-packages that is.
+fn names_package(
+    request: &resolve::PackageRequest,
+    m: &types::InstallManifest
+) -> bool {
+    let is = |asked: Option<&String>, own: &str| {
+        asked.is_none_or(|asked| asked.eq_ignore_ascii_case(own))
+    };
+    request.name.eq_ignore_ascii_case(&m.name)
+        && is(request.repo.as_ref(), &m.repo)
+        && is(request.handle.as_ref(), &m.registry_handle)
+}
+
+/// What is left to update of `names` after `moves`: a package that is gone
+/// gives way to the one that took its place. Its old recipe can still be
+/// published, so its name would be looked up as a package that is not
+/// installed. One that stays without a recipe of its own has no update.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn names_after_moves(
+    names: &[String],
+    moves: &Moves,
+    scope: Option<types::Scope>,
+    yes: bool
+) -> Result<Vec<String>> {
+    if moves.gone.is_empty() && moves.kept.is_empty() {
+        return Ok(names.to_vec());
+    }
+    let same = |a: &types::InstallManifest, b: &types::InstallManifest| {
+        a.scope == b.scope
+            && a.registry_handle == b.registry_handle
+            && a.repo == b.repo
+            && a.name == b.name
+            && a.sub_package == b.sub_package
+    };
+    let mut installed = match scope {
+        Some(s) => local::get_installed_manifests_in_scope(s)?,
+        None => local::get_installed_packages()?
+    };
+    // In a dry run, they are still there.
+    installed.retain(|m| !moves.gone.iter().any(|(old, _)| same(old, m)));
+
+    let mut left: Vec<String> = Vec::new();
+    let mut add = |name: &String| {
+        if !left.contains(name) {
+            left.push(name.clone());
+        }
+    };
+    for name in names {
+        let Ok(request) = resolve::parse_source_string(name) else {
+            add(name);
+            continue;
+        };
+        let is_named = |m: &types::InstallManifest| {
+            names_package(&request, m)
+                && request.sub_package.as_ref().is_none_or(|sub| {
+                    m.sub_package.as_deref().is_some_and(|own| own == sub)
+                })
+        };
+        let mut still = installed.iter().filter(|m| is_named(m)).peekable();
+        if still.peek().is_some() {
+            let stays = still.all(|m| moves.kept.iter().any(|k| same(k, m)));
+            let has_recipe = || {
+                resolve::resolve_package_and_version(name, None, true, yes)
+                    .is_ok_and(|(pkg, ..)| {
+                        pkg.name.eq_ignore_ascii_case(&request.name)
+                    })
+            };
+            if !stays || has_recipe() {
+                add(name);
+            }
+            continue;
+        }
+        let mut was_named = false;
+        for (_, successor) in moves.gone.iter().filter(|(m, _)| is_named(m)) {
+            was_named = true;
+            if let Some(successor) = successor {
+                add(successor);
+            }
+        }
+        if !was_named {
+            add(name);
+        }
+    }
+    Ok(left)
+}
+
 /// Moves installed packages that another package now replaces, and offers
 /// to remove obsolete ones, before updating (see `zoi_resolver::moved`).
 ///
@@ -58,8 +161,8 @@ struct RegistryMoves {
 /// `--download-only` nothing is replaced or removed: the archives of the
 /// replacements are downloaded, so the offline update can install them.
 ///
-/// Returns what went wrong with single packages, each already printed: they
-/// stay as they are, and the other updates go on.
+/// Returns what became of them. Those something went wrong with stay as they
+/// are, and the other updates go on.
 ///
 /// # Errors
 ///
@@ -69,7 +172,7 @@ fn apply_moves_and_obsoletes(
     only: Option<&[String]>,
     yes: bool,
     dry_run: bool
-) -> Result<Vec<String>> {
+) -> Result<Moves> {
     use zoi_install::pubgrub::version_in_range;
     use zoi_resolver::moved::package_id;
 
@@ -84,7 +187,7 @@ fn apply_moves_and_obsoletes(
             .collect()
     });
     let mut registries: HashMap<String, Option<RegistryMoves>> = HashMap::new();
-    let mut problems = Vec::new();
+    let mut done = Moves::default();
     // The steps after the packages run once, when all are moved. Until then
     // no transaction is committed: the removal of an old package belongs to
     // the one that installed the new.
@@ -94,12 +197,7 @@ fn apply_moves_and_obsoletes(
 
     for m in installed {
         if let Some(requests) = &requests
-            && !requests.iter().any(|r| {
-                r.name.eq_ignore_ascii_case(&m.name)
-                    && r.repo
-                        .as_deref()
-                        .is_none_or(|repo| repo.eq_ignore_ascii_case(&m.repo))
-            })
+            && !requests.iter().any(|r| names_package(r, &m))
         {
             continue;
         }
@@ -161,12 +259,16 @@ fn apply_moves_and_obsoletes(
                     "   Kept, as other packages depend on it: {}",
                     dependents.join(", ")
                 );
+                done.kept.push(m);
             } else if dry_run {
                 println!("   Would remove it.");
-            } else if crate::pkg::utils::ask_for_confirmation(
+                done.gone.push((m, None));
+            } else if !crate::pkg::utils::ask_for_confirmation(
                 &format!("Remove {old_id}?"),
                 yes
-            ) && let Err(e) = crate::pkg::uninstall::run(
+            ) {
+                done.kept.push(m);
+            } else if let Err(e) = crate::pkg::uninstall::run(
                 &unversioned_manifest_source(&m),
                 Some(m.scope),
                 yes,
@@ -177,7 +279,11 @@ fn apply_moves_and_obsoletes(
                     "{}: could not remove {old_id}: {e:#}",
                     "Error".red().bold()
                 );
-                problems.push(format!("{old_id} was not removed: {e:#}"));
+                done.problems
+                    .push(format!("{old_id} was not removed: {e:#}"));
+                done.kept.push(m);
+            } else {
+                done.gone.push((m, None));
             }
             continue;
         }
@@ -212,6 +318,7 @@ fn apply_moves_and_obsoletes(
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+                done.kept.push(m);
                 continue;
             }
         };
@@ -225,6 +332,7 @@ fn apply_moves_and_obsoletes(
         );
         if dry_run {
             println!("   Would install {new_id} and remove {old_id}.");
+            done.gone.push((m, None));
             continue;
         }
         if download_only() {
@@ -244,29 +352,35 @@ fn apply_moves_and_obsoletes(
             &format!("Replace {old_id} with {new_id}?"),
             yes
         ) {
+            done.kept.push(m);
             continue;
         }
 
         match replace_moved(&m, new_pkg, new_sub, &new_id, yes, &mut installs) {
-            Ok(true) => {}
+            Ok(true) => {
+                let successor = format!("#{}{new_id}", m.registry_handle);
+                done.gone.push((m, Some(successor)));
+            }
             Ok(false) => {
                 println!("   Kept {old_id}: {new_id} is not installed.");
+                done.kept.push(m);
             }
             Err(e) => {
                 eprintln!(
                     "{}: could not replace {old_id} with {new_id}: {e:#}",
                     "Error".red().bold()
                 );
-                problems.push(format!(
+                done.problems.push(format!(
                     "{old_id} was not replaced with {new_id}: {e:#}"
                 ));
+                done.kept.push(m);
             }
         }
     }
     if let Some(batch) = batch {
-        problems.extend(batch.finish());
+        done.problems.extend(batch.finish());
     }
-    Ok(problems)
+    Ok(done)
 }
 
 /// Replaces the installed package `m` with `new_pkg` (sub-package
@@ -1472,7 +1586,7 @@ pub fn run_scoped(
     // Packages that were moved, renamed or retired are dealt with first, so
     // the update below sees their replacements.
     let moves = if plan_json {
-        Vec::new()
+        Moves::default()
     } else {
         apply_moves_and_obsoletes(
             scope,
@@ -1493,16 +1607,15 @@ pub fn run_scoped(
             interactive
         )?;
     } else {
-        run_update_targeted(
-            scope,
-            package_names,
-            yes,
-            dry_run,
-            explain,
-            plan_json,
-            verbose
-        )?;
+        let names = names_after_moves(package_names, &moves, scope, yes)?;
+        // Nothing is left when all of them were dealt with.
+        if !names.is_empty() || package_names.is_empty() {
+            run_update_targeted(
+                scope, &names, yes, dry_run, explain, plan_json, verbose
+            )?;
+        }
     }
+    let moves = moves.problems;
     if moves.is_empty() {
         Ok(())
     } else {

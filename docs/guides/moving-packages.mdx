@@ -67,6 +67,8 @@ Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and
 
   It installs the new package into the same scope, hands over the old one's dependents and install reason (a dependency stays a dependency), then removes the old package. Files the new package installs over the old one's are not conflicts; they are kept when the old package is removed. `--dry-run` shows what would be moved, and `-y` agrees to every move.
 
+  `zoi update @core/perl-error` does the same for that package only, whether or not the registry still has the old recipe (since Zoi 1.40.0; before, it could fail with "is not installed" after it had replaced the package).
+
 - **Resolution:** an old ID that is no longer in the registry resolves to its replacement, so `zoi install @core/perl-error`, and recipes that still depend on `zoi:@core/perl-error`, get `@core/perl/error`:
 
   ```text

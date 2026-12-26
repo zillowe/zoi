@@ -751,6 +751,80 @@ fn a_failed_replacement_does_not_stop_the_other_updates() {
     assert_eq!(version_of("first").as_deref(), Some("2.0.0"));
 }
 
+/// A package named on the command line that another one replaced is done, also
+/// while its old recipe is still published: it is not looked up again as a
+/// package that is not installed.
+#[test]
+fn a_replaced_package_can_be_updated_by_its_old_name() {
+    let fixture = Fixture::new(true);
+    let replaces = r#"replaces = { "@core/old", "@core/older" }"#;
+    fixture.publish_files("new", replaces, &[]);
+    fixture.publish("old", "1.0.0", "", &[]);
+    fixture.publish_update("first");
+    for name in ["old", "older", "first"] {
+        fixture.installed(name, "1.0.0", Scope::User);
+    }
+    let update = |names: &[&str], yes: bool, dry_run: bool| {
+        let names: Vec<String> =
+            names.iter().map(|name| format!("@core/{name}")).collect();
+        cmd::update::run(
+            false, &names, yes, dry_run, false, false, false, false
+        )
+    };
+
+    // `old` has a recipe of its own, `older` does not.
+    update(&["old", "older"], true, true).expect("what it would do");
+    update(&["older"], false, false).expect("declining is not an error");
+    assert_eq!(version_of("older").as_deref(), Some("1.0.0"));
+    assert_eq!(version_of("new"), None);
+
+    update(&["old", "first"], true, false).expect("replaced, and updated");
+    assert_eq!(version_of("old"), None);
+    assert_eq!(version_of("new").as_deref(), Some("2.0.0"));
+    assert_eq!(version_of("first").as_deref(), Some("2.0.0"));
+    update(&["older"], true, false).expect("its successor is there already");
+    assert_eq!(version_of("older"), None);
+
+    let error = update(&["old"], true, false).expect_err("it is gone");
+    assert!(
+        format!("{error:#}").contains("failed to update"),
+        "{error:#}"
+    );
+}
+
+/// The package that takes the place of the one named is updated if it was
+/// installed before, at an older version.
+#[test]
+fn an_older_replacement_is_updated_with_the_package_it_replaces() {
+    let fixture = Fixture::new(true);
+    fixture.publish_files("new", r#"replaces = { "@core/old" }"#, &[]);
+    fixture.publish("old", "1.0.0", "", &[]);
+    for name in ["old", "new"] {
+        fixture.installed(name, "1.0.0", Scope::User);
+    }
+    update_one("old").expect("replaced");
+    assert_eq!(version_of("old"), None);
+    assert_eq!(version_of("new").as_deref(), Some("2.0.0"));
+}
+
+/// A retired package that was removed is done too, and one that stays, as
+/// others need it, has nothing to update.
+#[test]
+fn an_obsolete_package_can_be_updated_by_its_name() {
+    let fixture = Fixture::new(true);
+    fixture.publish("gone", "1.0.0", "", &[]);
+    let registry =
+        resolve::registry_dir(REGISTRY).expect("the registry's directory");
+    fs::write(
+        registry.join("obsolete.yaml"),
+        "obsolete:\n  - package: \"@core/gone\"\n    reason: retired\n"
+    )
+    .expect("obsolete.yaml");
+    fixture.installed("gone", "1.0.0", Scope::User);
+    update_one("gone").expect("removed");
+    assert_eq!(version_of("gone"), None);
+}
+
 /// Puts an `npm` into `PATH` that has every package and writes down what it
 /// was asked, and returns that log.
 #[cfg(unix)]
