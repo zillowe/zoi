@@ -55,23 +55,25 @@ impl MediaWriter {
         let name = self.drive_name();
         let writes = self.purpose == Purpose::Write;
         let about = match (progress.step, self.pace.left()) {
-            _ if self.is_stopping() => "Stopping".to_string(),
-            (Step::Preparing, _) => if cfg!(windows) {
-                "Windows asks for your permission."
-            } else {
-                "Your system may ask for your password."
-            }
-            .to_string(),
-            (Step::Finishing, _) => "Nearly done".to_string(),
+            _ if self.is_stopping() => Some("Stopping".to_string()),
+            (Step::Preparing, _) => Some(
+                if cfg!(windows) {
+                    "Windows asks for your permission."
+                } else {
+                    "Your system may ask for your password."
+                }
+                .to_string()
+            ),
+            (Step::Finishing, _) => Some("Nearly done".to_string()),
             (_, Some(time)) => {
                 let time = left(time);
                 let mut letters = time.chars();
                 letters
                     .next()
                     .map(|first| first.to_uppercase().chain(letters).collect())
-                    .unwrap_or_default()
             }
-            (_, None) => "Do not unplug the drive.".to_string()
+            // The notice below says all there is to say.
+            (_, None) => None
         };
         let page = if writes {
             Page::new(format!("Writing to {name}"), self.subject_name()).with(
@@ -87,22 +89,25 @@ impl MediaWriter {
             )
             .with(Progress::new("writing").label("Erasing"))
         };
-        page.with(muted(about))
-            .with(notice(
-                "stay",
-                "Do not unplug the drive",
-                "The computer stays awake as long as this takes.",
-                AlertVariant::Info
-            ))
-            .button(
-                Button::new("stop")
-                    .outline()
-                    .label("Cancel")
-                    .disabled(self.is_stopping())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ask(Question::Stop, cx);
-                    }))
-            )
+        match about {
+            Some(about) => page.with(muted(about)),
+            None => page
+        }
+        .with(notice(
+            "stay",
+            "Do not unplug the drive",
+            "The computer stays awake as long as this takes.",
+            AlertVariant::Info
+        ))
+        .button(
+            Button::new("stop")
+                .outline()
+                .label("Cancel")
+                .disabled(self.is_stopping())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ask(Question::Stop, cx);
+                }))
+        )
     }
 
     /// How it went.
