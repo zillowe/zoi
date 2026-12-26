@@ -636,7 +636,10 @@ enum Commands {
         /// Also search the registries' full file lists (fetched once, then
         /// cached), even when the synced packages answer
         #[arg(long)]
-        refresh: bool
+        refresh: bool,
+        /// Print the packages as JSON
+        #[arg(long)]
+        json: bool
     },
 
     /// Name the package that provides a missing command and offer to
@@ -1167,6 +1170,9 @@ enum Commands {
         /// Print the page instead of opening a viewer
         #[arg(long)]
         raw: bool,
+        /// Print the page laid out as plain text, 80 columns wide
+        #[arg(long, conflicts_with_all = ["raw", "list"])]
+        text: bool,
         /// Show a specific manual page (e.g. 'zbsdiff.1' or 'zbsdiff.3').
         /// Defaults to the page matching the package name in section 1.
         #[arg(long)]
@@ -2052,7 +2058,12 @@ fn run_command_line() -> anyhow::Result<()> {
                 ),
                 None => Err(anyhow::anyhow!("Name a package to pin."))
             },
-            Commands::Provides { term, refresh } => {
+            Commands::Provides {
+                term,
+                refresh,
+                json: true
+            } => print_json(&cmd::provides::report(&term, refresh)?),
+            Commands::Provides { term, refresh, .. } => {
                 cmd::provides::run(&term, refresh)
             }
             Commands::Debuginfo(args) => cmd::debuginfo::run(args),
@@ -2401,13 +2412,26 @@ fn run_command_line() -> anyhow::Result<()> {
                 package_name,
                 upstream,
                 raw,
+                text,
                 page,
                 list
             } => {
                 if list {
                     cmd::man::list(&package_name, upstream, raw)
                 } else {
-                    cmd::man::run(&package_name, upstream, raw, page.as_deref())
+                    let form = if text {
+                        cmd::man::Form::Text
+                    } else if raw {
+                        cmd::man::Form::Source
+                    } else {
+                        cmd::man::Form::Viewer
+                    };
+                    cmd::man::run(
+                        &package_name,
+                        upstream,
+                        form,
+                        page.as_deref()
+                    )
                 }
             }
             Commands::Package(args) => cmd::package::run(args),

@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
 use crate::form::{self, Drafts, Field, Takes, Target};
 use crate::inside::{self, Inside};
+use crate::look::{Holders, Manual};
 use crate::machine::{self, Personal};
 use crate::model::{
     Action, Category, Change, Choices, HeldBack, Kind, NewZoi, Purpose,
@@ -79,6 +80,8 @@ pub enum View {
     Search,
     /// One piece of software, by its source.
     Details(String),
+    /// A package's manual, by its source.
+    Manual(String),
     /// What is installed.
     Installed,
     /// What is outdated.
@@ -406,6 +409,10 @@ pub struct SoftwareCenter {
     pub search: Entity<InputState>,
     /// What is searched for.
     pub query: String,
+    /// The packages that have a command or file, by what was searched for.
+    pub within: Option<(String, Load<Holders>)>,
+    /// The manual that was opened last.
+    pub manual: Option<Manual>,
     /// What is over the window.
     pub dialog: Option<Dialog>,
     /// What the dialog is about to do, where Zoi's plan of it is shown.
@@ -524,6 +531,8 @@ impl SoftwareCenter {
             shown: PAGE,
             search,
             query: String::new(),
+            within: None,
+            manual: None,
             dialog: None,
             review: None,
             planned: 0,
@@ -973,6 +982,7 @@ impl SoftwareCenter {
             return;
         }
         self.query = query;
+        self.within = None;
         self.shown = PAGE;
         self.scroll.set_offset(point(px(0.), px(0.)));
         match (self.query.trim().is_empty(), &self.view) {

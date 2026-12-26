@@ -418,6 +418,27 @@ impl SoftwareCenter {
         if let Some(url) = recipe {
             facts.push(Self::fact("Built from", web("recipe", "Recipe", url)));
         }
+        // Mostly tools have one; of what is installed it is known.
+        let has_manual = software.kind == Kind::Tool
+            || self.inside.as_ref().is_some_and(|(source, inside)| {
+                *source == software.source
+                    && inside.ready().is_some_and(|inside| {
+                        inside.copies.iter().any(|copy| {
+                            copy.files.iter().any(|f| f.contains("/man/man"))
+                        })
+                    })
+            });
+        if has_manual {
+            let source = software.source.clone();
+            facts.push(Self::fact(
+                "Manual",
+                link("manual", "Read")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_manual(source.clone(), cx);
+                    }))
+                    .into_any_element()
+            ));
+        }
         column()
             .w(px(262.))
             .flex_shrink_0()

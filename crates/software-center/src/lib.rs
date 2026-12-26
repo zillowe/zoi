@@ -16,6 +16,7 @@ pub mod failure;
 pub mod form;
 pub mod inside;
 pub mod launch;
+pub mod look;
 pub mod machine;
 pub mod model;
 pub mod moving;

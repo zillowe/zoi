@@ -8,17 +8,20 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
     Window, div, px
 };
-use napled::prelude::{Checkbox, Toggle};
+use napled::prelude::{Button, Checkbox, Spinner, Toggle};
 use zoi_core::types::Scope;
 
-use crate::app::{PAGE, SoftwareCenter, View};
+use crate::app::{Load, PAGE, SoftwareCenter, View};
 use crate::catalogue::{Filter, List, Order};
+use crate::look::{Holder, Holders};
 use crate::model::{Kind, Software};
-use crate::pages::{empty, loading, page_title};
+use crate::pages::{empty, loading, page_title, sources};
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, grid, icon, list, pill, pills, row, text
+    Look, button, column, grid, heading, icon, link, list, pill, pills, row,
+    text
 };
+use crate::zoi::whole_package;
 
 /// Where `software` can go, or is.
 fn place_of(software: &Software) -> (IconName, &'static str) {
@@ -308,12 +311,27 @@ impl SoftwareCenter {
         let nothing = found.is_empty();
         let content = if nothing {
             match &self.view {
-                View::Search => empty(
-                    IconName::Search,
-                    "Nothing found",
-                    "Try fewer or other words, or look in Everything.",
-                    None
-                ),
+                // What is found below takes its place.
+                View::Search if self.looked().is_some() => {
+                    div().into_any_element()
+                }
+                View::Search => column()
+                    .child(empty(
+                        IconName::Search,
+                        "Nothing found",
+                        "Try fewer or other words, or look in Everything. A \
+                         package can also have another name than its command.",
+                        Some(self.look_button(cx))
+                    ))
+                    .child(row().mt(px(14.)).justify_center().child(
+                        link("add-source", "Add a source").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let tab = sources::Tab::Registries;
+                                this.go_top(View::Sources(tab), window, cx);
+                            })
+                        )
+                    ))
+                    .into_any_element(),
                 View::Installed => empty(
                     IconName::Package,
                     "Nothing installed by Zoi",
@@ -357,6 +375,155 @@ impl SoftwareCenter {
                     )
                 )
             })
+            .children(self.render_within(nothing, cx))
+            .into_any_element()
+    }
+
+    /// What was found in packages for the search as it is now.
+    fn looked(&self) -> Option<&Load<Holders>> {
+        self.within
+            .as_ref()
+            .filter(|(term, _)| *term == self.query.trim())
+            .map(|(_, found)| found)
+    }
+
+    /// Looks for a command or file named as what is searched for.
+    fn look_button(&self, cx: &mut Context<Self>) -> Button {
+        button(
+            "look-within",
+            format!("Look for a command or file called {}", self.query.trim()),
+            Look::Plain
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.look_within(false, cx)))
+    }
+
+    /// The packages that have a command or file named as what is searched
+    /// for, or the button that looks for them, below what was found. When
+    /// that was `nothing`, the button is there already.
+    fn render_within(
+        &self,
+        nothing: bool,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        if self.view != View::Search || self.query.trim().is_empty() {
+            return None;
+        }
+        let quiet = |line: String| text(line, 14.5, theme::muted_foreground());
+        let term = self.query.trim();
+        let content = match self.looked() {
+            None if nothing => return None,
+            None => {
+                return Some(
+                    row()
+                        .mt(px(18.))
+                        .justify_center()
+                        .child(self.look_button(cx))
+                        .into_any_element()
+                );
+            }
+            Some(Load::Loading) => row()
+                .gap(px(10.))
+                .child(Spinner::new())
+                .child(quiet("Looking into the packages…".to_string())),
+            Some(Load::Failed(error)) => row().child(quiet(error.clone())),
+            Some(Load::Ready(found)) => {
+                let rows: Vec<_> = found
+                    .packages
+                    .iter()
+                    .take(self.shown)
+                    .enumerate()
+                    .map(|(index, holder)| self.holder_row(index, holder, cx))
+                    .collect();
+                column()
+                    .items_start()
+                    .gap(px(12.))
+                    .when(rows.is_empty(), |c| {
+                        c.child(quiet(format!(
+                            "No package has a command or file called {term}."
+                        )))
+                    })
+                    .when(!rows.is_empty(), |c| c.child(list(rows).w_full()))
+                    .when(found.packages.len() > self.shown, |c| {
+                        c.child(link("more-within", "Show more").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.shown += PAGE;
+                                cx.notify();
+                            })
+                        ))
+                    })
+                    .when(found.partial, |c| {
+                        c.child(
+                            link("look-in-all", "Look in more lists of files")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.look_within(true, cx);
+                                }))
+                        )
+                    })
+            }
+        };
+        Some(
+            column()
+                .gap(px(12.))
+                .mt(px(if nothing { 6. } else { 28. }))
+                .child(heading("Commands and files", 18.))
+                .child(content)
+                .into_any_element()
+        )
+    }
+
+    /// A package that has the command or file.
+    fn holder_row(
+        &self,
+        index: usize,
+        holder: &Holder,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let software = self
+            .software(&holder.source)
+            .or_else(|| self.software(whole_package(&holder.source)));
+        let title =
+            software.map_or_else(|| holder.name.clone(), |s| s.title.clone());
+        // A command is recorded without the folder it goes to.
+        let path = holder
+            .path
+            .strip_prefix("bin/")
+            .map_or_else(|| holder.path.clone(), |c| format!("Command {c}"));
+        let open = software.map(|s| s.source.clone());
+        row()
+            .id(SharedString::from(format!("holder-{index}")))
+            .role(Role::Link)
+            .aria_label(SharedString::from(title.clone()))
+            .aria_description(SharedString::from(path.clone()))
+            .gap(px(15.))
+            .px(px(16.))
+            .py(px(12.))
+            .children(software.map(|s| self.icon_of(s, 40., cx)))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        text(title, 15.5, theme::strong())
+                            .font_weight(theme::medium())
+                            .truncate()
+                    )
+                    .child(
+                        text(path, 13., theme::muted_foreground())
+                            .font_family(theme::mono())
+                            .truncate()
+                    )
+            )
+            .children(software.map(|s| self.state_button(s, cx)))
+            .when_some(open, |r, source| {
+                r.cursor_pointer()
+                    .hover(|s| s.bg(theme::ink(0.035)))
+                    .tab_index(0)
+                    .focus_visible(|s| s.bg(theme::tint(0.14)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go(View::Details(source.clone()), cx);
+                    }))
+            })
+            .test_support()
             .into_any_element()
     }
 }

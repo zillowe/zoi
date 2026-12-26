@@ -1,6 +1,6 @@
 //! Searching for packages that provide a specific file or command.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use colored::Colorize;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, ContentArrangement, Table};
@@ -27,7 +27,7 @@ fn dedup_matches(
     results: Vec<(crate::pkg::types::Package, String)>
 ) -> Vec<(crate::pkg::types::Package, String)> {
     let mut best: std::collections::BTreeMap<
-        (String, String, Option<String>, String),
+        (Option<String>, String, String, Option<String>, String),
         (crate::pkg::types::Package, String)
     > = std::collections::BTreeMap::new();
     for (pkg, path) in results {
@@ -44,6 +44,7 @@ fn dedup_matches(
                 .to_string()
         };
         let key = (
+            pkg.registry_handle.clone(),
             pkg.name.clone(),
             pkg.repo.clone(),
             pkg.sub_package.clone(),
@@ -57,6 +58,82 @@ fn dedup_matches(
         }
     }
     best.into_values().collect()
+}
+
+/// The packages of the registries in use that have the command or file
+/// `term`, each with the path, and whether file lists that were not searched
+/// may have more.
+///
+/// # Errors
+///
+/// Returns an error if the Zoi configuration cannot be read.
+fn search(
+    term: &str,
+    refresh: bool
+) -> Result<(Vec<(crate::pkg::types::Package, String)>, bool)> {
+    let config = config::read_config()?;
+    let registries: Vec<String> = config
+        .default_registry
+        .iter()
+        .chain(&config.added_registries)
+        .map(|registry| registry.handle.clone())
+        .collect();
+    let found =
+        crate::pkg::sync::index::search_file_lists(&registries, refresh, |h| {
+            let mut found = db::find_provides(h, term).unwrap_or_default();
+            for (package, _) in &mut found {
+                package.registry_handle = Some(h.to_string());
+            }
+            found
+        });
+    Ok((dedup_matches(found.results), found.partial))
+}
+
+/// What [`run`] finds, for a program to read (`zoi.provides.v1`).
+///
+/// # Errors
+///
+/// Returns an error if the Zoi configuration cannot be read, or if `term` is
+/// a capability, such as `so:libssl.so.3`.
+pub fn report(term: &str, refresh: bool) -> Result<serde_json::Value> {
+    if zoi_core::autodeps::is_capability(term) {
+        bail!("--json finds commands and files only.");
+    }
+    let (found, partial) = search(term, refresh)?;
+    let packages: Vec<_> = found
+        .into_iter()
+        .map(|(package, path)| {
+            let registry = package.registry_handle.unwrap_or_default();
+            let sub = package
+                .sub_package
+                .as_ref()
+                .map_or_else(String::new, |sub| format!(":{sub}"));
+            serde_json::json!({
+                "source": format!(
+                    "#{registry}@{}/{}{sub}",
+                    package.repo, package.name
+                ),
+                "name": package.name,
+                "sub_package": package.sub_package,
+                "repo": package.repo,
+                "registry": registry,
+                "version": package.version.as_deref().map(|version| {
+                    zoi_core::version::display_version(
+                        package.epoch,
+                        version,
+                        &package.revision
+                    )
+                }),
+                "path": path
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "schema": "zoi.provides.v1",
+        "term": term,
+        "packages": packages,
+        "partial": partial
+    }))
 }
 
 /// Searches for packages that provide a specific file or command.
@@ -79,21 +156,7 @@ pub fn run(term: &str, refresh: bool) -> Result<()> {
         term.cyan().bold()
     );
 
-    let config = config::read_config()?;
-    let mut registries = Vec::new();
-    if let Some(default) = &config.default_registry {
-        registries.push(default.handle.clone());
-    }
-    for reg in &config.added_registries {
-        registries.push(reg.handle.clone());
-    }
-
-    let found =
-        crate::pkg::sync::index::search_file_lists(&registries, refresh, |h| {
-            db::find_provides(h, term).unwrap_or_default()
-        });
-    let partial = found.partial;
-    let all_results = dedup_matches(found.results);
+    let (all_results, partial) = search(term, refresh)?;
 
     if all_results.is_empty() {
         println!(

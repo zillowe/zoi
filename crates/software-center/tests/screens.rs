@@ -749,6 +749,27 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         c.query = "shell".to_string();
         c.go(View::Search, cx);
     });
+    let search = |c: &mut SoftwareCenter,
+                  query: &str,
+                  window: &mut Window,
+                  cx: &mut Context<SoftwareCenter>| {
+        c.search.update(cx, |search, cx| {
+            search.set_value(query.to_string(), window, cx);
+        });
+        c.query = query.to_string();
+        c.go(View::Search, cx);
+    };
+    shots.shot("23b-search-nothing", wide, move |c, window, cx| {
+        search(c, "magick", window, cx);
+    });
+    shots.shot("23c-search-commands", wide, move |c, window, cx| {
+        search(c, "rg", window, cx);
+        c.within = Some(("rg".to_string(), Load::Ready(testing::holders())));
+    });
+    shots.shot("24b-manual", wide, |c, _, cx| {
+        testing::read_manual(c);
+        cx.notify();
+    });
     shots.shot("24-details-try", wide, |c, _, cx| {
         c.go(View::Details("#zoidberg@main/neovim".to_string()), cx);
     });

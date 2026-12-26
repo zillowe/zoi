@@ -8,6 +8,7 @@ pub mod discover;
 pub mod history;
 pub mod home;
 pub mod maintenance;
+pub mod manual;
 pub mod review;
 pub mod settings;
 pub mod setup;
@@ -78,6 +79,7 @@ impl SoftwareCenter {
                 view,
                 View::Search
                     | View::Details(_)
+                    | View::Manual(_)
                     | View::Category(_)
                     | View::Terminal
             )
@@ -497,6 +499,7 @@ impl SoftwareCenter {
             | View::Search
             | View::Installed => self.render_browse(window, cx),
             View::Details(source) => self.render_details(&source, window, cx),
+            View::Manual(_) => self.render_manual(cx),
             View::Updates => self.render_updates(cx),
             View::History => self.render_history(cx),
             View::Sources(tab) => self.render_sources(tab, cx),

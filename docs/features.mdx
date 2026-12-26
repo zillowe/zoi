@@ -686,6 +686,7 @@ The argument is a package (`zoi man acl`, `zoi man 7zip`) or a page, with its se
 
 - `--upstream`: Show the registry's page even when the package is installed.
 - `--raw`: Print the page instead of opening a viewer. The page is printed as roff source both for installed pages and registry pages; a registry page only published rendered is taken from its archive, and printed as text only when that fails.
+- `--text`: Print the page laid out as plain text, 80 columns wide (since Zoi 1.40.0). An installed page needs `man` for that.
 - `--page <PAGE>`: Show a specific page of the package (e.g. `zbsdiff.3`, or `getfacl` for its section 1). Defaults to the page named after the package.
 - `-l`, `--list`: List the package's pages instead (commands first), marking the installed ones and, for split packages, the sub-package shipping each. With `--raw`, only the page names, one per line.
 
@@ -903,7 +904,7 @@ Manage package repositories.
 
 ---
 
-### `zoi provides [--refresh] <TERM>`
+### `zoi provides [--refresh] [--json] <TERM>`
 
 Find which package provides a specific command or file. This command searches through package names, explicitly defined binaries (`bins`), and the registries' file lists.
 
@@ -916,6 +917,7 @@ The local databases answer first: the packages and commands `zoi sync` recorded,
 **Options:**
 
 - `--refresh`: Also search the published file lists when the local databases already answer (fetching them if they are not cached).
+- `--json`: Print a `zoi.provides.v1` document instead of a table (since Zoi 1.40.0): `packages`, each with its `source`, `name`, `sub_package`, `repo`, `registry`, `version` and the `path` that matched, and `partial`, which is `true` when file lists that were not searched may have more. Not for shared libraries and pkg-config packages (`so:`, `pkgconfig:`).
 
 ---
 

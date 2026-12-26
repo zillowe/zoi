@@ -2188,3 +2188,61 @@ fn another_computers_packages_are_asked_about(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn a_search_looks_for_commands_and_files(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.press(cx, "ctrl-k");
+    opened.window(cx, |window, cx| window.input("rg-no-such-name", cx));
+    assert!(shows(&opened, cx, "add-source".into()));
+    opened.click(cx, "look-within");
+    let looked = |cx: &mut TestAppContext| {
+        opened.read(cx, |c| c.within.clone().map(|(term, _)| term))
+    };
+    assert_eq!(looked(cx).as_deref(), Some("rg-no-such-name"));
+    assert!(!shows(&opened, cx, "look-within".into()));
+    opened.update(cx, |c, _, cx| {
+        c.within = Some((
+            "rg-no-such-name".to_string(),
+            Load::Ready(testing::holders())
+        ));
+        cx.notify();
+    });
+    assert!(shows(&opened, cx, "look-in-all".into()));
+    // One that is not on offer here has no page.
+    opened.click(cx, "holder-2");
+    assert_eq!(opened.view(cx), View::Search);
+    opened.click(cx, "holder-0");
+    assert_eq!(opened.view(cx), View::Details(source("main/ripgrep")));
+    opened.click(cx, "back");
+    assert!(shows(&opened, cx, "holder-0".into()), "still there");
+    // Another search has not been looked for.
+    opened.press(cx, "ctrl-k");
+    opened.window(cx, |window, cx| window.input("x", cx));
+    assert_eq!(looked(cx), None);
+}
+
+#[gpui_kit::test]
+fn a_manual_is_read_page_by_page(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.go(View::Details(source("main/ripgrep")), cx);
+    });
+    opened.click(cx, "manual");
+    assert_eq!(opened.view(cx), View::Manual(source("main/ripgrep")));
+    let page = |cx: &mut TestAppContext| {
+        opened.read(cx, |c| c.manual.clone().map(|m| m.page))
+    };
+    opened.update(cx, |c, _, cx| {
+        let pages = words(&["other.5", "ripgrep.1"]);
+        // Another manual was opened before.
+        c.take_pages(&source("main/btop"), Ok(pages.clone()), cx);
+        assert_eq!(c.manual.as_ref().map(|m| m.page.as_str()), Some(""));
+        c.take_pages(&source("main/ripgrep"), Ok(pages), cx);
+    });
+    assert_eq!(page(cx).as_deref(), Some("ripgrep.1"));
+    opened.click(cx, "page-other.5");
+    assert_eq!(page(cx).as_deref(), Some("other.5"));
+    opened.click(cx, "back");
+    assert_eq!(opened.view(cx), View::Details(source("main/ripgrep")));
+}

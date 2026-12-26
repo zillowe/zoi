@@ -15,11 +15,12 @@ use zoi_plugins::{PluginFile, Trust};
 use zoi_system::kernel::KernelStatus;
 use zoi_system::secure_boot::SecureBootState;
 
-use crate::app::{Load, Options, SoftwareCenter};
+use crate::app::{Load, Options, SoftwareCenter, View};
 use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
 use crate::inside::{Copy, Inside, Linked, Older};
+use crate::look::{Holder, Holders, Manual};
 use crate::machine::Personal;
 use crate::model::{
     Category, Change, HeldBack, Installed, Kind, Launch, Moved, NewZoi,
@@ -686,6 +687,44 @@ pub fn trouble(center: &mut SoftwareCenter) {
         text: "paralel_jobs: there is no such setting".to_string()
     }];
     center.reads.terminal = Some(terminal(false));
+}
+
+/// The made-up packages that have the command `rg`.
+#[must_use]
+pub fn holders() -> Holders {
+    let holder = |name: &str, path: &str| Holder {
+        source: format!("#{REGISTRY}@main/{name}"),
+        name: name.to_string(),
+        path: path.to_string()
+    };
+    Holders {
+        packages: vec![
+            holder("ripgrep", "bin/rg"),
+            holder("neovim", "/usr/share/nvim/runtime/syntax/rg.vim"),
+            holder("not-listed", "/usr/lib/rg"),
+        ],
+        partial: true
+    }
+}
+
+/// Has `center` show the manual of btop.
+pub fn read_manual(center: &mut SoftwareCenter) {
+    let source = format!("#{REGISTRY}@main/btop");
+    center.manual = Some(Manual {
+        source: source.clone(),
+        pages: Load::Ready(vec!["btop.1".to_string(), "btop.5".to_string()]),
+        page: "btop.1".to_string(),
+        text: Load::Ready(
+            "BTOP(1)                     User Commands                     \
+             BTOP(1)\n\nNAME\n       btop - Resource monitor that shows usage \
+             and stats\n\nSYNOPSIS\n       btop [-c] [-d] [-l] [-t | \
+             --no-tty] [-u ms]\n\nOPTIONS\n       -c, --config <file>\n         \
+             Path to a config file.\n\n       -d, --debug\n              Start \
+             with loglevel set to DEBUG.\n"
+                .to_string()
+        )
+    });
+    center.view = View::Manual(source);
 }
 
 /// A user's shell, set up by Zoi if it is.

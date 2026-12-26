@@ -29,13 +29,23 @@ const MAN_INDEX_FILE: &str = "man-index.json";
 /// Suffix of the rendered pages published next to an archive.
 const RENDERED_SUFFIX: &str = ".man.json.gz";
 
+/// How a page is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// Opened in a viewer.
+    Viewer,
+    /// Its source, printed.
+    Source,
+    /// Laid out as plain text, printed.
+    Text
+}
+
 /// Shows a manual page.
 ///
 /// `term` is a package or a page name. For a package, `page` picks one of
 /// its pages (default: `<name>.1`); for a page name, `page` may name a
 /// section (`--page ls.1`). With `upstream`, installed pages are skipped
-/// and the registry's are shown. With `raw`, the page is printed instead
-/// of opened in a viewer.
+/// and the registry's are shown.
 ///
 /// # Errors
 ///
@@ -44,7 +54,7 @@ const RENDERED_SUFFIX: &str = ".man.json.gz";
 pub fn run(
     term: &str,
     upstream: bool,
-    raw: bool,
+    form: Form,
     page: Option<&str>
 ) -> Result<()> {
     let indexes = load_indexes();
@@ -56,9 +66,9 @@ pub fn run(
         if !upstream
             && let Some((name, content)) = installed_page(&owners, &chosen)
         {
-            return show_roff(&name, &content, raw);
+            return show_roff(&name, &content, form);
         }
-        return show_published(&chosen, &owners, raw);
+        return show_published(&chosen, &owners, form);
     }
 
     // The published file lists, which may have to be downloaded, are only
@@ -85,9 +95,9 @@ pub fn run(
                     && let Some((name, content)) =
                         installed_page(&owners, &chosen)
                 {
-                    return show_roff(&name, &content, raw);
+                    return show_roff(&name, &content, form);
                 }
-                show_published(&chosen, &owners, raw)
+                show_published(&chosen, &owners, form)
             }
             several => Err(anyhow!(
                 "'{term}' is a page in several sections: {}. Give the section \
@@ -102,7 +112,7 @@ pub fn run(
             let pages = gather_manual_pages(&pkg, handle.as_deref(), false)?;
             if !pages.is_empty() {
                 let (name, content) = select_page(&pages, &pkg.name, page)?;
-                return show_roff(name, content, raw);
+                return show_roff(name, content, form);
             }
         }
         let available = package_pages(&indexes, &pkg, handle.as_deref());
@@ -121,7 +131,7 @@ pub fn run(
             .filter(|(_, p)| *p == chosen)
             .map(|(owner, _)| owner)
             .collect();
-        show_published(&chosen, &owners, raw)
+        show_published(&chosen, &owners, form)
     }
 }
 
@@ -817,9 +827,9 @@ struct RenderedPages {
 /// # Errors
 ///
 /// Returns an error when offline, or when no published pages have it.
-fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
+fn show_published(page: &str, owners: &[Owner], form: Form) -> Result<()> {
     let offline = crate::pkg::offline::is_offline();
-    if !raw {
+    if form == Form::Viewer {
         eprintln!("Not installed; showing {page} from the registry...");
     }
     // `--raw` prints roff, as it does for an installed page: a page the
@@ -832,11 +842,20 @@ fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
             continue;
         };
         let key = rendered.aliases.get(page).map_or(page, String::as_str);
-        if let Some(source) = rendered.sources.get(key) {
-            return show_roff(key, source, raw);
+        // The rendered page needs no `man` to be laid out.
+        let source = rendered.sources.get(key);
+        if let Some(source) = source
+            && (form != Form::Text || !rendered.pages.contains_key(key))
+        {
+            return show_roff(key, source, form);
         }
         if let Some(html) = rendered.pages.get(key) {
-            if !raw {
+            if form == Form::Text {
+                return write_stdout_lossless(&html_to_text(
+                    html, false, TEXT_WIDTH
+                ));
+            }
+            if form == Form::Viewer {
                 return show_text(&html_to_text(
                     html,
                     io::stdout().is_terminal(),
@@ -850,7 +869,7 @@ fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
     // out of the archive itself.
     for owner in owners {
         if let Ok(Some(content)) = page_from_archive(owner, page, offline) {
-            return show_roff(page, &content, raw);
+            return show_roff(page, &content, form);
         }
     }
     if let Some(html) = rendered_pages.first() {
@@ -1078,16 +1097,81 @@ fn fetch_rendered(
     Ok(serde_json::from_slice(&json).ok())
 }
 
-/// Shows a roff page: printed with `raw`, else opened with `man`.
+/// How wide a page is that is laid out as plain text.
+const TEXT_WIDTH: usize = 80;
+
+/// Shows a roff page as `form` says.
 ///
 /// # Errors
 ///
 /// Returns an error if the viewer fails.
-fn show_roff(name: &str, content: &str, raw: bool) -> Result<()> {
-    if raw {
-        return write_stdout_lossless(content);
+fn show_roff(name: &str, content: &str, form: Form) -> Result<()> {
+    match form {
+        Form::Viewer => show_with_viewer(name, content),
+        Form::Source => write_stdout_lossless(content),
+        Form::Text => write_stdout_lossless(&roff_to_text(name, content)?)
     }
-    show_with_viewer(name, content)
+}
+
+/// Has `man` lay a page out as plain text. One that is no roff, but text
+/// already, is left as it is.
+///
+/// # Errors
+///
+/// Returns an error if there is no `man`, or if it fails.
+fn roff_to_text(name: &str, content: &str) -> Result<String> {
+    if !content.lines().any(|line| line.starts_with(['.', '\''])) {
+        return Ok(content.to_string());
+    }
+    let dir = tempfile::Builder::new().prefix("zoi-man-").tempdir()?;
+    let path = dir.path().join(sanitize_filename(name));
+    fs::write(&path, content)?;
+    let output = std::process::Command::new("man")
+        .arg(&path)
+        .env("MANPAGER", "cat")
+        .env("PAGER", "cat")
+        .env("MANWIDTH", TEXT_WIDTH.to_string())
+        .env("LESSSECURE", "1")
+        .env_remove("MAN_KEEP_FORMATTING")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => {
+                anyhow!("'man' is not installed, which lays manual pages out.")
+            }
+            _ => anyhow!("Failed to spawn 'man': {e}")
+        })?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "'man' could not lay the page out: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(without_styles(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// `text` without the bold and underlined letters of a terminal: overstruck
+/// ones (`x`, backspace, `x`) and escape sequences.
+fn without_styles(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{8}' => {
+                plain.pop();
+            }
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            c => plain.push(c)
+        }
+    }
+    plain
 }
 
 /// Displays a page with the system's `man` viewer, falling back to `info`
@@ -1583,8 +1667,27 @@ fn decode_entities(text: &str) -> String {
 mod tests {
     use super::{
         choose_page, html_to_text, page_name, read_extracted_manifest,
-        split_page
+        roff_to_text, split_page, without_styles
     };
+
+    #[test]
+    fn a_page_is_plain_text_without_its_styles() {
+        assert_eq!(
+            without_styles(
+                "N\u{8}NA\u{8}A _\u{8}x \u{1b}[1mbold\u{1b}[0m \u{e9}"
+            ),
+            "NA x bold \u{e9}"
+        );
+        let text = "# Not roff\n\nText";
+        assert_eq!(roff_to_text("main", text).expect("as it is"), text);
+        // Laid out by `man`, where there is one.
+        if zoi_core::utils::command_exists("man") {
+            let page = ".TH X 1\n.SH NAME\nx \\- does \\fBthings\\fR\n";
+            let text = roff_to_text("x.1", page).expect("laid out");
+            assert!(text.contains("\nNAME\n"), "{text}");
+            assert!(text.contains("does things"), "{text}");
+        }
+    }
 
     #[test]
     fn pages_lose_their_compression_suffix() {

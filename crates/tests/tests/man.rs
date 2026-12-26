@@ -260,6 +260,6 @@ fn test_man_run_raw() {
 
     zoi_core::utils::link_latest(&pkg_path, "1.0.0").expect("unwrap failed");
 
-    let res = man::run(pkg_name, false, true, None);
+    let res = man::run(pkg_name, false, man::Form::Source, None);
     assert!(res.is_ok(), "man run raw should succeed: {:?}", res.err());
 }

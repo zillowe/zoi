@@ -481,7 +481,7 @@ rather than risk clobbering an existing project.
 *owner*, *owns* _PATH_::
   Find which installed package owns a file.
 
-*provides* [*--refresh*] _TERM_::
+*provides* [*--refresh*] [*--json*] _TERM_::
   Find which package provides a specific command or file. A _TERM_ such as
   `so:libssl.so.3` or `pkgconfig:zlib` lists the packages whose builds
   provide that shared library or pkg-config package.
@@ -495,7 +495,8 @@ loading them again (after a sync, or offline) does not download them
 again; offline, only the cache is used. *zoi search --files*, *zoi man*,
 *zoi debuginfo* and *zoi package lint* search the same way.
 *--refresh*:: Also search the published file lists when the databases
-already answer (fetching them if they are not cached).
+already answer (fetching them if they are not cached). *--json*:: Print the
+packages as JSON (*zoi.provides.v1*).
 
 *command-not-found* [*--shell* _SHELL_] [*--no-run*] _COMMAND_ [_ARGS_...]::
   What the shells' command-not-found hooks run: names the package that
@@ -554,7 +555,8 @@ the package that ships its debug info); sources are not served.
   archives.
 +
 *--upstream*:: Show the registry's page even when installed. *--raw*::
-Print the page instead of opening a viewer. *--page*=_PAGE_:: Show a
+Print the page instead of opening a viewer. *--text*:: Print it laid out as
+plain text; an installed page needs *man* for that. *--page*=_PAGE_:: Show a
 specific page of the package, e.g. *zbsdiff.3*. *-l*, *--list*:: List
 the package's pages, marking the installed ones (with *--raw*, only the
 names).
