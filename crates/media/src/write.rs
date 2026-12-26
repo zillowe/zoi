@@ -20,6 +20,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha512};
 
 use crate::drive::{
@@ -40,7 +41,9 @@ pub const ALIGN: usize = 4096;
 const WAITING: usize = 3;
 
 /// Why a drive was not written, or not well.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize,
+)]
 pub enum WriteError {
     /// The user stopped it. The drive is empty if it had begun.
     #[error("it was stopped")]
@@ -139,7 +142,7 @@ pub fn needed(size: u64) -> u64 {
 
 /// The drive `wanted` as it is now, if it is still the same and may be
 /// written.
-fn confirmed(
+pub(crate) fn confirmed(
     drives: &dyn Drives,
     wanted: &Identity,
     image: Option<&Path>

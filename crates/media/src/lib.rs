@@ -12,21 +12,28 @@
 //! - The start of the image is written last, once its checksum was right, so
 //!   that a drive that was not finished never starts a computer.
 
+#[cfg(all(test, any(target_os = "macos", windows)))]
+mod attached;
 mod checks;
 pub mod distribution;
 pub mod download;
 pub mod drive;
+pub mod elevated;
 pub mod error;
 pub mod image;
 pub mod job;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos;
 pub mod own_file;
 pub mod release;
 pub mod seen;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod web;
+#[cfg(any(windows, test))]
+pub mod windows;
 pub mod write;
 
 pub use checks::{Fallback, SignedBy, Trust};

@@ -216,8 +216,8 @@ at the same time.
 
 `crates/media-writer` (`zoios-media-writer`) is the window of the ZoiOS Media
 Writer, and `crates/media` (`zoi-media`) its engine: releases and their
-signatures, downloads, drives, and writing. Releases ship it for Linux, built by
-the `media-writer:*` CI jobs. Its own recipes:
+signatures, downloads, drives, and writing. Releases ship it for Linux, macOS
+and Windows, built by the `media-writer:*` CI jobs. Its own recipes:
 
 ```sh
 just writer       # build it (debug) into dist/bin
@@ -232,6 +232,12 @@ and never touch a real drive. `tests/screens.rs` draws every screen to PNG files
 ```sh
 ZOI_SCREENS_DIR=/tmp/screens cargo test -p zoios-media-writer --test screens
 ```
+
+After a change to the drives of macOS or Windows (`crates/media/src/macos`,
+`crates/media/src/windows`), start the `media-writer:trial-*` jobs by hand. They
+attach a virtual disk, write it, read it back, make it a normal drive again, and
+keep what the system said about its drives in `answers/`. These tests are ignored
+elsewhere, and refuse to run outside CI.
 
 To offer another distribution, add a file to `crates/media/distributions/`.
 

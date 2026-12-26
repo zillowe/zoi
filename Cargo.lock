@@ -5417,6 +5417,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -11335,12 +11336,14 @@ dependencies = [
  "nix",
  "regex",
  "reqwest 0.13.5",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.24",
  "toml 1.2.3+spec-1.1.0",
+ "windows-sys 0.101.0",
  "zbus 6.8.0",
  "zoi-core",
 ]
@@ -11734,6 +11737,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "winresource",
  "zoi-media",
 ]
 

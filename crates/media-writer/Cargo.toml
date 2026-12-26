@@ -10,6 +10,9 @@ homepage.workspace = true
 documentation.workspace = true
 publish = false
 
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
 [package.metadata.deb]
 name = "zoios-media-writer"
 maintainer = "Zillowe Foundation <contact@zillowe.qzz.io>"

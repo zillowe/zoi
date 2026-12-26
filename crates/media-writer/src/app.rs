@@ -16,12 +16,13 @@ use napled::ThemeMode;
 use zoi_media::distribution::Distribution;
 use zoi_media::download::Cache;
 use zoi_media::drive::{self, Choices, Drive, DriveError, Drives, Identity};
+use zoi_media::elevated::{self, Request};
 use zoi_media::image::look;
 use zoi_media::job::{Job, Step};
 use zoi_media::own_file::{OwnFile, examine};
 use zoi_media::release::{Image, Offers, Release, ReleaseId, Source};
 use zoi_media::seen::Seen;
-use zoi_media::write::{Order, WriteError, flash, needed, restore};
+use zoi_media::write::{WriteError, needed};
 use zoi_media::{Error, SignedBy};
 
 use crate::pace::{Pace, percent};
@@ -908,17 +909,19 @@ impl MediaWriter {
                 .background_executor()
                 .spawn(async move {
                     let drives = drives.as_ref();
-                    match checked.filter(|_| purpose == Purpose::Write) {
-                        Some(checked) => {
-                            let order = Order {
-                                image: &checked.path,
-                                sha512: &checked.sha512,
-                                drive: &drive
-                            };
-                            flash(drives, order, &job)
-                        }
-                        None => restore(drives, &drive, LABEL, &job)
-                    }
+                    let request =
+                        match checked.filter(|_| purpose == Purpose::Write) {
+                            Some(checked) => Request::Write {
+                                image: checked.path,
+                                sha512: checked.sha512,
+                                drive
+                            },
+                            None => Request::Restore {
+                                drive,
+                                label: LABEL.to_string()
+                            }
+                        };
+                    elevated::run(drives, &request, &job)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

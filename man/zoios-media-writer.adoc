@@ -53,9 +53,21 @@ below the list is on. Write-protected ones are named.
 A drive is looked at again after it was opened and before the first byte is
 written. If it is not exactly the one that was confirmed, nothing is written.
 
-The drives are opened, ejected and formatted by *udisks2*, which may ask for
-a password. The program does not run as root. The computer does not go to sleep
-while a drive is written.
+The program itself has no special rights. The computer does not go to sleep
+while a drive is written. Who opens the drive depends on the system:
+
+Linux::
+  *udisks2* opens, ejects and formats the drives, and may ask for a password.
+
+macOS::
+  *authopen*, a part of macOS, asks for an administrator's password and opens
+  the one drive that was confirmed. *diskutil* ejects and formats. macOS may
+  also ask whether the program may use files on removable volumes.
+
+Windows::
+  Windows asks whether the program may change this device (User Account
+  Control). After *Yes*, a second process of the program, without a window,
+  writes the one drive that was confirmed, and ends.
 
 When writing is cancelled, the start of the drive is empty: no computer starts
 from half an image. The drive can be written again, or made a normal one.
@@ -83,6 +95,25 @@ _FILE_::
 ~/.cache/zoios-media-writer/images::
   The downloaded images: the last one of each desktop, and unfinished downloads,
   which are continued. The settings show how much they use, and delete them.
+
+On macOS and Windows these folders are elsewhere:
+
+[cols="1,2,2"]
+|===
+| | macOS | Windows
+
+| Settings
+| ~/Library/Application Support
+| %APPDATA%
+
+| Newest releases
+| ~/Library/Application Support
+| %LOCALAPPDATA%
+
+| Images
+| ~/Library/Caches
+| %LOCALAPPDATA%
+|===
 
 == Examples
 

@@ -121,7 +121,7 @@ pub fn of_drives(error: &DriveError) -> Trouble {
                 "This app needs the udisks2 service. Install the package \
                  udisks2 and try again."
             } else {
-                "This system is not supported yet."
+                "A program that belongs to your system did not start."
             }
         ),
         _ => Trouble::new(
@@ -218,10 +218,24 @@ fn of_drive_error(error: &DriveError, drive: &str) -> Trouble {
         DriveError::NoService(_) => of_drives(error),
         DriveError::NotAllowed => Trouble::new(
             "You did not allow it",
-            format!(
-                "Writing to {drive} needs your password. Nothing was written \
-                 to it."
-            )
+            if cfg!(windows) {
+                format!(
+                    "Writing to {drive} needs your permission. Nothing was \
+                     written to it."
+                )
+            } else if cfg!(target_os = "macos") {
+                format!(
+                    "Writing to {drive} needs your password. Nothing was \
+                     written to it. If you gave it, allow this app to use \
+                     removable drives in System Settings, under Privacy & \
+                     Security."
+                )
+            } else {
+                format!(
+                    "Writing to {drive} needs your password. Nothing was \
+                     written to it."
+                )
+            }
         )
         .again("Try again"),
         DriveError::InUse(detail) => Trouble::new(

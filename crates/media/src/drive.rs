@@ -3,6 +3,12 @@
 use std::fmt;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
+use crate::elevated::Request;
+use crate::job::Job;
+use crate::write::WriteError;
+
 /// The largest drive that is offered without being asked for: larger ones
 /// are rarely USB sticks, and often somebody's backup.
 pub const LARGE: u64 = 256_000_000_000;
@@ -11,7 +17,7 @@ pub const LARGE: u64 = 256_000_000_000;
 pub const SECTOR: u32 = 512;
 
 /// How a drive is connected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Bus {
     /// USB.
     Usb,
@@ -23,7 +29,7 @@ pub enum Bus {
 
 /// What makes a drive that drive. All of it must be the same when it is
 /// chosen, confirmed and opened.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Identity {
     /// The system's name for it, such as `/dev/sdb`.
     pub path: String,
@@ -90,7 +96,7 @@ pub struct Drive {
 }
 
 /// Why a drive may not be written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
     /// The running system is on it.
     System,
@@ -173,7 +179,7 @@ pub fn choices(drives: Vec<Drive>, all: bool) -> Choices {
 }
 
 /// What goes wrong with a drive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriveError {
     /// The system has nothing that manages drives (udisks2 on Linux).
     NoService(String),
@@ -223,6 +229,20 @@ impl From<std::io::Error> for DriveError {
         #[cfg(target_os = "linux")]
         if matches!(error.raw_os_error(), Some(6 | 19 | 123)) {
             return Self::Gone;
+        }
+        // ENXIO and ENODEV.
+        #[cfg(target_os = "macos")]
+        if matches!(error.raw_os_error(), Some(6 | 19)) {
+            return Self::Gone;
+        }
+        // Of Windows: not ready, no such device, not connected, and a volume
+        // or file that is no more; then sharing and lock violations.
+        #[cfg(windows)]
+        match error.raw_os_error() {
+            Some(19) => return Self::ReadOnly,
+            Some(21 | 55 | 433 | 1006 | 1167) => return Self::Gone,
+            Some(32 | 33) => return Self::InUse(error.to_string()),
+            _ => {}
         }
         Self::Failed(error.to_string())
     }
@@ -313,6 +333,17 @@ pub trait Drives: Send + Sync {
     /// dropped. `None` when the system cannot be asked to: that is no reason
     /// not to write.
     fn stay_awake(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+
+    /// Does all of `request` in another process that may write drives, on a
+    /// system that gives that right only to whole processes. `None` where
+    /// this one can do it.
+    fn elsewhere(
+        &self,
+        _request: &Request,
+        _job: &Job
+    ) -> Option<Result<(), WriteError>> {
         None
     }
 }

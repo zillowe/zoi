@@ -87,47 +87,16 @@ fn drives() -> Arc<dyn Drives> {
     Arc::new(zoi_media::linux::Udisks::new())
 }
 
-/// The drives of this computer: none, where they cannot be written yet.
-#[cfg(not(target_os = "linux"))]
+/// The drives of this computer.
+#[cfg(target_os = "macos")]
 fn drives() -> Arc<dyn Drives> {
-    Arc::new(unsupported::NoDrives)
+    Arc::new(zoi_media::macos::DiskUtil)
 }
 
-/// Systems whose drives cannot be written yet.
-#[cfg(not(target_os = "linux"))]
-mod unsupported {
-    use std::path::Path;
-
-    use zoi_media::drive::{Drive, DriveError, Drives, Identity, OpenDrive};
-
-    /// Says that this system is not supported, whatever is asked.
-    pub(super) struct NoDrives;
-
-    /// The answer.
-    fn no<T>() -> Result<T, DriveError> {
-        Err(DriveError::NoService(std::env::consts::OS.to_string()))
-    }
-
-    impl Drives for NoDrives {
-        fn list(&self, _: Option<&Path>) -> Result<Vec<Drive>, DriveError> {
-            no()
-        }
-
-        fn open_for_writing(
-            &self,
-            _: &Identity
-        ) -> Result<Box<dyn OpenDrive>, DriveError> {
-            no()
-        }
-
-        fn eject(&self, _: &Identity) -> Result<(), DriveError> {
-            no()
-        }
-
-        fn format(&self, _: &Identity, _: &str) -> Result<(), DriveError> {
-            no()
-        }
-    }
+/// The drives of this computer.
+#[cfg(windows)]
+fn drives() -> Arc<dyn Drives> {
+    Arc::new(zoi_media::windows::Disks::new())
 }
 
 /// How a window for real use is started.

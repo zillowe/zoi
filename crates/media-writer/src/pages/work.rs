@@ -56,9 +56,12 @@ impl MediaWriter {
         let writes = self.purpose == Purpose::Write;
         let about = match (progress.step, self.pace.left()) {
             _ if self.is_stopping() => "Stopping".to_string(),
-            (Step::Preparing, _) => {
-                "Your system may ask for your password.".to_string()
+            (Step::Preparing, _) => if cfg!(windows) {
+                "Windows asks for your permission."
+            } else {
+                "Your system may ask for your password."
             }
+            .to_string(),
             (Step::Finishing, _) => "Nearly done".to_string(),
             (_, Some(time)) => {
                 let time = left(time);
