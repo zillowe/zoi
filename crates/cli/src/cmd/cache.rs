@@ -103,7 +103,7 @@ fn leftovers() -> Result<Vec<(PathBuf, crate::pkg::types::Scope)>> {
         }
         if install::journal::is_waiting(scope) {
             return Err(anyhow!(
-                "An install into the {scope:?} store is running or was \
+                "An install into the {scope} store is running or was \
                  interrupted, and what it left there is needed to finish or \
                  undo it. The next `zoi install` undoes an interrupted one."
             ));

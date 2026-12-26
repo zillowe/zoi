@@ -1504,8 +1504,10 @@ fn finalize_installation(
             }
             if !found_bin && pb.is_none() {
                 eprintln!(
-                    "Warning: could not find binary '{}' to link.",
-                    bin_name.yellow()
+                    "Warning: '{}' is in the `bins` of {}, but not among the \
+                     programs installed with it.",
+                    bin_name.yellow(),
+                    metadata.name
                 );
             }
         }

@@ -241,9 +241,8 @@ pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
                 [] => {
                     let place = request
                         .scope
-                        .map(|scope| format!(" in {scope:?} scope"))
-                        .unwrap_or_default()
-                        .to_lowercase();
+                        .map(|scope| format!(" in {scope} scope"))
+                        .unwrap_or_default();
                     return Err(anyhow!(
                         "{name} is not installed{place}, so there is no \
                          version to keep: name one (zoi pin {name} <version>)."

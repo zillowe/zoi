@@ -109,7 +109,7 @@ pub fn run_scoped(
     }
     for package in &unused {
         println!(
-            "    - {} ({:?})",
+            "    - {} ({})",
             local::installed_manifest_source(package).yellow(),
             package.scope
         );

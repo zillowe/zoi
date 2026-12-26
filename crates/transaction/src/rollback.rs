@@ -55,7 +55,7 @@ pub fn run(package_name: &str, yes: bool) -> Result<()> {
             matches
                 .iter()
                 .map(|m| format!(
-                    "{} ({:?})",
+                    "{} ({})",
                     local::installed_manifest_source(m),
                     m.scope
                 ))

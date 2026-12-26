@@ -1351,7 +1351,7 @@ fn find_installed_manifest(
             1 => return Ok((matches.remove(0), scope)),
             _ => {
                 return Err(anyhow!(
-                    "Package '{}' is ambiguous in {:?} scope. Use an explicit \
+                    "Package '{}' is ambiguous in {} scope. Use an explicit \
                      source like '#handle@repo/name[:sub]@version'.",
                     request.name,
                     scope

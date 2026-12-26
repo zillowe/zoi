@@ -110,7 +110,7 @@ fn test_scope_compliance_validation() {
         result
             .expect_err("unwrap_err failed")
             .to_string()
-            .contains("not allowed to be installed in scope User")
+            .contains("cannot be installed in user scope (allowed: system)")
     );
 }
 

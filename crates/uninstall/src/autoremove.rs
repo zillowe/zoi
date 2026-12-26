@@ -31,7 +31,7 @@ pub fn run(yes: bool, dry_run: bool) -> Result<()> {
     }
     for package in &unused {
         println!(
-            "    - {} ({:?})",
+            "    - {} ({})",
             local::installed_manifest_source(package).yellow(),
             package.scope
         );

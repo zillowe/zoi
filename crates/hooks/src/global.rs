@@ -967,7 +967,7 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
 
         if !status.success() {
             eprintln!(
-                "{}: Global hook '{}' failed.",
+                "{}: Global hook '{}' failed ({status}).",
                 "Warning".yellow().bold(),
                 hook.name
             );

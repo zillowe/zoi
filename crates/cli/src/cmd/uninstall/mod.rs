@@ -265,7 +265,14 @@ pub fn run(
             let source = uninstall_source_str(manifest, &version_pinned);
             report = report.item(
                 format!("{} [{}]", source, manifest.version),
-                format!("reason={:?}", manifest.reason),
+                match &manifest.reason {
+                    types::InstallReason::Direct => {
+                        "installed directly".to_string()
+                    }
+                    types::InstallReason::Dependency { parent } => {
+                        format!("installed as a dependency of {parent}")
+                    }
+                },
                 Vec::new()
             );
         }

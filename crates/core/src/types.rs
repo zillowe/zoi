@@ -120,6 +120,17 @@ pub enum Scope {
     Project
 }
 
+impl std::fmt::Display for Scope {
+    /// Writes the scope as `--scope` takes it, such as `system`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::User => "user",
+            Self::System => "system",
+            Self::Project => "project"
+        })
+    }
+}
+
 /// How a built artifact should be signed.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
