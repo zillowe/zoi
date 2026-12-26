@@ -43,6 +43,10 @@ them, the window shows its SHA-256 and SHA-512 checksums, to be compared with
 those its makers publish. A file that is no image of a disc or disk is refused,
 as are packed images: unpack those first.
 
+On Linux, the desktop's own window for choosing a file is opened through
+xdg-desktop-portal. Without that service the program says so, and takes a file
+that is dropped on its window or named on the command line.
+
 === Which drives are offered
 
 USB drives and memory cards. Never offered are drives that the running system

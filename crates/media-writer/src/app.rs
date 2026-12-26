@@ -182,6 +182,9 @@ pub struct MediaWriter {
     pub subject: Option<Subject>,
     /// The image, once it was checked.
     pub checked: Load<Checked, NoImage>,
+    /// Why the desktop could not show its window for choosing a file, if it
+    /// was asked and could not.
+    pub no_file_window: Option<String>,
     /// Whether the image is being got or checked.
     pub getting: bool,
     /// The drives there are.
@@ -252,6 +255,7 @@ impl MediaWriter {
             arch: String::new(),
             subject: None,
             checked: Load::Loading,
+            no_file_window: None,
             getting: false,
             drives: Load::Loading,
             listing: false,
@@ -291,6 +295,7 @@ impl MediaWriter {
     pub fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.screen = screen;
         self.question = None;
+        self.no_file_window = None;
         self.placed = false;
         self.scroll.set_offset(gpui_kit::Point::default());
         cx.notify();
@@ -593,6 +598,8 @@ impl MediaWriter {
 
     /// Asks the desktop for a file.
     pub fn ask_for_file(&mut self, cx: &mut Context<Self>) {
+        self.no_file_window = None;
+        cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -600,13 +607,36 @@ impl MediaWriter {
             prompt: Some("Choose".into())
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |this, cx| this.take_file(path, cx));
+            // Without an answer the window is closing.
+            if let Ok(picked) = picked.await {
+                let _ =
+                    this.update(cx, |this, cx| this.take_picked(picked, cx));
             }
         })
         .detach();
+    }
+
+    /// Takes in what the desktop's window for choosing a file came to:
+    /// files, none, or that there is no such window.
+    pub fn take_picked(
+        &mut self,
+        picked: anyhow::Result<Option<Vec<PathBuf>>>,
+        cx: &mut Context<Self>
+    ) {
+        match picked {
+            Ok(paths) => {
+                if let Some(path) = paths.into_iter().flatten().next() {
+                    self.take_file(path, cx);
+                }
+            }
+            Err(error) => {
+                // Said on the first page, unless the user went on.
+                if self.screen == Screen::Start {
+                    self.no_file_window = Some(format!("{error:#}"));
+                    cx.notify();
+                }
+            }
+        }
     }
 
     /// Gets or checks the subject, whatever it is.

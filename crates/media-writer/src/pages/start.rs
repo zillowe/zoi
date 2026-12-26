@@ -14,8 +14,8 @@ use zoi_media::logo;
 
 use crate::app::{MediaWriter, Purpose};
 use crate::pages::Page;
-use crate::theme;
-use crate::widgets::{icon, muted, row};
+use crate::widgets::{icon, muted, row, trouble};
+use crate::{theme, words};
 
 /// The logo of `distribution` for the theme that is on.
 fn logo_of(distribution: &Distribution) -> Option<Arc<Image>> {
@@ -86,7 +86,7 @@ impl MediaWriter {
              install it."
         );
         page.body.extend(distributions);
-        page.with(
+        let page = page.with(
             Item::new("own-file", "An ISO file on this computer")
                 .variant(ItemVariant::Muted)
                 .size(Size::Lg)
@@ -94,8 +94,13 @@ impl MediaWriter {
                 .description("Choose it, or drop it here.")
                 .action(arrow())
                 .on_click(cx.listener(|this, _, _, cx| this.ask_for_file(cx)))
-        )
-        .with(
+        );
+        let page = match &self.no_file_window {
+            Some(why) => page
+                .with(trouble("no-file-window", &words::of_file_window(why))),
+            None => page
+        };
+        page.with(
             row()
                 .pt(px(8.))
                 .gap(px(6.))

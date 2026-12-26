@@ -111,6 +111,22 @@ pub fn of_image(error: &Error, name: &str, signer: &str) -> Trouble {
     }
 }
 
+/// What to say when the desktop cannot show its window for choosing a file,
+/// for the reason `detail`.
+#[must_use]
+pub fn of_file_window(detail: &str) -> Trouble {
+    Trouble::new(
+        "Cannot open the window for choosing a file",
+        if cfg!(target_os = "linux") {
+            "Drop the ISO file here instead. The window needs the \
+             xdg-desktop-portal service and the part of it for your desktop."
+        } else {
+            "Drop the ISO file here instead."
+        }
+    )
+    .detail(&detail)
+}
+
 /// What to say when the drives cannot be listed.
 #[must_use]
 pub fn of_drives(error: &DriveError) -> Trouble {
@@ -340,7 +356,11 @@ mod tests {
 
     #[test]
     fn everything_that_goes_wrong_is_said_in_plain_words() {
-        for trouble in of_images().into_iter().chain(of_all_drives()) {
+        for trouble in of_images()
+            .into_iter()
+            .chain(of_all_drives())
+            .chain([of_file_window("x")])
+        {
             assert!(!trouble.title.ends_with('.'), "{trouble:?}");
             assert!(trouble.text.ends_with('.'), "{trouble:?}");
             for text in [&trouble.title, &trouble.text] {

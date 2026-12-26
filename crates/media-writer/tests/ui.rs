@@ -675,6 +675,33 @@ fn the_window_asks_for_a_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_desktop_without_a_window_for_files_is_said(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let opened = open(&stage, cx);
+    let fails = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.update_only(cx, |w, _, cx| {
+            w.take_picked(Err(anyhow::anyhow!("no portal")), cx);
+        });
+    };
+    fails(&opened, cx);
+    assert!(opened.shows(cx, "no-file-window"));
+    // It is asked again, and the user chooses nothing.
+    opened.click(cx, "own-file");
+    assert!(!opened.shows(cx, "no-file-window"));
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert_eq!(opened.screen(cx), Screen::Start);
+    // A file that is dropped works, and an old answer does not get in its way.
+    fails(&opened, cx);
+    let file = stage.file("other.iso", &iso("OTHER_LINUX", true));
+    take(&opened, cx, file);
+    assert_eq!(opened.screen(cx), Screen::Check);
+    fails(&opened, cx);
+    opened.click(cx, "back");
+    assert!(!opened.shows(cx, "no-file-window"));
+}
+
+#[gpui_kit::test]
 fn what_was_stopped_does_not_come_back(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let opened = open(&stage, cx);
