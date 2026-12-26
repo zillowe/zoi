@@ -143,12 +143,12 @@ profiles:
       - "@main/parlex/desktop:gnome"
     # Shown by the graphical installer, when the live system has them.
     screenshots:
-      - image: /usr/share/zoios-installer/screenshots/gnome-desktop.webp
-        caption: The GNOME desktop
       - image: /usr/share/zoios-installer/screenshots/gnome-activities.webp
         caption: The Activities overview
-      - image: /usr/share/zoios-installer/screenshots/gnome-files.webp
-        caption: Files, the file manager
+      - image: /usr/share/zoios-installer/screenshots/gnome-calendar.webp
+        caption: Calendar
+      - image: /usr/share/zoios-installer/screenshots/gnome-maps.webp
+        caption: Maps
     services:
       # GDM runs GNOME's first-boot setup itself on a system without users.
       - gdm.service
