@@ -69,6 +69,29 @@ pub fn deactivate_services(
     }
 }
 
+/// [`deactivate_services`] for a package that another one replaced: the
+/// services that one has too stay.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn deactivate_replaced_services(
+    manifest: &types::InstallManifest
+) -> anyhow::Result<()> {
+    if manifest.service.is_none() {
+        return Ok(());
+    }
+    let installed = local::get_installed_manifests_in_scope(manifest.scope)?;
+    if let Err(e) = zoi_core::service::deactivate_replaced(manifest, &installed)
+    {
+        eprintln!(
+            "Warning: could not hand over the service of '{}': {e}",
+            manifest.name
+        );
+    }
+    Ok(())
+}
+
 /// Returns the package source of a Zoi dependency string, or `None` for
 /// dependencies handled by other package managers (or unparsable ones).
 ///
@@ -169,7 +192,32 @@ pub fn rollback_install(
         return Ok(());
     }
 
-    remove_planned(manifest, true, quiet).map(|_| ())
+    // The package that takes its place has the last word: the one it replaced,
+    // which is back, or the one that replaces it.
+    let removal = if has_counterpart(manifest)? {
+        Removal::Replaced
+    } else {
+        Removal::Uninstall
+    };
+    remove_as(manifest, removal, true, quiet).map(|_| ())
+}
+
+/// Whether a package that `manifest` replaces, or one that replaces it, is
+/// installed in its scope.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn has_counterpart(manifest: &types::InstallManifest) -> anyhow::Result<bool> {
+    use zoi_resolver::moved::is_replaced_by;
+
+    Ok(local::get_installed_manifests_in_scope(manifest.scope)?
+        .iter()
+        .any(|other| {
+            !plan::same_package(other, manifest)
+                && (is_replaced_by(other, manifest)
+                    || is_replaced_by(manifest, other))
+        }))
 }
 
 /// The installed build of the package `manifest` describes (the same
@@ -219,9 +267,11 @@ pub fn replace_with_stored(
     let target =
         activation_target(&package_dir, current, Some(version), false)?;
     if core_utils::system_scope_needs_escalation(current.scope) {
-        remove_escalated(current, Some(version), true, quiet)?;
+        let removal = Removal::Uninstall;
+        remove_escalated(current, Some(version), removal, true, quiet)?;
     } else {
-        remove_installed(current, Some(version), true, quiet)?;
+        let removal = Removal::Uninstall;
+        remove_installed(current, Some(version), removal, true, quiet)?;
     }
     if let Some((version, stored)) = target {
         record_activated_version(current.scope, &version, &stored, quiet);
@@ -304,7 +354,14 @@ pub fn finish_replacement(
         }),
         ..replaced.clone()
     };
-    save_changed_backups(&in_store, &package_dir, &version_dir, quiet)?;
+    save_changed_backups(
+        &in_store,
+        &package_dir,
+        &version_dir,
+        &OtherFiles::default(),
+        Removal::Uninstall,
+        quiet
+    )?;
     remove_stored_version_dir(&package_dir, &version, sub_package, quiet)?;
     Ok(())
 }
@@ -1218,7 +1275,8 @@ pub fn rollback_to_stored_version(
         false,
         &RunOptions {
             planned: true,
-            activate_version: Some(target_version)
+            activate_version: Some(target_version),
+            ..RunOptions::default()
         }
     )?;
     Ok(())
@@ -1239,7 +1297,20 @@ pub fn remove_replaced(
     yes: bool,
     quiet: bool
 ) -> anyhow::Result<()> {
-    remove_planned(manifest, yes, quiet).map(|_| ())
+    remove_as(manifest, Removal::Replaced, yes, quiet).map(|_| ())
+}
+
+/// Why a package is removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// It is not wanted any more.
+    #[default]
+    Uninstall,
+    /// Another package has taken its place and is installed already. As in an
+    /// upgrade, its hooks for a removal and its `uninstall()` do not run and
+    /// the services both have stay: they would undo what the new package set
+    /// up. Changed configuration files stay where they are.
+    Replaced
 }
 
 /// Internal knobs for [`run_with_options`].
@@ -1249,6 +1320,8 @@ struct RunOptions<'a> {
     /// when other packages depend on this one, and remove nothing but it.
     /// Used by rollback, where the package stays installed or never was.
     planned: bool,
+    /// Why it is removed.
+    removal: Removal,
     /// After removing the active version, activate exactly this stored
     /// version instead of the newest remaining one. Fails if it is missing.
     activate_version: Option<&'a str>
@@ -1673,9 +1746,9 @@ fn run_with_options(
     let activate = activation.as_ref().map(|(v, _)| v.as_str());
 
     if core_utils::system_scope_needs_escalation(scope) {
-        remove_escalated(&manifest, activate, yes, quiet)?;
+        remove_escalated(&manifest, activate, opts.removal, yes, quiet)?;
     } else {
-        remove_installed(&manifest, activate, yes, quiet)?;
+        remove_installed(&manifest, activate, opts.removal, yes, quiet)?;
     }
 
     if let Some((version, activated)) = &activation {
@@ -1777,6 +1850,20 @@ pub fn remove_planned(
     yes: bool,
     quiet: bool
 ) -> anyhow::Result<types::InstallManifest> {
+    remove_as(manifest, Removal::Uninstall, yes, quiet)
+}
+
+/// [`remove_planned`], for the reason `removal`.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be removed.
+fn remove_as(
+    manifest: &types::InstallManifest,
+    removal: Removal,
+    yes: bool,
+    quiet: bool
+) -> anyhow::Result<types::InstallManifest> {
     run_with_options(
         &unversioned_manifest_source(manifest),
         Some(manifest.scope),
@@ -1785,6 +1872,7 @@ pub fn remove_planned(
         false,
         &RunOptions {
             planned: true,
+            removal,
             activate_version: None
         }
     )
@@ -1843,6 +1931,7 @@ fn activation_target(
 fn remove_escalated(
     manifest: &types::InstallManifest,
     activate: Option<&str>,
+    removal: Removal,
     yes: bool,
     quiet: bool
 ) -> anyhow::Result<()> {
@@ -1873,6 +1962,9 @@ fn remove_escalated(
     if let Some(version) = activate {
         cmd.arg("--activate").arg(version);
     }
+    if removal == Removal::Replaced {
+        cmd.arg("--replaced");
+    }
     if yes {
         cmd.arg("--yes");
     }
@@ -1896,9 +1988,11 @@ fn remove_escalated(
 /// This is every step of an uninstall that touches the filesystem: services,
 /// the `pre_remove` hook, the `uninstall()` script, configuration files
 /// (`backup`), shims, completions, installed files, the store and dependent
-/// links, and the `post_remove` hook. The lockfile is left to the caller, and
-/// so is its database when that is not this user's. It never escalates: `zoi
-/// helper elevate-uninstall` runs it as root for a system package.
+/// links, and the `post_remove` hook. A package that was replaced goes without
+/// its hooks and script (see [`Removal::Replaced`]). The lockfile is left to
+/// the caller, and so is its database when that is not this user's. It never
+/// escalates: `zoi helper elevate-uninstall` runs it as root for a system
+/// package.
 ///
 /// # Errors
 ///
@@ -1907,6 +2001,7 @@ fn remove_escalated(
 pub fn remove_installed(
     manifest: &types::InstallManifest,
     activate: Option<&str>,
+    removal: Removal,
     yes: bool,
     quiet: bool
 ) -> anyhow::Result<()> {
@@ -1924,7 +2019,7 @@ pub fn remove_installed(
         None => None
     };
     let loaded = load_installed_package(manifest, yes, quiet)?;
-    remove_active_version(manifest, &loaded, &package_dir, quiet)?;
+    remove_active_version(manifest, &loaded, &package_dir, removal, quiet)?;
 
     let Some((version, stored)) = target else {
         remove_remaining_versions(
@@ -2072,6 +2167,10 @@ fn cleanup_package_dir(package_dir: &std::path::Path, quiet: bool) {
 /// its recorded digest) is not saved. A `<file>.zoinew` left by an install
 /// that kept a changed file is the package's own version and goes.
 ///
+/// A file another package owns (`others`) stays, and its `.zoinew` too. When
+/// the package was replaced, so does one outside the store that no package
+/// owns any more. Returns where those are.
+///
 /// # Errors
 ///
 /// Returns an error if a changed file cannot be saved, so it is not removed
@@ -2080,10 +2179,13 @@ fn save_changed_backups(
     manifest: &types::InstallManifest,
     package_dir: &std::path::Path,
     version_dir: &std::path::Path,
+    others: &OtherFiles,
+    removal: Removal,
     quiet: bool
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashSet<PathBuf>> {
+    let mut kept = HashSet::new();
     let Some(backup_files) = &manifest.backup else {
-        return Ok(());
+        return Ok(kept);
     };
     for entry in backup_files {
         let expanded = PathBuf::from(core_utils::expand_placeholders(
@@ -2097,17 +2199,40 @@ fn save_changed_backups(
         } else {
             version_dir.join(expanded)
         };
+        let in_store = path.starts_with(version_dir);
+        if !in_store && others.have(&path) {
+            continue;
+        }
         let zoinew = core_utils::zoinew_path(&path);
         if fs::symlink_metadata(&zoinew).is_ok_and(|m| m.is_file()) {
             let _ = fs::remove_file(&zoinew);
         }
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        let stays = removal == Removal::Replaced && !in_store;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            // A link the user put in the place of the package's file.
+            if stays && meta.is_symlink() && is_recorded_file(manifest, entry) {
+                kept.insert(path);
+            }
             continue;
         }
         if backup_unchanged(manifest, entry, &path, version_dir) {
             continue;
         }
-        let dest = if path.starts_with(version_dir) {
+        if stays {
+            if !quiet {
+                println!(
+                    "{} Kept {}: changed, and no longer part of a package",
+                    "::".bold().yellow(),
+                    path.display()
+                );
+            }
+            kept.insert(path);
+            continue;
+        }
+        let dest = if in_store {
             saved_config_path(backup_files, package_dir, version_dir, &path)
         } else {
             let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -2127,7 +2252,14 @@ fn save_changed_backups(
         }
         let _ = fs::remove_file(&path);
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// Whether `manifest` installed a regular file as `entry`: it recorded its
+/// digest.
+fn is_recorded_file(manifest: &types::InstallManifest, entry: &str) -> bool {
+    let digests = manifest.file_digests.as_ref();
+    digests.is_some_and(|digests| digests.contains_key(entry))
 }
 
 /// Where the changed configuration file `path`, in the store directory
@@ -2289,35 +2421,61 @@ fn remove_shims(
     Ok(())
 }
 
-/// The files outside the store that packages other than `manifest`'s
-/// installed in its scope, as their manifests record them.
-fn files_of_other_packages(
-    manifest: &types::InstallManifest
-) -> HashSet<String> {
-    if files_outside_store(manifest).is_empty() {
-        return HashSet::new();
-    }
-    local::get_installed_packages()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|other| {
-            other.scope == manifest.scope
-                && !plan::same_package(other, manifest)
-        })
-        .flat_map(|other| other.installed_files)
-        .filter(|file| !file.starts_with("${pkgstore}"))
-        .collect()
-}
+/// Where the files outside the store are that other installed packages have.
+/// Their manifests say so: the database may know the package that is removed
+/// and not the others.
+#[derive(Default)]
+struct OtherFiles(HashSet<PathBuf>);
 
-/// Whether another package owns `file` as well: its manifest says so
-/// (`owned_by_others`), or the database does (`recorded`). The database may
-/// know the package that is removed and not the other one.
-fn is_shared(
-    file: &str,
-    owned_by_others: &HashSet<String>,
-    recorded: impl FnOnce() -> bool
-) -> bool {
-    owned_by_others.contains(file) || recorded()
+impl OtherFiles {
+    /// Those of the packages in the scope of `manifest` that can be files of
+    /// `manifest` as well: they have the name of one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the installed packages cannot be read.
+    fn of(manifest: &types::InstallManifest) -> anyhow::Result<Self> {
+        let is_outside = |file: &&String| !file.starts_with("${pkgstore}");
+        let name = |file: &str| {
+            file.rsplit(['/', '\\']).next().map(ToString::to_string)
+        };
+        let names: HashSet<String> = manifest
+            .installed_files
+            .iter()
+            .filter(is_outside)
+            .filter_map(|file| name(file))
+            .collect();
+        if names.is_empty() {
+            return Ok(Self::default());
+        }
+        let installed =
+            local::get_installed_manifests_in_scope(manifest.scope)?;
+        let mut files = HashSet::new();
+        for other in &installed {
+            if plan::same_package(other, manifest) {
+                continue;
+            }
+            for file in other.installed_files.iter().filter(is_outside) {
+                if name(file).is_some_and(|name| names.contains(&name))
+                    && let Ok(path) = core_utils::expand_placeholders(
+                        file,
+                        std::path::Path::new(""),
+                        other.scope
+                    )
+                {
+                    let path = std::path::Path::new(&path);
+                    files.insert(core_utils::real_location(path));
+                }
+            }
+        }
+        Ok(Self(files))
+    }
+
+    /// Whether another package has the file at `path`, whatever links lead
+    /// to its directory.
+    fn have(&self, path: &std::path::Path) -> bool {
+        !self.0.is_empty() && self.0.contains(&core_utils::real_location(path))
+    }
 }
 
 /// Removes the files of the active version of an installed package (see
@@ -2326,6 +2484,7 @@ fn remove_active_version(
     manifest: &types::InstallManifest,
     loaded: &LoadedPackage,
     package_dir: &std::path::Path,
+    removal: Removal,
     quiet: bool
 ) -> anyhow::Result<()> {
     let scope = manifest.scope;
@@ -2333,16 +2492,25 @@ fn remove_active_version(
     let version_dir = package_dir.join(manifest.store_version());
     let sub_package = manifest.sub_package.as_deref();
 
-    deactivate_services(manifest, &version_dir);
+    let replaced = removal == Removal::Replaced;
 
-    if let Some(hooks) = &pkg.hooks
+    if replaced {
+        deactivate_replaced_services(manifest)?;
+    } else {
+        deactivate_services(manifest, &version_dir);
+    }
+
+    let run_hooks = pkg.hooks.as_ref().filter(|_| !replaced);
+    if let Some(hooks) = run_hooks
         && let Err(e) =
             hooks::run_hooks(hooks, hooks::HookType::PreRemove, scope)
     {
         return Err(anyhow::anyhow!("Pre-remove hook failed: {e}"));
     }
 
-    if let Some(pkg_lua_path) = &loaded.lua_path {
+    if let Some(pkg_lua_path) = &loaded.lua_path
+        && !replaced
+    {
         run_lua_uninstall(
             pkg_lua_path,
             loaded.from_store,
@@ -2353,7 +2521,15 @@ fn remove_active_version(
         )?;
     }
 
-    save_changed_backups(manifest, package_dir, &version_dir, quiet)?;
+    let others = OtherFiles::of(manifest)?;
+    let kept = save_changed_backups(
+        manifest,
+        package_dir,
+        &version_dir,
+        &others,
+        removal,
+        quiet
+    )?;
 
     if !quiet {
         println!(
@@ -2398,17 +2574,6 @@ fn remove_active_version(
         .ok()
     });
 
-    // Root's database may lack system packages that a user installed through
-    // sudo with an earlier version of Zoi, this one or others. The other
-    // packages' manifests then say which files they own.
-    let incomplete = pkg_id.is_none()
-        || (scope == types::Scope::System && core_utils::is_admin());
-    let owned_by_others = if incomplete {
-        files_of_other_packages(manifest)
-    } else {
-        HashSet::new()
-    };
-
     for file_path_str in &manifest.installed_files {
         let expanded = core_utils::expand_placeholders(
             file_path_str,
@@ -2423,12 +2588,19 @@ fn remove_active_version(
             continue;
         };
 
-        let shared = is_shared(file_path_str, &owned_by_others, || {
-            db_conn.as_ref().zip(pkg_id).is_some_and(|(conn, pkg_id)| {
-                db::has_other_owners(conn, file_path_str, pkg_id)
-                    .unwrap_or(false)
-            })
-        });
+        if kept.contains(&file_path) {
+            continue;
+        }
+
+        // The database may know packages whose manifest cannot be read.
+        let shared = !file_path.starts_with(&version_dir)
+            && (others.have(&file_path)
+                || db_conn.as_ref().zip(pkg_id).is_some_and(
+                    |(conn, pkg_id)| {
+                        db::has_other_owners(conn, file_path_str, pkg_id)
+                            .unwrap_or(false)
+                    }
+                ));
         if shared {
             if !quiet {
                 println!(
@@ -2482,7 +2654,7 @@ fn remove_active_version(
 
     unlink_from_dependencies(manifest, quiet);
 
-    if let Some(hooks) = &pkg.hooks
+    if let Some(hooks) = run_hooks
         && let Err(e) =
             hooks::run_hooks(hooks, hooks::HookType::PostRemove, scope)
         && !quiet
@@ -2559,21 +2731,4 @@ fn store_manifest_paths(version_dir: &std::path::Path) -> Vec<PathBuf> {
             })
         })
         .collect()
-}
-
-/// Which files stay because of another package.
-#[cfg(test)]
-mod shared_file_tests {
-    use super::{HashSet, is_shared};
-
-    /// Root's database can know the package that is removed, and not the
-    /// other one with the file.
-    #[test]
-    fn a_manifest_counts_although_the_database_knows_nothing() {
-        let file = "${usrroot}/etc/shared.conf";
-        let owned = HashSet::from([file.to_string()]);
-        assert!(is_shared(file, &owned, || false));
-        assert!(is_shared(file, &HashSet::new(), || true));
-        assert!(!is_shared(file, &HashSet::new(), || false));
-    }
 }

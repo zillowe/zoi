@@ -107,6 +107,7 @@ pub struct AdvisoryRegistry {
     Clone,
     Copy,
     Default,
+    Hash,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {

@@ -362,6 +362,20 @@ pub fn record_in_place(transaction_id: &str) -> Result<()> {
     record(&mut transaction, Event::InPlace(true))
 }
 
+/// Reads the unfinished transaction `transaction_id` to do more in it, after
+/// [`record_in_place`]: an interruption undoes it again.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be read or written.
+pub fn resume(transaction_id: &str) -> Result<types::Transaction> {
+    let mut transaction = read_transaction(transaction_id)?;
+    if transaction.in_place {
+        record(&mut transaction, Event::InPlace(false))?;
+    }
+    Ok(transaction)
+}
+
 /// Commits a transaction by moving it to the history directory, once the files
 /// of its packages are on the disk: a transaction in the history survives a
 /// power loss, and one that is not is undone (see [`settle`]).

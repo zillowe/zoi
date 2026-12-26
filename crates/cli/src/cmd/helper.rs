@@ -182,6 +182,9 @@ pub struct ElevateUninstallCommand {
     /// (rollback); without it the package is removed completely
     #[arg(long)]
     pub activate: Option<String>,
+    /// Another package has replaced it and is installed already
+    #[arg(long)]
+    pub replaced: bool,
     /// Automatically answer yes to prompts
     #[arg(long)]
     pub yes: bool,

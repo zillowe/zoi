@@ -2916,6 +2916,38 @@ pub fn zoinew_path(file: &Path) -> PathBuf {
     file.with_file_name(name)
 }
 
+/// Returns where `path` really lands: its directory with every symlink
+/// resolved (as far as it exists), plus its own file name.
+///
+/// Only the directory is resolved. The entry itself may legitimately be a
+/// symlink, and resolving it would make `libfoo.so -> libfoo.so.1` look like
+/// the same path as `libfoo.so.1`.
+#[must_use]
+pub fn real_location(path: &Path) -> PathBuf {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    let mut existing = parent;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(resolved) = fs::canonicalize(existing) {
+            let mut out = resolved;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            out.push(name);
+            return out;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(up), Some(part)) => {
+                missing.push(part.to_os_string());
+                existing = up;
+            }
+            _ => return path.to_path_buf()
+        }
+    }
+}
+
 /// Where older versions of Zoi kept that copy: next to the file
 /// (`gai.conf.zoiorig`).
 #[must_use]

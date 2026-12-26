@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::pkg::install::manifest;
 use crate::pkg::install::pkg_install::Placed;
 use crate::pkg::install::resolver::InstallNode;
+use crate::pkg::uninstall::Removal;
 use crate::pkg::{local, types};
 
 /// The user who started this process through sudo or doas.
@@ -302,6 +303,11 @@ pub fn elevate_uninstall(
     crate::pkg::uninstall::remove_installed(
         &manifest,
         cmd.activate.as_deref(),
+        if cmd.replaced {
+            Removal::Replaced
+        } else {
+            Removal::Uninstall
+        },
         cmd.yes,
         cmd.quiet
     )

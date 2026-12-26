@@ -20,6 +20,7 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use rayon::prelude::*;
 use zoi_core::progress::{BlockedFile, Code, Details};
+use zoi_core::utils::real_location;
 use zoi_core::{hash, types, utils};
 use zoi_db as db;
 use zoi_resolver::local;
@@ -28,8 +29,7 @@ use crate::installer::PreparedNode;
 use crate::pipeline::Gate;
 use crate::pkg_install::{
     IncomingFile, expand_pooled_path, narrow_backup_to_subs,
-    normalize_backup_entry, real_location, replaced_manifests,
-    retained_module_marker
+    normalize_backup_entry, replaced_manifests, retained_module_marker
 };
 use crate::resolver::InstallNode;
 use crate::stale_files;

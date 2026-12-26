@@ -65,13 +65,23 @@ Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and
   Replace @core/perl-error with @core/perl/error? [y/N]:
   ```
 
-  It installs the new package into the same scope, hands over the old one's dependents and install reason (a dependency stays a dependency), then removes the old package. Files the new package installs over the old one's are not conflicts; they are kept when the old package is removed, and an untouched configuration file is updated instead of being saved as `.zoinew` (see [Configuration Merging](/docs/zds/zoi/guides/config-merging)). `--dry-run` shows what would be moved, and `-y` agrees to every move.
+  It installs the new package into the same scope, hands over the old one's dependents and install reason (a dependency stays a dependency), then removes the old package. Files the new package installs over the old one's are not conflicts; they are kept when the old package is removed. `--dry-run` shows what would be moved, and `-y` agrees to every move.
 
 - **Resolution:** an old ID that is no longer in the registry resolves to its replacement, so `zoi install @core/perl-error`, and recipes that still depend on `zoi:@core/perl-error`, get `@core/perl/error`:
 
   ```text
   :: @core/perl-error was moved to @core/perl/error.
   ```
+
+### Configuration, Services and Hooks
+
+Since Zoi 1.40.0, a replacement treats these as an upgrade of the same package does:
+
+- **Configuration files** you changed stay in place and in use, and the new package's version is merged in or saved as `.zoinew`. One you did not change becomes the new package's version. It is enough that one of the two recipes lists the file in `backup`, and it does not matter which sub-package has it now. A changed file that the new package does not have stays where it is, and belongs to no package. See [Configuration Merging](/docs/zds/zoi/guides/config-merging#when-another-package-takes-over).
+- **Services** both packages have stay enabled, and are restarted if they run (unless the old recipe sets `restart = false`). Those only the old package has are stopped and disabled.
+- **Removal hooks** of the old package (`pre_remove`, `post_remove`) and its `uninstall()` function do not run, as they could undo what the new package set up. If the old package made something that the new one does not use, clean it up in the new recipe's `post_install`.
+
+The installation of the new package and the removal of the old one are one transaction, and undoing it brings the old package back with your configuration. That needs the old recipe: once the registry has deleted it, `zoi transaction undo` refuses and changes nothing, and an interrupted replacement is finished by the next command instead of being undone.
 
 If more than one package replaces the same installed package, Zoi does not guess: it names them, and leaves the choice to you.
 

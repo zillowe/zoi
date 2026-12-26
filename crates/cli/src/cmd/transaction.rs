@@ -611,6 +611,7 @@ fn keep(id: &str) -> Result<()> {
         .collect();
     let tx = transaction::settle(id)?.unwrap_or(tx);
     for manifest in &removing {
+        crate::cmd::update::hand_over_to_installed(manifest)?;
         crate::pkg::uninstall::rollback_install(manifest, false)?;
     }
     finish(&tx)

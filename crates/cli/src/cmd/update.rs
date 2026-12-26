@@ -85,6 +85,12 @@ fn apply_moves_and_obsoletes(
     });
     let mut registries: HashMap<String, Option<RegistryMoves>> = HashMap::new();
     let mut problems = Vec::new();
+    // The steps after the packages run once, when all are moved. Until then
+    // no transaction is committed: the removal of an old package belongs to
+    // the one that installed the new.
+    let batch = (!dry_run && !download_only())
+        .then(crate::cmd::post_transaction::Batch::open);
+    let mut installs = HashMap::new();
 
     for m in installed {
         if let Some(requests) = &requests
@@ -241,7 +247,7 @@ fn apply_moves_and_obsoletes(
             continue;
         }
 
-        match replace_moved(&m, new_pkg, new_sub, &new_id, yes) {
+        match replace_moved(&m, new_pkg, new_sub, &new_id, yes, &mut installs) {
             Ok(true) => {}
             Ok(false) => {
                 println!("   Kept {old_id}: {new_id} is not installed.");
@@ -257,6 +263,9 @@ fn apply_moves_and_obsoletes(
             }
         }
     }
+    if let Some(batch) = batch {
+        problems.extend(batch.finish());
+    }
     Ok(problems)
 }
 
@@ -268,6 +277,9 @@ fn apply_moves_and_obsoletes(
 /// and then `m` is left alone. Offline, a replacement whose archives are not
 /// here is left for the next update with a connection.
 ///
+/// `installs` has the transaction that installed each replacement so far, for
+/// another package it replaces.
+///
 /// # Errors
 ///
 /// Returns an error if the replacement cannot be resolved or installed, or
@@ -277,7 +289,8 @@ fn replace_moved(
     new_pkg: &types::Package,
     new_sub: Option<&str>,
     new_id: &str,
-    yes: bool
+    yes: bool,
+    installs: &mut HashMap<(types::Scope, String), String>
 ) -> Result<bool> {
     let source = format!("#{}{}", m.registry_handle, new_id);
     if zoi_core::offline::is_offline() {
@@ -331,8 +344,15 @@ fn replace_moved(
     if outcome == crate::cmd::install::Outcome::Declined {
         return Ok(false);
     }
+    let key = (m.scope, source);
+    if outcome == crate::cmd::install::Outcome::Installed
+        && let Some(id) = transaction::get_last_transaction_id()?
+    {
+        installs.insert(key.clone(), id);
+    }
+    let transaction = installs.get(&key).map(String::as_str);
 
-    finish_replacement(m, new_pkg, new_sub, before.is_empty(), yes)
+    finish_replacement(m, new_pkg, new_sub, before.is_empty(), yes, transaction)
 }
 
 /// The installed packages that are the replacement `new_pkg` (`new_sub`, or
@@ -358,7 +378,8 @@ fn installed_replacement(
 
 /// Hands the dependents of `m` over to its installed replacement, and its
 /// install reason too when the replacement is newly installed (`fresh`),
-/// then removes `m`.
+/// then removes `m`: in `transaction`, the unfinished one that installed the
+/// replacement, or in one of its own.
 ///
 /// Returns `false`, changing nothing, when the replacement is not installed:
 /// an install the user declines is not an error, and removing `m` then would
@@ -373,7 +394,8 @@ pub fn finish_replacement(
     new_pkg: &types::Package,
     new_sub: Option<&str>,
     fresh: bool,
-    yes: bool
+    yes: bool,
+    transaction: Option<&str>
 ) -> Result<bool> {
     let replacement = installed_replacement(m, new_pkg, new_sub)?;
     if replacement.is_empty() {
@@ -415,9 +437,278 @@ pub fn finish_replacement(
         }
     }
 
-    // 3. Remove the old package; files the replacement owns are kept.
-    crate::pkg::uninstall::remove_replaced(m, yes, false)?;
+    // 3. Remove the old package; files the replacement owns are kept. They can
+    //    be in any of its sub-packages.
+    let successors = installed_replacement(m, new_pkg, None)?;
+    remove_moved(m, successors, transaction, yes)?;
     Ok(true)
+}
+
+/// Removes `m`, whose place `successors` have taken, after giving them its
+/// configuration, and records that in `transaction` (see
+/// [`finish_replacement`]). If that fails halfway, the transaction is undone.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be removed, the log cannot be
+/// written or a step after it fails.
+fn remove_moved(
+    m: &types::InstallManifest,
+    successors: Vec<types::InstallManifest>,
+    transaction: Option<&str>,
+    yes: bool
+) -> Result<()> {
+    let batch = crate::cmd::post_transaction::Batch::open();
+    // Ctrl+C from here on waits until it is whole again.
+    let _interrupts = crate::interrupt::start_change();
+    let mut tx = match transaction {
+        Some(id) => transaction::resume(id)?,
+        None => transaction::begin()?
+    };
+    let pending = transaction::removal_pending(m)?;
+    transaction::record_pending(&mut tx, pending.clone())?;
+    let missing = transaction::undo::missing_files(m);
+    let removed = hand_over_configuration(m, successors)
+        .and_then(|()| crate::pkg::uninstall::remove_replaced(m, yes, false));
+    if let Err(e) = removed {
+        if transaction::undo::missing_files(m) != missing {
+            // What went comes back, and the new package goes.
+            return Err(match crate::cmd::post_transaction::rollback(&tx.id) {
+                Ok(_) => e,
+                Err(undo) => e.context(format!("it was not undone: {undo:#}"))
+            });
+        }
+        transaction::clear_pending(&mut tx, &pending)?;
+        if transaction.is_some() {
+            transaction::record_in_place(&tx.id)?;
+        } else {
+            transaction::delete_log(&tx.id)?;
+        }
+        return Err(e);
+    }
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(m.clone())
+        }
+    )?;
+    transaction::record_in_place(&tx.id)?;
+    // The hooks for a removal are for what is really gone.
+    let mut files = m.installed_files.clone();
+    files.retain(|file| {
+        zoi_core::utils::expand_placeholders(
+            file,
+            std::path::Path::new(""),
+            m.scope
+        )
+        .is_ok_and(|path| std::fs::symlink_metadata(path).is_err())
+    });
+    let mut problems = batch.add(
+        m.scope,
+        zoi_hooks::global::HookTargets {
+            operation: "remove".to_string(),
+            files,
+            packages: vec![m.name.clone()]
+        }
+    );
+    if transaction.is_none() {
+        crate::cmd::post_transaction::commit(&tx.id)?;
+    }
+    problems.extend(batch.finish());
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(crate::cmd::post_transaction::failure(
+        "The package was replaced",
+        &problems
+    ))
+}
+
+/// Gives the configuration files of `old` to the installed packages that
+/// replace it, if there are any and it is still installed itself: its
+/// removal was interrupted and is about to be finished.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read, or a file
+/// cannot be read or written.
+pub(crate) fn hand_over_to_installed(
+    old: &types::InstallManifest
+) -> Result<()> {
+    let is_there = crate::pkg::uninstall::installed_build(old)
+        .is_some_and(|build| crate::pkg::uninstall::same_build(&build, old));
+    if !is_there {
+        return Ok(());
+    }
+    let mut successors = local::get_installed_manifests_in_scope(old.scope)?;
+    successors.retain(|new| zoi_resolver::moved::is_replaced_by(old, new));
+    if successors.is_empty() {
+        return Ok(());
+    }
+    hand_over_configuration(old, successors)
+}
+
+/// Gives the configuration files of `old` that `successors` have now to them,
+/// as an upgrade does, as root when the store needs it.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read or written.
+fn hand_over_configuration(
+    old: &types::InstallManifest,
+    successors: Vec<types::InstallManifest>
+) -> Result<()> {
+    let work = FinishUpgrade {
+        upgrades: successors
+            .into_iter()
+            .map(|new| (old.clone(), new))
+            .collect(),
+        rollback: None,
+        hooks: None,
+        quiet: true,
+        write_reasons: false,
+        moved: true
+    };
+    if zoi_core::utils::system_scope_needs_escalation(old.scope) {
+        crate::pkg::helper::run_helper_as_root("finish-upgrade", &work)
+    } else {
+        finish_upgrades_in_store(&work)
+    }
+}
+
+/// The version directories of `old` and `new` in the store.
+///
+/// # Errors
+///
+/// Returns an error if the store cannot be determined.
+fn version_dirs(
+    old: &types::InstallManifest,
+    new: &types::InstallManifest
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let dir = |m: &types::InstallManifest| {
+        local::get_package_version_dir(
+            m.scope,
+            &m.registry_handle,
+            &m.repo,
+            &m.name,
+            &m.store_version()
+        )
+    };
+    Ok((dir(old)?, dir(new)?))
+}
+
+/// Where the tracked `file` of a package in `version_dir` is.
+fn place_in(
+    file: &str,
+    version_dir: &std::path::Path,
+    scope: types::Scope
+) -> Result<std::path::PathBuf> {
+    let path = zoi_core::utils::expand_placeholders(file, version_dir, scope)?;
+    Ok(path.into())
+}
+
+/// Whether what is at `path` is not what `manifest` installed as `file`.
+fn is_changed(
+    manifest: &types::InstallManifest,
+    file: &str,
+    path: &std::path::Path
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let installed = manifest
+        .file_digests
+        .as_ref()
+        .and_then(|digests| digests.get(file));
+    match installed {
+        Some(digest) => {
+            !meta.is_file()
+                || zoi_core::hash::file_digest(path)
+                    .is_ok_and(|now| &now != digest)
+        }
+        // A link was installed, and is a file now.
+        None => meta.is_file()
+    }
+}
+
+/// Carries the configuration files of the replaced package `old` that `new`
+/// has over to it, as an upgrade does with those of the old build.
+///
+/// # Errors
+///
+/// Returns an error if a path cannot be expanded or a directory created.
+fn move_configuration(
+    old: &types::InstallManifest,
+    new: &types::InstallManifest
+) -> Result<()> {
+    use zoi_install::pkg_install::normalize_backup_entry;
+
+    let (old_dir, new_dir) = version_dirs(old, new)?;
+    let entries = |m: &types::InstallManifest| -> HashSet<String> {
+        let files = m.backup.iter().flatten();
+        files.map(|file| normalize_backup_entry(file)).collect()
+    };
+    let was = entries(old);
+    let mut files = Vec::new();
+    for file in was.union(&entries(new)) {
+        if !new.installed_files.contains(file)
+            || !old.installed_files.contains(file)
+        {
+            continue;
+        }
+        // There is no pristine copy of one that was no configuration.
+        if was.contains(file)
+            || is_changed(old, file, &place_in(file, &old_dir, old.scope)?)
+        {
+            files.push(file.clone());
+        }
+    }
+    files.sort();
+    handle_backup_files(&old_dir, &new_dir, &files, old.scope)?;
+    for file in files.iter().filter(|f| f.starts_with("${pkgstore}")) {
+        let _ = std::fs::remove_file(place_in(file, &old_dir, old.scope)?);
+    }
+    Ok(())
+}
+
+/// Lists the configuration files of `old` that the user changed and that
+/// `new` has, but not in its `backup`, in the manifest of `new`: they were
+/// kept, and later updates and the removal have to keep them too.
+///
+/// # Errors
+///
+/// Returns an error if the manifest cannot be read or written.
+fn keep_as_configuration(
+    old: &types::InstallManifest,
+    new: &types::InstallManifest
+) -> Result<()> {
+    use zoi_install::pkg_install::normalize_backup_entry;
+
+    let (_, new_dir) = version_dirs(old, new)?;
+    let known: HashSet<String> = new
+        .backup
+        .iter()
+        .flatten()
+        .map(|file| normalize_backup_entry(file))
+        .collect();
+    let mut kept = Vec::new();
+    for entry in old.backup.iter().flatten() {
+        let file = normalize_backup_entry(entry);
+        if !known.contains(&file)
+            && new.installed_files.contains(&file)
+            && is_changed(new, &file, &place_in(&file, &new_dir, new.scope)?)
+        {
+            kept.push(file);
+        }
+    }
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let path = local::find_store_manifest(&new_dir, new.sub_package.as_deref())
+        .ok_or_else(|| anyhow!("{} has no manifest", manifest_label(new)))?;
+    let mut manifest = local::read_store_manifest(&path)?;
+    manifest.backup.get_or_insert_default().extend(kept);
+    local::write_manifest(&manifest)
 }
 
 /// The installed build among `targets` (the packages an upgrade replaces)
@@ -851,7 +1142,8 @@ fn finish_upgrades(
         rollback: new_pkg.rollback,
         hooks: new_pkg.hooks.clone(),
         quiet,
-        write_reasons: false
+        write_reasons: false,
+        moved: false
     };
     let escalate = upgrades.iter().any(|(_, new)| {
         zoi_core::utils::system_scope_needs_escalation(new.scope)
@@ -951,7 +1243,11 @@ pub struct FinishUpgrade {
     pub quiet: bool,
     /// Write the kept install reasons too (they could not be written
     /// without root).
-    pub write_reasons: bool
+    pub write_reasons: bool,
+    /// The new packages are others, which replace the old ones: only the
+    /// configuration is carried over.
+    #[serde(default)]
+    pub moved: bool
 }
 
 /// Carries changed configuration over, removes the replaced builds'
@@ -964,6 +1260,13 @@ pub struct FinishUpgrade {
 /// versions cannot be cleaned up, or a post-upgrade hook fails.
 pub fn finish_upgrades_in_store(work: &FinishUpgrade) -> Result<()> {
     let quiet = work.quiet;
+    if work.moved {
+        for (old, new) in &work.upgrades {
+            move_configuration(old, new)?;
+            keep_as_configuration(old, new)?;
+        }
+        return Ok(());
+    }
     for (old_manifest, new_manifest) in &work.upgrades {
         if work.write_reasons {
             write_install_reason(new_manifest, &old_manifest.reason);
@@ -975,26 +1278,15 @@ pub fn finish_upgrades_in_store(work: &FinishUpgrade) -> Result<()> {
                     manifest_label(old_manifest).cyan()
                 );
             }
-            let old_version_dir = local::get_package_version_dir(
-                old_manifest.scope,
-                &old_manifest.registry_handle,
-                &old_manifest.repo,
-                &old_manifest.name,
-                &old_manifest.store_version()
-            )?;
-            let new_version_dir = local::get_package_version_dir(
-                new_manifest.scope,
-                &new_manifest.registry_handle,
-                &new_manifest.repo,
-                &new_manifest.name,
-                &new_manifest.store_version()
-            )?;
+            let (old_version_dir, new_version_dir) =
+                version_dirs(old_manifest, new_manifest)?;
             handle_backup_files(
                 &old_version_dir,
                 &new_version_dir,
                 backup_files,
                 old_manifest.scope
             )?;
+            keep_as_configuration(old_manifest, new_manifest)?;
         }
 
         unlink_old_build(old_manifest, new_manifest);

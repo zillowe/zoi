@@ -227,8 +227,9 @@ impact and safety blocks. *--plan-json*:: Machine-readable plan (requires
 +
 Before updating, installed packages that another package now replaces
 (its *replaces*, within the version range) are moved to it: the new package
-is installed, takes over the old one's dependents and install reason, and
-the old package is removed. Installed packages listed in the registry's
+is installed, takes over the old one's dependents, install reason and changed
+configuration files, and the old package is removed without its removal
+hooks. Installed packages listed in the registry's
 `obsolete.yaml` are reported with their reason and, if nothing depends on
 them, offered for removal. Each asks for confirmation unless *-y* is given.
 +

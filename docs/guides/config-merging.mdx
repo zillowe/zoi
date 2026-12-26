@@ -84,10 +84,17 @@ max_connections = 500
 2. **Remove the markers**: Delete the `<<<<<<<`, `=======`, and `>>>>>>>` lines.
 3. **Reference the new default**: Zoi saves the pure upstream default as `.zoinew` (e.g. `etc/my-app.conf.zoinew`) so you can refer to it if needed.
 
+## When Another Package Takes Over
+
+A package can [replace another](/docs/zds/zoi/guides/moving-packages) that was renamed, moved or merged. Since Zoi 1.40.0, its configuration files are handled as in an upgrade, with the old package's version as the base: a file you changed stays in use, and one you did not change becomes the new package's version.
+
+- The file is a configuration file if the old or the new package lists it in `backup`. The same goes for an upgrade whose new version no longer lists it: a file you changed is kept, and Zoi goes on treating it as configuration.
+- A file you changed that the new package does not have, or has at another path, stays where it is. No package owns it any more.
+
 ## Reinstalling and Removing
 
 - **Reinstalling the same version** replaces the package's version directory, but a configuration file in the store that you changed is kept, and the package's version is saved next to it as `.zoinew`, as for system files.
-- **Uninstalling** saves a configuration file you changed as `.zoisave`: next to the file for one outside the store (`/etc/my-app.conf.zoisave`), and in the package's store directory for one inside it (`<store>/<package>/my-app.conf.zoisave`; that directory is otherwise removed). If the package has several configuration files of that name in the store, the directories are part of the name (`etc-my-app-my.conf.zoisave`); should two of these names be the same, a `-` in the original path becomes `%2D`. A file still as the package installed it is removed without a copy, and a `.zoinew` left next to it goes too.
+- **Uninstalling** saves a configuration file you changed as `.zoisave`: next to the file for one outside the store (`/etc/my-app.conf.zoisave`), and in the package's store directory for one inside it (`<store>/<package>/my-app.conf.zoisave`; that directory is otherwise removed). If the package has several configuration files of that name in the store, the directories are part of the name (`etc-my-app-my.conf.zoisave`); should two of these names be the same, a `-` in the original path becomes `%2D`. A file still as the package installed it is removed without a copy, and a `.zoinew` left next to it goes too. A file outside the store that another installed package has as well stays as it is (since Zoi 1.40.0 also when you changed it).
 
 ## Manual Restoration (Legacy Fallback)
 

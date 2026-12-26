@@ -344,6 +344,46 @@ fn an_upgrade_replaces_a_renamed_service() {
     assert!(!link("sshd2").is_symlink());
 }
 
+/// A service that the package which replaces another has as well stays
+/// enabled when the old one goes; its other services do not.
+#[cfg(unix)]
+#[test]
+fn a_replaced_package_leaves_the_service_its_successor_has() {
+    let tmp = tempdir().expect("temp dir");
+    let _ctx = context(tmp.path(), "openrc");
+    let package = |name: &str, scripts: &[&str]| {
+        for script in scripts {
+            write(tmp.path(), &format!("etc/init.d/{script}"), "");
+        }
+        let files = scripts
+            .iter()
+            .map(|script| format!("${{usrroot}}/etc/init.d/{script}"))
+            .collect();
+        let mut service = shipping("openrc", scripts);
+        service.run_at_load = true;
+        manifest(name, types::Scope::System, service, files)
+    };
+    let enabled = |script: &str| {
+        let link = tmp.path().join("etc/runlevels/default").join(script);
+        link.is_symlink()
+    };
+    let old = package("old", &["shared", "gone"]);
+    let new = package("new", &["shared"]);
+    service::activate(&old, true).expect("the old package");
+    service::activate(&new, true).expect("the new package");
+    assert!(enabled("shared") && enabled("gone"));
+
+    service::deactivate_replaced(&old, &[old.clone(), new])
+        .expect("the old package goes");
+    assert!(enabled("shared"));
+    assert!(!enabled("gone"));
+
+    // Nobody else has it.
+    service::deactivate_replaced(&old, std::slice::from_ref(&old))
+        .expect("the old package goes");
+    assert!(!enabled("shared"));
+}
+
 /// A service stays enabled when its file moves to another sub-package, in
 /// whatever order the two are upgraded, unless that one is not installed.
 #[cfg(unix)]

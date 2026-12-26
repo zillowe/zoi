@@ -98,7 +98,8 @@ fn a_package_stays_until_its_replacement_is_installed() {
         &replacement,
         None,
         true,
-        true
+        true,
+        None
     )
     .expect("a declined install is not an error");
     assert!(!replaced);

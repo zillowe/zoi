@@ -104,6 +104,27 @@ impl PackageMatcher {
     }
 }
 
+/// Whether the installed package `new` replaces `old`: its `replaces` names it,
+/// for whatever version.
+#[must_use]
+pub fn is_replaced_by(
+    old: &types::InstallManifest,
+    new: &types::InstallManifest
+) -> bool {
+    new.replaces
+        .iter()
+        .flatten()
+        .filter_map(|entry| PackageMatcher::parse(entry).ok())
+        .any(|matcher| {
+            matcher.names(
+                &old.registry_handle,
+                Some(&old.repo),
+                &old.name,
+                old.sub_package.as_deref()
+            )
+        })
+}
+
 /// `@repo/name[:sub]`.
 #[must_use]
 pub fn package_id(repo: &str, name: &str, sub: Option<&str>) -> String {

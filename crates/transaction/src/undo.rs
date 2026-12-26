@@ -647,6 +647,7 @@ impl Step<'_> {
     fn apply(self) -> Result<Option<Replaced>> {
         let (old, current) = match self {
             Self::Remove(manifest) => {
+                hand_back_configs(manifest)?;
                 uninstall::rollback_install(manifest, false)?;
                 return Ok(None);
             }
@@ -697,6 +698,33 @@ impl Step<'_> {
         };
         Ok(Some((*current, old.clone())))
     }
+}
+
+/// Gives the packages that `manifest` replaced, and that are back, the changed
+/// configuration files it has of them in the store. Files outside it are the
+/// same ones for both.
+///
+/// Without the right to write a system package's store, the removal saves
+/// them as `.zoisave`.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read, or a file
+/// cannot be written.
+fn hand_back_configs(manifest: &types::InstallManifest) -> Result<()> {
+    let nothing = manifest.replaces.as_ref().is_none_or(Vec::is_empty)
+        || !uninstall::installed_build(manifest)
+            .is_some_and(|build| uninstall::same_build(&build, manifest));
+    if nothing || zoi_core::utils::system_scope_needs_escalation(manifest.scope)
+    {
+        return Ok(());
+    }
+    for old in local::get_installed_manifests_in_scope(manifest.scope)? {
+        if zoi_resolver::moved::is_replaced_by(&old, manifest) {
+            zoi_install::pkg_install::hand_back_store_configs(manifest, &old)?;
+        }
+    }
+    Ok(())
 }
 
 /// Clears away what is left of the builds an undo replaced, once every

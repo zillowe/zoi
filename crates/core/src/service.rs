@@ -938,26 +938,78 @@ pub fn deactivate(
         return Ok(());
     };
     units.retain(|unit| !(unit.generated && others_remain));
+    remove_units(manifest, &target, &units)
+}
+
+/// Stops and disables the services of a package another one replaces, as
+/// [`deactivate`] does, except those a package of `installed` has as well:
+/// they are that one's now, and are restarted if they run, as in an upgrade.
+///
+/// # Errors
+///
+/// As [`deactivate`].
+pub fn deactivate_replaced(
+    manifest: &InstallManifest,
+    installed: &[InstallManifest]
+) -> Result<()> {
+    let Some((target, units)) = units_here(manifest)? else {
+        return Ok(());
+    };
+    let others: Vec<Unit> = installed
+        .iter()
+        .filter(|other| {
+            other.scope == manifest.scope
+                && !(other.name == manifest.name
+                    && other.repo == manifest.repo
+                    && other.registry_handle == manifest.registry_handle
+                    && other.sub_package == manifest.sub_package)
+        })
+        .filter_map(|other| units_of(other).ok().flatten())
+        .flat_map(|(_, units)| units)
+        .collect();
+    let (kept, dropped): (Vec<Unit>, Vec<Unit>) = units
+        .into_iter()
+        .partition(|unit| others.iter().any(|other| other.name == unit.name));
+    if !dropped.is_empty() {
+        remove_units(manifest, &target, &dropped)?;
+    }
+    if !kept.is_empty() && restarts(manifest) {
+        reload(&target)?;
+        try_restart(&target, &kept)?;
+    }
+    Ok(())
+}
+
+/// Stops and disables `units` of `manifest`, and deletes those Zoi generated.
+///
+/// # Errors
+///
+/// As [`deactivate`].
+fn remove_units(
+    manifest: &InstallManifest,
+    target: &Target,
+    units: &[Unit]
+) -> Result<()> {
     let stop = restarts(manifest);
     let left = if stop {
         Vec::new()
     } else {
-        running(&target, &units)
+        running(target, units)
     };
-    if let Err(e) = set_enabled(&target, &units, false, stop) {
+    if let Err(e) = set_enabled(target, units, false, stop) {
         eprintln!(
             "Warning: could not {} {}: {e}",
             if stop { "stop" } else { "disable" },
-            list_names(&units)
+            list_names(units)
         );
     }
     let mut removed = false;
     for unit in units.iter().filter(|unit| unit.generated) {
-        remove_generated(&target, &unit.name)?;
+        remove_generated(target, &unit.name)?;
         removed = true;
     }
     if removed {
-        reload(&target)?;
+        reload(target)?;
     }
     for unit in left {
         println!(

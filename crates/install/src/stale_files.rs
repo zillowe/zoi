@@ -15,10 +15,9 @@ use std::sync::{Mutex, PoisonError};
 
 use colored::Colorize;
 use rusqlite::Connection;
+use zoi_core::utils::real_location;
 use zoi_core::{hash, types, utils};
 use zoi_db as db;
-
-use crate::pkg_install::real_location;
 
 /// The files this process installed, by the package they belong to (see
 /// [`claim_files`]).

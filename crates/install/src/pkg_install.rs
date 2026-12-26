@@ -13,7 +13,7 @@ use zoi_core::capabilities::FileCapabilities;
 use zoi_core::hash::{
     HashAlgorithm, calculate_file_hash, calculate_reader_hash
 };
-use zoi_core::utils::{self, copy_dir_all};
+use zoi_core::utils::{self, copy_dir_all, real_location};
 use zoi_core::{selinux, types};
 use zoi_db as db;
 use zoi_resolver::local;
@@ -285,37 +285,6 @@ fn installed_mode(mode: u32, scope: types::Scope) -> u32 {
         mode & !0o002
     } else {
         mode
-    }
-}
-
-/// Returns where `path` really lands: its directory with every symlink
-/// resolved (as far as it exists), plus its own file name.
-///
-/// Only the directory is resolved. The entry itself may legitimately be a
-/// symlink, and resolving it would make `libfoo.so -> libfoo.so.1` look like
-/// the same path as `libfoo.so.1`.
-pub(crate) fn real_location(path: &Path) -> PathBuf {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return path.to_path_buf();
-    };
-    let mut existing = parent;
-    let mut missing = Vec::new();
-    loop {
-        if let Ok(resolved) = fs::canonicalize(existing) {
-            let mut out = resolved;
-            for part in missing.iter().rev() {
-                out.push(part);
-            }
-            out.push(name);
-            return out;
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(up), Some(part)) => {
-                missing.push(part.to_os_string());
-                existing = up;
-            }
-            _ => return path.to_path_buf()
-        }
     }
 }
 
@@ -1732,7 +1701,10 @@ struct Placement {
     /// opposed to somewhere on the system.
     in_store: bool,
     /// Whether it is a configuration (`backup`) file.
-    backup: bool
+    backup: bool,
+    /// The digests of what packages this one takes the place of last
+    /// installed there, if it is one.
+    previous: Vec<String>
 }
 
 /// A pool object and every destination it is installed at.
@@ -1752,8 +1724,6 @@ struct PlaceContext<'a> {
     /// The package's staging directory, which holds the pristine copies of
     /// configuration files.
     staging: &'a Path,
-    /// What this package last installed at each tracked path.
-    previous_digests: &'a BTreeMap<String, String>,
     /// The progress bar notes are printed above, if any.
     pb: Option<&'a indicatif::ProgressBar>,
     /// When this install started: the modification time of every file the
@@ -1970,28 +1940,28 @@ fn write_target(
     ctx: &PlaceContext<'_>
 ) -> Result<PathBuf> {
     if !placement.backup
-        || !keep_modified_config(
-            &placement.dest,
-            digest,
-            ctx.previous_digests
-                .get(&placement.tracked)
-                .map(String::as_str)
-        )?
+        || !keep_modified_config(&placement.dest, digest, &placement.previous)?
     {
         return Ok(placement.dest.clone());
     }
-    let kept = utils::zoinew_path(&placement.dest);
+    Ok(kept_beside(&placement.dest, ctx.pb))
+}
+
+/// Says that the changed configuration file `dest` is kept, and returns where
+/// the package's version goes.
+fn kept_beside(dest: &Path, pb: Option<&indicatif::ProgressBar>) -> PathBuf {
+    let kept = utils::zoinew_path(dest);
     let note = format!(
         "{} Kept {} as it was changed; the package's version is saved as {}",
         "::".bold().yellow(),
-        placement.dest.display(),
+        dest.display(),
         kept.display()
     );
-    match ctx.pb {
+    match pb {
         Some(p) => p.println(note),
         None => println!("{note}")
     }
-    Ok(kept)
+    kept
 }
 
 /// Installs one pool object (`key`, read from `reader`) at every
@@ -2281,9 +2251,9 @@ fn extract_pooled_zpa(
     };
 
     let mut owned_files = HashSet::new();
-    // What this package last installed at each path, to tell configuration
+    // The packages this one takes the place of, which tell configuration
     // files nobody changed (replaced) from changed ones (kept).
-    let mut previous_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut before = Vec::new();
     // Relative entries are store paths, recorded by archives as
     // `${pkgstore}/...`.
     let backup_dests: HashSet<String> = metadata
@@ -2321,17 +2291,13 @@ fn extract_pooled_zpa(
             sub_opt,
             scope
         ) {
-            owned_files.extend(manifest.installed_files);
-            if let Some(digests) = manifest.file_digests {
-                previous_digests.extend(digests);
-            }
+            owned_files.extend(manifest.installed_files.iter().cloned());
+            before.push(manifest);
         }
         for replaced in replaced_manifests(metadata, sub_opt, scope) {
             owned_files.extend(replaced.installed_files);
-            if let Some(digests) = replaced.file_digests {
-                previous_digests.extend(digests);
-            }
         }
+        before.extend(predecessors(metadata, sub_opt, registry_handle, scope));
 
         // On another distribution, the libraries the package's programs
         // load (the private ones first, then the system's) must provide
@@ -2412,6 +2378,8 @@ fn extract_pooled_zpa(
         }
     }
 
+    let configs = PreviousConfigs::of(&before, &backup_dests);
+
     // Same admission and ownership checks as the legacy `data/` layout, so
     // both archive formats behave alike.
     if writes_usrroot {
@@ -2491,6 +2459,10 @@ fn extract_pooled_zpa(
                 scope
             )?;
             let tracked = track_dest(&mapped_file.dest)?;
+            let in_store = mapped_file.dest.starts_with("${pkgstore}");
+            let previous =
+                (!in_store).then(|| configs.at(&dest)).flatten().cloned();
+            let previous = previous.unwrap_or_default();
             let owner = match recorded_owner(
                 mapped_file.owner.as_deref(),
                 mapped_file.group.as_deref(),
@@ -2528,8 +2500,10 @@ fn extract_pooled_zpa(
                         .capabilities
                         .clone()
                         .filter(|_| scope == types::Scope::System),
-                    in_store: mapped_file.dest.starts_with("${pkgstore}"),
+                    in_store,
                     backup: backup_dests.contains(&mapped_file.dest)
+                        || previous.backup,
+                    previous: previous.digests
                 });
             file_digests.insert(tracked.clone(), mapped_file.hash.clone());
             installed_files.push(tracked);
@@ -2616,7 +2590,6 @@ fn extract_pooled_zpa(
     {
         let mut ctx = PlaceContext {
             staging: staging_dir.path(),
-            previous_digests: &previous_digests,
             pb,
             started: SystemTime::now(),
             changes: &mut changes
@@ -2633,12 +2606,23 @@ fn extract_pooled_zpa(
 
     // Step 3: Create symlinks
     for mapped_link in mappings.iter().flat_map(|m| &m.symlinks) {
-        let dest_path =
+        let mut dest_path =
             expand_pooled_path(&mapped_link.link, staging_dir.path(), scope)?;
+        let in_store = mapped_link.link.starts_with("${pkgstore}");
+        // A link in the place of a configuration file the user changed.
+        if !in_store
+            && let Some(previous) = configs.at(&dest_path)
+            && previous.backup
+            && dest_path.is_file()
+            && !dest_path.is_symlink()
+            && keep_modified_config(&dest_path, "", &previous.digests)?
+        {
+            dest_path = kept_beside(&dest_path, pb);
+        }
         place_symlink(
             Path::new(&mapped_link.target),
             &dest_path,
-            mapped_link.link.starts_with("${pkgstore}"),
+            in_store,
             &mut changes
         )?;
     }
@@ -2789,6 +2773,48 @@ fn preserve_store_backups(
                 utils::zoinew_path(&old).display()
             );
         }
+    }
+    Ok(())
+}
+
+/// Gives the configuration files in the store that the user changed in the
+/// package `from` to `to`, which it replaced and which an undo brought back.
+/// What `to` has there goes next to them as `<file>.zoinew`.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be written.
+pub fn hand_back_store_configs(
+    from: &types::InstallManifest,
+    to: &types::InstallManifest
+) -> Result<()> {
+    let dir = |m: &types::InstallManifest| {
+        local::get_package_version_dir(
+            m.scope,
+            &m.registry_handle,
+            &m.repo,
+            &m.name,
+            &m.store_version()
+        )
+    };
+    let both: Vec<String> = from
+        .backup
+        .iter()
+        .chain(&to.backup)
+        .flatten()
+        .map(|entry| normalize_backup_entry(entry))
+        .filter(|file| {
+            from.installed_files.contains(file)
+                && to.installed_files.contains(file)
+        })
+        .filter_map(|file| {
+            file.strip_prefix("${pkgstore}/").map(str::to_string)
+        })
+        .collect();
+    let from_dir = dir(from)?;
+    preserve_store_backups(&from_dir, &dir(to)?, &both)?;
+    for file in both {
+        let _ = fs::remove_file(from_dir.join(file));
     }
     Ok(())
 }
@@ -3006,20 +3032,149 @@ pub(crate) fn replaced_manifests(
         .collect()
 }
 
+/// The installed packages whose configuration files `metadata` takes over,
+/// besides its own earlier build: those it replaces with any of its
+/// sub-packages (a file can move to one that is only needed by the one that
+/// replaces the package), and one that replaced it, when an undo brings it
+/// back.
+fn predecessors(
+    metadata: &types::Package,
+    sub: Option<&str>,
+    registry_handle: &str,
+    scope: types::Scope
+) -> Vec<types::InstallManifest> {
+    let replaces = zoi_resolver::moved::replaces_entries(metadata);
+    let version = metadata.version.as_deref().unwrap_or_default();
+    let mut found =
+        local::get_installed_manifests_in_scope(scope).unwrap_or_default();
+    found.retain(|m| {
+        replaces.iter().any(|entry| {
+            entry.matcher.names(
+                &m.registry_handle,
+                Some(&m.repo),
+                &m.name,
+                m.sub_package.as_deref()
+            ) && crate::pubgrub::version_in_range(
+                &m.version,
+                entry.matcher.version_req.as_deref()
+            )
+        }) || m
+            .replaces
+            .iter()
+            .flatten()
+            .filter_map(|e| zoi_resolver::moved::PackageMatcher::parse(e).ok())
+            .any(|matcher| {
+                matcher.names(
+                    registry_handle,
+                    Some(&metadata.repo),
+                    &metadata.name,
+                    sub
+                ) && crate::pubgrub::version_in_range(
+                    version,
+                    matcher.version_req.as_deref()
+                )
+            })
+    });
+    found
+}
+
+/// A configuration file as the packages before this one had it.
+#[derive(Default, Clone)]
+struct PreviousConfig {
+    /// The digests of what they installed.
+    digests: Vec<String>,
+    /// Whether one of them listed it in `backup`.
+    backup: bool
+}
+
+/// The files outside the store that packages before this one installed and
+/// that are configuration files for them or for this one, by where they
+/// really are: a link to a directory gives a file more than one path.
+#[derive(Default)]
+struct PreviousConfigs {
+    /// The files.
+    files: HashMap<PathBuf, PreviousConfig>,
+    /// Their names, which most other files do not have.
+    names: HashSet<std::ffi::OsString>
+}
+
+impl PreviousConfigs {
+    /// Those of `packages`, for a package whose `backup` files are `own`.
+    fn of(packages: &[types::InstallManifest], own: &HashSet<String>) -> Self {
+        let name = |file: &str| {
+            Path::new(file)
+                .file_name()
+                .map(std::ffi::OsStr::to_os_string)
+        };
+        let backups = |package: &types::InstallManifest| -> HashSet<String> {
+            let files = package.backup.iter().flatten();
+            files.map(|file| normalize_backup_entry(file)).collect()
+        };
+        // Finding out where a file really is takes long for all of them.
+        let names: HashSet<_> = packages
+            .iter()
+            .flat_map(backups)
+            .chain(own.iter().cloned())
+            .filter_map(|file| name(&file))
+            .collect();
+        let mut found: HashMap<PathBuf, PreviousConfig> = HashMap::new();
+        for package in packages {
+            let backups = backups(package);
+            for file in &package.installed_files {
+                if file.starts_with("${pkgstore}")
+                    || !name(file).is_some_and(|name| names.contains(&name))
+                {
+                    continue;
+                }
+                let Ok(path) = utils::expand_placeholders(
+                    file,
+                    Path::new(""),
+                    package.scope
+                ) else {
+                    continue;
+                };
+                let config =
+                    found.entry(real_location(Path::new(&path))).or_default();
+                config.backup |= backups.contains(file);
+                config.digests.extend(
+                    package
+                        .file_digests
+                        .as_ref()
+                        .and_then(|digests| digests.get(file))
+                        .cloned()
+                );
+            }
+        }
+        Self {
+            files: found,
+            names
+        }
+    }
+
+    /// The one at `path`.
+    fn at(&self, path: &Path) -> Option<&PreviousConfig> {
+        if self.files.is_empty() || !self.names.contains(path.file_name()?) {
+            return None;
+        }
+        self.files.get(&real_location(path))
+    }
+}
+
 /// Whether a configuration (`backup`) file at `dest` must be kept instead of
 /// overwritten, because it is not what the package last installed there.
 ///
 /// Kept: a symlink or other non-regular file (an administrator's
 /// `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`), or a file
 /// whose content is neither the incoming version (`new_digest`) nor the one
-/// recorded when this package last installed it (`previous_digest`). A file
+/// of those (`previous`) recorded when this package, or one it takes the
+/// place of, last installed it. A file
 /// with no recorded digest is kept unless it already matches, as pacman
 /// keeps an existing file it did not install. Overwritten: no file yet, or
 /// one the package installed and nobody changed.
 fn keep_modified_config(
     dest: &Path,
     new_digest: &str,
-    previous_digest: Option<&str>
+    previous: &[String]
 ) -> Result<bool> {
     let Ok(meta) = fs::symlink_metadata(dest) else {
         return Ok(false);
@@ -3036,10 +3191,10 @@ fn keep_modified_config(
     if matches(new_digest)? {
         return Ok(false);
     }
-    if let Some(previous) = previous_digest
-        && matches(previous)?
-    {
-        return Ok(false);
+    for digest in previous {
+        if matches(digest)? {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -3285,7 +3440,8 @@ mod tests {
             owner: None,
             capabilities: None,
             in_store,
-            backup: false
+            backup: false,
+            previous: Vec::new()
         }
     }
 
@@ -3296,10 +3452,8 @@ mod tests {
         object: &PoolObject,
         changes: &mut Journal
     ) -> Result<()> {
-        let previous = BTreeMap::new();
         let mut ctx = PlaceContext {
             staging,
-            previous_digests: &previous,
             pb: None,
             started: SystemTime::now(),
             changes
@@ -3559,7 +3713,7 @@ mod tests {
 
         // Not there yet.
         assert!(
-            !keep_modified_config(&passwd, &digest_of(&incoming), None)
+            !keep_modified_config(&passwd, &digest_of(&incoming), &[])
                 .expect("check")
         );
 
@@ -3570,7 +3724,7 @@ mod tests {
             !keep_modified_config(
                 &passwd,
                 &digest_of(&incoming),
-                Some(&previous)
+                std::slice::from_ref(&previous)
             )
             .expect("check")
         );
@@ -3578,7 +3732,7 @@ mod tests {
         // Already the incoming version.
         fs::copy(&incoming, &passwd).expect("copy");
         assert!(
-            !keep_modified_config(&passwd, &digest_of(&incoming), None)
+            !keep_modified_config(&passwd, &digest_of(&incoming), &[])
                 .expect("check")
         );
     }
@@ -3600,13 +3754,13 @@ mod tests {
             keep_modified_config(
                 &passwd,
                 &digest_of(&incoming),
-                Some(&previous)
+                std::slice::from_ref(&previous)
             )
             .expect("check")
         );
         // Not installed by this package, and different.
         assert!(
-            keep_modified_config(&passwd, &digest_of(&incoming), None)
+            keep_modified_config(&passwd, &digest_of(&incoming), &[])
                 .expect("check")
         );
     }
@@ -3624,7 +3778,7 @@ mod tests {
         )
         .expect("symlink");
         assert!(
-            keep_modified_config(&resolv, &digest_of(&incoming), None)
+            keep_modified_config(&resolv, &digest_of(&incoming), &[])
                 .expect("check")
         );
     }
