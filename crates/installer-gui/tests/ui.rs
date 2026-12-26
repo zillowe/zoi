@@ -19,7 +19,7 @@ use zoios_installer::beside::DiskDetails;
 use zoios_installer::cleanup;
 use zoios_installer::config::{
     Credentials, DiskConfig, Filesystem, Firewall, InstallConfig, ManualLayout,
-    ManualMount, ManualPartition, Network, Shrink, Unlock
+    ManualMount, ManualPartition, Network, SecureBootSetup, Shrink, Unlock
 };
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
@@ -1004,6 +1004,60 @@ fn a_partition_is_shrunk_to_make_room(cx: &mut TestAppContext) {
             .and_then(|d| d.shrink.as_ref());
         assert_eq!(shrink.map(|s| s.size_gib), Some(120));
     });
+}
+
+#[gpui_kit::test]
+fn secure_boot_is_only_set_up_when_chosen(cx: &mut TestAppContext) {
+    let page = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.update(cx, |i, window, cx| {
+            i.open_page(Page::SecureBoot, window, cx);
+        });
+    };
+    // Firmware in setup mode, and nothing said about Secure Boot.
+    let opened = open_fresh(cx);
+    page(&opened, cx);
+    opened.click(cx, "done");
+    opened.read(cx, |i| assert_eq!(i.config.secure_boot, None));
+    // Enrolling is one choice away.
+    page(&opened, cx);
+    opened.click(cx, card("secure-boot", 1));
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(i.config.secure_boot, Some(SecureBootSetup::default()));
+    });
+    page(&opened, cx);
+    opened.click(cx, card("secure-boot", 0));
+    opened.click(cx, "done");
+    opened.read(cx, |i| assert_eq!(i.config.secure_boot, None));
+}
+
+#[gpui_kit::test]
+fn a_configurations_secure_boot_is_kept(cx: &mut TestAppContext) {
+    // Firmware with keys: enrolling is not among the choices.
+    let mut facts = testing::facts();
+    facts.secure_boot = zoi_system::secure_boot::SecureBootState::Disabled;
+    let asked = Some(SecureBootSetup {
+        enroll: true,
+        microsoft: false
+    });
+    let config = InstallConfig {
+        secure_boot: asked,
+        ..InstallConfig::defaults(&distro())
+    };
+    let opened = open_as_started(
+        cx,
+        options(false),
+        facts,
+        config,
+        Credentials::default()
+    );
+    // It is not one for the simple installation, which does not show it.
+    opened.read(cx, |i| assert!(!i.simple));
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::SecureBoot, window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| assert_eq!(i.config.secure_boot, asked));
 }
 
 #[gpui_kit::test]

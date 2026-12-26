@@ -97,6 +97,82 @@ impl Plan {
     }
 }
 
+/// A way to set up Secure Boot, as both installers offer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    /// Its name.
+    pub title: &'static str,
+    /// What it means.
+    pub description: &'static str,
+    /// What it puts into the configuration.
+    pub setup: Option<SecureBootSetup>
+}
+
+/// The ways to set up Secure Boot on firmware in `state`. The first is the
+/// default: a system does not need Secure Boot.
+#[must_use]
+pub fn choices(state: SecureBootState) -> Vec<Choice> {
+    let setup = |enroll, microsoft| Some(SecureBootSetup { enroll, microsoft });
+    let mut choices = vec![Choice {
+        title: "No Secure Boot",
+        description: "The system is not signed.",
+        setup: None
+    }];
+    if state == SecureBootState::SetupMode {
+        choices.push(Choice {
+            title: "Make keys and enroll them with Microsoft's",
+            description: "Graphics cards and Windows keep starting.",
+            setup: setup(true, true)
+        });
+        choices.push(Choice {
+            title: "Make keys and enroll only them",
+            description: "No Microsoft certificates.",
+            setup: setup(true, false)
+        });
+    }
+    choices.push(Choice {
+        title: "Make keys and sign the system; enroll them later",
+        description: "Run sbctl enroll-keys --microsoft in the installed \
+                      system.",
+        setup: setup(false, true)
+    });
+    choices
+}
+
+/// Which of `choices` stands for `setup`: on firmware whose keys cannot be
+/// changed, making keys stands for enrolling them.
+#[must_use]
+pub fn chosen(choices: &[Choice], setup: Option<SecureBootSetup>) -> usize {
+    choices
+        .iter()
+        .position(|choice| choice.setup == setup)
+        .or_else(|| {
+            choices
+                .iter()
+                .position(|choice| choice.setup.is_some() == setup.is_some())
+        })
+        .unwrap_or(0)
+}
+
+/// What to know before choosing, on firmware in `state`.
+#[must_use]
+pub fn advice(state: SecureBootState) -> String {
+    if state == SecureBootState::SetupMode {
+        return "The system runs without Secure Boot too. No keys are \
+                enrolled, so this machine's own can be: then only signed \
+                systems start, which protects against a changed boot loader \
+                or kernel. In return the kernel is locked down and \
+                hibernation does not work. A TPM2 seal, if chosen, is made \
+                at the first start."
+            .to_string();
+    }
+    // The advice is written to follow a colon elsewhere.
+    let mut chars = foreign_keys_advice(state).chars();
+    chars.next().map_or_else(String::new, |first| {
+        format!("{}{}.", first.to_uppercase(), chars.as_str())
+    })
+}
+
 /// Why the keys are not enrolled on firmware in `state`, and what to do.
 #[must_use]
 pub fn foreign_keys_advice(state: SecureBootState) -> &'static str {
@@ -318,6 +394,34 @@ pub fn first_boot_tpm2_unit(uuids: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_secure_boot_is_the_default_everywhere() {
+        use SecureBootState as S;
+
+        for state in [S::SetupMode, S::Enabled, S::Disabled, S::Unsupported] {
+            let choices = choices(state);
+            assert_eq!(chosen(&choices, None), 0, "{state:?}");
+            assert_eq!(choices.first().map(|c| c.setup), Some(None));
+            // Enrolling is offered in setup mode only.
+            assert_eq!(
+                choices.iter().any(|c| c.setup.is_some_and(|s| s.enroll)),
+                state == S::SetupMode
+            );
+            // A configuration that asks for keys is shown as one.
+            let setup = Some(SecureBootSetup::default());
+            let shown = choices.get(chosen(&choices, setup));
+            assert!(shown.is_some_and(|c| c.setup.is_some()), "{state:?}");
+        }
+        assert_eq!(
+            choices(S::SetupMode).get(1).and_then(|choice| choice.setup),
+            Some(SecureBootSetup::default())
+        );
+        let told = advice(S::SetupMode);
+        for part in ["only signed", "locked down", "hibernation"] {
+            assert!(told.contains(part), "{told}");
+        }
+    }
 
     #[test]
     fn keys_are_enrolled_only_in_setup_mode() {

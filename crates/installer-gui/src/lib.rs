@@ -291,16 +291,6 @@ pub fn load(args: &Args, answers: bool) -> Result<Loaded> {
     }
     let facts =
         Facts::detect(&options.distro, &options.target, options.dry_run);
-    // Firmware in setup mode is an offer to enroll this machine's keys.
-    if config.secure_boot.is_none()
-        && facts.uefi
-        && options.distro.features.contains_key("secureboot")
-        && facts.secure_boot
-            == zoi_system::secure_boot::SecureBootState::SetupMode
-    {
-        config.secure_boot =
-            Some(zoios_installer::config::SecureBootSetup::default());
-    }
     Ok(Loaded {
         options,
         facts,

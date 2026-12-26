@@ -285,8 +285,8 @@ secure_boot({
 
 The keys are made and enrolled with sbctl, with the firmware in setup mode (its
 own keys cleared in its settings): `sbctl create-keys`, then
-`sbctl enroll-keys --microsoft`. `zoios-installer` does this when it finds the
-firmware in setup mode. A key in the older `/etc/zoi/secure-boot/` (`DB.key`
+`sbctl enroll-keys --microsoft`. The installers do this when you choose so and the
+firmware is in setup mode. A key in the older `/etc/zoi/secure-boot/` (`DB.key`
 with `/etc/zoi/secure-boot.crt`) is still used when nothing else is there.
 
 What the kernel pipeline then signs, so the firmware verifies every step:

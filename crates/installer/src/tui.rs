@@ -3305,55 +3305,32 @@ impl Guided<'_> {
 
     /// Asks how to set up Secure Boot, after showing the firmware's state.
     fn edit_secure_boot(&mut self, screen: &mut Screen) -> Result<()> {
-        use zoi_system::secure_boot::SecureBootState;
+        use crate::secureboot;
 
         let state = zoi_system::secure_boot::firmware_state();
-        let setup = |enroll, microsoft| {
-            Some(crate::config::SecureBootSetup { enroll, microsoft })
-        };
-        let mut choices: Vec<(String, Option<crate::config::SecureBootSetup>)> =
-            Vec::new();
-        if state == SecureBootState::SetupMode {
-            choices.push((
-                "Make keys and enroll them with Microsoft's (recommended: \
-                 graphics cards and Windows keep starting)"
-                    .to_string(),
-                setup(true, true)
-            ));
-            choices.push((
-                "Make keys and enroll only them (no Microsoft certificates)"
-                    .to_string(),
-                setup(true, false)
-            ));
-        }
-        choices.push((
-            "Make keys and sign the system; enroll them later".to_string(),
-            setup(false, true)
-        ));
-        choices.push(("No Secure Boot".to_string(), None));
-        let advice = match state {
-            SecureBootState::SetupMode => {
-                "No keys are enrolled, so this machine's own can be: the \
-                 system is then signed with them and verified from the first \
-                 boot, and the TPM2 seal (if chosen) is made at that boot."
-                    .to_string()
-            }
-            other => {
-                // The advice is written to follow a colon elsewhere.
-                let advice = crate::secureboot::foreign_keys_advice(other);
-                let mut chars = advice.chars();
-                chars.next().map_or_else(String::new, |first| {
-                    format!("{}{}.", first.to_uppercase(), chars.as_str())
-                })
-            }
-        };
-        let help =
-            format!("The firmware's Secure Boot: {}. {advice}", state.label());
-        let names: Vec<String> = choices.iter().map(|c| c.0.clone()).collect();
-        if let Some(i) = select(screen, "Secure Boot", &help, &names, 0)?
-            && let Some((_, choice)) = choices.get(i)
+        let choices = secureboot::choices(state);
+        let help = format!(
+            "The firmware's Secure Boot: {}. {}",
+            state.label(),
+            secureboot::advice(state)
+        );
+        let names: Vec<String> =
+            choices.iter().map(|c| c.title.to_string()).collect();
+        let details: Vec<String> =
+            choices.iter().map(|c| c.description.to_string()).collect();
+        let current = secureboot::chosen(&choices, self.config.secure_boot);
+        // The same choice again keeps what a configuration says.
+        if let Some(i) = select_explained(
+            screen,
+            "Secure Boot",
+            &help,
+            &names,
+            &details,
+            current
+        )? && i != current
+            && let Some(choice) = choices.get(i)
         {
-            self.config.secure_boot = *choice;
+            self.config.secure_boot = choice.setup;
         }
         Ok(())
     }
@@ -4316,15 +4293,6 @@ pub fn guided(
             drivers: config.drivers.clone(),
             ..InstallConfig::defaults(distro)
         };
-    // Firmware in setup mode is an offer to enroll this machine's keys.
-    if config.secure_boot.is_none()
-        && uefi
-        && distro.features.contains_key("secureboot")
-        && zoi_system::secure_boot::firmware_state()
-            == zoi_system::secure_boot::SecureBootState::SetupMode
-    {
-        config.secure_boot = Some(crate::config::SecureBootSetup::default());
-    }
     let bootloader_chosen = config.bootloader.is_some();
     let mut screen = Screen::open()?;
     let status = hardware::live_status();

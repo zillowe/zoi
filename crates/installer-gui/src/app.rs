@@ -419,7 +419,6 @@ impl Installer {
         let bootloader_chosen = config.bootloader.is_some();
         let keymap_chosen = config
             != InstallConfig {
-                secure_boot: config.secure_boot,
                 drivers: config.drivers.clone(),
                 ..InstallConfig::defaults(&options.distro)
             };

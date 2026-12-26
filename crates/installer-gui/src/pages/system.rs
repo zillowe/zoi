@@ -7,12 +7,11 @@ use gpui_kit::{
     Window, div, px
 };
 use zoi_system::dns::{Dns, DnsSetting};
-use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::config::{
-    Bootloader, BootloaderConfig, Firewall, Network, SecureBootSetup,
-    StaticNetwork, Swap, Zram, ZramAlgorithm
+    Bootloader, BootloaderConfig, Firewall, Network, StaticNetwork, Swap, Zram,
+    ZramAlgorithm
 };
-use zoios_installer::netlink;
+use zoios_installer::{netlink, secureboot};
 
 use crate::app::Installer;
 use crate::pages::section;
@@ -22,34 +21,6 @@ use crate::widgets::{
     button, check_row, choice, choices, column, columns, field, hint, info_box,
     row
 };
-
-/// The Secure Boot choices on firmware in `state`: the TUI's.
-#[must_use]
-pub fn secure_boot_choices(
-    state: SecureBootState
-) -> Vec<(&'static str, &'static str, Option<SecureBootSetup>)> {
-    let setup = |enroll, microsoft| Some(SecureBootSetup { enroll, microsoft });
-    let mut choices = Vec::new();
-    if state == SecureBootState::SetupMode {
-        choices.push((
-            "Make keys and enroll them with Microsoft's",
-            "Recommended: graphics cards and Windows keep starting.",
-            setup(true, true)
-        ));
-        choices.push((
-            "Make keys and enroll only them",
-            "No Microsoft certificates.",
-            setup(true, false)
-        ));
-    }
-    choices.push((
-        "Make keys and sign the system; enroll them later",
-        "Run sbctl enroll-keys --microsoft in the installed system.",
-        setup(false, true)
-    ));
-    choices.push(("No Secure Boot", "The system is not signed.", None));
-    choices
-}
 
 impl Installer {
     /// Sets up a system page.
@@ -102,17 +73,9 @@ impl Installer {
                 );
             }
             Page::SecureBoot => {
-                let choices = secure_boot_choices(self.facts.secure_boot);
-                let current = self.config.secure_boot;
-                let option = choices
-                    .iter()
-                    .position(|(_, _, c)| *c == current)
-                    .or_else(|| {
-                        choices.iter().position(|(_, _, c)| {
-                            c.is_some() == current.is_some()
-                        })
-                    })
-                    .unwrap_or(0);
+                let choices = secureboot::choices(self.facts.secure_boot);
+                let option =
+                    secureboot::chosen(&choices, self.config.secure_boot);
                 if let Some(draft) = &mut self.draft {
                     draft.option = option;
                 }
@@ -504,24 +467,11 @@ impl Installer {
             Page::Bootloader => self.render_bootloader(cx),
             Page::SecureBoot => {
                 let state = self.facts.secure_boot;
-                let advice = match state {
-                    SecureBootState::SetupMode => {
-                        "No keys are enrolled, so this machine's own can be: \
-                         the system is then signed with them and verified from \
-                         the first boot, and the TPM2 seal (if chosen) is made \
-                         at that boot."
-                    }
-                    other => {
-                        zoios_installer::secureboot::foreign_keys_advice(other)
-                    }
-                };
                 let option = draft.option;
-                let cards = secure_boot_choices(state)
+                let cards = secureboot::choices(state)
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (title, description, _))| {
-                        (i, choice(title, description))
-                    })
+                    .map(|(i, c)| (i, choice(c.title, c.description)))
                     .collect();
                 column()
                     .child(Self::heading(
@@ -537,9 +487,9 @@ impl Installer {
                             .child(".")
                     ))
                     .child(
-                        div().mt(px(14.)).child(info_box(
-                            crate::summary::capitalized(advice)
-                        ))
+                        div()
+                            .mt(px(14.))
+                            .child(info_box(secureboot::advice(state)))
                     )
                     .child(
                         choices(
@@ -1054,10 +1004,15 @@ impl Installer {
                 }
             }
             Page::SecureBoot => {
-                let choices = secure_boot_choices(self.facts.secure_boot);
+                let choices = secureboot::choices(self.facts.secure_boot);
                 if let Some(draft) = &mut self.draft {
-                    draft.config.secure_boot =
-                        choices.get(draft.option).and_then(|(_, _, c)| *c);
+                    let current =
+                        secureboot::chosen(&choices, draft.config.secure_boot);
+                    // The same choice again keeps what a configuration says.
+                    if draft.option != current {
+                        draft.config.secure_boot =
+                            choices.get(draft.option).and_then(|c| c.setup);
+                    }
                 }
             }
             Page::Network => {

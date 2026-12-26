@@ -593,7 +593,11 @@ fn run(dir: PathBuf) {
     shots.shot(
         "11-secureboot",
         options(distro.clone()),
-        config.clone(),
+        // As it is found, with nothing chosen.
+        InstallConfig {
+            secure_boot: None,
+            ..config.clone()
+        },
         credentials.clone(),
         |i, window, cx| {
             i.open_page(Page::SecureBoot, window, cx);
