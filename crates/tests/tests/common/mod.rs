@@ -207,5 +207,8 @@ impl Drop for TestContextGuard {
         let _ = zoi_core::overwrite::set_patterns(&[]);
         zoi_core::advisories::set_accepted(&[]);
         zoi_core::pgp::set_pgp_dir_override(None);
+        // The test's databases are gone after it, but would stay open: with
+        // many tests in a program, that reaches macOS's limit of 256 files.
+        zoi_db::close_cached_connections();
     }
 }

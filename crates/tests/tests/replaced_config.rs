@@ -33,6 +33,10 @@ type File<'a> = (&'a str, &'a str, &'a str);
 /// A registry whose archives are in the archive cache, in an isolated home.
 struct Fixture {
     /// Keeps the environment of the test.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only tests for Unix change it further")
+    )]
     ctx: common::TestContextGuard,
     /// The home, sysroot and registry.
     tmp: TempDir
