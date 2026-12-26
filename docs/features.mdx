@@ -1315,7 +1315,7 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 - `--allow-broken`: Update although that breaks installed packages, because a library they were linked against is gone, without asking (since Zoi 1.40.0). `-y` does not agree to that: the command fails and names them, before anything is changed.
 - `--explain`: Explain why each package is selected or skipped.
 - `-v`, `--verbose`: Show additional update details.
-- `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew. With `--all`, `packages` lists the updates and `held_back` those that do not fit them; when the updates cannot be resolved, `error` says why (otherwise it is `null`).
+- `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew. With `--all`, `packages` lists the updates and `held_back` those that do not fit them, with the `reason` when it is known (since Zoi 1.40.0); when the updates cannot be resolved, `error` says why (otherwise it is `null`).
 - `--dry-run`: Do not actually perform the update, just show what would be done. With `--all` it fails when the updates cannot be resolved, except with `--plan-json`.
 
 ---

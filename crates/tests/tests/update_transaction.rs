@@ -360,6 +360,27 @@ fn update_all() -> anyhow::Result<()> {
     cmd::update::run(true, &[], true, false, false, false, false, false)
 }
 
+/// The packages whose updates `zoi update --all` holds back, with the
+/// reasons its plan gives.
+fn held_back() -> Vec<(String, String)> {
+    let plan = cmd::update::plan_all(None, true, false).expect("a plan");
+    let text = |held: &serde_json::Value, name: &str| {
+        held.get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut held: Vec<_> = plan
+        .get("held_back")
+        .and_then(serde_json::Value::as_array)
+        .expect("a list")
+        .iter()
+        .map(|held| (text(held, "name"), text(held, "reason")))
+        .collect();
+    held.sort();
+    held
+}
+
 /// Runs `zoi install -y --scope user` for `sources`.
 fn install(sources: &[&str]) -> anyhow::Result<()> {
     install_with(sources, true, None).map(|_| ())
@@ -601,6 +622,12 @@ fn an_update_another_package_cannot_use_is_held_back() {
     for name in ["first", "lib"] {
         fixture.installed(name, "1.0.0", Scope::User);
     }
+    let held = held_back();
+    let [(name, reason)] = held.as_slice() else {
+        panic!("one is held back: {held:?}");
+    };
+    assert_eq!(name, "lib");
+    assert_eq!(reason, "@core/first needs @core/lib@<2");
 
     update_all().expect("update");
 
@@ -1358,6 +1385,13 @@ fn an_update_an_installed_package_does_not_accept_is_held_back() {
         ..Default::default()
     });
     local::write_manifest(&app).expect("write manifest");
+    let held = held_back();
+    let [(lib, why_lib), (needy, why_needy)] = held.as_slice() else {
+        panic!("two are held back: {held:?}");
+    };
+    assert_eq!((lib.as_str(), needy.as_str()), ("lib", "needy"));
+    assert_eq!(why_lib, "@core/app needs @core/lib@<2");
+    assert_eq!(why_needy, why_lib, "it needs the new lib");
 
     update_all().expect("the others are updated");
 

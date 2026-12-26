@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal as _;
 use std::sync::Mutex;
@@ -2216,7 +2216,8 @@ fn scan_for_update(manifest: types::InstallManifest) -> Scanned {
         old_advisories: old_adv,
         new_advisories: new_adv,
         download_size,
-        new_installed_size
+        new_installed_size,
+        held_for: None
     }))
 }
 
@@ -2238,7 +2239,9 @@ struct UpdateCandidate {
     /// Bytes to download.
     download_size: u64,
     /// Installed size of the update.
-    new_installed_size: u64
+    new_installed_size: u64,
+    /// Why it is held back, if it is and that is known.
+    held_for: Option<String>
 }
 
 impl UpdateCandidate {
@@ -2437,23 +2440,17 @@ fn reexec(_exe: &std::path::Path, _approved: &[String]) -> std::io::Error {
     std::io::Error::other("re-executing is not supported here")
 }
 
-/// Logic for updating all installed packages.
+/// Looks for newer versions of the packages installed in `scope` (in all of
+/// them when `None`): the updates there are, and what has none. `quiet` says
+/// nothing.
 ///
-/// When the running Zoi is an installed package with an update
-/// ([`self_update_first`]), it is updated first, in a transaction of its
-/// own (with its sub-packages, the daemon among them), and the new Zoi is
-/// re-executed with the same arguments to update the rest: the rest of the
-/// update then runs with the new Zoi's code, keys built into it, and boot
-/// setup. The user is asked once, for everything.
-fn run_update_all_logic(
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn scan_updates(
     scope: Option<types::Scope>,
-    yes: bool,
-    dry_run: bool,
-    explain: bool,
-    plan_json: bool,
-    verbose: bool,
-    interactive: bool
-) -> Result<()> {
+    quiet: bool
+) -> Result<(Vec<UpdateCandidate>, LeftOut)> {
     let installed_packages: Vec<types::InstallManifest> =
         local::get_installed_packages()?
             .into_iter()
@@ -2467,11 +2464,11 @@ fn run_update_all_logic(
     // --- Phase 1: Upgrade Scanning ---
     // We scan all installed packages and compare them against the latest
     // registry metadata.
-    if !plan_json {
+    if !quiet {
         println!("{} Checking for upgrades...", "::".bold().blue());
     }
     let pb = ProgressBar::new(installed_packages.len() as u64);
-    if plan_json {
+    if quiet {
         pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
     }
     pb.set_style(
@@ -2505,7 +2502,7 @@ fn run_update_all_logic(
     // A package that cannot be resolved was not checked at all; saying
     // everything is up to date would hide that (for example when the
     // registry index is missing or in another location).
-    if !plan_json && !skipped_sources.is_empty() {
+    if !quiet && !skipped_sources.is_empty() {
         eprintln!(
             "{} Could not check {} package(s) for upgrades:",
             "Warning:".yellow().bold(),
@@ -2515,6 +2512,67 @@ fn run_update_all_logic(
             eprintln!("  - {skipped}");
         }
     }
+    let left_out = LeftOut {
+        pinned: pinned_sources,
+        skipped: skipped_sources,
+        up_to_date: up_to_date_sources.len()
+    };
+    Ok((candidates, left_out))
+}
+
+/// The plan of `zoi update --all` for `scope` (`--plan-json`).
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read. That the
+/// updates cannot be resolved is part of the plan.
+pub fn plan_all(
+    scope: Option<types::Scope>,
+    dry_run: bool,
+    interactive: bool
+) -> Result<serde_json::Value> {
+    let (mut candidates, left_out) = scan_updates(scope, true)?;
+    let mut resolved = Resolved::default();
+    let mut unresolved = None;
+    match resolve_upgrades(candidates.clone(), true) {
+        Ok(found) => {
+            candidates = found.updates();
+            resolved = found;
+        }
+        Err(e) => unresolved = Some(e)
+    }
+    Ok(update_all_plan(
+        dry_run,
+        interactive,
+        &left_out,
+        &candidates,
+        &resolved,
+        unresolved.as_ref()
+    ))
+}
+
+/// Logic for updating all installed packages.
+///
+/// When the running Zoi is an installed package with an update
+/// ([`self_update_first`]), it is updated first, in a transaction of its
+/// own (with its sub-packages, the daemon among them), and the new Zoi is
+/// re-executed with the same arguments to update the rest: the rest of the
+/// update then runs with the new Zoi's code, keys built into it, and boot
+/// setup. The user is asked once, for everything.
+fn run_update_all_logic(
+    scope: Option<types::Scope>,
+    yes: bool,
+    dry_run: bool,
+    explain: bool,
+    plan_json: bool,
+    verbose: bool,
+    interactive: bool
+) -> Result<()> {
+    if plan_json {
+        let plan = plan_all(scope, dry_run, interactive)?;
+        return ux::emit_plan_json_v1("update", plan);
+    }
+    let (mut candidates, left_out) = scan_updates(scope, false)?;
 
     // Re-executed after updating Zoi itself (see `self_update_first`): the
     // updates the first run showed and the user approved, nothing else, and
@@ -2529,13 +2587,7 @@ fn run_update_all_logic(
     let yes = yes || approved.is_some();
     let interactive = interactive && approved.is_none();
 
-    let left_out = LeftOut {
-        pinned: pinned_sources,
-        skipped: skipped_sources,
-        up_to_date: up_to_date_sources.len()
-    };
-
-    if candidates.is_empty() && !plan_json {
+    if candidates.is_empty() {
         let state = if left_out.skipped.is_empty() {
             "All packages are up to date"
         } else {
@@ -2562,9 +2614,7 @@ fn run_update_all_logic(
             .map_err(|e| anyhow!("Interactive selection failed: {e}"))?;
 
         if selected.is_empty() {
-            if !plan_json {
-                println!("No packages selected.");
-            }
+            println!("No packages selected.");
             return Ok(());
         }
 
@@ -2584,33 +2634,15 @@ fn run_update_all_logic(
     let mut resolved = Resolved::default();
     let mut unresolved = None;
     if own.is_none() || dry_run {
-        if !plan_json {
-            println!("{} Resolving dependencies...", "::".bold().blue());
-        }
+        println!("{} Resolving dependencies...", "::".bold().blue());
         // A dry run asks nothing.
         match resolve_upgrades(candidates.clone(), yes || dry_run) {
             Ok(found) => {
-                candidates = found
-                    .groups
-                    .iter()
-                    .flat_map(|group| group.candidates.iter().cloned())
-                    .collect();
+                candidates = found.updates();
                 resolved = found;
             }
             Err(e) => unresolved = Some(e)
         }
-    }
-
-    if plan_json {
-        let plan = update_all_plan(
-            dry_run,
-            interactive,
-            &left_out,
-            &candidates,
-            &resolved,
-            unresolved.as_ref()
-        );
-        return ux::emit_plan_json_v1("update", plan);
     }
 
     if !left_out.pinned.is_empty() {
@@ -2939,6 +2971,7 @@ fn update_all_plan(
                 "installed_revision": c.old_manifest.revision,
                 "available_version": c.new_version,
                 "available_revision": c.new_pkg.revision,
+                "reason": c.held_for,
             })
         })
         .collect();
@@ -3195,10 +3228,17 @@ impl UpgradeGroup {
             let outdated =
                 drop_installed_dependencies(&mut graph, &targets, scope)?;
             let misfits = misfits(&graph, &installed, &outdated, &held_back);
-            let (held, fitting): (Vec<_>, Vec<_>) =
-                candidates.into_iter().partition(|candidate| {
-                    is_or_needs(&graph, &candidate.old_manifest, &misfits)
-                });
+            let mut held = Vec::new();
+            let mut fitting = Vec::new();
+            for mut candidate in candidates {
+                candidate.held_for =
+                    held_for(&graph, &candidate.old_manifest, &misfits);
+                if candidate.held_for.is_some() {
+                    held.push(candidate);
+                } else {
+                    fitting.push(candidate);
+                }
+            }
             candidates = fitting;
             if !held.is_empty() {
                 held_back.extend(held);
@@ -3273,13 +3313,14 @@ impl UpgradeGroup {
 
 /// The packages of `graph` (node IDs) that cannot be installed as they are:
 /// new builds an installed package that stays does not accept, and those that
-/// need a newer build of a package whose update is `held_back`.
+/// need a newer build of a package whose update is `held_back`. Each with the
+/// reason.
 fn misfits(
     graph: &install::resolver::DependencyGraph,
     installed: &[types::InstallManifest],
     outdated: &[install::resolver::OutdatedDependency],
     held_back: &[UpdateCandidate]
-) -> HashSet<String> {
+) -> BTreeMap<String, String> {
     let broken =
         install::requirements::broken_requirements(&graph.nodes, installed);
     let is_held = |dep: &install::resolver::OutdatedDependency| {
@@ -3291,30 +3332,46 @@ fn misfits(
     };
     broken
         .into_iter()
-        .map(|requirement| requirement.node)
-        .chain(
-            outdated
-                .iter()
-                .filter(|dep| is_held(dep))
-                .map(|dep| dep.parent.clone())
-        )
+        .map(|requirement| {
+            let reason = format!(
+                "{} needs {}",
+                requirement.needed_by, requirement.needs
+            );
+            (requirement.node, reason)
+        })
+        .chain(outdated.iter().filter(|dep| is_held(dep)).map(|dep| {
+            let reason = format!(
+                "{} needs the update of {}, which is held back",
+                dep.needed_by,
+                dep.name()
+            );
+            (dep.parent.clone(), reason)
+        }))
         .collect()
 }
 
-/// Whether the build of `old` that `graph` installs is one of `misfits`, or
-/// needs one that is not an update itself.
-fn is_or_needs(
+/// Why the build of `old` that `graph` installs cannot be: it is one of
+/// `misfits`, or needs one.
+fn held_for(
     graph: &install::resolver::DependencyGraph,
     old: &types::InstallManifest,
-    misfits: &HashSet<String>
-) -> bool {
-    graph
+    misfits: &BTreeMap<String, String>
+) -> Option<String> {
+    let mut nodes = graph
         .nodes
         .iter()
         .filter(|(_, node)| {
             target_of(node, std::slice::from_ref(old)).is_some()
         })
-        .any(|(id, _)| misfits.iter().any(|misfit| graph.reaches(id, misfit)))
+        .map(|(id, _)| id);
+    nodes.find_map(|id| {
+        misfits.get(id).cloned().or_else(|| {
+            misfits
+                .iter()
+                .find(|(misfit, _)| graph.reaches(id, misfit))
+                .map(|(_, reason)| reason.clone())
+        })
+    })
 }
 
 /// Compares `candidates` with the builds `graph` has for them. Returns
@@ -3348,6 +3405,13 @@ fn fit_candidates(
             })
             .filter(|(_, new)| zoi_core::version::is_newer(installed, *new))
         else {
+            candidate.held_for = install::requirements::refused_by(
+                &graph.nodes,
+                old,
+                candidate.new_pkg.epoch,
+                &candidate.new_version
+            )
+            .map(|(package, needs)| format!("{package} needs {needs}"));
             held_back.push(candidate);
             continue;
         };
@@ -3382,6 +3446,14 @@ struct Resolved {
 }
 
 impl Resolved {
+    /// The updates that are installed.
+    fn updates(&self) -> Vec<UpdateCandidate> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.candidates.iter().cloned())
+            .collect()
+    }
+
     /// The packages that are installed anew for the updates.
     fn new_dependencies(&self) -> Vec<&install::resolver::InstallNode> {
         self.groups
@@ -3408,6 +3480,9 @@ impl Resolved {
                 candidate.old_manifest.version,
                 candidate.new_version
             );
+            if let Some(reason) = &candidate.held_for {
+                println!("    {}", reason.dimmed());
+            }
         }
     }
 }

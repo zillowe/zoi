@@ -698,19 +698,7 @@ fn offers_json(
     let mut nodes: Vec<_> = graph.nodes.iter().collect();
     nodes.sort_by_key(|(id, _)| *id);
     for (_, node) in nodes {
-        let indexed = || {
-            crate::pkg::db::get_package_dependencies(
-                &node.registry_handle,
-                &node.pkg.name,
-                &node.version,
-                node.sub_package.as_deref(),
-                &node.pkg.repo
-            )
-            .ok()
-            .flatten()
-            .and_then(|text| serde_json::from_str(&text).ok())
-        };
-        let Some(deps) = node.pkg.dependencies.clone().or_else(indexed) else {
+        let Some(deps) = node.declared_dependencies() else {
             continue;
         };
         let subs: Vec<String> = node

@@ -67,6 +67,24 @@ impl InstallNode {
         )
     }
 
+    /// Its dependencies as the package declares them; its registry's index
+    /// has them where its recipe was not read.
+    #[must_use]
+    pub fn declared_dependencies(&self) -> Option<types::Dependencies> {
+        self.pkg.dependencies.clone().or_else(|| {
+            let text = zoi_db::get_package_dependencies(
+                &self.registry_handle,
+                &self.pkg.name,
+                &self.version,
+                self.sub_package.as_deref(),
+                &self.pkg.repo
+            )
+            .ok()
+            .flatten()?;
+            serde_json::from_str(&text).ok()
+        })
+    }
+
     /// The name of this build's directory in the store: the full version,
     /// `[epoch_]version-revision`.
     pub fn store_version(&self) -> String {

@@ -181,6 +181,41 @@ fn is_met<S: std::hash::BuildHasher>(
     }
 }
 
+/// What keeps the installed `old` from its new version, `epoch` and
+/// `version`: the first of the packages in `nodes` whose dependencies do not
+/// allow it, and the dependency.
+#[must_use]
+pub fn refused_by<S: std::hash::BuildHasher>(
+    nodes: &HashMap<String, InstallNode, S>,
+    old: &InstallManifest,
+    epoch: u32,
+    version: &str
+) -> Option<(String, String)> {
+    let build = Build::of(old);
+    let mut nodes: Vec<_> = nodes.iter().collect();
+    nodes.sort_by_key(|(id, _)| *id);
+    nodes.into_iter().find_map(|(_, node)| {
+        let runtime = node
+            .declared_dependencies()?
+            .resolve(
+                &node.chosen_options,
+                &node.chosen_optionals,
+                node.sub_package.as_deref(),
+                false,
+                None
+            )
+            .runtime;
+        let needs = runtime.iter().find(|term| {
+            versioned_request(term).is_some_and(|(request, range)| {
+                build.is_asked_for(&request)
+                    && !build_in_range(version, epoch, Some(&range))
+            })
+        })?;
+        let needs = needs.strip_prefix("zoi:").unwrap_or(needs);
+        Some((crate::compat::display_name(node), needs.to_string()))
+    })
+}
+
 /// The requirements of packages in `installed` that are met now and would
 /// not be once `nodes` are installed over them.
 ///
