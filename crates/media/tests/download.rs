@@ -222,7 +222,13 @@ fn a_file_that_changed_on_the_server_starts_over() {
 #[test]
 fn stopping_does_not_wait_for_the_next_attempt() {
     let s = setting(1000);
-    s.publisher.server.put(&Setting::path(), Page::status(503));
+    s.publisher.server.put(
+        &Setting::path(),
+        Page {
+            retry_after: Some(20),
+            ..Page::status(503)
+        }
+    );
     let job = Job::new();
     let start = std::time::Instant::now();
     std::thread::scope(|scope| {
@@ -233,7 +239,7 @@ fn stopping_does_not_wait_for_the_next_attempt() {
         });
         assert_eq!(s.get(&job), Err(Error::Cancelled));
     });
-    assert!(start.elapsed() < Duration::from_millis(450));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]

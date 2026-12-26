@@ -409,7 +409,9 @@ pub struct Page {
     /// After how many bytes the connection breaks, once.
     pub breaks_after: Option<usize>,
     /// How long it waits after every 64 KiB.
-    pub slow: Duration
+    pub slow: Duration,
+    /// In how many seconds it says to ask again.
+    pub retry_after: Option<u32>
 }
 
 impl Page {
@@ -422,7 +424,8 @@ impl Page {
             etag: format!("\"{}\"", hex::encode(Sha256::digest(&body))),
             body,
             breaks_after: None,
-            slow: Duration::ZERO
+            slow: Duration::ZERO,
+            retry_after: None
         }
     }
 
@@ -547,10 +550,14 @@ fn answer(mut stream: &TcpStream, site: &Mutex<Site>) -> std::io::Result<()> {
         .filter(|start| *start < page.body.len());
     let status = if start.is_some() { 206 } else { page.status };
     let body = page.body.get(start.unwrap_or(0)..).unwrap_or_default();
+    let retry_after = page
+        .retry_after
+        .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nETag: \
-         {}\r\nConnection: close\r\n\r\n",
+         {}\r\n{retry_after}Connection: close\r\n\r\n",
         body.len(),
         page.etag
     )?;
