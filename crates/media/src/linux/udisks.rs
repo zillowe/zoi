@@ -13,7 +13,7 @@ use zbus::{
     Variant
 };
 
-use super::disks::{Disks, is_media};
+use super::disks::{Disks, holder, is_media};
 use crate::drive::{
     Bus, Drive, DriveError, Drives, Identity, OpenDrive, refusal
 };
@@ -250,6 +250,17 @@ impl Udisks {
         .map_err(|e| explain(&e))
     }
 
+    /// `error`, or what the system made of the disk at `path` if that is why
+    /// it is in use.
+    fn held(&self, error: DriveError, path: &str) -> DriveError {
+        let name = Path::new(path).file_name().unwrap_or_default();
+        match error {
+            DriveError::InUse(_) => holder(&self.sys, &name.to_string_lossy())
+                .map_or(error, DriveError::Held),
+            other => other
+        }
+    }
+
     /// Reads the file `file` of the disk `name` in `/sys`.
     fn sys_file(&self, name: &str, file: &str) -> Option<String> {
         fs::read_to_string(self.sys.join("class/block").join(name).join(file))
@@ -368,16 +379,16 @@ impl Udisks {
         Ok((objects, found))
     }
 
-    /// Unmounts and locks everything on the drive with the block device
-    /// `disk`.
+    /// Unmounts and locks everything on the drive `found`.
     async fn release(
+        &self,
         bus: &Connection,
         objects: &Objects,
-        disk: &str
+        found: &Found
     ) -> Result<(), DriveError> {
         let none = Options::new();
         let all = blocks(objects);
-        let on_it = on_drive(&all, disk);
+        let on_it = on_drive(&all, &found.block);
         for part in &on_it {
             for _ in part.get("Filesystem").map(places).unwrap_or_default() {
                 Self::call(
@@ -395,7 +406,8 @@ impl Udisks {
                 object(encrypted, "CleartextDevice").is_some()
             }) {
                 Self::call(bus, part.object, "Encrypted", "Lock", &(&none,))
-                    .await?;
+                    .await
+                    .map_err(|e| self.held(e, &found.drive.identity.path))?;
             }
         }
         Ok(())
@@ -405,7 +417,7 @@ impl Udisks {
     async fn eject_now(&self, wanted: &Identity) -> Result<(), DriveError> {
         let bus = self.connect().await?;
         let (objects, found) = self.wanted(&bus, wanted).await?;
-        Self::release(&bus, &objects, &found.block).await?;
+        self.release(&bus, &objects, &found).await?;
         Self::call(&bus, &found.object, "Drive", "Eject", &(Options::new(),))
             .await
             .map(|_| ())
@@ -525,7 +537,7 @@ impl Drives for Udisks {
         zbus::block_on(async {
             let bus = self.connect().await?;
             let (objects, found) = self.wanted(&bus, wanted).await?;
-            Self::release(&bus, &objects, &found.block).await?;
+            self.release(&bus, &objects, &found).await?;
             // For nobody else (which fails while anything on it is in use),
             // and past the system's cache, so that what is read back comes
             // from the drive.
@@ -538,7 +550,8 @@ impl Drives for Udisks {
                 "OpenDevice",
                 &("rw", options)
             )
-            .await?;
+            .await
+            .map_err(|e| self.held(e, &wanted.path))?;
             let fd: OwnedFd = answer.body().deserialize().map_err(strange)?;
             let file = File::from(fd.as_fd().try_clone_to_owned()?);
             Ok(Box::new(Open {
@@ -554,7 +567,10 @@ impl Drives for Udisks {
         let mut result = Ok(());
         for _ in 0..5 {
             result = zbus::block_on(self.eject_now(wanted));
-            if !matches!(result, Err(DriveError::InUse(_))) {
+            if !matches!(
+                result,
+                Err(DriveError::InUse(_) | DriveError::Held(_))
+            ) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));

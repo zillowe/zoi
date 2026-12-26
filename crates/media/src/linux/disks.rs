@@ -10,6 +10,8 @@ use std::io::{Error, ErrorKind, Result};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::drive::Holder;
+
 /// Where the desktops and people mount drives that are not the system's.
 /// Whatever is mounted anywhere else makes its disk a system disk.
 const MEDIA: [&str; 3] = ["/run/media", "/media", "/mnt"];
@@ -274,6 +276,64 @@ impl Disks {
     }
 }
 
+/// What the system made of the device `name` or its partitions and still
+/// uses: of several things on top of each other the uppermost, which has to go
+/// first. `None` also for what is not known, or has a strange name.
+pub(super) fn holder(sys: &Path, name: &str) -> Option<Holder> {
+    held(&sys.join("class/block"), name, 0)
+}
+
+/// [`holder`], with the folder of all block devices.
+fn held(devices: &Path, name: &str, depth: u8) -> Option<Holder> {
+    if depth > 16 {
+        return None;
+    }
+    let device = devices.join(name);
+    let names = |folder: &Path| -> BTreeSet<String> {
+        fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let parts = names(&device)
+        .into_iter()
+        .filter(|part| device.join(part).join("partition").exists());
+    let holders = names(&device.join("holders"));
+    parts
+        .chain(holders)
+        .find_map(|above| held(devices, &above, depth + 1))
+        .or_else(|| what(&device, name))
+}
+
+/// What the block device `name` in the folder `device` is, if it is made of
+/// others.
+fn what(device: &Path, name: &str) -> Option<Holder> {
+    // Whoever made the drive chose the names, and they end up in a command.
+    let safe = |name: String| {
+        let good = |c: char| c.is_ascii_alphanumeric() || "+_.-".contains(c);
+        (!name.is_empty() && !name.starts_with('-') && name.chars().all(good))
+            .then_some(name)
+    };
+    if device.join("md").exists() {
+        return safe(name.to_string()).map(Holder::Raid);
+    }
+    let read = |file: &str| fs::read_to_string(device.join("dm").join(file));
+    let (kind, name) = (read("uuid").ok()?, read("name").ok()?);
+    let name = name.trim_end();
+    if kind.starts_with("LVM-") {
+        // GROUP-VOLUME, where a dash in either is doubled.
+        let group = name.replace("--", "/");
+        let group = group.split('-').next()?.replace('/', "-");
+        safe(group).map(Holder::Volumes)
+    } else if kind.starts_with("CRYPT-") {
+        safe(name.to_string()).map(Holder::Encryption)
+    } else {
+        None
+    }
+}
+
 /// The last part of `path`.
 fn name_of(path: &Path) -> Result<String> {
     path.file_name()
@@ -395,6 +455,46 @@ mod tests {
             .of_path(Path::new("/run/media/me/PHOTOS/a.iso"), &mut found, 0)
             .expect("found");
         assert_eq!(found, BTreeSet::from(["sdb".to_string()]));
+    }
+
+    #[test]
+    fn what_holds_a_disk_is_named() {
+        let computer = Computer::new("", "");
+        computer.device("sdb", "8:16", &[]);
+        computer.device("sdb/sdb1", "8:17", &[]);
+        let holds = |computer: &Computer| holder(&computer.path("sys"), "sdb");
+        assert_eq!(holds(&computer), None);
+        // Something on `below`, as the device mapper says it.
+        let map = |name: &str, below: &str, uuid: &str, called: &str| {
+            let of = format!("sys/devices/{name}/dm");
+            computer.write(&format!("{of}/uuid"), &format!("{uuid}\n"));
+            computer.write(&format!("{of}/name"), &format!("{called}\n"));
+            let held = format!("sys/devices/{below}/holders/{name}");
+            computer.write(&held, "");
+        };
+        let volumes = |name: &str| Some(Holder::Volumes(name.to_string()));
+
+        computer.device("dm-0", "253:0", &["sdb1"]);
+        map("dm-0", "sdb/sdb1", "CRYPT-LUKS2-1-x", "luks-1");
+        let encryption = Holder::Encryption("luks-1".to_string());
+        assert_eq!(holds(&computer), Some(encryption));
+        // The volumes on it have to go first.
+        computer.device("dm-1", "253:1", &["dm-0"]);
+        map("dm-1", "dm-0", "LVM-abc", "my--group-root");
+        assert_eq!(holds(&computer), volumes("my-group"));
+        map("dm-1", "dm-0", "LVM-abc", "vgs-a--b");
+        assert_eq!(holds(&computer), volumes("vgs"));
+        // Nothing of this belongs in a command.
+        map("dm-1", "dm-0", "LVM-abc", "a;reboot-lv");
+        map("dm-0", "sdb/sdb1", "CRYPT-LUKS2-1-x", "--x");
+        assert_eq!(holds(&computer), None);
+
+        let computer = Computer::new("", "");
+        computer.device("sdb", "8:16", &[]);
+        computer.device("md127", "9:127", &["sdb"]);
+        computer.write("sys/devices/md127/md/level", "raid1");
+        computer.write("sys/devices/sdb/holders/md127", "");
+        assert_eq!(holds(&computer), Some(Holder::Raid("md127".to_string())));
     }
 
     #[test]

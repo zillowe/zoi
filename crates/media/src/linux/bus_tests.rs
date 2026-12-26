@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
 use super::*;
-use crate::drive::Refusal;
+use crate::drive::{Holder, Refusal};
 
 /// A bus that lets everyone do everything.
 const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC
@@ -247,6 +247,9 @@ impl Encrypted {
     ) -> zbus::fdo::Result<()> {
         let mut state = lock(&self.0);
         state.calls.push(format!("Lock {}", self.1));
+        if let Some(("lock", text)) = state.refuses {
+            return Err(failure("", text));
+        }
         let behind = |p: &Part| p.behind == Some(self.1);
         if state
             .parts
@@ -499,7 +502,9 @@ impl World {
 
     /// Writes a file of `/sys` or `/proc`.
     fn write(&self, file: &str, content: &str) {
-        fs::write(self.dir.path().join(file), content).expect("a file");
+        let path = self.dir.path().join(file);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+        fs::write(path, content).expect("a file");
     }
 }
 
@@ -720,6 +725,30 @@ fn everything_on_a_drive_is_closed_before_it_is_opened() {
         Some(DriveError::Gone)
     );
     assert_eq!(world.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn what_the_system_made_of_a_drive_is_named() {
+    let Some(world) = World::start(stick(), true) else {
+        return;
+    };
+    let wanted = world.drive().identity;
+    let refused = |method| {
+        lock(&world.state).refuses = Some((method, "Device or resource busy"));
+        world.drives.open_for_writing(&wanted).err()
+    };
+    // Nothing is known: some program has it open.
+    assert!(matches!(refused("lock"), Some(DriveError::InUse(_))));
+    world.write("sys/devices/sdb/sdb2/partition", "2");
+    world.write("sys/class/block/sdb2/holders/dm-1", "");
+    world.write("sys/class/block/dm-1/dm/uuid", "CRYPT-LUKS2-1-luks-1\n");
+    world.write("sys/class/block/dm-1/dm/name", "luks-1\n");
+    let held = Some(DriveError::Held(Holder::Encryption("luks-1".into())));
+    assert_eq!(refused("lock"), held);
+    world.write("sys/class/block/dm-1/dm/uuid", "LVM-abc\n");
+    world.write("sys/class/block/dm-1/dm/name", "vgs-lv\n");
+    let held = Some(DriveError::Held(Holder::Volumes("vgs".into())));
+    assert_eq!(refused("open"), held);
 }
 
 #[test]

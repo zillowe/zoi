@@ -178,6 +178,18 @@ pub fn choices(drives: Vec<Drive>, all: bool) -> Choices {
     choices
 }
 
+/// Storage that the system made of a drive, and that has to be turned off
+/// before the drive is free. With its name, which is safe in a command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Holder {
+    /// The LVM volume group with this name.
+    Volumes(String),
+    /// The RAID with this device name, such as `md127`.
+    Raid(String),
+    /// The open encryption with this name.
+    Encryption(String)
+}
+
 /// What goes wrong with a drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriveError {
@@ -187,6 +199,8 @@ pub enum DriveError {
     NotAllowed,
     /// Another program uses the drive.
     InUse(String),
+    /// The system itself uses the drive for other storage (Linux).
+    Held(Holder),
     /// The drive is write protected.
     ReadOnly,
     /// The drive is gone.
@@ -203,6 +217,9 @@ impl fmt::Display for DriveError {
             }
             Self::NotAllowed => f.write_str("it was not allowed"),
             Self::InUse(why) => write!(f, "the drive is in use: {why}"),
+            Self::Held(holder) => {
+                write!(f, "the drive is in use: {holder:?}")
+            }
             Self::ReadOnly => f.write_str("the drive is write protected"),
             Self::Gone => f.write_str("the drive is gone"),
             Self::Failed(why) => f.write_str(why)

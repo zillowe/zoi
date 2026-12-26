@@ -1,7 +1,7 @@
 //! What is said when something goes wrong: what happened, and what to do.
 
 use zoi_media::Error;
-use zoi_media::drive::{DriveError, Refusal};
+use zoi_media::drive::{DriveError, Holder, Refusal};
 use zoi_media::write::WriteError;
 
 use crate::pace::size;
@@ -263,6 +263,32 @@ fn of_drive_error(error: &DriveError, drive: &str) -> Trouble {
         )
         .again("Try again")
         .detail(detail),
+        DriveError::Held(holder) => {
+            let (what, command) = match holder {
+                Holder::Volumes(name) => (
+                    format!("the LVM volume group {name}"),
+                    format!("sudo vgchange -an {name}")
+                ),
+                Holder::Raid(name) => (
+                    format!("the RAID {name}"),
+                    format!("sudo mdadm --stop /dev/{name}")
+                ),
+                Holder::Encryption(name) => (
+                    format!("the encrypted storage {name}"),
+                    format!("sudo cryptsetup close {name}")
+                )
+            };
+            Trouble::new(
+                "The drive is in use",
+                format!(
+                    "Your system uses {drive} for {what}. Eject that in the \
+                     file manager if it is open there. Then turn it off with \
+                     this command in a terminal, and try again."
+                )
+            )
+            .again("Try again")
+            .detail(&command)
+        }
         DriveError::ReadOnly => Trouble::new(
             "The drive is write protected",
             "Look for a small switch on it."
@@ -345,6 +371,9 @@ mod tests {
             WriteError::Drive(DriveError::NoService(text())),
             WriteError::Drive(DriveError::NotAllowed),
             WriteError::Drive(DriveError::InUse(text())),
+            WriteError::Drive(DriveError::Held(Holder::Volumes(text()))),
+            WriteError::Drive(DriveError::Held(Holder::Raid(text()))),
+            WriteError::Drive(DriveError::Held(Holder::Encryption(text()))),
             WriteError::Drive(DriveError::ReadOnly),
             WriteError::Drive(DriveError::Gone),
             WriteError::Drive(DriveError::Failed(text()))
@@ -384,6 +413,14 @@ mod tests {
         let trouble = of_image(&wrong, "Parlex Linux", "Zillowe");
         assert_eq!(trouble.again, None);
         assert!(trouble.text.contains("not signed by Zillowe"));
+    }
+
+    #[test]
+    fn what_holds_a_drive_comes_with_the_command() {
+        let error = DriveError::Held(Holder::Volumes("vgs".to_string()));
+        let trouble = of_drive(&WriteError::Drive(error), "SanDisk Ultra");
+        assert!(trouble.text.contains("LVM volume group vgs"));
+        assert_eq!(trouble.detail.as_deref(), Some("sudo vgchange -an vgs"));
     }
 
     #[test]
