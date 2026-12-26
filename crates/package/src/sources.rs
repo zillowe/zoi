@@ -531,7 +531,10 @@ fn verify_signature(
         .collect::<Result<Vec<_>>>()?;
     let open_data = || -> Result<Box<dyn std::io::Read + Send>> {
         Ok(if source.sig_decompressed {
-            zoi_lua::api::archive::decompressed_reader(file, name)?
+            Box::new(Limited {
+                inner: zoi_lua::api::archive::decompressed_reader(file, name)?,
+                left: decompressed_limit(fs::metadata(file)?.len())
+            })
         } else {
             Box::new(fs::File::open(file)?)
         })
@@ -681,6 +684,38 @@ fn load_minisign_key(
 /// untrusted comment) rather than `OpenPGP`'s.
 fn is_minisign_signature(signature: &[u8]) -> bool {
     signature.starts_with(b"untrusted comment:")
+}
+
+/// How much a file of `compressed` bytes may hold for its signature to be
+/// checked over what it holds: 1 GiB, or 100 times its size if that is more.
+/// Source archives stay far below that; a file made to keep Zoi busy does
+/// not.
+fn decompressed_limit(compressed: u64) -> u64 {
+    compressed.saturating_mul(100).max(1 << 30)
+}
+
+/// Reads `inner`, and fails when it holds more than it may.
+struct Limited<R> {
+    /// What is read.
+    inner: R,
+    /// How many bytes may still come.
+    left: u64
+}
+
+impl<R: std::io::Read> std::io::Read for Limited<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.left = u64::try_from(read)
+            .ok()
+            .and_then(|read| self.left.checked_sub(read))
+            .ok_or_else(|| {
+                std::io::Error::other(
+                    "it decompresses to far more than a source archive holds, \
+                     so its signature is not checked"
+                )
+            })?;
+        Ok(read)
+    }
 }
 
 /// Opens the data a signature covers, once per attempt.
@@ -1130,10 +1165,13 @@ pub fn check(pkg: &Package, pkg_lua_dir: &Path) -> Vec<SourceIssue> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use super::{
-        Placement, SigLocation, Source, SourceExtract, is_minisign_key,
-        is_minisign_signature, load_minisign_key, placement, sig_locations,
-        source_name, verify_minisign
+        Limited, Placement, SigLocation, Source, SourceExtract,
+        decompressed_limit, is_minisign_key, is_minisign_signature,
+        load_minisign_key, placement, sig_locations, source_name,
+        verify_minisign
     };
 
     /// The public key of minisign-verify's own test vectors.
@@ -1258,5 +1296,36 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             ..Default::default()
         };
         assert!(placement(&escaping, "f.tar.gz", false, build).is_err());
+    }
+
+    #[test]
+    fn a_signature_is_not_checked_over_endless_data() {
+        assert_eq!(decompressed_limit(10), 1 << 30);
+        assert_eq!(decompressed_limit(1 << 30), 100 << 30);
+        assert_eq!(decompressed_limit(u64::MAX), u64::MAX);
+
+        let limited = |left| Limited {
+            inner: std::io::repeat(0).take(1 << 20),
+            left
+        };
+        let mut data = Vec::new();
+        limited(1 << 20)
+            .read_to_end(&mut data)
+            .expect("just enough");
+        assert_eq!(data.len(), 1 << 20);
+        assert!(limited((1 << 20) - 1).read_to_end(&mut data).is_err());
+
+        // The checks of both kinds of signature fail by it.
+        let key = load_minisign_key(MINISIGN_KEY, std::path::Path::new("/"))
+            .expect("key");
+        for signature in [PREHASHED_SIG, LEGACY_SIG] {
+            let error = verify_minisign(
+                &|| Ok(Box::new(limited(10))),
+                signature.as_bytes(),
+                std::slice::from_ref(&key)
+            )
+            .expect_err("too much data");
+            assert!(error.to_string().contains("far more"), "{error:#}");
+        }
     }
 }

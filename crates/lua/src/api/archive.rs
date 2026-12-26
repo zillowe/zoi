@@ -92,7 +92,8 @@ pub fn extract_archive(
 }
 
 /// Opens `path` decompressed when `name` ends in a compression suffix
-/// (`.gz`, `.xz`, `.bz2`, `.zst`), or as it is otherwise.
+/// (`.gz`, `.xz`, `.bz2`, `.zst`, or `.tgz` and the like), or as it is
+/// otherwise.
 ///
 /// # Errors
 ///
@@ -109,10 +110,10 @@ pub fn decompressed_reader(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let reader: Box<dyn std::io::Read + Send> = match extension.as_str() {
-        "gz" => Box::new(MultiGzDecoder::new(file)),
-        "xz" => Box::new(XzDecoder::new_multi_decoder(file)),
-        "bz2" => Box::new(MultiBzDecoder::new(file)),
-        "zst" => Box::new(ZstdDecoder::new(file)?),
+        "gz" | "tgz" => Box::new(MultiGzDecoder::new(file)),
+        "xz" | "txz" => Box::new(XzDecoder::new_multi_decoder(file)),
+        "bz2" | "tbz2" | "tbz" => Box::new(MultiBzDecoder::new(file)),
+        "zst" | "tzst" => Box::new(ZstdDecoder::new(file)?),
         _ => Box::new(file)
     };
     Ok(reader)

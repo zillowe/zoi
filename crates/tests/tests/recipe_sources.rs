@@ -468,8 +468,12 @@ fn a_signature_can_cover_the_decompressed_file() {
         .expect("write key");
     let tar = tar_bytes("linux-1.0");
     let compressed = gzip(&tar);
-    let (base, _hits) = serve(HashMap::from([
+    let other = gzip(&tar_bytes("other-1.0"));
+    let (base, all_hits) = serve(HashMap::from([
         ("/linux-1.0.tar.gz".to_string(), compressed.clone()),
+        ("/linux-1.0.tgz".to_string(), compressed.clone()),
+        ("/again.tar.gz".to_string(), compressed.clone()),
+        ("/other.tar.gz".to_string(), other.clone()),
         ("/linux-1.0.tar.sign".to_string(), sign(&upstream, &tar))
     ]));
     let mut source = Source {
@@ -484,8 +488,63 @@ fn a_signature_can_cover_the_decompressed_file() {
         .expect("signature over the tar");
     assert!(fx.build_dir.join("linux-1.0/hello.txt").is_file());
 
+    // `.tgz` is the same, and the signature has to be over that tar.
+    let named = |name: &str, digest: String| Source {
+        url: vec![format!("{base}/{name}")],
+        sha512: Some(digest),
+        ..source.clone()
+    };
+    fx.fetch(&[named("linux-1.0.tgz", sha512(&compressed))])
+        .expect("a .tgz");
+    let error = fx
+        .fetch(&[named("other.tar.gz", sha512(&other))])
+        .expect_err("another tar");
+    let error = format!("{error:#}");
+    assert!(error.contains("no good signature"), "{error}");
+
+    // The pinned digest comes first, however good the signature is.
+    let hits = hits_of(&all_hits, "/linux-1.0.tar.sign");
+    let error = fx
+        .fetch(&[named("again.tar.gz", sha512(b"something else"))])
+        .expect_err("the wrong digest");
+    let error = format!("{error:#}");
+    assert!(!error.contains("signature"), "{error}");
+    assert_eq!(hits_of(&all_hits, "/linux-1.0.tar.sign"), hits);
+    let mut unpinned = source.clone();
+    unpinned.sha512 = None;
+    assert!(fx.fetch(&[unpinned]).is_err(), "a digest is required");
+
     source.sig_decompressed = false;
     assert!(fx.fetch(&[source]).is_err(), "not over the .tar.gz");
+}
+
+/// A small file that decompresses to more than a source archive holds is not
+/// read to its end to check a signature over that.
+#[test]
+fn a_decompression_bomb_is_refused() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let fx = Fixture::new(&mut ctx, tmp.path());
+
+    let upstream = new_cert();
+    fs::write(fx.recipe_dir.join("upstream.asc"), armored(&upstream))
+        .expect("write key");
+    // Just over 1 GiB, in 16 MiB parts that decompress one after another.
+    let bomb = gzip(&vec![0; 16 << 20]).repeat(65);
+    fs::write(fx.recipe_dir.join("bomb.tar.gz"), &bomb).expect("write it");
+    fs::write(fx.recipe_dir.join("bomb.tar.sign"), sign(&upstream, b"x"))
+        .expect("write a signature");
+    let error = fx
+        .fetch(&[Source {
+            path: Some("bomb.tar.gz".to_string()),
+            sig: vec!["bomb.tar.sign".to_string()],
+            keys: vec!["upstream.asc".to_string()],
+            sig_decompressed: true,
+            ..Default::default()
+        }])
+        .expect_err("a bomb");
+    let error = format!("{error:#}");
+    assert!(error.contains("far more"), "{error}");
 }
 
 #[test]

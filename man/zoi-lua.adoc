@@ -249,7 +249,9 @@ keyring and built-in keys), key files beside the recipe, inline armored
 keys, URLs, or keyring key names; or Minisign public keys, written
 `minisign:<base64>` or as a `.pub` file beside the recipe.
 *sig_decompressed* says the signature
-covers the decompressed file (`.gz`, `.xz`, `.bz2`, `.zst`). *extract*
+covers the decompressed file (`.gz`, `.xz`, `.bz2`, `.zst`, or `.tgz` and
+the like), as kernel.org's does; the digest is still of the file as
+downloaded, and is checked first. *extract*
 (default: `true` for tarballs and `.zip` files) unpacks into the build
 directory, `false` keeps the file, a string unpacks into that
 subdirectory; *keep* also keeps an unpacked archive's file. *platforms*
