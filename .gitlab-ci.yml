@@ -424,6 +424,11 @@ dependencies:
 
 build:linux-amd64:
   extends: .build_linux_base
+  # The branches are to try an update before a release (`update:parlex`).
+  rules: &update_test_rules
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH =~ /^try\/.*update/
+  needs: []
   script:
     - chmod +x ./scripts/linux-amd64.sh
     - ./scripts/linux-amd64.sh
@@ -823,6 +828,22 @@ package:rpm:
   rules:
     - if: $CI_COMMIT_TAG
 
+# The last released Parlex image, updated to the registry of today with this
+# Zoi, alone and after the image's own Zoi tried. Nothing is released before
+# that works.
+update:parlex:
+  stage: package
+  image: registry.gitlab.com/zillowe/zillowex/parlex/linux/images:latest
+  timeout: 40m
+  needs:
+    - build:linux-amd64
+  parallel:
+    matrix:
+      - FIRST: ["", "--installed-first"]
+  script:
+    - bash scripts/update-test.sh $FIRST scripts/release/zoi-linux-amd64
+  rules: *update_test_rules
+
 package:archive:
   stage: package
   image: ubuntu:latest
@@ -951,6 +972,7 @@ create_release:
     - if: $CI_COMMIT_TAG
   needs:
     - package:archive
+    - update:parlex
     - generate_notes
     - job: license-report
       artifacts: true
