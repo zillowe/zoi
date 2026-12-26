@@ -22,6 +22,7 @@ use zoi_software_center::model::{
 use zoi_software_center::pages::{maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::questions::Question;
+use zoi_software_center::reads::Known;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::Said;
 use zoi_software_center::{testing, theme, upkeep};
@@ -1106,21 +1107,19 @@ fn tab(tabs: &'static str, at: &'static str) -> ElementId {
 #[gpui_kit::test]
 fn enter_takes_nothing_away(cx: &mut TestAppContext) {
     let opened = open(cx);
-    for question in [Question::Files(41), Question::RemoveExtension] {
-        opened.update(cx, |c, window, cx| {
-            c.jobs.clear();
-            c.open_dialog(Dialog::Ask(question), window, cx);
-        });
-        opened.window(cx, |window, cx| window.input("/etc/ssh", cx));
-        opened.press(cx, "enter");
-        assert_eq!(opened.actions(cx), [] as [Action; 0]);
-        assert!(opened.read(cx, |c| c.dialog.is_some()));
-        opened.click(cx, "confirm");
-        assert!(matches!(
-            opened.actions(cx).first(),
-            Some(Action::Run(task)) if task.purpose == Purpose::Change
-        ));
-    }
+    opened.update(cx, |c, window, cx| {
+        c.jobs.clear();
+        c.open_dialog(Dialog::Ask(Question::Files(41)), window, cx);
+    });
+    opened.window(cx, |window, cx| window.input("/etc/ssh", cx));
+    opened.press(cx, "enter");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    assert!(opened.read(cx, |c| c.dialog.is_some()));
+    opened.click(cx, "confirm");
+    assert!(matches!(
+        opened.actions(cx).first(),
+        Some(Action::Run(task)) if task.purpose == Purpose::Change
+    ));
     // What only shows something needs no button.
     opened.update(cx, |c, window, cx| {
         c.jobs.clear();
@@ -1770,4 +1769,147 @@ fn what_is_held_is_let_go(cx: &mut TestAppContext) {
     // Zoi itself is no package here.
     assert_eq!(told(&opened, cx, "update-zoi", false).0, ["upgrade"]);
     assert!(opened.read(cx, |c| c.new_zoi.is_none()));
+}
+
+/// Opens Sources at tab number `at`.
+fn open_sources(cx: &mut TestAppContext, at: &'static str) -> Opened {
+    let opened = open(cx);
+    opened.click(cx, "place-sources");
+    opened.click(cx, tab("sources-tabs", at));
+    opened
+}
+
+#[gpui_kit::test]
+fn repositories_are_ticked(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "0");
+    assert_eq!(
+        told(&opened, cx, "repo-zoidberg-community", false).0,
+        ["repo", "add", "community"]
+    );
+    assert_eq!(
+        told(&opened, cx, "repo-zoidberg-extra", false).0,
+        ["repo", "remove", "extra"]
+    );
+    // One that is set for everyone stays, and so does the last one.
+    opened.update(cx, |c, _, cx| {
+        let repos = c.sources.first_mut().map(|s| &mut s.repos);
+        for repo in repos.into_iter().flatten() {
+            repo.on = matches!(repo.name.as_str(), "core" | "main");
+            repo.fixed = repo.name == "core";
+        }
+        cx.notify();
+    });
+    opened.click(cx, "repo-zoidberg-core");
+    assert_eq!(opened.actions(cx), [] as [Action; 0], "for everyone");
+    opened.update(cx, |c, _, cx| {
+        let repos = c.sources.first_mut().map(|s| &mut s.repos);
+        for repo in repos.into_iter().flatten() {
+            repo.on = repo.name == "main";
+        }
+        cx.notify();
+    });
+    opened.click(cx, "repo-zoidberg-main");
+    assert_eq!(opened.actions(cx), [] as [Action; 0], "the last one");
+}
+
+#[gpui_kit::test]
+fn the_main_registry_moves_and_comes_back(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "0");
+    assert!(!shows(&opened, cx, "own-address".into()));
+    opened.click(cx, "change-address");
+    opened.window(cx, |window, cx| {
+        window.input("https://example.org/mirror.git", cx);
+    });
+    opened.press(cx, "enter");
+    let actions = opened.actions(cx);
+    assert_eq!(
+        actions.first().expect("a change").arguments(false),
+        ["sync", "set", "https://example.org/mirror.git"]
+    );
+    // Its lists are fetched then.
+    assert_eq!(
+        actions.get(1),
+        Some(&Action::Refresh { scope: Scope::User })
+    );
+    // When that did not work, the way back is still there.
+    opened.update(cx, |c, _, cx| {
+        c.jobs.clear();
+        c.sources.clear();
+        c.reads.main.changed = true;
+        c.reads.unused = vec![Known {
+            handle: "zoidberg".to_string(),
+            name: "Zoidberg".to_string(),
+            description: "The official registry".to_string()
+        }];
+        cx.notify();
+    });
+    assert!(shows(&opened, cx, "use-zoidberg".into()));
+    opened.click(cx, "own-address");
+    assert_eq!(arguments(&opened, cx), ["sync", "set", "default"]);
+}
+
+#[gpui_kit::test]
+fn a_key_is_no_longer_trusted(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "1");
+    assert_eq!(
+        told(&opened, cx, "drop-key-alice", true).0,
+        ["pgp", "remove", "--", "alice"]
+    );
+    // Zoi would bring its own back.
+    assert!(!shows(&opened, cx, "drop-key-zillowe-main".into()));
+    let dialog = sources::key_in(std::path::Path::new("/tmp/bob.asc"));
+    opened.update(cx, |c, _, cx| c.show_over(dialog, cx));
+    opened.click(cx, "confirm");
+    assert_eq!(
+        arguments(&opened, cx),
+        ["pgp", "add", "--path", "/tmp/bob.asc"]
+    );
+}
+
+#[gpui_kit::test]
+fn an_extension_says_what_it_changes_first(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "2");
+    let offer = "#zoidberg@main/office-setup";
+    let look = |kind: &str| {
+        serde_json::json!({
+            "schema": "zoi.extension.v1", "name": "office-setup",
+            "source": offer, "version": "1", "description": "For the office",
+            "changes": [{ "type": kind, "about": "Activate \"test\"" }]
+        })
+        .to_string()
+    };
+    for (kind, can) in [("repo-add", true), ("project", false)] {
+        opened.click(cx, SharedString::from(format!("add-{offer}")));
+        assert_eq!(
+            arguments(&opened, cx),
+            ["extension", "add", offer, "--dry-run", "--json"]
+        );
+        opened.update(cx, |c, _, cx| c.finish(Ok(vec![look(kind)]), cx));
+        let dialog = opened.read(cx, |c| c.dialog.clone());
+        if !can {
+            assert!(matches!(dialog, Some(Dialog::Failure(_))), "{dialog:?}");
+            continue;
+        }
+        let Some(Dialog::Confirm { text, .. }) = dialog else {
+            panic!("it asks: {dialog:?}");
+        };
+        assert!(text.contains("Activate \"test\""), "{text}");
+        opened.click(cx, "confirm");
+        assert_eq!(arguments(&opened, cx), ["extension", "add", offer]);
+        opened.update(cx, |c, _, _| c.jobs.clear());
+    }
+}
+
+#[gpui_kit::test]
+fn extensions_and_plugins_are_looked_after(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "2");
+    assert_eq!(
+        told(&opened, cx, "trust-hello", true).0,
+        ["extension", "trust", "--", "hello"]
+    );
+    assert!(!shows(&opened, cx, "trust-notes".into()), "it is trusted");
+    assert_eq!(
+        told(&opened, cx, "drop-extension-team", true).0,
+        ["extension", "remove", "#zoidberg@main/team@1.0"]
+    );
 }

@@ -11497,6 +11497,7 @@ dependencies = [
  "yaml_serde",
  "zoi-core",
  "zoi-db",
+ "zoi-plugins",
  "zoi-resolver",
  "zoi-sync",
  "zoi-system",

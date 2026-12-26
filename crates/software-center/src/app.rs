@@ -9,8 +9,8 @@ use anyhow::Result;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, SharedString,
-    Subscription, Window, point, px
+    Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions,
+    ScrollHandle, SharedString, Subscription, Window, point, px
 };
 use napled::ThemeMode;
 use serde_json::Value;
@@ -35,7 +35,7 @@ use crate::questions::Question;
 use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
 use crate::upkeep::{self, Place, Upkeep};
-use crate::zoi::{self, Knowledge, Said, Source, Stopper};
+use crate::zoi::{self, Knowledge, Offered, Said, Source, Stopper};
 use crate::{theme, timer};
 
 /// How much of a long list is shown at first, and added at a time.
@@ -328,6 +328,8 @@ pub struct SoftwareCenter {
     pub catalogue: Load<Catalogue>,
     /// Where it comes from.
     pub sources: Vec<Source>,
+    /// The extensions of Zoi on offer.
+    pub extensions: Vec<Offered>,
     /// What is outdated.
     pub updates: Load<Vec<Update>>,
     /// What could not be checked for updates, each with the reason.
@@ -461,6 +463,7 @@ impl SoftwareCenter {
             settings,
             catalogue: Load::Loading,
             sources: Vec::new(),
+            extensions: Vec::new(),
             updates: Load::Loading,
             unchecked: Vec::new(),
             held_back: Vec::new(),
@@ -746,6 +749,7 @@ impl SoftwareCenter {
     /// Takes in what Zoi knows.
     pub fn learn(&mut self, knowledge: Knowledge) {
         self.sources = knowledge.sources;
+        self.extensions = knowledge.extensions;
         let catalogue = Catalogue::new(knowledge.software);
         if let Some(source) = self
             .wanted
@@ -1213,19 +1217,12 @@ impl SoftwareCenter {
                     self.set(target, &path, Some(value)).map(|()| None)
                 })
             }
-            Some(Dialog::Ask(question)) => {
-                question.task(only).map(|task| Some((question, task)))
-            }
+            Some(Dialog::Ask(question)) => question.task(only).map(Some),
             _ => return
         };
         match result {
             Ok(None) => self.close_dialog(cx),
-            Ok(Some((question, task))) => {
-                self.start(Action::Run(task), cx);
-                if question.changes_sources() {
-                    self.check_again(cx);
-                }
-            }
+            Ok(Some(task)) => self.start(Action::Run(task), cx),
             Err(error) => {
                 self.entry_error = Some(error);
                 if let Some(entry) = self.entries.first() {
@@ -1234,6 +1231,39 @@ impl SoftwareCenter {
                 cx.notify();
             }
         }
+    }
+
+    /// Lets a key be chosen among the files, and asks whether to trust it.
+    pub fn choose_key(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Trust this key".into())
+        });
+        cx.spawn(async move |this, cx| {
+            // Nothing is chosen, or it says why there is nothing to choose
+            // with.
+            let dialog = match chosen.await {
+                Ok(Ok(Some(paths))) => match paths.first() {
+                    Some(path) => sources::key_in(path),
+                    None => return
+                },
+                Ok(Err(error)) => Dialog::Failure(Failure::new(
+                    "No file could be chosen",
+                    format!("{error:#}")
+                )),
+                Ok(Ok(None)) | Err(_) => return
+            };
+            let _ = this.update(cx, |this, cx| this.show_over(dialog, cx));
+        })
+        .detach();
+    }
+
+    /// Shows `dialog` when no other one is open, or after it.
+    pub fn show_over(&mut self, dialog: Dialog, cx: &mut Context<Self>) {
+        self.over(dialog);
+        cx.notify();
     }
 
     /// Closes what is over the window, and shows what waited for that.
@@ -1382,6 +1412,8 @@ impl SoftwareCenter {
             return;
         }
         let title = self.describe(&action);
+        let fetch = matches!(&action,
+            Action::Run(task) if task.changes_sources());
         self.jobs.push_back(Job {
             action,
             choices,
@@ -1390,6 +1422,9 @@ impl SoftwareCenter {
             progress: Progress::default()
         });
         self.work(cx);
+        if fetch {
+            self.check_again(cx);
+        }
         cx.notify();
     }
 
@@ -1713,6 +1748,9 @@ impl SoftwareCenter {
                     title: task.title,
                     log: inside::checked(&printed)
                 }),
+                Purpose::Extension => {
+                    self.over(sources::asked_about(&task, &printed));
+                }
                 Purpose::Unlock => {
                     let text = printed.join("\n");
                     let value = text

@@ -51,8 +51,11 @@ was changed in the file itself, after showing what that would do, encrypts
 secrets for the file, and goes back to the system as it was after an earlier
 time the file was applied.
 
-Sources has the
-registries, the keys that are trusted and the extensions of Zoi.
+Sources has a tab for the registries, whose repositories are ticked and whose
+main one can be moved to another address, such as a mirror; one for the keys
+that are trusted, which it adds from a fingerprint, an address or a file, and
+removes; and one for the extensions of Zoi. It says what an extension changes
+before it adds it, and lets the plugins be trusted that extensions bring.
 
 What needs a terminal, such as making packages, projects or running a registry,
 is on the page In the terminal, with commands to copy. The settings and

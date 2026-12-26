@@ -17,8 +17,8 @@ use std::time::SystemTime;
 use anyhow::{Context as _, Result, anyhow, bail};
 use zoi_core::progress::{self, Changed, Code, Details, Event};
 use zoi_core::types::{
-    InstallManifest, InstallReason, Package, PackageType, Registry, Scope,
-    Transaction, TransactionOperation
+    InstallManifest, InstallReason, Package, PackageType, Registry, RepoEntry,
+    Scope, Transaction, TransactionOperation
 };
 use zoi_core::{transaction_log, utils};
 use zoi_sync::appstream::{CatalogPaths, Outcome};
@@ -53,17 +53,60 @@ pub struct Source {
     pub description: String,
     /// Where it is.
     pub url: String,
-    /// The repositories in use.
-    pub repos: Vec<String>,
+    /// Its repositories.
+    pub repos: Vec<Repo>,
     /// Whether it is Zoi's main registry, which cannot be removed.
     pub main: bool,
     /// How much software they offer.
     pub count: usize
 }
 
+/// A repository: a part of a registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    /// Its name.
+    pub name: String,
+    /// Whether its software is on offer.
+    pub on: bool,
+    /// Whether that is set for everyone, so the user cannot turn it off.
+    pub fixed: bool
+}
+
+/// An extension of Zoi that can be added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offered {
+    /// What names it to Zoi.
+    pub source: String,
+    /// Its name.
+    pub name: String,
+    /// A line about it.
+    pub description: String
+}
+
+/// The repositories of a registry: those `listed` in it, and which of them
+/// are `active` or `fixed`. One that lists none has those in use.
+fn repos_of(listed: &[RepoEntry], active: &[String]) -> Vec<Repo> {
+    let fixed = zoi_core::config::fixed_repos();
+    let names: Vec<String> = if listed.is_empty() {
+        active.to_vec()
+    } else {
+        listed.iter().map(|repo| repo.name.clone()).collect()
+    };
+    names
+        .into_iter()
+        .map(|name| Repo {
+            on: repo_is_active(&name.to_lowercase(), active),
+            fixed: repo_is_active(&name.to_lowercase(), &fixed),
+            name
+        })
+        .collect()
+}
+
 /// What Zoi knows, read at once.
 #[derive(Debug, Clone, Default)]
 pub struct Knowledge {
+    /// The extensions of Zoi on offer.
+    pub extensions: Vec<Offered>,
     /// The software on offer.
     pub software: Vec<Software>,
     /// Where it comes from.
@@ -131,6 +174,19 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
         let catalogued = !components.is_empty();
         let before = knowledge.software.len();
         for entry in entries {
+            if entry.package.package_type == PackageType::Extension
+                && repo_is_active(&entry.package.repo, &active)
+            {
+                knowledge.extensions.push(Offered {
+                    source: format!(
+                        "#{}@{}/{}",
+                        registry.handle, entry.package.repo, entry.package.name
+                    ),
+                    name: entry.package.name,
+                    description: entry.package.description
+                });
+                continue;
+            }
             if !repo_is_active(&entry.package.repo, &active)
                 || !supports(&entry.package, &platform)
                 // Settings for Zoi, and templates for `zoi create`.
@@ -175,8 +231,9 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
                 zoi_core::config::read_repo_config(&db.with_extension(""))
             })
             .ok();
-        let (name, description) =
-            own.map(|c| (c.name, c.description)).unwrap_or_default();
+        let (name, description, listed) = own
+            .map(|c| (c.name, c.description, c.repos))
+            .unwrap_or_default();
         knowledge.sources.push(Source {
             handle: registry.handle.clone(),
             name: registry
@@ -186,7 +243,7 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
                 .unwrap_or_else(|| registry.handle.clone()),
             description: registry.description.clone().unwrap_or(description),
             url: registry.url.clone(),
-            repos: active.clone(),
+            repos: repos_of(&listed, &active),
             main: knowledge.sources.is_empty(),
             count: knowledge.software.len() - before
         });

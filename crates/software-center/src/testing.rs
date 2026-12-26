@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use zoi_core::alternatives::{Alternative, AlternativeStatus};
+use zoi_core::pgp::ShownKey;
 use zoi_core::pin::{LockKind, PinnedPackage};
 use zoi_core::service::{AtBoot, State};
 use zoi_core::types::Scope;
+use zoi_plugins::extension::{Change as Changes, Extension};
+use zoi_plugins::{PluginFile, Trust};
 use zoi_system::kernel::KernelStatus;
 use zoi_system::secure_boot::SecureBootState;
 
@@ -27,7 +30,7 @@ use crate::upkeep::{
     Earlier, Kept, Left, Live, Service, Snapshots, Space, Startup, Unused,
     Upkeep
 };
-use crate::zoi::{Knowledge, Source};
+use crate::zoi::{Knowledge, Offered, Repo, Source};
 
 /// The registry the software comes from.
 const REGISTRY: &str = "zoidberg";
@@ -576,11 +579,23 @@ pub fn fill(center: &mut SoftwareCenter, pictures: Option<&Path>) {
             url: "https://gitlab.com/zillowe/zillwen/zusty/zoidberg.git"
                 .to_string(),
             main: true,
-            repos: ["core", "main", "extra"].map(String::from).to_vec(),
+            repos: ["core", "main", "extra", "community", "test"]
+                .map(|name| Repo {
+                    name: name.to_string(),
+                    on: !matches!(name, "community" | "test"),
+                    fixed: false
+                })
+                .to_vec(),
             count: software.len()
+        }],
+        extensions: vec![Offered {
+            source: format!("#{REGISTRY}@main/office-setup"),
+            name: "office-setup".to_string(),
+            description: "Sets Zoi up for the office".to_string()
         }],
         software
     });
+    trust(center);
     center.updates = Load::Ready(updates());
     center.history = Load::Ready(history());
     center.notifies = Some(true);
@@ -590,6 +605,45 @@ pub fn fill(center: &mut SoftwareCenter, pictures: Option<&Path>) {
         format!("#{REGISTRY}@main/btop"),
         Load::Ready(inside(&[Scope::User]))
     ));
+}
+
+/// Has `center` show keys, extensions and plugins.
+fn trust(center: &mut SoftwareCenter) {
+    let key = |name: &str, owner: &str, good, builtin| ShownKey {
+        name: name.to_string(),
+        owner: owner.to_string(),
+        fingerprint: "0123456789ABCDEF".repeat(3).split_off(8),
+        good,
+        state: if good {
+            "Valid (no expiration)".to_string()
+        } else {
+            "Expired (2025-11-02)".to_string()
+        },
+        builtin
+    };
+    center.reads.keys = vec![
+        key("alice", "Alice <alice@example.org>", false, false),
+        key("zillowe-main", "Zillowe <contact@example.org>", true, true),
+    ];
+    center.reads.main.url = "https://example.org/zoidberg.git".to_string();
+    center.reads.added = vec![Extension {
+        name: "team".to_string(),
+        source: format!("#{REGISTRY}@main/team@1.0"),
+        version: "1.0".to_string(),
+        description: "What our team uses".to_string(),
+        changes: vec![Changes {
+            kind: "plugin".to_string(),
+            about: "Install the plugin \"hello\", code that Zoi runs"
+                .to_string()
+        }]
+    }];
+    let plugin = |name: &str, trust| PluginFile {
+        name: name.to_string(),
+        path: PathBuf::from(format!("/home/me/plugins/{name}.lua")),
+        trust
+    };
+    center.reads.plugins =
+        vec![plugin("hello", Trust::New), plugin("notes", Trust::Trusted)];
 }
 
 /// Installs the made-up btop for the user and for everyone.

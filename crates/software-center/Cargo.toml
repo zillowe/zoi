@@ -73,6 +73,7 @@ workspace = true
 [dependencies]
 zoi-core.workspace = true
 zoi-db.workspace = true
+zoi-plugins.workspace = true
 zoi-resolver.workspace = true
 zoi-sync.workspace = true
 zoi-system.workspace = true

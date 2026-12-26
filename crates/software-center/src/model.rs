@@ -407,6 +407,8 @@ pub enum Purpose {
     Check,
     /// It is what `system.lua` declares.
     Unlock,
+    /// It is what an extension changes, to be asked about before it is added.
+    Extension,
     /// Nothing, but the changes to this are done then.
     Apply(Target)
 }
@@ -427,6 +429,19 @@ pub struct Task {
 }
 
 impl Task {
+    /// Whether other software is on offer after it, once the lists of it are
+    /// fetched.
+    #[must_use]
+    pub fn changes_sources(&self) -> bool {
+        let words: Vec<&str> =
+            self.args.iter().take(2).map(String::as_str).collect();
+        self.purpose == Purpose::Change
+            && matches!(
+                words.as_slice(),
+                ["sync", "add" | "set"] | ["extension", "add" | "remove"]
+            )
+    }
+
     /// The command with `args`.
     #[must_use]
     pub fn new(
@@ -492,7 +507,10 @@ impl Action {
         matches!(
             self,
             Self::Run(Task {
-                purpose: Purpose::Show | Purpose::Check | Purpose::Unlock,
+                purpose: Purpose::Show
+                    | Purpose::Check
+                    | Purpose::Unlock
+                    | Purpose::Extension,
                 ..
             })
         )

@@ -11,12 +11,12 @@ pub enum Question {
     Repository,
     /// A registry to use.
     Registry,
+    /// Where the main registry is.
+    Address,
     /// A key to trust.
     Key,
     /// An extension of Zoi to add.
     AddExtension,
-    /// An extension of Zoi to remove.
-    RemoveExtension,
     /// A file whose package is looked for.
     Owner,
     /// A command whose package is looked for.
@@ -38,9 +38,9 @@ impl Question {
         match self {
             Self::Repository => "Use another repository",
             Self::Registry => "Use another registry",
+            Self::Address => "Change the main registry",
             Self::Key => "Trust a key",
             Self::AddExtension => "Add an extension",
-            Self::RemoveExtension => "Remove an extension",
             Self::Owner => "Which package has a file?",
             Self::Provider => "Which package has a command?",
             Self::Snapshot => "Take a snapshot",
@@ -55,22 +55,26 @@ impl Question {
     pub fn about(self) -> &'static str {
         match self {
             Self::Repository => {
-                "A part of a registry you do not use yet, or the address of a \
-                 Git repository with packages."
+                "The address of a Git repository with packages, or the name of \
+                 a repository in your main registry."
             }
             Self::Registry => {
                 "Its packages can do anything on this computer once they are \
                  installed. Only add a registry you trust."
             }
+            Self::Address => {
+                "Such as a mirror nearer to you. Its packages can do anything \
+                 on this computer once they are installed. Only use an address \
+                 you trust."
+            }
             Self::Key => {
-                "Packages signed with it are accepted. It is fetched from \
-                 keys.openpgp.org."
+                "Packages signed with it are accepted. Zoi fetches a \
+                 fingerprint from keys.openpgp.org."
             }
             Self::AddExtension => {
                 "It changes how Zoi itself is set up, such as which registries \
-                 it uses."
+                 it uses. You see what it changes first."
             }
-            Self::RemoveExtension => "What it set up is taken back.",
             Self::Owner => "Among those installed.",
             Self::Provider => "Among all on offer.",
             Self::Snapshot => {
@@ -99,9 +103,9 @@ impl Question {
     pub fn label(self) -> &'static str {
         match self {
             Self::Repository => "Repository",
-            Self::Registry => "Address",
-            Self::Key => "Fingerprint",
-            Self::AddExtension | Self::RemoveExtension => "Extension",
+            Self::Registry | Self::Address => "Address",
+            Self::Key => "Fingerprint or address",
+            Self::AddExtension => "Extension",
             Self::Owner => "File",
             Self::Provider => "Command",
             Self::Snapshot => "What it is for",
@@ -114,10 +118,12 @@ impl Question {
     #[must_use]
     pub fn example(self) -> &'static str {
         match self {
-            Self::Repository => "extra",
-            Self::Registry => "https://gitlab.com/someone/registry.git",
-            Self::Key => "40 letters and digits",
-            Self::AddExtension | Self::RemoveExtension => "@main/extension",
+            Self::Repository => "https://gitlab.com/someone/packages.git",
+            Self::Registry | Self::Address => {
+                "https://gitlab.com/someone/registry.git"
+            }
+            Self::Key => "40 letters and digits, or https://",
+            Self::AddExtension => "@main/extension",
             Self::Owner => "/usr/bin/git",
             Self::Provider => "ffmpeg",
             Self::Snapshot => "Before trying something",
@@ -130,10 +136,9 @@ impl Question {
     #[must_use]
     pub fn yes(self) -> &'static str {
         match self {
-            Self::Repository | Self::Registry => "Use it",
+            Self::Repository | Self::Registry | Self::Address => "Use it",
             Self::Key => "Trust it",
-            Self::AddExtension => "Add",
-            Self::RemoveExtension => "Remove",
+            Self::AddExtension => "Look at it",
             Self::Owner | Self::Provider => "Look",
             Self::Snapshot => "Take it",
             Self::Files(_) => "Replace them",
@@ -146,25 +151,13 @@ impl Question {
     /// do that, only the button.
     #[must_use]
     pub fn takes_away(self) -> bool {
-        matches!(self, Self::Files(_) | Self::RemoveExtension)
+        matches!(self, Self::Files(_))
     }
 
     /// Whether the answer is hidden while it is typed.
     #[must_use]
     pub fn is_hidden(self) -> bool {
         self == Self::Secret
-    }
-
-    /// Whether other software is on offer after it.
-    #[must_use]
-    pub fn changes_sources(self) -> bool {
-        matches!(
-            self,
-            Self::Repository
-                | Self::Registry
-                | Self::AddExtension
-                | Self::RemoveExtension
-        )
     }
 
     /// What is done with `answer`.
@@ -207,16 +200,26 @@ impl Question {
                 &["repo", "add", answer],
                 Purpose::Change
             ),
-            Self::Registry => {
-                if !answer.starts_with("https://") {
-                    return Err("The address starts with https://.".to_string());
-                }
-                user(
-                    "Adding a registry".to_string(),
-                    &["sync", "add", answer],
-                    Purpose::Change
-                )
+            Self::Registry | Self::Address
+                if !answer.starts_with("https://") =>
+            {
+                Err("The address starts with https://.".to_string())
             }
+            Self::Address => user(
+                "Changing the main registry".to_string(),
+                &["sync", "set", answer],
+                Purpose::Change
+            ),
+            Self::Registry => user(
+                "Adding a registry".to_string(),
+                &["sync", "add", answer],
+                Purpose::Change
+            ),
+            Self::Key if answer.starts_with("https://") => user(
+                "Adding a key".to_string(),
+                &["pgp", "add", "--url", answer],
+                Purpose::Change
+            ),
             Self::Key => {
                 let print: String =
                     answer.chars().filter(|c| !c.is_whitespace()).collect();
@@ -246,16 +249,7 @@ impl Question {
                      here, such as @main/extension."
                     .to_string())
             }
-            Self::AddExtension => user(
-                format!("Adding {answer}"),
-                &["extension", "add", answer],
-                Purpose::Change
-            ),
-            Self::RemoveExtension => user(
-                format!("Removing {answer}"),
-                &["extension", "remove", answer],
-                Purpose::Change
-            ),
+            Self::AddExtension => Ok(look_at_extension(answer)),
             Self::Owner => user(
                 format!("The package with {answer}"),
                 &["owner", answer],
@@ -293,6 +287,18 @@ impl Question {
     }
 }
 
+/// What reads the changes the extension `source` makes: they are asked about
+/// before it is added.
+#[must_use]
+pub fn look_at_extension(source: &str) -> Task {
+    Task::new(
+        format!("Looking at {source}"),
+        &["extension", "add", source, "--dry-run", "--json"],
+        Scope::User,
+        Purpose::Extension
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +310,7 @@ mod tests {
             Question::Registry,
             Question::Key,
             Question::AddExtension,
-            Question::RemoveExtension,
+            Question::Address,
             Question::Owner,
             Question::Provider,
             Question::Snapshot,
@@ -319,6 +325,12 @@ mod tests {
     #[test]
     fn answers_are_checked() {
         assert!(Question::Registry.task("http://example.org/a.git").is_err());
+        assert!(Question::Address.task("github").is_err());
+        let task = Question::Key.task("https://example.org/a.asc");
+        assert_eq!(
+            task.expect("an address").args,
+            ["pgp", "add", "--url", "https://example.org/a.asc"]
+        );
         for path in ["etc/ssh", "/", "//"] {
             assert!(Question::Files(1).task(path).is_err(), "{path}");
         }

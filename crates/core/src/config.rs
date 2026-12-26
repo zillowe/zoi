@@ -1196,6 +1196,18 @@ fn seed_user_repos(user: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// The repositories that the system or project configuration enables: they
+/// stay active whatever the user's list says.
+#[must_use]
+pub fn fixed_repos() -> Vec<String> {
+    let system =
+        read_config_from_path(&get_system_config_path()).unwrap_or_default();
+    let project = get_project_config_path()
+        .and_then(|path| read_config_from_path(&path))
+        .unwrap_or_default();
+    system.repos.into_iter().chain(project.repos).collect()
+}
+
 /// Removes a repository from the user-specific configuration.
 ///
 /// # Errors
@@ -1207,16 +1219,7 @@ pub fn remove_repo(repo_name: &str) -> Result<()> {
     seed_user_repos(&mut config)?;
     let lower_repo_name = repo_name.to_lowercase();
     if let Some(pos) = config.repos.iter().position(|r| r == &lower_repo_name) {
-        // A repository the system (or project) configuration enables stays
-        // active whatever the user list says.
-        let system = read_config_from_path(&get_system_config_path())
-            .unwrap_or_default();
-        let project = get_project_config_path()
-            .and_then(|path| read_config_from_path(&path))
-            .unwrap_or_default();
-        if system.repos.contains(&lower_repo_name)
-            || project.repos.contains(&lower_repo_name)
-        {
+        if fixed_repos().contains(&lower_repo_name) {
             return Err(anyhow!(
                 "Repository '{repo_name}' is enabled by the system or project \
                  configuration and cannot be removed from the user config."

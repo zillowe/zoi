@@ -52,23 +52,33 @@ pub fn ensure_builtin_keys() -> Result<()> {
 /// The status can be "Valid", "Revoked", "Expired", or "Invalid" with
 /// additional details like expiration dates where applicable.
 pub fn get_cert_status(cert: &Cert) -> String {
+    let (good, state) = cert_state(cert);
+    if good {
+        state.green().to_string()
+    } else {
+        state.red().to_string()
+    }
+}
+
+/// Whether a PGP certificate can be used, and its status without colors.
+fn cert_state(cert: &Cert) -> (bool, String) {
     let policy = StandardPolicy::new();
     let now = SystemTime::now();
     match cert.with_policy(&policy, now) {
         Ok(vc) => {
             if let RevocationStatus::Revoked(_) = vc.revocation_status() {
-                return "Revoked".red().bold().to_string();
+                return (false, "Revoked".to_string());
             }
             if let Some(expiration) = vc.primary_key().key_expiration_time() {
                 let date = format_date(expiration);
                 if expiration < now {
-                    return format!("Expired ({date})").red().to_string();
+                    return (false, format!("Expired ({date})"));
                 }
-                return format!("Valid (expires {date})").green().to_string();
+                return (true, format!("Valid (expires {date})"));
             }
-            "Valid (no expiration)".green().to_string()
+            (true, "Valid (no expiration)".to_string())
         }
-        Err(e) => format!("Invalid: {e}").red().to_string()
+        Err(e) => (false, format!("Invalid: {e}"))
     }
 }
 
@@ -810,6 +820,53 @@ pub fn get_all_local_keys_info() -> Result<Vec<KeyInfo>> {
     }
     keys.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(keys)
+}
+
+/// A key of the local keyring, as it is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownKey {
+    /// Its name in the keyring.
+    pub name: String,
+    /// Whose it says it is.
+    pub owner: String,
+    /// Its fingerprint.
+    pub fingerprint: String,
+    /// Whether signatures made with it are accepted now.
+    pub good: bool,
+    /// The same in words, such as `Valid (expires 2027-01-01)`.
+    pub state: String,
+    /// Whether it is part of Zoi, which brings it back when it is removed.
+    pub builtin: bool
+}
+
+/// The keys of the local keyring, as they are shown.
+///
+/// # Errors
+///
+/// Returns an error if the keyring cannot be read.
+pub fn shown_keys() -> Result<Vec<ShownKey>> {
+    let keys = get_all_local_keys_info()?;
+    Ok(keys
+        .into_iter()
+        .map(|KeyInfo { name, cert }| {
+            let (good, state) = cert_state(&cert);
+            ShownKey {
+                builtin: BUILTIN_KEYS.iter().any(|(own, _)| *own == name),
+                name,
+                owner: cert
+                    .userids()
+                    .next()
+                    .map(|user| {
+                        String::from_utf8_lossy(user.userid().value())
+                            .into_owned()
+                    })
+                    .unwrap_or_default(),
+                fingerprint: cert.fingerprint().to_hex(),
+                good,
+                state
+            }
+        })
+        .collect())
 }
 
 /// Returns the certificates among `certs` that hold a key which issued one
