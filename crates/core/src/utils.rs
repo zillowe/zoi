@@ -1309,6 +1309,11 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Used during network retries to prevent thundering herd problems and
 /// improve reliability on unstable connections.
 pub fn retry_backoff_sleep(attempt: u32) {
+    std::thread::sleep(retry_backoff(attempt));
+}
+
+/// How long [`retry_backoff_sleep`] waits before the attempt after `attempt`.
+pub(crate) fn retry_backoff(attempt: u32) -> Duration {
     let base_ms = 500u64.saturating_mul(1u64 << (attempt.saturating_sub(1)));
     let jitter = u64::from(
         std::time::SystemTime::now()
@@ -1317,8 +1322,7 @@ pub fn retry_backoff_sleep(attempt: u32) {
             .subsec_millis()
             % 200
     );
-    let sleep_ms = (base_ms + jitter).min(8000);
-    std::thread::sleep(Duration::from_millis(sleep_ms));
+    Duration::from_millis((base_ms + jitter).min(8000))
 }
 
 /// Retrieves information about the current Linux distribution from

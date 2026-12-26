@@ -1616,6 +1616,74 @@ pub fn verify_signature_bytes_with_policy(
     Ok(())
 }
 
+/// What [`check_detached`] found out about a signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureCheck {
+    /// It is good, and by the key asked for.
+    Good,
+    /// It is wrong: the data was changed, it is by another key, or it is no
+    /// signature at all. Carries why.
+    Wrong(String),
+    /// This build has no code for the key's algorithm, so it says nothing
+    /// about the signature. Carries the algorithm.
+    CannotCheck(String)
+}
+
+/// Checks a detached signature over `data` by `cert`, and tells a wrong
+/// signature apart from one this build cannot check (a post-quantum one with
+/// an older OpenSSL).
+///
+/// Whether it can be checked goes by the algorithm of `cert`, which the
+/// caller trusts, never by what the signature says of itself: a signature
+/// must not be able to have itself skipped. With `require_post_quantum` only
+/// a post-quantum signature counts.
+#[must_use]
+pub fn check_detached(
+    data: &[u8],
+    signature: &[u8],
+    cert: &Cert,
+    require_post_quantum: bool
+) -> SignatureCheck {
+    check_detached_with(data, signature, cert, require_post_quantum, |algo| {
+        algo.is_supported()
+    })
+}
+
+/// [`check_detached`], with `supported` saying which algorithms there is
+/// code for.
+fn check_detached_with(
+    data: &[u8],
+    signature: &[u8],
+    cert: &Cert,
+    require_post_quantum: bool,
+    supported: impl Fn(sequoia_openpgp::types::PublicKeyAlgorithm) -> bool
+) -> SignatureCheck {
+    use sequoia_openpgp::{Packet, PacketPile};
+
+    let is_signature = PacketPile::from_bytes(signature).is_ok_and(|pile| {
+        pile.children().next().is_some()
+            && pile.children().all(|p| matches!(p, Packet::Signature(_)))
+    });
+    if !is_signature {
+        return SignatureCheck::Wrong("it is not a PGP signature".to_string());
+    }
+    // Without code for the primary key's algorithm nothing binds the
+    // signing keys to it either.
+    let algorithm = cert.primary_key().key().pk_algo();
+    if !supported(algorithm) {
+        return SignatureCheck::CannotCheck(algorithm.to_string());
+    }
+    match verify_signature_bytes_with_policy(
+        data,
+        signature,
+        vec![cert.clone()],
+        require_post_quantum
+    ) {
+        Ok(()) => SignatureCheck::Good,
+        Err(e) => SignatureCheck::Wrong(format!("{e:#}"))
+    }
+}
+
 /// Returns the certificate built into the Zoi binary whose primary key has
 /// the full fingerprint `fingerprint`, if there is one.
 #[must_use]
@@ -1790,6 +1858,71 @@ mod tests {
     use sequoia_openpgp::cert::CertBuilder;
 
     use super::*;
+
+    /// A signature over `data` by `cert`, which holds its secret keys.
+    fn sign(cert: &Cert, data: &[u8]) -> Vec<u8> {
+        use sequoia_openpgp::serialize::SerializeInto as _;
+        let mut file = tempfile::NamedTempFile::new().expect("a file");
+        std::io::Write::write_all(
+            &mut file,
+            &cert.as_tsk().armored().to_vec().expect("the key")
+        )
+        .expect("the key is written");
+        let key = file.path().to_str().expect("a path").to_string();
+        sign_reader(&mut &*data, &key, None, false).expect("signed")
+    }
+
+    #[test]
+    fn a_wrong_signature_is_not_one_that_cannot_be_checked() {
+        let key = || {
+            CertBuilder::new()
+                .add_signing_subkey()
+                .generate()
+                .expect("key")
+                .0
+        };
+        let (ours, other) = (key(), key());
+        let good = sign(&ours, b"data");
+        let check = |data: &[u8], signature: &[u8]| {
+            check_detached(data, signature, &ours, false)
+        };
+        assert_eq!(check(b"data", &good), SignatureCheck::Good);
+        for (data, signature) in [
+            (&b"changed"[..], good.clone()),
+            (b"data", sign(&other, b"data")),
+            (b"data", b"<html>not found</html>".to_vec()),
+            (b"data", Vec::new()),
+            (b"data", good.iter().take(good.len() / 2).copied().collect())
+        ] {
+            assert!(matches!(
+                check(data, &signature),
+                SignatureCheck::Wrong(_)
+            ));
+        }
+        // A classical signature does not pass for a post-quantum one.
+        assert!(matches!(
+            check_detached(b"data", &good, &ours, true),
+            SignatureCheck::Wrong(_)
+        ));
+    }
+
+    #[test]
+    fn only_the_trusted_key_says_whether_it_can_be_checked() {
+        let (ours, _) = CertBuilder::new()
+            .add_signing_subkey()
+            .generate()
+            .expect("key");
+        let good = sign(&ours, b"data");
+        assert!(matches!(
+            check_detached_with(b"data", &good, &ours, false, |_| false),
+            SignatureCheck::CannotCheck(_)
+        ));
+        // What is no signature stays wrong, whatever the build can do.
+        assert!(matches!(
+            check_detached_with(b"data", b"junk", &ours, false, |_| false),
+            SignatureCheck::Wrong(_)
+        ));
+    }
 
     #[test]
     fn a_fetched_key_must_be_the_one_asked_for() {

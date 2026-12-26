@@ -18,6 +18,7 @@ use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::progress;
+use crate::utils::retry_backoff;
 
 /// The number of times to retry a download before giving up.
 static DOWNLOAD_RETRY_ATTEMPTS: AtomicU32 = AtomicU32::new(3);
@@ -274,13 +275,62 @@ fn describe_send_error(error: &reqwest::Error) -> anyhow::Error {
     }
 }
 
+/// Follows a download, and can stop it.
+///
+/// What it is told comes on the thread that downloads.
+pub trait Observer {
+    /// `done` bytes of `total` (0 when it is not known) are there.
+    fn progress(&self, done: u64, total: u64);
+
+    /// Says what is happening: resuming, or trying again and why.
+    fn message(&self, text: String);
+
+    /// Whether the download shall stop. Asked after every piece and while it
+    /// waits; what has arrived stays, to be resumed later.
+    fn stopped(&self) -> bool {
+        false
+    }
+}
+
+/// The error of a download that its [`Observer`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the download was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// A download shown as a bar in the terminal and told to programs.
+struct Bar<'a> {
+    /// The bar.
+    bar: &'a ProgressBar,
+    /// Whether the size was known before the download.
+    size_known: bool
+}
+
+impl Observer for Bar<'_> {
+    fn progress(&self, done: u64, total: u64) {
+        self.bar.set_length(total);
+        self.bar.set_position(done);
+        progress::bytes(done, Some(total), self.size_known);
+    }
+
+    fn message(&self, text: String) {
+        self.bar.set_message(text);
+    }
+}
+
 /// Makes one attempt at downloading `url` into `dest_path`, resuming a
 /// partial file there when its recorded validator lets it.
 fn download_attempt(
     client: &reqwest::blocking::Client,
     url: &str,
     dest_path: &Path,
-    pb: &ProgressBar,
+    observer: &dyn Observer,
     expected_size: Option<u64>
 ) -> std::result::Result<(), AttemptError> {
     let fatal = |e: std::io::Error| AttemptError::Fatal(e.into());
@@ -307,7 +357,7 @@ fn download_attempt(
     if partial_size > 0
         && let Some(validator) = &validator
     {
-        pb.set_message(format!("Resuming download from byte {partial_size}"));
+        observer.message(format!("Resuming download from byte {partial_size}"));
         request = request
             .header(reqwest::header::RANGE, format!("bytes={partial_size}-"))
             .header(reqwest::header::IF_RANGE, validator.as_str());
@@ -359,13 +409,15 @@ fn download_attempt(
     let body_length = response.content_length();
     let total_size = expected_size
         .unwrap_or_else(|| partial_size + body_length.unwrap_or(0));
-    pb.set_length(total_size);
-    pb.set_position(partial_size);
-    pb.set_message(format!("Downloading {}", download_label(url)));
+    observer.message(format!("Downloading {}", download_label(url)));
     let tell = |done: u64| {
-        progress::bytes(done, Some(total_size), expected_size.is_some());
+        observer.progress(done, total_size);
+        if observer.stopped() {
+            return Err(AttemptError::Fatal(Stopped.into()));
+        }
+        Ok(())
     };
-    tell(partial_size);
+    tell(partial_size)?;
 
     let mut dest_file = if is_resumed {
         fs::OpenOptions::new()
@@ -410,8 +462,7 @@ fn download_attempt(
             })?)
             .map_err(fatal)?;
         received += bytes_read as u64;
-        pb.inc(bytes_read as u64);
-        tell(partial_size + received);
+        tell(partial_size + received)?;
     }
 
     // The body ended before the length the server announced: the connection
@@ -484,22 +535,52 @@ pub fn download_file_with_progress(
 
     let client = crate::utils::get_download_client()?;
     let _slot = HostSlot::acquire(url);
+    let observer = Bar {
+        bar: pb,
+        size_known: expected_size.is_some()
+    };
+    download_file_observed(client, url, dest_path, &observer, expected_size)?;
+    if let Some(p) = internal_pb {
+        p.finish_and_clear();
+        println!("Downloaded {}", download_label(url));
+    }
+    Ok(())
+}
 
+/// Like [`download_file_with_progress`], for programs with a window: tells
+/// `observer` instead of the terminal, which can stop it, also while it
+/// waits before another attempt. It uses `client`, and reads none of Zoi's
+/// configuration.
+///
+/// # Errors
+///
+/// Returns an error if the download fails after all attempts or the file
+/// cannot be written, and [`Stopped`] if the observer stopped it.
+pub fn download_file_observed(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    dest_path: &Path,
+    observer: &dyn Observer,
+    expected_size: Option<u64>
+) -> Result<()> {
     let max_attempts = get_download_retry_attempts();
     let mut attempt = 0u32;
     let mut progressing_retries = 0u32;
     loop {
         attempt += 1;
-        match download_attempt(client, url, dest_path, pb, expected_size) {
+        match download_attempt(client, url, dest_path, observer, expected_size)
+        {
             Ok(()) => break,
             Err(AttemptError::Fatal(e)) => return Err(e),
-            Err(AttemptError::Busy(e, wait)) => {
+            Err(AttemptError::Busy(e, asked)) => {
                 if attempt >= max_attempts {
                     return Err(e);
                 }
-                pb.set_message(format!("Download failed ({e}). Retrying..."));
-                std::thread::sleep(wait.unwrap_or_default());
-                crate::utils::retry_backoff_sleep(attempt);
+                observer.message(format!("Download failed ({e}). Retrying..."));
+                pause(
+                    asked.unwrap_or_default() + retry_backoff(attempt),
+                    observer
+                )?;
             }
             Err(AttemptError::Retry(e, progressed)) => {
                 // An attempt that got data is not held against the retry
@@ -513,16 +594,29 @@ pub fn download_file_with_progress(
                         attempt + progressing_retries
                     ));
                 }
-                pb.set_message(format!("Download failed ({e}). Retrying..."));
-                crate::utils::retry_backoff_sleep(attempt.max(1));
+                observer.message(format!("Download failed ({e}). Retrying..."));
+                pause(retry_backoff(attempt.max(1)), observer)?;
             }
         }
     }
 
     fs::remove_file(validator_path(dest_path)).ok();
-    if let Some(p) = internal_pb {
-        p.finish_and_clear();
-        println!("Downloaded {}", download_label(url));
+    Ok(())
+}
+
+/// Waits before another attempt while `observer` goes on, asking it often
+/// enough that stopping feels immediate.
+fn pause(wait: Duration, observer: &dyn Observer) -> Result<()> {
+    /// How long it sleeps between two questions.
+    const STEP: Duration = Duration::from_millis(100);
+    let mut left = wait;
+    while !left.is_zero() {
+        if observer.stopped() {
+            return Err(Stopped.into());
+        }
+        let step = left.min(STEP);
+        std::thread::sleep(step);
+        left -= step;
     }
     Ok(())
 }
