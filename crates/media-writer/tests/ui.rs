@@ -253,8 +253,22 @@ fn a_release_gets_on_a_drive_and_off_again(cx: &mut TestAppContext) {
     assert_eq!(stage.drives.done().last(), Some(&Done::Eject));
 
     // It was ejected: it has to be plugged in again.
+    stage.drives.unplug(STICK);
     opened.click(cx, "make-normal");
     assert!(opened.shows(cx, "replug"));
+    // Another drive is not that one.
+    stage
+        .drives
+        .plug(stick("b", "Kingston", "DataTraveler", 16 * GB));
+    Opened::wait(cx);
+    assert!(opened.shows(cx, "replug"));
+    stage.drives.unplug("/dev/fake-b");
+    // It gets another number, and maybe another name.
+    let mut again = stick("a", "SanDisk", "Ultra", 32 * GB);
+    again.identity.sequence = Some(8);
+    stage.drives.plug(again);
+    Opened::wait(cx);
+    assert!(!opened.shows(cx, "replug"));
     assert_eq!(opened.read(cx, |w| w.purpose), Purpose::Restore);
     opened.choose(cx, "drives", 0);
     opened.click(cx, "write");

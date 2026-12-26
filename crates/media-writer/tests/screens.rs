@@ -396,7 +396,8 @@ fn shoot_drives(shots: &mut Shots) {
         })
     );
     let restore: Go = |w, _, cx| {
-        w.replug = true;
+        w.ejected =
+            Some(stick("b", "Kingston", "DataTraveler", 16 * GB).identity);
         w.choose_drive_for(Purpose::Restore, cx);
     };
     shots.shot("restore", &stage, None, &[restore, first]);

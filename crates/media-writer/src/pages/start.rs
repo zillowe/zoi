@@ -108,7 +108,7 @@ impl MediaWriter {
                 .child(
                     Link::new("restore", "Make it a normal drive again")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.replug = false;
+                            this.ejected = None;
                             this.choose_drive_for(Purpose::Restore, cx);
                         }))
                 )

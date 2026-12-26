@@ -66,7 +66,7 @@ impl MediaWriter {
             )
         }
         .button(Self::back_button(cx));
-        if self.replug && !writes {
+        if !writes && self.needs_replug() {
             page = page.with(notice(
                 "replug",
                 "Unplug the drive and plug it in again",

@@ -197,8 +197,8 @@ pub struct MediaWriter {
     pub drive: Option<Identity>,
     /// Whether the chosen drive went away.
     pub drive_gone: bool,
-    /// Whether the last drive was written, and has to be plugged in again.
-    pub replug: bool,
+    /// The drive that was written last, and ejected then.
+    pub ejected: Option<Identity>,
     /// How it went.
     pub outcome: Result<(), WriteError>,
     /// What is asked over the window.
@@ -262,7 +262,7 @@ impl MediaWriter {
             all_drives: false,
             drive: None,
             drive_gone: false,
-            replug: false,
+            ejected: None,
             outcome: Ok(()),
             question: None,
             leaving: false,
@@ -802,6 +802,23 @@ impl MediaWriter {
         drive::choices(all, self.all_drives)
     }
 
+    /// Whether a drive that was just written has to be plugged in again: as
+    /// long as it is not among those that are there. Its name and number may
+    /// be others then.
+    #[must_use]
+    pub fn needs_replug(&self) -> bool {
+        self.ejected.as_ref().zip(self.drives.ready()).is_some_and(
+            |(ejected, drives)| {
+                !drives.iter().any(|Drive { identity, .. }| {
+                    identity.vendor == ejected.vendor
+                        && identity.model == ejected.model
+                        && identity.serial == ejected.serial
+                        && identity.size == ejected.size
+                })
+            }
+        )
+    }
+
     /// How large a drive must be.
     #[must_use]
     pub fn needs(&self) -> u64 {
@@ -971,7 +988,10 @@ impl MediaWriter {
     ) {
         // It is ejected now, and does not show up until it is plugged in
         // again.
-        self.replug = outcome.is_ok() && self.purpose == Purpose::Write;
+        self.ejected = self
+            .drive
+            .clone()
+            .filter(|_| outcome.is_ok() && self.purpose == Purpose::Write);
         self.outcome = outcome;
         self.go(Screen::End, cx);
         if self.leaving {
