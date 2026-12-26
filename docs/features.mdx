@@ -1334,6 +1334,7 @@ If the running binary belongs to an installed Zoi package, such as `@core/zoi` o
 
 **Options:**
 
+- `--check`: Only say whether there is a newer version, and how to get it (since Zoi 1.40.0). With `--json` it prints a `zoi.upgrade.v1` document: `current`, `latest`, `newer`, `managed_by` (the Zoi package or the package manager that installed this binary, or `null`), the `command` that updates it and the `scope` (`system` when that needs root). `latest` is only looked up when `managed_by` is `null`.
 - `--force`: Upgrade anyway: overrides the package-manager check, upgrades even when already on the latest version, and downloads the full binary instead of a delta patch.
 - `--tag <TAG>`: Upgrade to a specific git tag.
 - `--branch <BRANCH>`: Upgrade to the latest release of a specific branch.

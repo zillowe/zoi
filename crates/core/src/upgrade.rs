@@ -96,7 +96,6 @@ fn zfvm_to_semver(number: &str, status: &str) -> Result<String> {
 
 /// Fetches the latest tag from GitLab for a given branch prefix.
 fn get_latest_tag(branch_prefix: &str) -> Result<String> {
-    println!("Fetching latest release information from GitLab...");
     let api_url = format!(
         "https://gitlab.com/api/v4/projects/{GITLAB_PROJECT_ID}/releases"
     );
@@ -109,21 +108,82 @@ fn get_latest_tag(branch_prefix: &str) -> Result<String> {
     // - Releases are returned newest-first by the GitLab API, but the ordering
     // - is not contractual. Sort by `created_at` so "latest" means latest even
     // - if the API changes its default ordering.
-    let latest_tag = releases
+    releases
         .into_iter()
         .filter(|r| r.tag_name.starts_with(branch_prefix))
         .max_by(|a, b| a.created_at.cmp(&b.created_at))
         .map(|r| r.tag_name)
         .ok_or_else(|| {
             anyhow!("No release found with prefix '{branch_prefix}'")
-        })?;
+        })
+}
 
-    println!(
-        "Found latest tag for branch prefix '{}': {}",
-        branch_prefix,
-        latest_tag.green()
-    );
-    Ok(latest_tag)
+/// What the tags of the releases of `branch` begin with.
+fn releases_of(branch: &str) -> &'static str {
+    if branch.eq_ignore_ascii_case("Pub")
+        || branch.eq_ignore_ascii_case("Public")
+    {
+        "Pub-"
+    } else {
+        "Prod-"
+    }
+}
+
+/// The package manager that seems to have installed the binary `exe`.
+#[must_use]
+pub fn package_manager(exe: &Path) -> Option<&'static str> {
+    let path = exe.to_string_lossy();
+    let is_cargo_install = dirs::home_dir()
+        .is_some_and(|home| exe.starts_with(home.join(".cargo").join("bin")));
+    if path.contains("/Cellar/") {
+        Some("Homebrew")
+    } else if path.contains("scoop/apps/") {
+        Some("Scoop")
+    } else if path.starts_with("/usr/bin/") {
+        Some("a system package manager")
+    } else if is_cargo_install {
+        Some("Cargo")
+    } else {
+        None
+    }
+}
+
+/// The command that has `manager` ([`package_manager`]) upgrade Zoi, if it
+/// is known.
+#[must_use]
+pub fn manager_command(manager: &str) -> Option<&'static str> {
+    match manager {
+        "Homebrew" => Some("brew upgrade zoi"),
+        "Scoop" => Some("scoop update zoi"),
+        "Cargo" => Some("cargo install zoi-rs"),
+        _ => None
+    }
+}
+
+/// The version of the latest release of `branch`, and whether it is newer
+/// than this one, `number` with `status`.
+///
+/// # Errors
+///
+/// Returns an error in offline mode, or if the releases cannot be read.
+pub fn latest(
+    branch: &str,
+    status: &str,
+    number: &str
+) -> Result<(String, bool)> {
+    if crate::offline::is_offline() {
+        return Err(anyhow!(
+            "Cannot look for a newer Zoi: Zoi is in offline mode."
+        ));
+    }
+    let tag = get_latest_tag(releases_of(branch))?;
+    let release = zfvm::symbolic::parse_long(&tag)
+        .map_err(|e| anyhow!("Malformed release tag '{tag}': {e}"))?;
+    let latest =
+        zfvm_to_semver(&release.core().to_string(), release.status().as_str())?;
+    let newer = Version::parse(&latest)?
+        > Version::parse(&zfvm_to_semver(number, status)?)?;
+    Ok((latest, newer))
 }
 
 /// Downloads a file from a URL to a local path with a progress bar.
@@ -508,24 +568,7 @@ pub fn run(
     if crate::offline::is_offline() {
         return Err(anyhow!("Cannot upgrade Zoi: Zoi is in offline mode."));
     }
-    let current_exe_path = env::current_exe()?;
-    let path_str = current_exe_path.to_string_lossy();
-
-    let is_cargo_install = dirs::home_dir().is_some_and(|home| {
-        current_exe_path.starts_with(home.join(".cargo").join("bin"))
-    });
-
-    let pkg_manager = if path_str.contains("/Cellar/") {
-        Some("Homebrew")
-    } else if path_str.contains("scoop/apps/") {
-        Some("Scoop")
-    } else if path_str.starts_with("/usr/bin/") {
-        Some("a system package manager")
-    } else if is_cargo_install {
-        Some("Cargo")
-    } else {
-        None
-    };
+    let pkg_manager = package_manager(&env::current_exe()?);
 
     if let Some(pm) = pkg_manager {
         if !force {
@@ -540,12 +583,8 @@ pub fn run(
                 "Using 'zoi upgrade' may conflict with your package manager."
                     .yellow()
             );
-            let upgrade_command = match pm {
-                "Homebrew" => "brew upgrade zoi",
-                "Scoop" => "scoop update zoi",
-                "Cargo" => "cargo install zoi-rs",
-                _ => "your package manager's upgrade command"
-            };
+            let upgrade_command = manager_command(pm)
+                .unwrap_or("your package manager's upgrade command");
             eprintln!(
                 "It is recommended to use '{}' to upgrade Zoi.",
                 upgrade_command.cyan()
@@ -596,14 +635,16 @@ pub fn run(
                 canonical.green()
             );
             format!("{canonical}-")
-        } else if branch.eq_ignore_ascii_case("Pub")
-            || branch.eq_ignore_ascii_case("Public")
-        {
-            "Pub-".to_string()
         } else {
-            "Prod-".to_string()
+            releases_of(branch).to_string()
         };
-        get_latest_tag(&branch_prefix)?
+        println!("Fetching latest release information from GitLab...");
+        let latest_tag = get_latest_tag(&branch_prefix)?;
+        println!(
+            "Found latest tag for branch prefix '{branch_prefix}': {}",
+            latest_tag.green()
+        );
+        latest_tag
     };
 
     // - Parse through the `zfvm` crate rather than splitting on `-`. A
@@ -680,9 +721,11 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        binary_checksum_name, check_release, expected_checksum, sha512_hex,
-        zfvm_to_semver
+        binary_checksum_name, check_release, expected_checksum,
+        manager_command, package_manager, sha512_hex, zfvm_to_semver
     };
 
     #[test]
@@ -708,6 +751,17 @@ ddd  zoid-linux-amd64.tar.zst
         // A substring of a listed name must not match.
         assert!(expected_checksum(listing, "linux-amd64.tar.zst").is_none());
         assert!(expected_checksum(listing, "zoi-linux-amd64").is_none());
+    }
+
+    #[test]
+    fn a_binary_of_a_package_manager_is_known_by_its_place() {
+        let manager = |path: &str| package_manager(Path::new(path));
+        assert_eq!(manager("/usr/local/bin/zoi"), None);
+        assert_eq!(manager("/usr/bin/zoi"), Some("a system package manager"));
+        let brewed = manager("/opt/homebrew/Cellar/zoi/1.40.0/bin/zoi");
+        assert_eq!(brewed, Some("Homebrew"));
+        assert_eq!(manager_command("Homebrew"), Some("brew upgrade zoi"));
+        assert_eq!(manager_command("a system package manager"), None);
     }
 
     #[test]

@@ -836,6 +836,14 @@ enum Commands {
                       automatically falls back to a full download."
     )]
     Upgrade {
+        /// Only say whether there is a newer version, and how to get it
+        #[arg(long, conflicts_with_all = ["force", "tag", "branch"])]
+        check: bool,
+
+        /// With --check, print the result as JSON
+        #[arg(long, requires = "check")]
+        json: bool,
+
         /// Upgrade even when already on the latest version or when a package
         /// manager installed Zoi, and download the full binary instead of a
         /// delta
@@ -2083,7 +2091,20 @@ fn run_command_line() -> anyhow::Result<()> {
                 export_shell
             } => cmd::env::run(env_alias.as_deref(), export_shell),
             Commands::Dev { run, repo } => cmd::dev::run(run, repo),
-            Commands::Upgrade { force, tag, branch } => {
+            Commands::Upgrade {
+                check: true, json, ..
+            } => {
+                let found = cmd::upgrade::check(BRANCH, STATUS, NUMBER)?;
+                if json {
+                    print_json(&found)
+                } else {
+                    cmd::upgrade::print_check(&found);
+                    Ok(())
+                }
+            }
+            Commands::Upgrade {
+                force, tag, branch, ..
+            } => {
                 match cmd::upgrade::run(
                     BRANCH, STATUS, NUMBER, force, tag, branch
                 ) {

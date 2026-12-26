@@ -646,6 +646,8 @@ registry URL (accepts `default`, `github`, `gitlab`, `codeberg`, or a URL).
   step with its files. Installs owned by Homebrew, Scoop, Cargo or a system
   package manager are refused the same way.
 +
+*--check*:: Only say whether there is a newer version, and how to get it;
+with *--json* as a *zoi.upgrade.v1* document.
 *--force*:: Upgrade anyway: override the package-manager check, upgrade
 even when already on the latest version, and download the full binary
 instead of a delta patch.

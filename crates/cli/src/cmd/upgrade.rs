@@ -49,6 +49,94 @@ pub fn run(
     pkg::upgrade::run(branch, status, number, force, tag, custom_branch)
 }
 
+/// Whether there is a newer Zoi and what would bring it, without upgrading:
+/// `zoi upgrade --check`. `latest` is only looked for when this binary is
+/// upgraded by `zoi upgrade`: its package manager knows better otherwise.
+///
+/// # Errors
+///
+/// Returns an error if the place of this binary, the installed packages or
+/// the releases cannot be read.
+pub fn check(
+    branch: &str,
+    status: &str,
+    number: &str
+) -> Result<serde_json::Value> {
+    let exe = std::env::current_exe()?;
+    let installed = pkg::local::get_installed_packages()?;
+    let (managed_by, command, scope) =
+        if let Some(managed) = find_managing_package(&exe, &installed) {
+            let command = format!("zoi update {}", managed.sources());
+            (Some(managed.source), Some(command), managed.scope)
+        } else if let Some(manager) = pkg::upgrade::package_manager(&exe) {
+            let command = pkg::upgrade::manager_command(manager);
+            (
+                Some(manager.to_string()),
+                command.map(str::to_string),
+                Scope::System
+            )
+        } else {
+            // The new binary is put next to the old one first.
+            let mine = exe.parent().is_some_and(|dir| {
+                tempfile::Builder::new().tempfile_in(dir).is_ok()
+            });
+            let scope = if mine { Scope::User } else { Scope::System };
+            (None, Some("zoi upgrade".to_string()), scope)
+        };
+    let (latest, newer) = if managed_by.is_some() {
+        (None, false)
+    } else {
+        let (latest, newer) = pkg::upgrade::latest(branch, status, number)?;
+        (Some(latest), newer)
+    };
+    Ok(serde_json::json!({
+        "schema": "zoi.upgrade.v1",
+        "current": number,
+        "latest": latest,
+        "newer": newer,
+        "managed_by": managed_by,
+        "command": command,
+        "scope": if scope == Scope::System { "system" } else { "user" },
+    }))
+}
+
+/// Says what [`check`] found.
+pub fn print_check(found: &serde_json::Value) {
+    let text = |name: &str| {
+        found
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let sudo = if text("scope") == "system" {
+        "sudo "
+    } else {
+        ""
+    };
+    if let Some(manager) =
+        found.get("managed_by").and_then(serde_json::Value::as_str)
+    {
+        println!("Zoi {} was installed by {manager}.", text("current"));
+        if manager.starts_with('@') {
+            println!(
+                "Update it with '{}'.",
+                format!("{sudo}{}", text("command")).cyan()
+            );
+        } else if !text("command").is_empty() {
+            println!("Update it with '{}'.", text("command").cyan());
+        }
+    } else if found.get("newer") == Some(&serde_json::Value::Bool(true)) {
+        println!(
+            "Zoi {} is available ({} is installed). Get it with '{}'.",
+            text("latest").green(),
+            text("current"),
+            format!("{sudo}{}", text("command")).cyan()
+        );
+    } else {
+        println!("Zoi {} is the latest version.", text("current"));
+    }
+}
+
 /// An installed Zoi package that owns the running `zoi` binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagingPackage {
@@ -59,6 +147,17 @@ pub struct ManagingPackage {
     /// Source of the installed `zoid` package in the same scope and
     /// repository, if any, which should be updated together with Zoi.
     pub daemon_source: Option<String>
+}
+
+impl ManagingPackage {
+    /// What to update: Zoi, and its daemon where that is installed.
+    #[must_use]
+    pub fn sources(&self) -> String {
+        match &self.daemon_source {
+            Some(daemon) => format!("{} {daemon}", self.source),
+            None => self.source.clone()
+        }
+    }
 }
 
 /// Returns the installed package whose recorded files include `exe`, i.e. a
@@ -125,11 +224,7 @@ fn package_source(manifest: &InstallManifest) -> String {
 
 /// Explains that this Zoi is a Zoi-managed package and how to update it.
 fn print_zoi_managed_guidance(managed: &ManagingPackage) {
-    let mut sources = managed.source.clone();
-    if let Some(daemon) = &managed.daemon_source {
-        sources.push(' ');
-        sources.push_str(daemon);
-    }
+    let sources = managed.sources();
     let sudo = if managed.scope == Scope::System {
         "sudo "
     } else {
