@@ -577,7 +577,7 @@ This file contains a plain-text list of all files contained within the package a
 
 ## Publishing a Registry Index
 
-Without help, `zoi sync` evaluates every recipe and fetches each archive's `.hash`, `.size` and `.files` (three requests per package and sub-package). A registry can do that once, when it publishes, and ship the result as a per-platform index in its tree:
+Without help, `zoi sync` evaluates every recipe and fetches each archive's `.hash`, `.size`, `.files` and `.deps` (four requests per package and sub-package). A registry can do that once, when it publishes, and ship the result as a per-platform index in its tree:
 
 ```sh
 # In the registry root: packages.json and advisories.json as before, plus
@@ -593,7 +593,9 @@ zoi registry generate-metadata --index linux-amd64 \
 zoi registry generate-metadata --index linux-amd64 --refresh core/foo/foo.pkg.lua
 ```
 
-Commit `index/` with the recipes (or include it in the `.zrepo` snapshot): it is verified with them, by the commit or snapshot signature. Generation is incremental: a recipe whose content did not change and whose archives were all found is carried over without being evaluated or looked up again; archives not published yet are looked up on every run until they are, so run it again after your builds upload.
+Commit `index/` with the recipes (or include it in the `.zrepo` snapshot): it is verified with them, by the commit or snapshot signature. Generation is incremental: a recipe whose content did not change and whose archives were all found, with everything `repo.yaml` says is published about them (`.hash`, `.size`, `.files`), is carried over without being evaluated or looked up again; archives not published yet, or without one of these files, are looked up on every run until they have them, so run it again after your builds upload.
+
+Since Zoi 1.40.0, a lookup that fails (the server is overloaded or limits requests, or the connection breaks) is made again up to four times, after a pause or the time the server asks for (`Retry-After`, up to a minute). An archive one of whose lookups still fails is left out of the index, never written with only a part of its data: clients look it up themselves, and so does the next run. The file lists of the previous index are needed to carry anything over. When they cannot be loaded, the command stops with an error and leaves the index as it is; run it again later, or with `--refresh-all`, which looks every archive up again and needs none.
 
 A client syncing a registry with an index for its platform:
 

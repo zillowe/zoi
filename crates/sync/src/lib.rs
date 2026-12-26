@@ -33,6 +33,7 @@ mod copy;
 mod guard;
 pub mod index;
 pub mod offline_set;
+mod retry;
 pub mod zrepo;
 
 pub use copy::copy_registries;
@@ -209,9 +210,11 @@ fn refresh_registry_db(
         IndexSource::Cache | IndexSource::Scratch => None
     };
     let now = now_secs();
+    let retries = retry::Retries::new(retry::Policy::SYNC);
     let ctx = IndexContext {
         registry_path,
         client,
+        retries: &retries,
         repo_config: repo_config.as_ref(),
         platform: &platform,
         published: published.as_ref(),
@@ -518,6 +521,8 @@ struct IndexContext<'a> {
     /// HTTP client for the archive's `.files` and `.size`, when the registry
     /// publishes them.
     client: Option<&'a reqwest::blocking::Client>,
+    /// How often its requests are made again when they fail.
+    retries: &'a retry::Retries,
     /// The registry's `repo.yaml`.
     repo_config: Option<&'a types::RepoConfig>,
     /// The platform archives are looked up for.
@@ -805,7 +810,8 @@ struct ArchiveLookup {
     hash: Option<String>,
     /// What its build detected it provides and needs (`.deps`).
     deps: Option<zoi_core::autodeps::DetectedDeps>,
-    /// Whether every lookup got an answer (found, or HTTP 404).
+    /// Whether every lookup got an answer (found, or HTTP 404) that could
+    /// be read.
     complete: bool
 }
 
@@ -830,12 +836,14 @@ fn lookup_archive(
         Some(template) => fetch_from_template(ctx, pkg, sub, &template),
         None => Ok(None)
     };
+    // A `.deps` that cannot be read says as little as none that came.
+    let deps = deps.and_then(|text| {
+        text.map(|text| serde_json::from_str(&text).map_err(|_| ()))
+            .transpose()
+    });
     let complete =
         files.is_ok() && sizes.is_ok() && hash.is_ok() && deps.is_ok();
-    let deps = deps
-        .ok()
-        .flatten()
-        .and_then(|text| serde_json::from_str(&text).ok());
+    let deps = deps.ok().flatten();
     let files = files.ok().flatten().map(|text| {
         text.lines()
             .map(|l| l.trim().to_string())
@@ -898,7 +906,7 @@ fn archive_template<'a>(
 /// Fetches a text file published next to the package's archive (`.files`,
 /// `.size`), of sub-package `sub`'s archive when given. `Ok(None)` when the
 /// registry publishes none or the file does not exist (HTTP 404); `Err` when
-/// the lookup failed and should be retried.
+/// the lookup failed, also when it was made again (see [`retry`]).
 fn fetch_archive_info<'a>(
     ctx: &'a IndexContext,
     pkg: &types::Package,
@@ -922,23 +930,37 @@ fn fetch_from_template(
     let Some(client) = ctx.client else {
         return Ok(None);
     };
-    let resolve = |template: &str| resolve_archive_url(ctx, pkg, sub, template);
-    let mut response = client.get(resolve(template)).send().map_err(|_| ())?;
+    let get = |template: &str| {
+        let url = resolve_archive_url(ctx, pkg, sub, template);
+        ctx.retries.run(|| fetch_text(client, &url)).map_err(|_| ())
+    };
+    let text = get(template)?;
     // Builds published before archives carried the revision are named after
     // the plain version until they are rebuilt.
-    if response.status() == reqwest::StatusCode::NOT_FOUND
-        && template.contains("{full_version}")
-    {
-        let legacy = template.replace("{full_version}", "{version}");
-        response = client.get(resolve(&legacy)).send().map_err(|_| ())?;
+    if text.is_none() && template.contains("{full_version}") {
+        return get(&template.replace("{full_version}", "{version}"));
     }
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    Ok(text)
+}
+
+/// Fetches the text file at `url` once; `Ok(None)` when there is none (HTTP
+/// 404).
+fn fetch_text(
+    client: &reqwest::blocking::Client,
+    url: &str
+) -> std::result::Result<Option<String>, retry::Failure> {
+    let unanswered =
+        |e: reqwest::Error| retry::Failure::silent(&e, anyhow!("{e}"));
+    let response = client.get(url).send().map_err(unanswered)?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if !response.status().is_success() {
-        return Err(());
+    if !status.is_success() {
+        let error = anyhow!("{url}: HTTP {status}");
+        return Err(retry::Failure::status(&response, error));
     }
-    response.text().map(Some).map_err(|_| ())
+    response.text().map(Some).map_err(unanswered)
 }
 
 /// Resolves a `repo.yaml` URL template for the package's archive, of
@@ -4163,6 +4185,9 @@ pub fn run(
     git_repos?;
     remote_policy
 }
+
+#[cfg(test)]
+mod flaky_tests;
 
 #[cfg(test)]
 mod tests {

@@ -27,7 +27,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ use zoi_core::{config, offline, types, utils as core_utils};
 use zoi_db as db;
 
 use crate::IndexContext;
+use crate::retry::{Failure, Policy, Retries};
 
 /// The index format this Zoi reads and writes.
 pub const INDEX_FORMAT: u32 = 1;
@@ -325,14 +326,42 @@ pub fn locate_file_lists(
     })
 }
 
-/// Reads file lists from `location`, checking their size and digest.
+/// The file lists the index `previous` of `platform` names, by recipe path;
+/// empty when it names none.
 ///
 /// # Errors
 ///
 /// Returns an error if they cannot be fetched or read, or do not match.
-fn read_file_lists(location: &FileListsLocation) -> Result<FileLists> {
-    let bytes = fetch_verified(location, MAX_FILELISTS_BYTES)?;
-    decode_file_lists(&bytes)
+/// Without them every archive would have to be looked up again, thousands of
+/// requests to a server that may just have failed at one.
+fn previous_file_lists(
+    registry_root: &Path,
+    platform: &str,
+    previous: &PublishedIndex,
+    retries: &Retries
+) -> Result<HashMap<String, FileListEntry>> {
+    let Some(location) = previous
+        .header
+        .filelists
+        .as_ref()
+        .and_then(|f| locate_file_lists(registry_root, f))
+    else {
+        return Ok(HashMap::new());
+    };
+    let lists = fetch_verified_with(&location, MAX_FILELISTS_BYTES, retries)
+        .and_then(|bytes| decode_file_lists(&bytes))
+        .with_context(|| {
+            format!(
+                "could not load the file lists of the {platform} index; try \
+                 again later, or look every archive up again with \
+                 --refresh-all"
+            )
+        })?;
+    Ok(lists
+        .packages
+        .into_iter()
+        .map(|e| (e.path.clone(), e))
+        .collect())
 }
 
 /// Reads the file at `location` (a URL or a local path, see
@@ -347,6 +376,19 @@ fn read_file_lists(location: &FileListsLocation) -> Result<FileLists> {
 pub(crate) fn fetch_verified(
     location: &FileListsLocation,
     max: u64
+) -> Result<Vec<u8>> {
+    fetch_verified_with(location, max, &Retries::new(Policy::ONCE))
+}
+
+/// [`fetch_verified`], asking the server again as `retries` allows.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be fetched or read, or does not match.
+fn fetch_verified_with(
+    location: &FileListsLocation,
+    max: u64,
+    retries: &Retries
 ) -> Result<Vec<u8>> {
     if location.size > max {
         return Err(anyhow!(
@@ -367,15 +409,27 @@ pub(crate) fn fetch_verified(
             .and_then(|url| url.host_str().map(str::to_string))
             .unwrap_or_else(|| location.location.clone());
         let client = core_utils::get_http_client()?;
-        let response = client.get(&location.location).send().map_err(|e| {
-            anyhow!("could not reach {host}: {}", root_cause(&e))
-        })?;
-        if !response.status().is_success() {
-            return Err(anyhow!("{host} answered {}", response.status()));
-        }
-        let mut bytes = Vec::new();
-        response.take(limit + 1).read_to_end(&mut bytes)?;
-        bytes
+        retries.run(|| {
+            let response =
+                client.get(&location.location).send().map_err(|e| {
+                    let error =
+                        anyhow!("could not reach {host}: {}", root_cause(&e));
+                    Failure::silent(&e, error)
+                })?;
+            if !response.status().is_success() {
+                let error = anyhow!("{host} answered {}", response.status());
+                return Err(Failure::status(&response, error));
+            }
+            let mut bytes = Vec::new();
+            response
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| Failure::Silent {
+                    timed_out: e.kind() == std::io::ErrorKind::TimedOut,
+                    error: e.into()
+                })?;
+            Ok(bytes)
+        })?
     } else {
         let mut bytes = Vec::new();
         fs::File::open(&location.location)?
@@ -819,14 +873,20 @@ pub struct PlatformReport {
 /// and its file lists.
 ///
 /// Like the client cache it replaces, it is incremental: a recipe whose
-/// digest is unchanged, and whose archives were all found last time, is
-/// carried over without being evaluated or looked up again. Archives not
-/// published yet are looked up on every run until they are.
+/// digest is unchanged, and whose archives were all found last time with
+/// their hash, sizes and file list, is carried over without being evaluated
+/// or looked up again. Archives not published yet, or without one of these,
+/// are looked up on every run until they have them.
+///
+/// A lookup that fails is made again a few times. An archive one of whose
+/// lookups keeps failing is left out: clients look it up themselves, and so
+/// does the next run.
 ///
 /// # Errors
 ///
-/// Returns an error if the registry cannot be read or the index cannot be
-/// written.
+/// Returns an error if the registry cannot be read, the file lists of the
+/// previous index cannot be loaded (they are not needed with
+/// [`IndexOptions::refresh_all`]) or the index cannot be written.
 pub fn generate(
     registry_root: &Path,
     opts: &IndexOptions
@@ -850,31 +910,26 @@ pub fn generate(
         .num_threads(LOOKUP_JOBS)
         .build()?;
     let client = core_utils::get_http_client().ok();
+    let retries = Retries::new(Policy::GENERATE);
 
     let mut reports = Vec::new();
     for platform in &opts.platforms {
         let ctx = IndexContext {
             registry_path: registry_root,
             client,
+            retries: &retries,
             repo_config: Some(&repo_config),
             platform,
             published: None,
             recorded: None
         };
         let previous = read_index(registry_root, platform, true);
-        let previous_lists = previous
-            .as_ref()
-            .and_then(|p| p.header.filelists.as_ref())
-            .and_then(|f| locate_file_lists(registry_root, f))
-            .and_then(|l| read_file_lists(&l).ok())
-            .map(|lists| {
-                lists
-                    .packages
-                    .into_iter()
-                    .map(|e| (e.path.clone(), e))
-                    .collect::<HashMap<_, _>>()
-            })
-            .unwrap_or_default();
+        let previous_lists = match &previous {
+            Some(p) if !opts.refresh_all => {
+                previous_file_lists(registry_root, platform, p, &retries)?
+            }
+            _ => HashMap::new()
+        };
 
         let results: Vec<(IndexEntry, Option<FileListEntry>, bool)> = pool
             .install(|| {
@@ -1036,10 +1091,32 @@ fn builds_for(pkg: &types::Package, platform: &str) -> bool {
     })
 }
 
+/// Whether everything the registry publishes about each archive of `entry`
+/// is in it and in its file lists. The `.deps` is not asked for: archives
+/// built without detection have none.
+fn is_whole(
+    ctx: &IndexContext,
+    entry: &IndexEntry,
+    lists: Option<&FileListEntry>
+) -> bool {
+    let hashes = crate::archive_template(ctx, |p| p.hash.as_ref()).is_some();
+    let sizes = crate::archive_template(ctx, |p| p.size.as_ref()).is_some();
+    let files = crate::archive_template(ctx, |p| p.files.as_ref()).is_some();
+    let lists = lists.filter(|l| l.version == full_version(&entry.package));
+    archive_keys(&entry.package).iter().all(|key| {
+        let Some(Some(info)) = entry.archives.get(key) else {
+            return false;
+        };
+        (!hashes || info.hash.is_some())
+            && (!sizes || info.size.is_some())
+            && (!files || lists.is_some_and(|l| l.files.contains_key(key)))
+    })
+}
+
 /// The index entry (and file lists) of the recipe at `path`, carried over
-/// from `before` when the recipe is unchanged and its archives were all
-/// found, else evaluated and looked up. The flag is `true` when carried
-/// over. `None` when the recipe cannot be read or evaluated.
+/// from `before` when the recipe is unchanged and nothing about its archives
+/// is missing ([`is_whole`]), else evaluated and looked up. The flag is `true`
+/// when carried over. `None` when the recipe cannot be read or evaluated.
 fn index_entry(
     ctx: &IndexContext,
     path: &Path,
@@ -1055,12 +1132,7 @@ fn index_entry(
         && entry.recipe == recipe
     {
         let built = builds_for(&entry.package, ctx.platform);
-        let all_found = archive_keys(&entry.package)
-            .iter()
-            .all(|key| matches!(entry.archives.get(key), Some(Some(_))));
-        let has_lists =
-            lists.is_some_and(|l| l.version == full_version(&entry.package));
-        if !built || (all_found && has_lists) {
+        if !built || is_whole(ctx, entry, lists) {
             return Some((entry.clone(), lists.cloned(), true));
         }
     }
@@ -1080,12 +1152,14 @@ fn index_entry(
         }
         let sub = Some(key.as_str()).filter(|k| !k.is_empty());
         let info = crate::lookup_archive(ctx, &pkg, sub);
+        // A lookup failed: what the others found is left out too. Clients
+        // look up an archive that is not in the index themselves, but take
+        // one that is for all there is to know.
+        if !info.complete {
+            continue;
+        }
         if !info.found() {
-            // Not published, or unknown (a lookup failed): unknown entries
-            // are left out, so clients look them up themselves.
-            if info.complete {
-                archives.insert(key, None);
-            }
+            archives.insert(key, None);
             continue;
         }
         if let Some(list) = info.files {

@@ -913,7 +913,11 @@ instead of writing.
   `index/<platform>.files.json.zst`, or with *--filelists-url* (where
   `{file}` is their name) to *--filelists-out*, to be uploaded there. Only
   changed recipes and archives not published yet are looked up again;
-  *--refresh* looks up a recipe's archives again after a rebuild.
+  *--refresh* looks up a recipe's archives again after a rebuild. A lookup
+  that fails is made again a few times; an archive that still cannot be
+  looked up is left out, for clients to look up themselves. Without the
+  previous index's file lists the command fails, unless *--refresh-all*
+  looks everything up again.
 
 *check*, *lint*, *audit*::
   Validate registry integrity and package definitions.
