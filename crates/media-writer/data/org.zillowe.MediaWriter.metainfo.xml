@@ -19,6 +19,16 @@
     </p>
   </description>
   <launchable type="desktop-id">org.zillowe.MediaWriter.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Choose Parlex Linux or an ISO file</caption>
+      <image type="source" width="1720" height="1440">https://zillowe.qzz.io/wiki/screenshots/media-writer-start.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Choose the USB drive to write to</caption>
+      <image type="source" width="1720" height="1440">https://zillowe.qzz.io/wiki/screenshots/media-writer-drives.webp</image>
+    </screenshot>
+  </screenshots>
   <url type="homepage">https://zillowe.qzz.io/zds/zoi</url>
   <url type="vcs-browser">https://gitlab.com/zillowe/zillwen/zusty/zoi</url>
   <url type="bugtracker">https://gitlab.com/zillowe/zillwen/zusty/zoi/-/issues</url>
