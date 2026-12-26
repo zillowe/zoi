@@ -2857,6 +2857,10 @@ pub(crate) fn is_store_manifest_name(name: &str) -> bool {
 /// own previously recorded store files are moved aside and the new tree is
 /// merged in, setting aside what is in the way: also what no manifest lists.
 ///
+/// So is a directory that cannot be moved, with all of its files set aside:
+/// overlayfs, the filesystem of containers and live systems, refuses to
+/// rename one that is part of the image.
+///
 /// `own_subs` are the sub-packages whose manifests this install writes
 /// (`None` for the package's main manifest).
 ///
@@ -2871,6 +2875,33 @@ fn place_version_dir(
     split: bool,
     backups: &[String],
     changes: &mut Journal
+) -> Result<()> {
+    let set_aside = |from: &Path, to: &Path| fs::rename(from, to);
+    place_with(
+        staging,
+        version_dir,
+        own_subs,
+        split,
+        backups,
+        changes,
+        &set_aside
+    )
+}
+
+/// [`place_version_dir`], which moves the directory of the previous build with
+/// `set_aside`.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read or moved.
+fn place_with(
+    staging: &Path,
+    version_dir: &Path,
+    own_subs: &[Option<String>],
+    split: bool,
+    backups: &[String],
+    changes: &mut Journal,
+    set_aside: &dyn Fn(&Path, &Path) -> std::io::Result<()>
 ) -> Result<()> {
     selinux::label_store(staging, version_dir);
     let parent = version_dir.parent().ok_or_else(|| {
@@ -2929,6 +2960,7 @@ fn place_version_dir(
         .tempdir_in(parent)?;
     let previous = holder.path().join(journal::PREVIOUS);
     change.holder = Some(holder.path().to_path_buf());
+    let mut holder = Some(holder);
 
     if !shared {
         for name in &carried {
@@ -2937,16 +2969,21 @@ fn place_version_dir(
                 fs::copy(version_dir.join(name), &dest)?;
             }
         }
-        changes.store(change)?;
+        changes.store(change.clone())?;
         // The journal removes it from here on.
-        let _ = holder.keep();
-        fs::rename(version_dir, &previous)?;
-        return fs::rename(staging, version_dir).map_err(|e| {
-            anyhow!(
-                "Failed to move the staged package into '{}': {e}",
-                version_dir.display()
-            )
-        });
+        let _ = holder.take().map(tempfile::TempDir::keep);
+        match set_aside(version_dir, &previous) {
+            Ok(()) => {
+                return fs::rename(staging, version_dir).map_err(|e| {
+                    anyhow!(
+                        "Failed to move the staged package into '{}': {e}",
+                        version_dir.display()
+                    )
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(e.into())
+        }
     }
 
     let mut own_files = Vec::new();
@@ -2976,16 +3013,32 @@ fn place_version_dir(
     }
     let new_files = merged.added.clone();
     let new_dirs = merged.created.clone();
-    // The installer writes these in place once the files are there.
-    fs::create_dir(&previous)?;
-    for name in &carried {
-        copy_synced(&version_dir.join(name), &previous.join(name))?;
+    if shared {
+        // The installer writes these in place once the files are there.
+        fs::create_dir(&previous)?;
+        for name in &carried {
+            copy_synced(&version_dir.join(name), &previous.join(name))?;
+        }
+        merged.added.extend(own_manifests.iter().map(PathBuf::from));
+        change.merged = Some(merged);
+        changes.store(change)?;
+    } else {
+        // It could not be moved. What the journal says so far takes
+        // `previous` for all of it, so that is only created after this.
+        // The new tree has the files that are carried over.
+        for entry in WalkDir::new(version_dir).min_depth(1) {
+            let entry = entry?;
+            if !entry.file_type().is_dir() {
+                let file = entry.path().strip_prefix(version_dir)?;
+                own_files.push(file.to_path_buf());
+            }
+        }
+        change.merged = Some(merged);
+        changes.store(change)?;
+        fs::create_dir(&previous)?;
     }
-    merged.added.extend(own_manifests.iter().map(PathBuf::from));
-    change.merged = Some(merged);
-    changes.store(change)?;
     // The journal removes it from here on.
-    let _ = holder.keep();
+    let _ = holder.take().map(tempfile::TempDir::keep);
 
     fs::create_dir_all(version_dir)?;
     for file in own_files.iter().chain(&new_files) {
@@ -3411,6 +3464,55 @@ mod tests {
         assert_eq!(read("bin/alias").as_deref(), Some("old"));
         assert_eq!(read("bin/other").as_deref(), Some("other"));
         assert!(!version_dir.join("share").exists());
+    }
+
+    /// As on overlayfs: what the previous build had is gone anyway, or back if
+    /// the install fails.
+    #[test]
+    fn a_directory_that_cannot_be_moved_is_replaced() {
+        for fails in [false, true] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let staging = root.path().join(".tmp-install-x");
+            let version_dir = root.path().join("1.0-1");
+            for dir in [&staging, &version_dir] {
+                fs::create_dir_all(dir.join("bin")).expect("mkdir");
+            }
+            let manifest = local::manifest_filename(None);
+            for (file, text) in [
+                ("bin/tool", "old"),
+                ("bin/gone", "old"),
+                (manifest.as_str(), "{}")
+            ] {
+                fs::write(version_dir.join(file), text).expect("write");
+            }
+            fs::write(staging.join("bin/tool"), "new").expect("write");
+            fs::write(staging.join("added"), "new").expect("write");
+            let mut changes = Journal::default();
+            place_with(
+                &staging,
+                &version_dir,
+                &[None],
+                false,
+                &[],
+                &mut changes,
+                &|_, _| Err(std::io::ErrorKind::CrossesDevices.into())
+            )
+            .expect("placed");
+            if !fails {
+                changes.commit();
+            }
+            drop(changes);
+            let read =
+                |file: &str| fs::read_to_string(version_dir.join(file)).ok();
+            let expected = if fails {
+                [Some("old"), Some("old"), None, Some("{}")]
+            } else {
+                [Some("new"), None, Some("new"), Some("{}")]
+            };
+            let found =
+                ["bin/tool", "bin/gone", "added", manifest.as_str()].map(read);
+            assert_eq!(found.each_ref().map(Option::as_deref), expected);
+        }
     }
 
     #[test]

@@ -100,7 +100,7 @@ struct Changes {
 
 /// The files merged into a version directory that sub-packages share, relative
 /// to it.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Merged {
     /// Files and links that are put in place, from the staging directory or
     /// (the manifest) by the installer.
@@ -110,7 +110,7 @@ pub(crate) struct Merged {
 }
 
 /// How an install changes the package's directory in the store.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoreChange {
     /// The directory of the build that is installed.
     pub(crate) version_dir: PathBuf,
