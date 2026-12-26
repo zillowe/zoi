@@ -52,35 +52,74 @@ function Install-Arm64Tools {
     }
 }
 
-# Everything the program is linked with that this Windows does not have.
-function Show-MissingImports {
-    Add-Type -Namespace Trial -Name Loader -MemberDefinition @'
-[DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
-public static extern IntPtr LoadLibraryExW(string name, IntPtr file, uint flags);
-[DllImport("kernel32", CharSet = CharSet.Ansi, ExactSpelling = true)]
-public static extern IntPtr GetProcAddress(IntPtr library, string name);
-'@
-    $library = [IntPtr]::Zero
-    $name = ""
-    foreach ($line in & "$llvm\llvm-readobj.exe" --coff-imports $exe) {
-        if ($line -match '^\s*Name: (\S+)') {
-            $name = $Matches[1]
-            # Only from System32.
-            $library = [Trial.Loader]::LoadLibraryExW($name, [IntPtr]::Zero, 0x800)
-            if ($library -eq [IntPtr]::Zero) {
-                Write-Host "MISSING LIBRARY: $name"
-            } else {
-                Write-Host "library: $name"
-            }
-        } elseif ($line -match '^\s*Symbol: (\S+) \(' -and
-            $library -ne [IntPtr]::Zero) {
-            $function = $Matches[1]
-            $address = [Trial.Loader]::GetProcAddress($library, $function)
-            if ($address -eq [IntPtr]::Zero) {
-                Write-Host "MISSING FUNCTION: $function in $name"
-            }
+# CI gives every job all its variables. A trial build has no business seeing
+# the keys that releases are signed with, and Windows starts no process with
+# more than 64 KiB of variables. Only names are shown, never what is in them.
+function Remove-Secrets {
+    $secret = "KEY|TOKEN|SECRET|PASS|PRIVATE|CREDENTIAL|CERT|SIGN|_B32$|AUTH"
+    # The address has a token in it; the others can be long.
+    $other = "^CI_REPOSITORY_URL$|^GITLAB_FEATURES$|^CI_.*(MESSAGE|DESCRIPTION)$"
+    foreach ($variable in Get-ChildItem Env:) {
+        $name = $variable.Name
+        $long = $variable.Value.Length -gt 4096 -and
+            $name -notin "Path", "PSModulePath"
+        if ($name -match $secret -or $name -match $other -or $long) {
+            Remove-Item -LiteralPath "Env:$name"
+            Write-Host "Without the variable $name"
         }
     }
+}
+
+# What GPUI and the other crates are linked with. Every Windows 10 (from
+# version 1703 on) and Windows 11 has all of it; a Windows Server without a
+# desktop does not.
+$desktop = @(
+    "comctl32.dll", "d3d11.dll", "dcomp.dll", "dwmapi.dll", "dwrite.dll",
+    "dxgi.dll", "gdiplus.dll", "icuuc.dll", "imm32.dll",
+    "uiautomationcore.dll", "winmm.dll")
+
+# The libraries that the program or library $Path needs to start. What is
+# loaded only when it is used is left out.
+function Get-Imports {
+    param([string]$Path)
+    $delayed = $false
+    foreach ($line in & "$llvm\llvm-readobj.exe" --coff-imports $Path) {
+        if ($line -match '^\s*(Delay)?Import \{') {
+            $delayed = $line -match 'Delay'
+        } elseif (-not $delayed -and $line -match '^\s*Name: (\S+)') {
+            $Matches[1].ToLower()
+        }
+    }
+}
+
+# Shows which libraries this Windows does not have, also those that only its
+# own libraries need. Returns the imports of the program $Path that lead there.
+function Find-Missing {
+    param([string]$Path)
+    $seen = @{}
+    $bad = @{}
+    $queue = New-Object System.Collections.Queue
+    foreach ($name in Get-Imports $Path) {
+        Write-Host "library: $name"
+        $queue.Enqueue(@($name, $name, "the program"))
+    }
+    while ($queue.Count -gt 0) {
+        $name, $first, $by = $queue.Dequeue()
+        # Names that stand for whatever has the function are no files.
+        if ($name -match '^(api|ext)-ms-') { continue }
+        $file = "$env:SystemRoot\System32\$name"
+        if (-not (Test-Path $file)) {
+            Write-Host "MISSING LIBRARY: $name, needed by $by"
+            $bad[$first] = $true
+            continue
+        }
+        if ($seen[$name]) { continue }
+        $seen[$name] = $true
+        foreach ($next in Get-Imports $file) {
+            if (-not $seen[$next]) { $queue.Enqueue(@($next, $first, $name)) }
+        }
+    }
+    $bad.Keys | Sort-Object
 }
 
 # Starts the program $Path, and returns its exit code as Windows writes them.
@@ -90,36 +129,69 @@ function Start-Program {
     "0x{0:X8}" -f $LASTEXITCODE
 }
 
-function Show-WhyNot {
-    $since = (Get-Date).AddMinutes(-5)
-    Write-Host "--- What Windows wrote down"
-    Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = $since } `
-        -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProviderName -match "SideBySide|Application Error|Windows Error" } |
-        ForEach-Object { Write-Host "$($_.ProviderName): $($_.Message)" }
-
-    # TaskDialogIndirect is always missing here: it is in version 6 of the
-    # common controls, which a program only gets when its manifest asks.
-    Write-Host "--- What it is linked with"
-    Show-MissingImports
-
-    Write-Host "--- Its resources"
-    & "$llvm\llvm-readobj.exe" --coff-resources $exe |
-        Select-String "Type:|Name:" | Out-Host
-
-    Write-Host "--- With the manifest of the Software Center"
+# Starts a copy of the program $Path that surely has a manifest. Without one,
+# a function of the common controls is missing (0xC0000139).
+function Start-WithManifest {
+    param([string]$Path)
     $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" |
         Select-Object -Last 1
     if (-not $mt) {
         Write-Host "There is no mt.exe"
         return
     }
-    $copy = $exe -replace '\.exe$', '-manifest.exe'
-    Copy-Item $exe $copy
+    $copy = $Path -replace '\.exe$', '-manifest.exe'
+    Copy-Item -Force $Path $copy
     & $mt.FullName -nologo -manifest crates\software-center\data\windows.manifest `
         "-outputresource:$copy;#1" | Out-Host
-    Write-Host "It ends with $(Start-Program ".\$copy")"
+    Write-Host "With the manifest of the Software Center it ends with $(Start-Program $copy)"
 }
+
+# Says why the program did not start. If that is only because this Windows has
+# no desktop, starts it without what is missing; else this is an error.
+function Test-WithoutDesktop {
+    param([string]$Code)
+    $windows = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+    $kind = $windows.InstallationType
+    Write-Host "--- This is $($windows.ProductName), $kind, build $($windows.CurrentBuild)"
+
+    Write-Host "--- What it is linked with"
+    $missing = @(Find-Missing $exe)
+
+    Write-Host "--- Its resources"
+    & "$llvm\llvm-readobj.exe" --coff-resources $exe |
+        Select-String "Type:|Name:" | Out-Host
+
+    Write-Host "--- With a manifest"
+    Start-WithManifest ".\$exe"
+
+    if ($Code -ne "0xC0000135" -or $missing.Count -eq 0) {
+        throw "the program does not start: $Code"
+    }
+    $unknown = @($missing | Where-Object { $_ -notin $desktop })
+    if ($kind -ne "Server Core" -or $unknown.Count -gt 0) {
+        throw "the program does not start here: no $($missing -join ', ')"
+    }
+
+    Write-Host "--- Without $($missing -join ', ') until it is used"
+    $link = @("-C", "link-arg=delayimp.lib")
+    foreach ($name in $missing) { $link += "-C", "link-arg=/DELAYLOAD:$name" }
+    Invoke-Checked "cargo" (@(
+        "rustc", "--config", ".config/media-writer-trial.toml",
+        "-p", "zoios-media-writer", "--bin", "zoios-media-writer",
+        "--target", $Target, "--") + $link)
+    $second = Start-Program ".\$exe"
+    Write-Host "It ends with $second"
+    if ($second -ne "0x00000000") {
+        Find-Missing $exe | Out-Null
+        Start-WithManifest ".\$exe"
+        throw "the program does not start, also without them: $second"
+    }
+    Write-Host ("The program starts. As it is released it does not start on " +
+        "this Windows Server without a desktop, which has no " +
+        "$($missing -join ', '). Windows 10 and 11 have them.")
+}
+
+Remove-Secrets
 
 switch ($Step) {
     "prepare" {
@@ -156,10 +228,7 @@ switch ($Step) {
         }
         $code = Start-Program ".\$exe"
         Write-Host "It ends with $code"
-        if ($code -ne "0x00000000") {
-            Show-WhyNot
-            throw "the program does not start: $code"
-        }
+        if ($code -ne "0x00000000") { Test-WithoutDesktop $code }
     }
     "trim" {
         # As .trim_target in .gitlab-ci.yml: Zoi's own crates are built again
