@@ -18,6 +18,7 @@ pub mod inside;
 pub mod launch;
 pub mod machine;
 pub mod model;
+pub mod moving;
 #[cfg(target_os = "linux")]
 pub mod notify;
 pub mod pages;

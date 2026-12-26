@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use clap::CommandFactory;
 use clap_complete::{Shell, generate};
 use colored::Colorize;
+use zoi_core::shell_profile::{POWERSHELL_PROFILE, config_home, process_env};
 
 use crate::cli::{Cli, SetupScope};
 use crate::cmd::ephemeral::{self, CompletionLink, Part};
@@ -60,7 +61,7 @@ pub fn get_completion_path(shell: Shell, scope: SetupScope) -> Result<PathBuf> {
                         anyhow!("Configuration directory not found")
                     })?
                 } else {
-                    utils::config_home(&home, &utils::process_env)
+                    config_home(&home, &process_env)
                 };
                 config.join("elvish/lib/zoi.elv")
             }
@@ -160,8 +161,8 @@ fn powershell_profiles() -> Result<Vec<PathBuf>> {
     let home =
         dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
     if !cfg!(windows) {
-        let config = utils::config_home(&home, &utils::process_env);
-        return Ok(vec![config.join(utils::POWERSHELL_PROFILE)]);
+        let config = config_home(&home, &process_env);
+        return Ok(vec![config.join(POWERSHELL_PROFILE)]);
     }
     let mut profiles = Vec::new();
     for program in ["pwsh", "powershell"] {

@@ -65,6 +65,17 @@ that are trusted, which it adds from a fingerprint, an address or a file, and
 removes; and one for the extensions of Zoi. It says what an extension changes
 before it adds it, and lets the plugins be trusted that extensions bring.
 
+My setup shows the user's *home.lua* and applies it. It saves that file, or
+the list of what is installed (*zoi.lock*), for another computer, and takes in
+either from there: a *home.lua* becomes changes to look at and apply, and the
+packages of a *zoi.lock* that are missing are offered to install.
+
+The settings say so when a configuration file of Zoi has a mistake. They show
+what is sent when usage and crash reports are on, and the crash reports kept on
+this computer, each of which is sent or deleted by hand. They set the user's
+shell up to find the commands that are installed for the user only, as *zoi
+shell* does, which is also offered once after the first of them.
+
 What needs a terminal, such as making packages, projects or running a registry,
 is on the page In the terminal, with commands to copy. The settings and
 Maintenance link to it, and the search finds it.

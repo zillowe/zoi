@@ -30,14 +30,18 @@ pub struct Settings {
     /// The theme.
     pub appearance: Appearance,
     /// Where software goes when it can go anywhere.
-    pub scope: Scope
+    pub scope: Scope,
+    /// Whether it was offered to have the terminal find the commands that
+    /// are installed for the user.
+    pub told_of_terminal: bool
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::Desktop,
-            scope: Scope::User
+            scope: Scope::User,
+            told_of_terminal: false
         }
     }
 }
@@ -74,7 +78,8 @@ mod tests {
         let path = dir.path().join("new/settings.json");
         let settings = Settings {
             appearance: Appearance::Light,
-            scope: Scope::System
+            scope: Scope::System,
+            told_of_terminal: true
         };
         settings.save(&path).expect("saved");
         assert_eq!(Settings::load(Some(&path)), settings);

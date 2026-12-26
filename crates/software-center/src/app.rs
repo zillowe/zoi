@@ -29,6 +29,7 @@ use crate::model::{
     Software, Task, Update
 };
 use crate::pages::review::listed;
+use crate::pages::settings::set_up_terminal;
 use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
 use crate::plan::Planned;
@@ -46,7 +47,7 @@ pub const PAGE: usize = 60;
 const WATCH: Duration = Duration::from_secs(5);
 
 /// The setting of Zoi that sends usage and crash reports.
-const REPORTS: &str = "telemetry_enabled";
+pub const REPORTS: &str = "telemetry_enabled";
 
 /// How it is started.
 #[derive(Debug, Clone)]
@@ -1870,8 +1871,43 @@ impl SoftwareCenter {
         self.dialog = Some(dialog);
     }
 
+    /// Offers to have the terminal find what `action` installed, the first
+    /// time that is a command for the user only.
+    fn tell_of_terminal(&mut self, action: &Action) {
+        let sources = match action {
+            Action::Install {
+                source,
+                scope: Scope::User,
+                ..
+            } => std::slice::from_ref(source),
+            Action::Several {
+                sources,
+                scope: Scope::User,
+                removes: false,
+                ..
+            } => sources.as_slice(),
+            _ => return
+        };
+        let Some(terminal) = self.reads.terminal.filter(|t| !t.found) else {
+            return;
+        };
+        let tool = sources
+            .iter()
+            .filter_map(|source| self.software(source))
+            .find(|software| software.kind == Kind::Tool);
+        if let Some(tool) = tool
+            && !self.settings.told_of_terminal
+        {
+            let title = format!("Use {} in a terminal?", tool.title);
+            self.over(set_up_terminal(terminal, title));
+            self.settings.told_of_terminal = true;
+            self.keep_settings();
+        }
+    }
+
     /// Takes in what `job`, which worked, printed or changed.
     fn done(&mut self, job: Job, printed: Vec<String>) {
+        self.tell_of_terminal(&job.action);
         match job.action {
             Action::Run(task) => match task.purpose {
                 Purpose::Change => {
@@ -1882,7 +1918,12 @@ impl SoftwareCenter {
                 }
                 Purpose::Show => self.over(Dialog::Output {
                     title: task.title,
-                    log: if printed.is_empty() { job.log } else { printed }
+                    log: match printed.as_slice() {
+                        [] => job.log,
+                        // JSON without anything in it.
+                        [nothing] if nothing == "[]" => Vec::new(),
+                        _ => printed
+                    }
                 }),
                 Purpose::Check => self.over(Dialog::Output {
                     title: task.title,
@@ -2328,11 +2369,16 @@ impl SoftwareCenter {
         cx: &mut Context<Self>
     ) {
         change(&mut self.settings);
+        self.keep_settings();
+        self.apply_appearance(window, cx);
+    }
+
+    /// Writes the settings down.
+    fn keep_settings(&self) {
         if let Some(path) = &self.options.settings
             && let Err(e) = self.settings.save(path)
         {
             eprintln!("The settings were not saved: {e:#}");
         }
-        self.apply_appearance(window, cx);
     }
 }

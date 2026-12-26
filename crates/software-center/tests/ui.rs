@@ -9,8 +9,10 @@ use gpui_kit::{
     TestAppContext, Window, WindowHandle, point, px, size
 };
 use napled::ThemeMode;
+use serde_json::json;
 use zoi_core::pin::{LockKind, PinnedPackage};
 use zoi_core::progress::{self, BlockedFile, Code, Details};
+use zoi_core::shell_profile::Found;
 use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::asks::Asked;
@@ -19,13 +21,14 @@ use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Task, Update
 };
+use zoi_software_center::moving::Brought;
 use zoi_software_center::pages::{maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::questions::Question;
 use zoi_software_center::reads::Known;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::Said;
-use zoi_software_center::{testing, theme, upkeep};
+use zoi_software_center::{form, testing, theme, upkeep};
 
 /// An open window.
 struct Opened {
@@ -2020,4 +2023,168 @@ fn several_are_installed_at_once(cx: &mut TestAppContext) {
             &source("main/kdenlive")
         ]
     );
+}
+
+/// A window with the trouble of `testing`, at the settings.
+fn troubled(cx: &mut TestAppContext) -> Opened {
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| testing::trouble(c));
+    opened.click(cx, "place-settings");
+    // The lists are at the end of the page.
+    opened.update(cx, |c, _, cx| {
+        c.scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    opened
+}
+
+#[gpui_kit::test]
+fn crash_reports_are_shown_sent_and_deleted(cx: &mut TestAppContext) {
+    let opened = troubled(cx);
+    let file = opened
+        .read(cx, |c| c.reads.crashes.first().map(|c| c.file.clone()))
+        .expect("a report");
+    assert!(shows(&opened, cx, "config-open".into()));
+    let (args, _) = told(&opened, cx, "crash-show-0", false);
+    assert_eq!(args, ["telemetry", "crash", "show", &file]);
+    // Zoi sends nothing while reports are off.
+    assert!(!shows(&opened, cx, "crash-send-0".into()));
+    assert!(!shows(&opened, cx, "sent".into()));
+    opened.update(cx, |c, _, _| {
+        c.personal.note("telemetry_enabled", Some(json!(true)));
+    });
+    let (args, _) = told(&opened, cx, "crash-send-0", true);
+    assert_eq!(args, ["telemetry", "crash", "send", &file]);
+    let (args, _) = told(&opened, cx, "sent", false);
+    assert_eq!(args, ["telemetry", "show"]);
+    let (args, _) = told(&opened, cx, "crashes-clear", true);
+    assert_eq!(args, ["telemetry", "crash", "clear"]);
+    let (args, _) = told(&opened, cx, "about-details", false);
+    assert_eq!(args, ["info"]);
+}
+
+#[gpui_kit::test]
+fn a_terminal_is_set_up_and_taken_back(cx: &mut TestAppContext) {
+    let opened = troubled(cx);
+    let (args, _) = told(&opened, cx, "shell", true);
+    assert_eq!(args, ["shell", "zsh"]);
+    opened.update(cx, |c, _, _| {
+        c.reads.terminal = Some(testing::terminal(true));
+    });
+    let (args, _) = told(&opened, cx, "shell", true);
+    assert_eq!(args, ["shell", "zsh", "--remove"]);
+    // Somebody else's lines are not Zoi's to take away.
+    opened.update(cx, |c, _, _| {
+        c.reads.terminal = Some(Found {
+            by_zoi: false,
+            ..testing::terminal(true)
+        });
+    });
+    assert!(!shows(&opened, cx, "shell".into()));
+}
+
+#[gpui_kit::test]
+fn the_first_tool_offers_to_set_the_terminal_up(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let install = |cx: &mut TestAppContext, name: &str, scope, found| {
+        opened.update(cx, |c, _, cx| {
+            c.reads.terminal = Some(testing::terminal(found));
+            c.start(
+                Action::Install {
+                    source: source(name),
+                    scope,
+                    declare: false
+                },
+                cx
+            );
+            c.finish(Ok(Vec::new()), cx);
+            let asked = c.dialog.is_some();
+            c.close_dialog(cx);
+            asked
+        })
+    };
+    assert!(!install(cx, "main/ripgrep", Scope::User, true));
+    assert!(!install(cx, "main/ripgrep", Scope::System, false));
+    assert!(!install(cx, "main/kate", Scope::User, false), "a window");
+    assert!(install(cx, "main/ripgrep", Scope::User, false));
+    assert!(!install(cx, "main/ripgrep", Scope::User, false), "once");
+}
+
+#[gpui_kit::test]
+fn a_setup_is_applied(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-home");
+    assert!(!shows(&opened, cx, "home-apply".into()), "there is none");
+    assert!(!shows(&opened, cx, "setup-save".into()));
+    opened.update(cx, |c, _, _| testing::manage(c));
+    assert!(shows(&opened, cx, "setup-save".into()));
+    let (args, scope) = told(&opened, cx, "home-apply", true);
+    assert_eq!((args, scope), (words(&["home", "apply"]), Scope::User));
+}
+
+/// `all` as arguments.
+fn words(all: &[&str]) -> Vec<String> {
+    all.iter().map(ToString::to_string).collect()
+}
+
+#[gpui_kit::test]
+fn another_computers_setup_becomes_changes(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let theirs = json!({
+        "packages": ["@main/btop", "@main/kate"],
+        "dotfiles": {".zshrc": "~/dotfiles/zshrc"},
+        "env": {"EDITOR": "vim", "TOKEN": "ZOISEC:v1:x"}
+    });
+    opened.update(cx, |c, window, cx| {
+        testing::manage(c);
+        c.bring(Brought::Setup(theirs.clone()), window, cx);
+        assert_eq!(c.jobs.len(), 0, "it is applied by hand");
+        assert_eq!(
+            form::told(&c.drafts.changes(Target::Home)),
+            ["packages: + @main/kate", "env > EDITOR: vim"]
+        );
+        let Some(Dialog::Output { log, .. }) = c.dialog.clone() else {
+            panic!("{:?}", c.dialog);
+        };
+        assert!(log.iter().any(|line| line.contains("TOKEN")), "{log:?}");
+        c.close_dialog(cx);
+        c.bring(Brought::Setup(json!({"packages": []})), window, cx);
+        assert!(matches!(&c.dialog, Some(Dialog::Output { .. })), "nothing");
+    });
+}
+
+#[gpui_kit::test]
+fn another_computers_packages_are_asked_about(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let known = |cx: &mut TestAppContext, installed: bool| {
+        opened.read(cx, |c| {
+            let all = c.catalogue.ready().expect("software").all();
+            all.iter()
+                .find(|s| {
+                    s.is_installed() == installed && s.allows(Scope::User)
+                })
+                .map(|s| s.source.clone())
+                .expect("one")
+        })
+    };
+    let (here, missing) = (known(cx, true), known(cx, false));
+    opened.update(cx, |c, window, cx| {
+        let theirs = vec![here.clone(), missing.clone(), source("main/gone")];
+        c.bring(Brought::Packages(theirs), window, cx);
+        let Some(Dialog::Confirm { action, .. }) = c.dialog.clone() else {
+            panic!("{:?}", c.dialog);
+        };
+        assert!(
+            matches!(&action, Action::Several { sources, removes: false, .. }
+                if *sources == [missing.clone()]),
+            "{action:?}"
+        );
+        c.close_dialog(cx);
+        assert!(
+            matches!(&c.dialog, Some(Dialog::Output { log, .. })
+                if *log == [source("main/gone")]),
+            "{:?}",
+            c.dialog
+        );
+    });
 }

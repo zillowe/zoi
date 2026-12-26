@@ -8,6 +8,7 @@ use zoi_core::alternatives::{Alternative, AlternativeStatus};
 use zoi_core::pgp::ShownKey;
 use zoi_core::pin::{LockKind, PinnedPackage};
 use zoi_core::service::{AtBoot, State};
+use zoi_core::shell_profile::Found;
 use zoi_core::types::Scope;
 use zoi_plugins::extension::{Change as Changes, Extension};
 use zoi_plugins::{PluginFile, Trust};
@@ -25,7 +26,7 @@ use crate::model::{
     Picture, Shot, Software, Unfinished, Update
 };
 use crate::plan::{Choice, Offer, Part, Planned};
-use crate::reads::Held;
+use crate::reads::{Crash, Held, Mistake};
 use crate::upkeep::{
     Earlier, Kept, Left, Live, Service, Snapshots, Space, Startup, Unused,
     Upkeep
@@ -668,6 +669,37 @@ pub fn interrupt(center: &mut SoftwareCenter) {
     }
     center.history = Load::Ready(all);
     center.reads.audited = true;
+}
+
+/// Has `center` show crash reports, a mistake in the settings and a terminal
+/// that is not set up.
+pub fn trouble(center: &mut SoftwareCenter) {
+    center.reads.crashes =
+        ["2026-12-26 at 10:15 UTC", "2026-11-02 at 08:40 UTC"]
+            .map(|when| Crash {
+                file: format!("zoi-{}.zoicrash", when.replace(' ', "")),
+                when: when.to_string()
+            })
+            .to_vec();
+    center.reads.mistakes = vec![Mistake {
+        path: PathBuf::from("/home/me/.config/zoi/config.yaml"),
+        text: "paralel_jobs: there is no such setting".to_string()
+    }];
+    center.reads.terminal = Some(terminal(false));
+}
+
+/// A user's shell, set up by Zoi if it is.
+///
+/// # Panics
+///
+/// Panics if there is no zsh any more.
+#[must_use]
+pub fn terminal(found: bool) -> Found {
+    Found {
+        shell: "zsh".parse().expect("a shell"),
+        found,
+        by_zoi: found
+    }
 }
 
 /// Has `center` show software that none of the sources in use offers.

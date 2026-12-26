@@ -11501,6 +11501,7 @@ dependencies = [
  "zoi-resolver",
  "zoi-sync",
  "zoi-system",
+ "zoi-telemetry",
 ]
 
 [[package]]

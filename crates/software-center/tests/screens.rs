@@ -757,6 +757,22 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             Some("home.lua:12: '}' expected near 'packages'".to_string());
         c.go_top(View::Home, window, cx);
     });
+    shots.shot("18b-home-end", wide, |c, window, cx| {
+        testing::manage(c);
+        c.go_top(View::Home, window, cx);
+        c.scroll.scroll_to_bottom();
+    });
+    shots.shot("26b-settings-mistake", wide, |c, window, cx| {
+        testing::trouble(c);
+        c.go_top(View::Settings, window, cx);
+    });
+    shots.shot("26c-settings-reports", wide, |c, window, cx| {
+        testing::trouble(c);
+        c.personal
+            .note("telemetry_enabled", Some(serde_json::Value::Bool(true)));
+        c.go_top(View::Settings, window, cx);
+        c.scroll.scroll_to_bottom();
+    });
     shots.shot("26-settings-end", wide, |c, window, cx| {
         c.go_top(View::Settings, window, cx);
         c.scroll.scroll_to_bottom();

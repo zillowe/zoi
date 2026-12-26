@@ -134,7 +134,11 @@ pub fn change_mine(key: &str, value: Option<&Value>) -> Result<()> {
 }
 
 /// Reads a `home.lua`.
-fn read_home(path: &std::path::Path) -> Result<Value> {
+///
+/// # Errors
+///
+/// Returns an error if it cannot be read or has a mistake.
+pub fn read_home(path: &std::path::Path) -> Result<Value> {
     Ok(serde_json::to_value(zoi_system::home::load_home_lua(
         path
     )?)?)

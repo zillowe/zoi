@@ -64,6 +64,8 @@ pub mod selinux;
 /// Background services of packages, on systemd, OpenRC, launchd and
 /// Windows.
 pub mod service;
+/// The startup files of shells, where `PATH` is set.
+pub mod shell_profile;
 /// Declarative upstream sources of recipes.
 pub mod source;
 /// Sysroot and installation path management.

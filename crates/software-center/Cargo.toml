@@ -77,6 +77,7 @@ zoi-plugins.workspace = true
 zoi-resolver.workspace = true
 zoi-sync.workspace = true
 zoi-system.workspace = true
+zoi-telemetry.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true

@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
+use zoi_system::edit::same_package;
+
 use crate::model::{Category, Kind, Software};
 
 /// How many lists a catalogue remembers: the front page has two, and one is
@@ -150,12 +152,16 @@ impl Catalogue {
             .and_then(|i| self.software.get(*i))
     }
 
-    /// The software with the package name `name` (`main/btop` or `btop`).
+    /// The software with the package name `name` (`btop`, `main/btop` or
+    /// `#zoidberg@main/btop`, with a version or without).
     #[must_use]
     pub fn named(&self, name: &str) -> Option<&Software> {
         self.software
             .iter()
             .find(|s| s.name == name || s.short_source() == name)
+            .or_else(|| {
+                self.software.iter().find(|s| same_package(name, &s.source))
+            })
     }
 
     /// What passes `filter`, those with an icon first.
