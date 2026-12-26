@@ -1947,3 +1947,45 @@ fn an_installed_provider_is_one_of_the_same_registry() {
     local::write_manifest(&beta).expect("write manifest");
     assert!(!has_beta(), "it is another registry's");
 }
+
+/// The error names what failed after the transaction, also when finishing the
+/// upgrade fails as well.
+#[test]
+fn a_failed_finish_does_not_hide_other_problems() {
+    let fixture = Fixture::new(false);
+    let old = fixture.installed("tool", "1.0.0", Scope::User);
+    let new = fixture.installed("tool", "2.0.0", Scope::User);
+    // Hooks are skipped in a target without a shell.
+    zoi_core::sysroot::clear_sysroot();
+    let package = types::Package {
+        name: "tool".to_string(),
+        repo: "core".to_string(),
+        version: Some("2.0.0".to_string()),
+        hooks: Some(types::Hooks {
+            post_upgrade: Some(types::PlatformOrStringVec::StringVec(vec![
+                "exit 3".to_string(),
+            ])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let finish = |package: &types::Package, problems: &[&str]| {
+        let problems = problems.iter().map(ToString::to_string).collect();
+        let upgrades = [(old.clone(), new.clone())];
+        cmd::update::finish_upgraded(&upgrades, package, true, problems)
+    };
+
+    let error = finish(&package, &["the icon cache hook failed"])
+        .expect_err("both failed")
+        .to_string();
+    assert!(error.contains("the icon cache hook failed"), "{error}");
+    assert!(error.contains("the upgrade of 'tool'"), "{error}");
+    assert!(error.contains("2 step(s)"), "{error}");
+
+    let quiet = types::Package {
+        hooks: None,
+        ..package
+    };
+    finish(&quiet, &["the icon cache hook failed"]).expect_err("one failed");
+    finish(&quiet, &[]).expect("nothing failed");
+}

@@ -2050,16 +2050,35 @@ fn perform_transaction(
     // them.
     let problems = crate::cmd::post_transaction::run(&transaction_id, scope);
     crate::cmd::post_transaction::commit(&transaction_id)?;
+    finish_upgraded(&upgrades, new_pkg_ref, plan_json, problems)
+}
 
-    finish_upgrades(&upgrades, new_pkg_ref, plan_json)?;
-
-    if !problems.is_empty() {
-        return Err(crate::cmd::post_transaction::failure(
-            "The package was upgraded",
-            &problems
+/// Finishes the committed `upgrades` of one package to `new_pkg`, after the
+/// steps that follow a transaction, which had `problems`.
+///
+/// # Errors
+///
+/// Returns an error that names all of `problems` and why the upgrade could
+/// not be finished, if there is any of it.
+pub fn finish_upgraded(
+    upgrades: &[Replaced],
+    new_pkg: &types::Package,
+    quiet: bool,
+    mut problems: Vec<String>
+) -> Result<()> {
+    if let Err(e) = finish_upgrades(upgrades, new_pkg, quiet) {
+        problems.push(format!(
+            "could not finish the upgrade of '{}': {e:#}",
+            new_pkg.name
         ));
     }
-    Ok(())
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(crate::cmd::post_transaction::failure(
+        "The package was upgraded",
+        &problems
+    ))
 }
 
 /// Installs the dependencies an update has outside Zoi (`native:`, `pip:`,
