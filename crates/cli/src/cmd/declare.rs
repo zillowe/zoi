@@ -15,7 +15,7 @@ use colored::Colorize;
 use serde_json::Value;
 use zoi_core::progress::Code;
 use zoi_system::edit::{self, Change, File, same_package};
-use zoi_system::home::{HomeConfig, home_lua_path, parse_home_lua};
+use zoi_system::home::{home_lua_path, parse_home_lua};
 
 use crate::cmd::home_apply::{self, Edit, Job};
 
@@ -90,7 +90,8 @@ impl DeclareSubcommands {
     }
 
     /// Whether it only shows what it would do.
-    fn is_dry_run(&self) -> bool {
+    #[must_use]
+    pub fn is_dry_run(&self) -> bool {
         matches!(self, Self::Edit { dry_run: true, .. })
     }
 
@@ -400,18 +401,6 @@ pub fn run_home(command: DeclareSubcommands, yes: bool) -> Result<()> {
     }
     let text = edit::edit(File::Home, &source, &changes)?;
     let after = parse_home_lua(&text)?;
-    if dry_run {
-        return preview_home(&before, &after);
-    }
-    let differs = text != source;
-    if differs {
-        edit::write(&path, &text, 0o600)?;
-    }
-    report(&path, differs, apply, "zoi home apply");
-    if !apply {
-        return Ok(());
-    }
-
     let job = Job {
         file: &path,
         config: &after,
@@ -422,6 +411,18 @@ pub fn run_home(command: DeclareSubcommands, yes: bool) -> Result<()> {
         replace: false,
         yes
     };
+    if dry_run {
+        return home_apply::prepare(&job, true)?.preview(false);
+    }
+    let differs = text != source;
+    if differs {
+        edit::write(&path, &text, 0o600)?;
+    }
+    report(&path, differs, apply, "zoi home apply");
+    if !apply {
+        return Ok(());
+    }
+
     let done = home_apply::prepare(&job, false)
         .and_then(home_apply::Prepared::carry_out);
     match done {
@@ -435,50 +436,6 @@ pub fn run_home(command: DeclareSubcommands, yes: bool) -> Result<()> {
             }
         })
     }
-}
-
-/// Shows what going from `before` to `after` would do, changing nothing.
-///
-/// # Errors
-///
-/// Returns an error if the installed packages cannot be read.
-fn preview_home(before: &HomeConfig, after: &HomeConfig) -> Result<()> {
-    let mut lines: Vec<String> = after
-        .packages
-        .iter()
-        .filter(|new| !before.packages.iter().any(|p| same_package(p, new)))
-        .map(|new| format!("{} install {new}", "+".green()))
-        .collect();
-    lines.extend(
-        home_apply::dropped_packages(&before.packages, &after.packages)?
-            .iter()
-            .map(|old| {
-                format!(
-                    "{} remove {}",
-                    "-".red(),
-                    zoi_uninstall::unversioned_manifest_source(old)
-                )
-            })
-    );
-    if before.dotfiles != after.dotfiles {
-        lines.push(format!("{} link the dotfiles again", "~".yellow()));
-    }
-    if before.env != after.env {
-        lines.push(format!("{} set the environment again", "~".yellow()));
-    }
-    for line in &lines {
-        println!("  {line}");
-    }
-    println!(
-        "{} {}",
-        "::".bold().blue(),
-        if lines.is_empty() {
-            "There is nothing to do."
-        } else {
-            "Dry run: nothing was changed."
-        }
-    );
-    Ok(())
 }
 
 #[cfg(test)]

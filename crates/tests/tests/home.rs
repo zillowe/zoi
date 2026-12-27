@@ -402,6 +402,63 @@ fn what_the_user_changed_is_named_and_stays() {
     assert_eq!(home.read("a.zoi-bak"), "mine");
 }
 
+/// Every file below `dir` with its content, and every link with where it
+/// leads. The databases, which are opened to read them, are left out.
+fn everything(dir: &Path) -> Vec<String> {
+    let mut all: Vec<String> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(|entry| entry.expect("an entry"))
+        .filter(|entry| !entry.path().to_string_lossy().contains(".db"))
+        .map(|entry| {
+            let path = entry.path().display();
+            if entry.file_type().is_symlink() {
+                let to = fs::read_link(entry.path()).expect("a link");
+                format!("{path} -> {}", to.display())
+            } else if entry.file_type().is_file() {
+                let content = fs::read(entry.path()).expect("a file");
+                format!("{path}: {}", String::from_utf8_lossy(&content))
+            } else {
+                format!("{path}/")
+            }
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// A dry run says what an apply does, and changes nothing.
+#[test]
+fn a_dry_run_changes_nothing() {
+    let home = Home::new();
+    let (tool, other) =
+        (home.recipe("tool", "true"), home.recipe("other", "true"));
+    home.write("dots/a", "a");
+    home.write("b", "mine");
+    home.declare(&format!(
+        "packages({{ '{tool}' }}) dotfiles({{ a = '~/dots/a' }})"
+    ));
+    zoi_home(&["apply"]).expect("apply");
+    home.declare(&format!(
+        "packages({{ '{other}' }}) dotfiles({{ b = '~/dots/a' }})
+        env({{ A = '1' }})"
+    ));
+    let before = everything(&home.dir);
+    zoi_home(&["apply", "--dry-run"]).expect("dry run");
+    zoi_home(&["apply", "--dry-run", "--json"]).expect("dry run");
+    zoi_home(&["diff"]).expect("diff");
+    let after = everything(&home.dir);
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(before, after);
+    }
+    assert_eq!(before.len(), after.len(), "{after:#?}");
+    assert_eq!(installed(), ["tool"]);
+
+    // Also with a record that cannot be read.
+    home.write(".local/state/zoi/home/applied.json", "{");
+    zoi_home(&["apply", "--dry-run"]).expect("dry run");
+    assert_eq!(home.read(".local/state/zoi/home/applied.json"), "{");
+}
+
 /// `HERE` is where the repository is, also through a link to the file.
 #[test]
 fn a_repository_brings_its_files() {

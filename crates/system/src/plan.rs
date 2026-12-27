@@ -1,18 +1,21 @@
 //! What a change of configuration does, by section: the output of
 //! `zoi system apply --dry-run`, `zoi system distro build --dry-run` and
-//! `zoi system diff`.
+//! `zoi system diff`, and of the same for `zoi home`.
 //!
 //! A dry run compares `system.lua` with the system itself
 //! ([`crate::apply::apply_configuration`]); a diff compares it with another
 //! configuration ([`Plan::between`]). No password hash is ever shown.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
 
 use colored::Colorize;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use zoi_project::config::PackageSpec;
 
 use crate::config::{SystemConfig, UserConfig};
+use crate::home::HomeConfig;
 
 /// The title of the section for packages.
 pub const PACKAGES: &str = "Packages";
@@ -24,11 +27,14 @@ pub const SETTINGS: &str = "Settings";
 pub const SERVICES: &str = "Services";
 /// The title of the section for the files of a home directory.
 pub const FILES: &str = "Files";
+/// The title of the section for environment variables.
+pub const VARIABLES: &str = "Variables";
 /// The title of the section for the boot files.
 pub const BOOT: &str = "Boot";
 
 /// What happens to the thing a [`Change`] names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// It is new.
     Add,
@@ -53,7 +59,7 @@ impl Kind {
 }
 
 /// One line of a [`Section`], with the lines of a file under it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
     /// What happens.
     pub kind: Kind,
@@ -144,7 +150,7 @@ fn changed_lines(old: &str, new: &str) -> Vec<String> {
 }
 
 /// The changes to one part of the system.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Section {
     /// Its title, such as [`PACKAGES`].
     pub title: &'static str,
@@ -153,7 +159,7 @@ pub struct Section {
 }
 
 /// What a change of configuration does.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Plan {
     /// The changes, by section.
     pub sections: Vec<Section>,
@@ -198,6 +204,26 @@ impl Plan {
         plan.push(SETTINGS, declared_settings(old, new));
         plan.push(SERVICES, declared_services(old, new));
         plan.push(BOOT, declared_boot(old, new));
+        plan
+    }
+
+    /// What the `home.lua` `new` declares instead of `old`. This says nothing
+    /// about the computer. The values of secrets are left out.
+    #[must_use]
+    pub fn between_homes(old: &HomeConfig, new: &HomeConfig) -> Self {
+        let mut plan = Self::default();
+        plan.push(
+            PACKAGES,
+            listed_packages(
+                (&old.packages, &old.packages_v2),
+                (&new.packages, &new.packages_v2)
+            )
+        );
+        plan.push(
+            FILES,
+            value_changes("", &json(&old.dotfiles), &json(&new.dotfiles))
+        );
+        plan.push(VARIABLES, declared_env(&old.env, &new.env));
         plan
     }
 
@@ -317,21 +343,71 @@ fn list_changes<'a>(
     removed.chain(added).collect()
 }
 
+/// The variables of `env({...})` that differ. Secrets are only named.
+#[must_use]
+pub fn declared_env<S: BuildHasher>(
+    old: &HashMap<String, String, S>,
+    new: &HashMap<String, String, S>
+) -> Vec<Change> {
+    let shown = |env: &HashMap<String, String, S>| {
+        let shown = |value: &String| {
+            Value::String(if crate::secret::is_secret(value) {
+                "(secret)".to_string()
+            } else {
+                value.clone()
+            })
+        };
+        let env: Map<String, Value> =
+            env.iter().map(|(k, v)| (k.clone(), shown(v))).collect();
+        Value::Object(env)
+    };
+    let mut changes = value_changes("", &shown(old), &shown(new));
+    let mut other_secrets: Vec<&String> = new
+        .iter()
+        .filter(|(key, value)| {
+            old.get(*key).is_some_and(|before| {
+                before != *value
+                    && crate::secret::is_secret(before)
+                    && crate::secret::is_secret(value)
+            })
+        })
+        .map(|(key, _)| key)
+        .collect();
+    other_secrets.sort();
+    changes.extend(
+        other_secrets
+            .into_iter()
+            .map(|key| Change::update(&format!("{key}: another secret")))
+    );
+    changes
+}
+
 /// The entries of `packages({...})` that differ.
 fn declared_packages(old: &SystemConfig, new: &SystemConfig) -> Vec<Change> {
+    listed_packages(
+        (&old.packages, &old.packages_v2),
+        (&new.packages, &new.packages_v2)
+    )
+}
+
+/// The entries of `packages({...})`: the list, and the options of those
+/// written as tables.
+type Packages<'a> = (&'a Vec<String>, &'a HashMap<String, PackageSpec>);
+
+/// The entries that differ between two lists of packages.
+fn listed_packages(old: Packages, new: Packages) -> Vec<Change> {
     // Without a table of options a package has the usual ones. `None` when it
     // is not listed: the entries compared first tell that, and the version.
-    let options = |config: &SystemConfig, name: &String| {
-        let spec = config.packages_v2.get(name).cloned().or_else(|| {
-            config
-                .packages
+    let options = |(packages, tables): Packages, name: &String| {
+        let spec = tables.get(name).cloned().or_else(|| {
+            packages
                 .iter()
                 .any(|entry| {
                     entry.strip_prefix(name.as_str()).is_some_and(|version| {
                         version.is_empty() || version.starts_with('@')
                     })
                 })
-                .then(zoi_project::config::PackageSpec::default)
+                .then(PackageSpec::default)
         })?;
         let mut spec = json(&spec);
         if let Some(fields) = spec.as_object_mut() {
@@ -339,12 +415,8 @@ fn declared_packages(old: &SystemConfig, new: &SystemConfig) -> Vec<Change> {
         }
         Some(spec)
     };
-    let mut changes = list_changes(&old.packages, &new.packages);
-    let names: BTreeSet<&String> = old
-        .packages_v2
-        .keys()
-        .chain(new.packages_v2.keys())
-        .collect();
+    let mut changes = list_changes(old.0, new.0);
+    let names: BTreeSet<&String> = old.1.keys().chain(new.1.keys()).collect();
     for name in names {
         if let (Some(before), Some(after)) =
             (options(old, name), options(new, name))
@@ -556,6 +628,8 @@ pub(crate) fn declared_boot(
 /// What the sections say about two configurations.
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::config::{
         FilesystemConfig, GroupConfig, ServiceConfig, parse_system_lua
@@ -675,6 +749,37 @@ mod tests {
         let none = SystemConfig::default();
         assert_eq!(between(&none, &table), ["+ @core/a", "+ @core/ab"]);
         assert_eq!(between(&table, &none), ["- @core/a", "- @core/ab"]);
+    }
+
+    #[test]
+    fn two_homes_differ_without_showing_secrets() {
+        let home = |text: &str| {
+            crate::home::parse_home_lua_at(text, Path::new("/x/home.lua"))
+                .expect("home.lua")
+        };
+        let old = home(
+            "packages({ 'a' }) dotfiles({ a = 'x' })
+            env({ A = '1', KEY = 'ZOISEC:v1:one' })"
+        );
+        let new = home(
+            "packages({ 'b' }) dotfiles({ a = 'y' })
+            env({ B = '1', KEY = 'ZOISEC:v1:two' })"
+        );
+        let plan = Plan::between_homes(&old, &new);
+        assert_eq!(lines(&plan, PACKAGES), ["- a", "+ b"]);
+        assert_eq!(lines(&plan, FILES), ["~ a: x -> y"]);
+        assert_eq!(
+            lines(&plan, VARIABLES),
+            ["- A: 1", "+ B: 1", "~ KEY: another secret"]
+        );
+        assert!(Plan::between_homes(&old, &old).is_empty());
+        let json = serde_json::to_value(&plan).expect("JSON");
+        assert_eq!(
+            json.pointer("/sections/0/changes/0"),
+            Some(&serde_json::json!({
+                "kind": "remove", "text": "a", "lines": []
+            }))
+        );
     }
 
     #[test]

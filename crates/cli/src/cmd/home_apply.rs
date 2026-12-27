@@ -15,8 +15,10 @@ use zoi_system::edit::{Change, same_package};
 use zoi_system::home::files::{self, FilePlan, Replace, Request};
 use zoi_system::home::record::{Record, Store, joined};
 use zoi_system::home::{self, HomeConfig};
-use zoi_system::plan::{FILES, Plan};
+use zoi_system::plan::{self as changes, FILES, Plan, VARIABLES};
 use zoi_uninstall::plan::{self, asked_for};
+
+use crate::cmd::system_plan;
 
 /// What is to be carried out.
 pub struct Job<'a> {
@@ -294,6 +296,11 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         }
     }
     plan.push(FILES, files.changes());
+    let before = applied.as_ref().map(|c| c.env.clone());
+    plan.push(
+        VARIABLES,
+        changes::declared_env(&before.unwrap_or_default(), &config.env)
+    );
     plan.problems.extend(files.problems.iter().cloned());
     plan.problems.extend(files.changed.iter().map(|key| {
         format!(
@@ -330,6 +337,46 @@ impl Prepared {
             }
         );
         self.store.save(&record)
+    }
+
+    /// Shows what would be done, and changes nothing. As `json` it is for
+    /// programs, with the problems in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if something could not be done, unless it is JSON.
+    pub fn preview(mut self, json: bool) -> Result<()> {
+        system_plan::add_listed(
+            &system_plan::Listed {
+                scope: Scope::User,
+                packages: &self.install,
+                project: &user_project(&self.config, &self.install)
+            },
+            self.gone,
+            &mut self.plan
+        );
+        if json {
+            println!("{}", serde_json::to_string_pretty(&self.plan)?);
+            return Ok(());
+        }
+        self.plan.print();
+        if !self.plan.problems.is_empty() {
+            bail!(
+                "{} part(s) of the configuration cannot be carried out. \
+                 Nothing was changed.",
+                self.plan.problems.len()
+            );
+        }
+        println!(
+            "\n{} {}",
+            "::".bold().blue(),
+            if self.plan.is_empty() {
+                "Everything is as the configuration declares it."
+            } else {
+                "Dry run: nothing was changed."
+            }
+        );
+        Ok(())
     }
 
     /// Does what was decided. One part that fails does not stop the others.
@@ -388,6 +435,34 @@ impl Prepared {
         }
         Ok(problems)
     }
+}
+
+/// Shows what the `home.lua` at `path`, which declares `config`, says
+/// differently from when it was applied last.
+///
+/// # Errors
+///
+/// Returns an error if it was never applied, or if the record cannot be
+/// read.
+pub fn diff(path: &Path, config: &HomeConfig) -> Result<()> {
+    let mut record = Store::open()?.load(false)?.record;
+    let file = home::real_path(path);
+    record.take_over(&file);
+    let old = record.configs.get(&file).ok_or_else(|| {
+        anyhow!(
+            "{} was not applied yet. `zoi home apply --dry-run` shows what \
+             the first apply would change.",
+            path.display()
+        )
+    })?;
+    let plan = Plan::between_homes(old, config);
+    if plan.is_empty() {
+        println!("{} declares what was applied last.", path.display());
+    } else {
+        println!("From what was applied last to {}:", path.display());
+        plan.print();
+    }
+    Ok(())
 }
 
 /// Fails with `problems` about the file at `path`, if there are any.
@@ -477,7 +552,7 @@ fn user_project(
 /// This user's installed packages that the entries `dropped` name and those
 /// in `kept` do not. Only those the user installed: a dependency goes with
 /// what needs it.
-pub(crate) fn dropped_packages(
+fn dropped_packages(
     dropped: &[String],
     kept: &[String]
 ) -> Result<Vec<InstallManifest>> {

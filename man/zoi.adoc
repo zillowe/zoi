@@ -1057,7 +1057,7 @@ input).
 *home* _SUBCOMMAND_::
   Manage declarative user environments. Not to be run with *sudo*.
 
-*apply* [*-f*, *--file*=_FILE_] [*--replace*]::
+*apply* [*-f*, *--file*=_FILE_] [*--replace*] [*--dry-run* [*--json*]]::
   Apply the declarative user configuration (default:
   ~/.config/zoi/home.lua), holding the store lock. A real file or
   directory where a dotfile link goes is moved to _TARGET_.zoi-bak (or
@@ -1065,7 +1065,10 @@ input).
   others; the exit status is 1 then. What an earlier apply put there and
   the file no longer has is removed, if it is still as Zoi left it. Files
   you changed since stay, unless *--replace* is given or you agree; yours
-  are kept as _TARGET_.zoi-bak then.
+  are kept as _TARGET_.zoi-bak then. *--dry-run* only shows what would
+  change, with *--json* for programs.
+*diff* [*-f*, *--file*=_FILE_]:: Show what the file says differently from
+when it was applied last.
 *show*:: Print what the file declares, as JSON (without password hashes).
 *add* _PACKAGE_...:: Add packages to the file and install them.
 *remove*, *rm* _PACKAGE_...:: Remove packages from the file and uninstall

@@ -3,6 +3,8 @@
 //! This module provides commands for managing user-specific declarative
 //! configuration, including dotfiles and user-level package installations.
 
+use std::path::PathBuf;
+
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
@@ -29,7 +31,19 @@ pub enum HomeSubcommands {
         file: Option<String>,
         /// Also replace files you changed since; yours are kept as .zoi-bak
         #[arg(long)]
-        replace: bool
+        replace: bool,
+        /// Only show what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Print what would change as JSON
+        #[arg(long, requires = "dry_run")]
+        json: bool
+    },
+    /// Show what the file says differently from the last apply
+    Diff {
+        /// Path to the home configuration file
+        #[arg(short, long)]
+        file: Option<String>
     },
     /// Show or change ~/.config/zoi/home.lua
     #[command(flatten)]
@@ -41,10 +55,18 @@ impl HomeCommand {
     #[must_use]
     pub fn needs_lock(&self) -> bool {
         match &self.command {
-            HomeSubcommands::Apply { .. } => true,
-            HomeSubcommands::Declare(command) => !command.is_read_only()
+            HomeSubcommands::Apply { dry_run, .. } => !dry_run,
+            HomeSubcommands::Diff { .. } => false,
+            HomeSubcommands::Declare(command) => {
+                !command.is_read_only() && !command.is_dry_run()
+            }
         }
     }
+}
+
+/// The file that is meant: `file`, or else the user's own.
+fn path_of(file: Option<String>) -> Result<PathBuf> {
+    file.map_or_else(home_lua_path, |file| Ok(file.into()))
 }
 
 /// Refuses `sudo zoi home`: the home directory is the invoking user's then,
@@ -78,15 +100,23 @@ pub fn run(args: HomeCommand, yes: bool) -> Result<()> {
     refuse_sudo(zoi_core::utils::is_effective_root(), invoked_by.as_deref())?;
     match args.command {
         HomeSubcommands::Declare(command) => declare::run_home(command, yes)?,
-        HomeSubcommands::Apply { file, replace } => {
-            let path = match file {
-                Some(file) => file.into(),
-                None => home_lua_path()?
-            };
-            println!(
-                "Reading user configuration from {}...",
-                path.display().to_string().cyan()
-            );
+        HomeSubcommands::Diff { file } => {
+            let path = path_of(file)?;
+            home_apply::diff(&path, &load_home_lua(&path)?)?;
+        }
+        HomeSubcommands::Apply {
+            file,
+            replace,
+            dry_run,
+            json
+        } => {
+            let path = path_of(file)?;
+            if !json {
+                println!(
+                    "Reading user configuration from {}...",
+                    path.display().to_string().cyan()
+                );
+            }
             let config = load_home_lua(&path)?;
 
             let job = Job {
@@ -96,7 +126,11 @@ pub fn run(args: HomeCommand, yes: bool) -> Result<()> {
                 replace,
                 yes
             };
-            let problems = home_apply::prepare(&job, false)?.carry_out()?;
+            let prepared = home_apply::prepare(&job, dry_run)?;
+            if dry_run {
+                return prepared.preview(json);
+            }
+            let problems = prepared.carry_out()?;
             home_apply::report(&path, &problems)?;
         }
     }

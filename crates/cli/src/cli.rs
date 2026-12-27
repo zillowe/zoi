@@ -2703,6 +2703,17 @@ mod tests {
         ] {
             assert!(super::is_dry_run(&command(argv)), "{argv:?}");
         }
+        for argv in [
+            &["zoi", "home", "apply", "--dry-run"][..],
+            &["zoi", "home", "apply", "--dry-run", "--json"],
+            &["zoi", "home", "edit", "-", "--dry-run"],
+            &["zoi", "home", "diff"],
+            &["zoi", "home", "show"]
+        ] {
+            assert!(!super::needs_store_lock(&command(argv)), "{argv:?}");
+        }
+        let apply = command(&["zoi", "home", "apply"]);
+        assert!(super::needs_store_lock(&apply));
         assert!(!super::is_dry_run(&command(&["zoi", "install", "rust"])));
         let rebuild = command(&["zoi", "doctor", "--rebuild-db"]);
         assert!(super::needs_store_lock(&rebuild));

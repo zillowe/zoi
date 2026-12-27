@@ -123,6 +123,20 @@ A mistake in the file, such as wrong syntax, stops everything before anything is
 
 Run it as yourself. `sudo zoi home` is refused since Zoi 1.41.0: it mixed your home with root's records, and left files in it that belonged to root.
 
+### Looking First
+
+Since Zoi 1.41.0:
+
+```sh
+zoi home apply --dry-run         # what an apply would do to this computer
+zoi home apply --dry-run --json  # the same for programs
+zoi home diff                    # what the file says differently from the last apply
+```
+
+A dry run changes nothing. It names the packages, files and variables that would come (`+`), go (`-`) or change (`~`). The content of private files and secrets are not shown. With `--json`, `sections` has the changes (`kind` is `add`, `remove`, `change` or `note`), `warnings` what should be known, and `problems` what cannot be done; the exit status is 0 then even with problems.
+
+An apply does not update packages that are installed: use `zoi update`.
+
 ### What Is Removed
 
 Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/state/zoi/home`. When you delete an entry and apply, what it had put there goes. Only what is in the record, and still as Zoi left it, is ever removed:
@@ -153,7 +167,7 @@ zoi home unset env.EDITOR
 zoi home show                         # what the file declares, as JSON
 ```
 
-They carry out only their own change, not others you made to the file by hand since the last apply (since Zoi 1.41.0). The file is created if you have none. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file, and `edit --dry-run` only shows what the changes would do (since Zoi 1.40.0).
+They carry out only their own change, not others you made to the file by hand since the last apply (since Zoi 1.41.0). The file is created if you have none. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file, and `edit --dry-run` only shows what the changes would do (since Zoi 1.40.0), as `apply --dry-run` does.
 
 ### Shell Integration
 

@@ -258,6 +258,12 @@ pub fn encrypt_secret(plaintext: &str) -> Result<String> {
     Ok(format!("{SECRET_PREFIX}{encoded}"))
 }
 
+/// Whether `input` is an encrypted value (`ZOISEC:...`).
+#[must_use]
+pub fn is_secret(input: &str) -> bool {
+    input.starts_with(SECRET_PREFIX)
+}
+
 /// Decrypts a ZOISEC string. Returns the original plaintext or the input if
 /// it's not a secret.
 ///
@@ -266,7 +272,7 @@ pub fn encrypt_secret(plaintext: &str) -> Result<String> {
 /// Returns an error if the input carries the secret prefix but cannot be
 /// decrypted, which means there is no master key or it is another one.
 pub fn decrypt_secret(input: &str) -> Result<String> {
-    if !input.starts_with(SECRET_PREFIX) {
+    if !is_secret(input) {
         return Ok(input.to_string());
     }
 

@@ -1210,19 +1210,18 @@ pub(crate) fn system_project(
 }
 
 /// The package among `installed` that the entry `spec` of `packages({...})`
-/// asks for in system scope, whatever its version.
+/// asks for in `scope`, whatever its version.
 pub(crate) fn installed_for<'a>(
     spec: &str,
-    installed: &'a [zoi_core::types::InstallManifest]
+    installed: &'a [zoi_core::types::InstallManifest],
+    scope: zoi_core::types::Scope
 ) -> Option<&'a zoi_core::types::InstallManifest> {
     let request = zoi_resolver::resolve::PackageRequest {
         version_spec: None,
         ..zoi_resolver::resolve::parse_source_string(spec).ok()?
     };
-    let system = installed
-        .iter()
-        .filter(|m| m.scope == zoi_core::types::Scope::System);
-    asked_for(&request, system).first().copied()
+    let there = installed.iter().filter(|m| m.scope == scope);
+    asked_for(&request, there).first().copied()
 }
 
 /// The version the entry `spec` of `packages({...})` resolves to when it is
@@ -1241,7 +1240,7 @@ pub(crate) fn compare_build(
     let (pkg, version, ..) =
         zoi_resolver::resolve::resolve_package_and_version(
             spec,
-            Some(zoi_core::types::Scope::System),
+            Some(current.scope),
             true,
             yes
         )?;
@@ -1273,7 +1272,8 @@ pub fn reconcile_installed_versions(
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
     for spec in &config.packages {
-        let Some(current) = installed_for(spec, &installed) else {
+        let Some(current) = installed_for(spec, &installed, Scope::System)
+        else {
             continue;
         };
         match compare_build(spec, current, yes) {

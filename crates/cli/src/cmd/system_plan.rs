@@ -1,4 +1,5 @@
-//! What `zoi system apply --dry-run` and `zoi system diff` show. Both only
+//! What `zoi system apply --dry-run` and `zoi system diff` show, and what
+//! `zoi home apply --dry-run` says about packages. Both only
 //! read, so they run here and not in `zoid`.
 
 use std::path::Path;
@@ -8,6 +9,7 @@ use colored::Colorize;
 use zoi_core::types::{InstallManifest, Scope};
 use zoi_core::version::display_version;
 use zoi_install::resolver::{DependencyGraph, InstallNode};
+use zoi_project::config::ProjectConfig;
 use zoi_resolver::local;
 use zoi_system::apply::{apply_configuration, load_applied_state};
 use zoi_system::config::{SystemConfig, load_system_lua};
@@ -116,8 +118,12 @@ fn is_remote(spec: &str) -> bool {
 
 /// Whether `node` is the installed package `manifest`, whatever the version,
 /// or one of the sub-packages it was split into since.
-fn is_node(node: &InstallNode, manifest: &InstallManifest) -> bool {
-    manifest.scope == Scope::System
+fn is_node(
+    node: &InstallNode,
+    manifest: &InstallManifest,
+    scope: Scope
+) -> bool {
+    manifest.scope == scope
         && (manifest.sub_package == node.sub_package
             || zoi_install::split::is_piece_of(node, manifest))
         && manifest.name.eq_ignore_ascii_case(&node.pkg.name)
@@ -130,6 +136,35 @@ fn is_node(node: &InstallNode, manifest: &InstallManifest) -> bool {
 /// Puts what `config` changes about the installed packages before the other
 /// sections of `plan`.
 pub fn add_packages(config: &SystemConfig, plan: &mut Plan) {
+    add_listed(
+        &Listed {
+            scope: Scope::System,
+            packages: &config.packages,
+            project: &system_project(config)
+        },
+        undeclared_system_packages(config),
+        plan
+    );
+}
+
+/// The packages a configuration lists.
+pub(crate) struct Listed<'a> {
+    /// Where they are installed.
+    pub(crate) scope: Scope,
+    /// Their entries.
+    pub(crate) packages: &'a [String],
+    /// The configuration as a project, with their options.
+    pub(crate) project: &'a ProjectConfig
+}
+
+/// Puts what `listed` changes about the installed packages, and that those
+/// in `gone` go, before the other sections of `plan`.
+pub(crate) fn add_listed(
+    listed: &Listed,
+    gone: Vec<InstallManifest>,
+    plan: &mut Plan
+) {
+    let scope = listed.scope;
     let mut changes = Vec::new();
     let installed = match local::get_installed_packages() {
         Ok(mut installed) => {
@@ -144,8 +179,8 @@ pub fn add_packages(config: &SystemConfig, plan: &mut Plan) {
     };
 
     let mut missing = Vec::new();
-    for spec in &config.packages {
-        let current = installed_for(spec, &installed);
+    for spec in listed.packages {
+        let current = installed_for(spec, &installed, scope);
         match current {
             _ if is_remote(spec) => changes.push(if current.is_some() {
                 Change::note(&format!(
@@ -161,6 +196,18 @@ pub fn add_packages(config: &SystemConfig, plan: &mut Plan) {
             None => missing.push(spec.clone()),
             Some(current) => match compare_build(spec, current, true) {
                 Ok(None) => {}
+                // An apply updates the system, but not what a user has. A
+                // recipe in a file is the only way to update its package.
+                Ok(Some((_, wanted)))
+                    if scope == Scope::User
+                        && current.registry_handle != "local" =>
+                {
+                    plan.warnings.push(format!(
+                        "{spec}: {} is installed, and there is {wanted}: `zoi \
+                         update` updates it",
+                        shown_version(current)
+                    ));
+                }
                 Ok(Some((true, wanted))) => {
                     changes.push(Change::update(&format!(
                         "{spec}: {} -> {wanted}",
@@ -182,32 +229,40 @@ pub fn add_packages(config: &SystemConfig, plan: &mut Plan) {
     let graph = if missing.is_empty() {
         None
     } else {
-        match missing_packages(config, &missing) {
+        match missing_packages(listed, &missing) {
             Ok((graph, external)) => {
-                changes.extend(added(&graph, &external, &installed));
+                changes.extend(added(&graph, &external, &installed, scope));
                 Some(graph)
             }
             Err(e) => {
-                plan.problems.push(format!(
-                    "Failed to install system packages: {e:#}. Nothing else \
-                     would be changed"
-                ));
+                plan.problems.push(if scope == Scope::System {
+                    format!(
+                        "Failed to install system packages: {e:#}. Nothing \
+                         else would be changed"
+                    )
+                } else {
+                    format!("The packages cannot be installed: {e:#}")
+                });
                 None
             }
         }
     };
-    if !changes.is_empty() {
+    if !changes.is_empty() && scope == Scope::System {
         changes.push(Change::note(
             "The other sections are compared with what is installed now: \
              these packages can bring users, groups and services of their own."
         ));
     }
 
-    let gone = undeclared_system_packages(config);
     if !gone.is_empty() {
         match Installed::new(installed) {
             Ok(installed) => {
-                changes.extend(removed(&installed, gone, graph.as_ref()));
+                changes.extend(removed(
+                    &installed,
+                    gone,
+                    graph.as_ref(),
+                    scope
+                ));
             }
             Err(e) => plan.problems.push(format!(
                 "Cannot tell which packages can be removed: {e:#}"
@@ -228,22 +283,22 @@ fn shown_version(manifest: &InstallManifest) -> String {
     display_version(manifest.epoch, &manifest.version, &manifest.revision)
 }
 
-/// Resolves the entries `missing` of `config` with their dependencies, as
+/// Resolves the entries `missing` of `listed` with their dependencies, as
 /// installing them does. The second value is what other package managers
 /// would install.
 fn missing_packages(
-    config: &SystemConfig,
+    listed: &Listed,
     missing: &[String]
 ) -> Result<(DependencyGraph, Vec<String>)> {
     zoi_install::resolver::resolve_dependency_graph(
         missing,
-        Some(Scope::System),
+        Some(listed.scope),
         false,
         true,
         false,
         None,
         true,
-        Some(system_project(config))
+        Some(listed.project.clone())
     )
 }
 
@@ -252,12 +307,13 @@ fn missing_packages(
 fn added(
     graph: &DependencyGraph,
     external: &[String],
-    installed: &[InstallManifest]
+    installed: &[InstallManifest],
+    scope: Scope
 ) -> Vec<Change> {
     let mut lines: Vec<String> = graph
         .nodes
         .values()
-        .filter(|node| !installed.iter().any(|m| is_node(node, m)))
+        .filter(|node| !installed.iter().any(|m| is_node(node, m, scope)))
         .map(|node| {
             let sub = node
                 .sub_package
@@ -283,11 +339,15 @@ fn added(
 fn removed(
     installed: &Installed,
     gone: Vec<InstallManifest>,
-    graph: Option<&DependencyGraph>
+    graph: Option<&DependencyGraph>,
+    scope: Scope
 ) -> Vec<Change> {
     let needed_anew = |manifest: &InstallManifest| {
         graph.is_some_and(|graph| {
-            graph.nodes.values().any(|node| is_node(node, manifest))
+            graph
+                .nodes
+                .values()
+                .any(|node| is_node(node, manifest, scope))
         })
     };
     let (needed, mut going): (Vec<_>, Vec<_>) =
