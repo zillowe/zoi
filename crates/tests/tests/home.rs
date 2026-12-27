@@ -1019,6 +1019,78 @@ fn the_real_gsettings_takes_our_values() {
     assert_eq!(get("clock-show-date"), "true");
 }
 
+/// `flatpak` as far as these tests need it: an application is a file in
+/// `$STATE/user` or `$STATE/system`.
+const FLATPAK: &str = r#"#!/bin/sh
+case "$1 $2" in
+"list --"*) ls "$STATE/${2#--}" ;;
+"remotes --user") cat "$STATE/remotes" ;;
+"remote-add --user")
+    grep -q '^GPGKey=' "$5" || exit 1
+    printf '%s\thttps://dl.flathub.org/repo/\tuser\n' "$4" >> "$STATE/remotes" ;;
+"install -y")
+    case $6 in *Broken) exit 1 ;; esac
+    [ "$3 $4 $5" = "--user --app flathub" ] && touch "$STATE/user/$6" ;;
+"uninstall -y")
+    [ "$3 $4" = "--user --app" ] && rm "$STATE/user/$5" ;;
+*) exit 1 ;;
+esac
+"#;
+
+/// Applications come from Flathub, and only those Zoi installed go.
+#[test]
+fn flatpak_applications_come_and_go() {
+    let home = Home::new().with_systemd();
+    let program = home.write("state/bin/flatpak", FLATPAK);
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    home.write("state/remotes", "");
+    home.write("state/system/org.zt.Everyone", "");
+    home.write("state/user/org.zt.Mine", "");
+    let apps = || {
+        let mut names: Vec<String> = fs::read_dir(home.path("state/user"))
+            .expect("folder")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    home.declare(
+        "packages({
+            'flatpak:org.zt.New', 'flatpak:org.zt.Mine',
+            'flatpak:org.zt.Everyone'
+        })"
+    );
+    zoi_home(&["apply", "--dry-run"]).expect("preview");
+    assert_eq!(apps(), ["org.zt.Mine"]);
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(apps(), ["org.zt.Mine", "org.zt.New"]);
+    zoi_home(&["add", "flatpak:org.zt.Broken"]).expect_err("broken");
+    assert!(!home.read(".config/zoi/home.lua").contains("Broken"));
+    zoi_home(&["add", "flatpak:org.zt.Other"]).expect("add");
+    zoi_home(&["remove", "flatpak:org.zt.Other"]).expect("remove");
+    assert_eq!(apps(), ["org.zt.Mine", "org.zt.New"]);
+
+    // None goes while one cannot come.
+    home.declare("packages({ 'flatpak:org.zt.Broken' })");
+    zoi_home(&["apply"]).expect_err("broken");
+    assert_eq!(apps(), ["org.zt.Mine", "org.zt.New"]);
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(apps(), ["org.zt.Mine"]);
+
+    // Another source by that name is not used.
+    home.write(
+        "state/remotes",
+        "flathub\thttps://example.org/repo/\tuser\n"
+    );
+    home.declare("packages({ 'flatpak:org.zt.New' })");
+    let error = zoi_home(&["apply"]).expect_err("not Flathub").to_string();
+    assert!(error.contains("not Flathub"), "{error}");
+    assert_eq!(apps(), ["org.zt.Mine"]);
+}
+
 /// `HERE` is where the repository is, also through a link to the file.
 #[test]
 fn a_repository_brings_its_files() {

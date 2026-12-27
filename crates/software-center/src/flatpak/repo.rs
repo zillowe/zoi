@@ -6,14 +6,11 @@ use std::io::Read as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::Engine as _;
+use zoi_system::home::flatpak::FLATHUB_FILE;
 
 use super::is_name;
 use super::known::FLATHUB;
 use crate::process::plain;
-
-/// Flathub's own file. Its key is there too, so that it does not matter who
-/// answers for Flathub's address.
-const FLATHUB_FILE: &str = include_str!("../../data/flathub.flatpakrepo");
 
 /// Where that is from.
 pub const FLATHUB_SOURCE: &str =

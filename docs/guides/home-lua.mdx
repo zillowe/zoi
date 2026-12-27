@@ -35,6 +35,8 @@ packages({
 })
 ```
 
+Since Zoi 1.41.0, `"flatpak:org.gimp.GIMP"` installs an application from [Flathub](https://flathub.org) for you alone, without root; before, for everyone. Flatpak has to be installed. If Flathub is not set up for you, Zoi adds it, with the signing key that comes with Zoi. An application that is there already, for you or for everyone, is left as it is. When the entry goes, Zoi uninstalls the application if it had installed it for this file. What the application kept in `~/.var/app` stays, and so do runtimes nothing needs any more: `flatpak uninstall --unused` removes those. `flatpak update` updates applications, not `zoi home apply`.
+
 ---
 
 ### `dotfiles(table)`
@@ -273,6 +275,7 @@ Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/
 - **Services**: see [`services`](#servicestable).
 - **Desktop settings**: they go back to what they were: see [`desktop`](#desktoptable).
 - **The files with the variables**, and the lines that load them, with the last variable.
+- **Flatpak applications**, if Zoi installed them for this file. Their data stays.
 - **Packages of other managers**, such as `cargo:ripgrep`, stay, as something else may need them. Zoi names the command that removes them.
 
 If you changed a link or file Zoi had put there, it stays yours. While `home.lua` still has it, Zoi asks whether to replace it. Without a terminal, or with `-y`, it stays and is reported. `zoi home apply --replace` replaces all such files; yours are kept as `.zoi-bak`.

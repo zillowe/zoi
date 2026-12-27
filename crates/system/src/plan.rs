@@ -33,6 +33,9 @@ pub const FILES: &str = "Files";
 /// The title of the section for environment variables.
 pub const VARIABLES: &str = "Variables";
 
+/// The title of the section about applications from Flathub.
+pub const FLATPAK: &str = "Flatpak";
+
 /// The title of the section about settings of the desktop.
 pub const DESKTOP: &str = "Desktop";
 /// The title of the section for the boot files.

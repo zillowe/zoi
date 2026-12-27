@@ -15,12 +15,13 @@ use zoi_system::edit::{Change, same_package};
 use zoi_system::home::desktop::{self, DesktopPlan};
 use zoi_system::home::env::Places;
 use zoi_system::home::files::{self, FilePlan, Replace, Request, Want};
+use zoi_system::home::flatpak::{self, FlatpakPlan};
 use zoi_system::home::generations::Generations;
 use zoi_system::home::record::{Record, State, Store, joined};
 use zoi_system::home::services::{self, ServicePlan};
 use zoi_system::home::{self, HomeConfig};
 use zoi_system::plan::{
-    self as changes, DESKTOP, FILES, Plan, SERVICES, VARIABLES
+    self as changes, DESKTOP, FILES, FLATPAK, Plan, SERVICES, VARIABLES
 };
 use zoi_uninstall::plan::{self, asked_for};
 
@@ -230,6 +231,8 @@ pub struct Prepared {
     pub install: Vec<String>,
     /// The packages that go.
     pub gone: Vec<InstallManifest>,
+    /// What is done with Flatpak applications.
+    flatpaks: FlatpakPlan,
     /// What is done with files.
     files: FilePlan,
     /// What is done with the startup files of shells.
@@ -311,6 +314,31 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
     };
 
     let kept = joined(&config.packages, &elsewhere);
+    // Flatpak's go another way than those of the other managers.
+    let (apps, install): (Vec<String>, Vec<String>) = install
+        .into_iter()
+        .partition(|entry| flatpak::id_of(entry).is_some());
+    let is_flatpak = |list: &[String], id: &str| {
+        list.iter().any(|p| flatpak::id_of(p) == Some(id))
+    };
+    let gone_apps: Vec<&str> = record
+        .flatpaks
+        .iter()
+        .filter(|entry| {
+            entry.by == file
+                && !is_flatpak(&kept, &entry.id)
+                && (matches!(touched, Touched::All)
+                    || is_flatpak(&dropped, &entry.id))
+        })
+        .map(|entry| entry.id.as_str())
+        .collect();
+    let apps: Vec<&str> = apps
+        .iter()
+        .filter_map(|entry| flatpak::id_of(entry))
+        .collect();
+    let flatpaks = flatpak::plan(&apps, &gone_apps);
+    plan.push(FLATPAK, flatpaks.changes());
+    plan.problems.extend(flatpaks.problems.iter().cloned());
     let gone = dropped_packages(&dropped, &kept)?;
     plan.warnings.extend(
         only_in(&dropped, &kept)
@@ -454,6 +482,7 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         config,
         install,
         gone,
+        flatpaks,
         files,
         lines,
         services,
@@ -591,12 +620,20 @@ impl Prepared {
         self.files.announce(&mut self.record);
         self.lines.announce(&mut self.record.shell_lines);
         self.services.announce(&mut self.record);
+        self.flatpaks
+            .announce(&self.file, &mut self.record.flatpaks);
         self.desktop.announce(&mut self.record);
         let all = joined(&self.config.packages, &self.listed);
         self.save(all.clone())
             .context("What Zoi does cannot be recorded, so nothing was done")?;
 
         let installed = install_user_packages(&self.config, &self.install);
+        let apps = self.flatpaks.install(&mut self.record.flatpaks);
+        let installed = match (installed, apps) {
+            (Err(e), Err(apps)) => Err(anyhow!("{e:#}\n{apps:#}")),
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(())) => Ok(())
+        };
         let all_installed = installed.is_ok();
         if let Err(e) = installed {
             if self.is_edit {
@@ -622,7 +659,9 @@ impl Prepared {
         problems.extend(self.desktop.carry_out(&mut self.record));
 
         let mut all_removed = true;
-        if !self.gone.is_empty() && !all_installed {
+        let has_gone =
+            !self.gone.is_empty() || !self.flatpaks.remove.is_empty();
+        if has_gone && !all_installed {
             all_removed = false;
             problems.push(
                 "No package is removed, as others could not be installed"
@@ -635,6 +674,7 @@ impl Prepared {
                 all_removed = false;
                 problems.push(format!("Failed to remove {package}: {e:#}"));
             }
+            problems.extend(self.flatpaks.remove(&mut self.record.flatpaks));
         }
         // What is still to be removed is not forgotten.
         let packages = if all_removed {
@@ -917,6 +957,9 @@ fn external(entry: &str) -> Option<(&str, &str)> {
 /// What to say when `entry` is of another package manager and no longer
 /// listed. Zoi cannot tell who else uses it, so it does not remove it.
 fn left_installed(entry: &str) -> Option<String> {
+    if flatpak::id_of(entry).is_some() {
+        return None;
+    }
     let (manager, package) = external(entry)?;
     let command = zoi_deps::MANAGERS
         .get(manager)?
@@ -937,7 +980,10 @@ mod tests {
     fn another_managers_package_is_named_with_its_command() {
         let said = left_installed("cargo:ripgrep").expect("cargo's");
         assert!(said.ends_with("cargo uninstall ripgrep"), "{said}");
-        for entry in ["@core/bat", "gcc:libs", "/tmp/a.pkg.lua"] {
+        // Zoi knows whether it installed one of Flatpak's.
+        for entry in
+            ["@core/bat", "gcc:libs", "/tmp/a.pkg.lua", "flatpak:org.a.B"]
+        {
             assert!(left_installed(entry).is_none(), "{entry}");
         }
     }

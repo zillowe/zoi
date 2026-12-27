@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::HomeConfig;
 use super::desktop::SettingEntry;
+use super::flatpak::FlatpakEntry;
 use super::services::ServiceEntry;
 
 /// The version of the record this Zoi writes, and the newest it reads.
@@ -121,7 +122,10 @@ pub struct Record {
     pub services: BTreeMap<String, ServiceEntry>,
     /// The settings of the desktop.
     #[serde(default)]
-    pub settings: Vec<SettingEntry>
+    pub settings: Vec<SettingEntry>,
+    /// The Flatpak applications Zoi installed.
+    #[serde(default)]
+    pub flatpaks: Vec<FlatpakEntry>
 }
 
 /// Whether what the file `by` declared belongs to `file` now: it is the same
@@ -143,7 +147,8 @@ impl Record {
         }
         let services = self.services.values_mut().map(|entry| &mut entry.by);
         let settings = self.settings.iter_mut().map(|entry| &mut entry.by);
-        for by in services.chain(settings) {
+        let flatpaks = self.flatpaks.iter_mut().map(|entry| &mut entry.by);
+        for by in services.chain(settings).chain(flatpaks) {
             if by != file && is_taken_over(by, file) {
                 *by = file.to_path_buf();
             }

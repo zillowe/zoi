@@ -13,6 +13,7 @@ pub mod desktop;
 pub mod dotfile;
 pub mod env;
 pub mod files;
+pub mod flatpak;
 pub mod generations;
 pub mod record;
 pub mod services;
