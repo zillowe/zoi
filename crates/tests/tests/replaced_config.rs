@@ -1333,6 +1333,72 @@ fn a_package_that_was_split_is_updated_and_comes_back() {
     }
 }
 
+/// An undo that is killed once the package is back in one piece, before its
+/// sub-packages are cleared away, does that when it runs again.
+#[test]
+fn an_interrupted_undo_clears_the_parts_away() {
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/app");
+    let whole = build_of("acl");
+    fixture.publish_split();
+    update_all();
+    assert_split();
+    let pieces = [build_of("acl:libs"), build_of("acl:main")];
+    // What the undo does before it is killed.
+    let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+        &[format!("#{REGISTRY}@core/acl@1.0.0-1")],
+        Some(Scope::User),
+        true,
+        true,
+        false,
+        None,
+        true,
+        None
+    )
+    .expect("resolves");
+    let plan =
+        zoi_install::plan::create_install_plan(&graph.nodes, None, false)
+            .expect("plan");
+    let (id, node) = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| node.sub_package.is_none())
+        .expect("the old build");
+    let mut node = node.clone();
+    node.pkg.backup.clone_from(&whole.backup);
+    let action = plan.get(id).expect("its action");
+    let prepared = zoi_install::installer::prepare_node(
+        &node, action, None, None, false, false
+    )
+    .expect("prepared");
+    zoi_install::file_conflicts::settle(&prepared.archive_path);
+    zoi_install::installer::install_prepared_node(
+        &node, &prepared, None, true, true, true, false
+    )
+    .expect("installs");
+    assert_eq!(installed(), ["acl", "app"]);
+    assert_eq!(read(ADDED).as_deref(), Some("2"), "it is cleared later");
+
+    cmd::transaction::undo(None, false, true).expect("undone");
+
+    assert_whole(DEFAULT);
+    let store = local::get_package_version_dir(
+        whole.scope,
+        &whole.registry_handle,
+        &whole.repo,
+        &whole.name,
+        "2.0.0-1"
+    )
+    .expect("directory");
+    assert!(!store.exists(), "nothing of the split build is left");
+    for piece in pieces {
+        assert!(!zoi_core::recorder::is_recorded(&piece).expect("record"));
+    }
+    update_all();
+    assert_split();
+}
+
 /// An update that fails after the package was split puts everything back.
 #[test]
 fn a_failed_update_puts_a_package_that_was_split_back() {

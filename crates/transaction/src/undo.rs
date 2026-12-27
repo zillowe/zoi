@@ -34,7 +34,10 @@ pub(crate) enum Step<'a> {
         /// The build to have.
         old: &'a types::InstallManifest,
         /// The same build, as installed.
-        build: Box<types::InstallManifest>
+        build: Box<types::InstallManifest>,
+        /// The sub-packages it was split into, of which something can be
+        /// left: an undo that was interrupted put this build back.
+        pieces: Vec<types::InstallManifest>
     },
     /// This build is in the store: it is activated.
     Activate {
@@ -186,6 +189,9 @@ pub(crate) fn plan<'a>(
         let damaged = removed && !is_intact(old);
         match restore(old, current, damaged, &restored, &mut found) {
             Ok(mut step) => {
+                if matches!(step, Step::Keep { .. }) {
+                    pieces = pieces_of(operations, old);
+                }
                 step.set_pieces(pieces);
                 put_back.push(old);
                 steps.push(step);
@@ -217,6 +223,25 @@ fn installed_pieces(
     let mut installed = local::get_installed_manifests_in_scope(whole.scope)?;
     installed.retain(|m| split::is_piece_of_installed(m, whole));
     Ok(installed)
+}
+
+/// The sub-packages that `operations` replaced the package `whole` with. They
+/// do not count as installed once it is back in one piece.
+fn pieces_of(
+    operations: &[&types::TransactionOperation],
+    whole: &types::InstallManifest
+) -> Vec<types::InstallManifest> {
+    operations
+        .iter()
+        .filter_map(|operation| match operation {
+            types::TransactionOperation::Upgrade { new_manifest, .. } => {
+                Some(&**new_manifest)
+            }
+            _ => None
+        })
+        .filter(|new| split::is_piece_of_installed(new, whole))
+        .cloned()
+        .collect()
 }
 
 /// Why `old` cannot be put back, as a line of [`cannot_undo`].
@@ -300,7 +325,11 @@ fn restore<'a>(
     let current = match current {
         Some(build) if uninstall::same_build(&build, old) => {
             if !damaged {
-                return Ok(Step::Keep { old, build });
+                return Ok(Step::Keep {
+                    old,
+                    build,
+                    pieces: Vec::new()
+                });
             }
             None
         }
@@ -643,8 +672,9 @@ impl Step<'_> {
     /// Has the build this step puts back take the place of `installed`, the
     /// sub-packages the package was split into.
     fn set_pieces(&mut self, installed: Vec<types::InstallManifest>) {
-        if let Self::Activate { pieces, .. } | Self::Reinstall { pieces, .. } =
-            self
+        if let Self::Keep { pieces, .. }
+        | Self::Activate { pieces, .. }
+        | Self::Reinstall { pieces, .. } = self
         {
             *pieces = installed;
         }
@@ -721,12 +751,19 @@ impl Step<'_> {
                 uninstall::rollback_install(manifest, false)?;
                 return Ok(Vec::new());
             }
-            Self::Keep { old, mut build } => {
+            Self::Keep {
+                old,
+                mut build,
+                pieces
+            } => {
                 if !zoi_core::utils::system_scope_needs_escalation(old.scope) {
                     build.reason.clone_from(&old.reason);
                     uninstall::activate_stored_manifest(&build, true)?;
                 }
-                return Ok(Vec::new());
+                return Ok(pieces
+                    .into_iter()
+                    .map(|piece| (piece, old.clone()))
+                    .collect());
             }
             Self::Activate {
                 old,
