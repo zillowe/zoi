@@ -258,22 +258,17 @@ fn run_for(mut args: BuildCommand, several: bool) -> Result<()> {
             temp.path().display()
         );
 
-        // Create ZoiOS marker so Zoi uses /usr/bin instead of /usr/local/bin
-        // This ensures the root package and build deps land where bwrap expects
-        // them.
-        let etc_dir = temp.path().join("etc");
-        std::fs::create_dir_all(&etc_dir)?;
-        std::fs::write(
-            etc_dir.join("os-release"),
-            "ID=zoios\nID_LIKE=zoios\n"
-        )?;
-
-        crate::pkg::sysroot::set_sysroot(temp.path().to_path_buf());
+        _pure_guard = Some(PureEnvGuard);
+        // Makes it the sysroot, marked as ZoiOS so that Zoi uses /usr/bin
+        // instead of /usr/local/bin: the root package and build deps land
+        // where bwrap expects them. The mark is no /etc/os-release, which a
+        // dependency may bring and would then collide with.
+        zoi_system::distro::initialize_zoios_marker(temp.path(), false)?;
+        let sysroot = temp.path().to_path_buf();
         // From here on, no dependency (including nested build dependencies
         // of source-built Zoi packages) may be installed by a host package
         // manager. Cleared again, with the sysroot, when the guard drops.
         crate::pkg::sysroot::set_host_managers_denied(true);
-        _pure_guard = Some(PureEnvGuard);
         _temp_root = Some(temp);
 
         // The sysroot starts without a registry: packages would still be
@@ -311,6 +306,9 @@ fn run_for(mut args: BuildCommand, several: bool) -> Result<()> {
             Some(&args.root_package),
             args.verbose
         )?;
+        // What the build finds is the packages' /etc/os-release, or else the
+        // mark in its place.
+        zoi_system::distro::finalize_zoios_marker(&sysroot, false)?;
 
         // Everything else, including bundling the `.zsa` (whose `prepare()`
         // fetches, patches and vendors the sources) and the tests, runs

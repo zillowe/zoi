@@ -419,3 +419,122 @@ fn secrets_need_a_name_and_an_existing_file() {
         assert!(parse(wrong.clone()).is_err(), "{wrong}");
     }
 }
+
+/// What a pure build found at each step.
+#[cfg(target_os = "linux")]
+struct Found {
+    /// `SYSTEM.DISTRO` for the first recipe, in the empty sysroot.
+    distro: String,
+    /// The sysroot's `/etc/os-release` when the build starts.
+    os_release: String,
+    /// The programs in the sysroot's `/usr/bin` then.
+    programs: Vec<String>
+}
+
+/// Runs a pure build whose base environment is a package with a program,
+/// and with the `/etc/os-release` `ships`, if any. Its `bwrap` only tells
+/// what it finds in the sysroot.
+#[cfg(target_os = "linux")]
+fn pure_build_on_a_base(ships: Option<&str>) -> Found {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    sysroot::clear_sysroot();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("path");
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let bwrap = bin.join("bwrap");
+    let script = r#"#!/bin/sh
+for dir; do
+    case $dir in
+        /?*) ;;
+        *) continue ;;
+    esac
+    if [ -e "$dir/etc/zoi" ] && [ -f "$dir/etc/os-release" ]; then
+        cat "$dir/etc/os-release" > 'ROOT/os-release'
+        ls "$dir/usr/bin" > 'ROOT/programs'
+    fi
+done
+exit 1
+"#;
+    fs::write(&bwrap, script.replace("ROOT", &root.to_string_lossy()))
+        .expect("bwrap");
+    fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    let path = std::env::var("PATH").unwrap_or_default();
+    ctx.set_env_var("PATH", format!("{}:{path}", bin.display()));
+    ctx.set_env_var("HOME", root.join("home"));
+    sync_host_registry();
+
+    let base = root.join("base.pkg.lua");
+    let recipe = r#"metadata({
+    name = "base", repo = "core", version = "1.0.0",
+    description = "test fixture", types = { "source" },
+    maintainer = { name = "test", email = "test" },
+    bins = { "basetool" }
+})
+function build()
+    cmd("echo " .. tostring(SYSTEM.DISTRO) .. " > 'ROOT/distro'")
+    cmd("printf '#!/bin/sh\\n' > basetool && chmod 755 basetool")
+    cmd("printf '%s' 'SHIPS' > os-release")
+end
+function package()
+    zcp("basetool", "${pkgstore}/bin/basetool")
+    INSTALL
+end
+"#;
+    let install = if ships.is_some() {
+        r#"zcp("os-release", "${usrroot}/etc/os-release")"#
+    } else {
+        ""
+    };
+    let recipe = recipe
+        .replace("ROOT", &root.to_string_lossy())
+        .replace("SHIPS", ships.unwrap_or_default())
+        .replace("INSTALL", install);
+    fs::write(&base, recipe).expect("recipe");
+    let mut args = pure_args(write_package(&root, &[]));
+    args.root_package = format!("zoi:{}", base.display());
+    args.platform = vec!["current".to_string()];
+    args.output_dir = Some(root.join("out"));
+
+    let error = run(args).expect_err("nothing was built");
+    assert_pure_state_cleared();
+    let read = |name: &str| {
+        fs::read_to_string(root.join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}: {error:#}"))
+    };
+    Found {
+        distro: read("distro").trim().to_string(),
+        os_release: read("os-release"),
+        programs: read("programs").lines().map(str::to_string).collect()
+    }
+}
+
+/// `/etc/os-release` belongs to a package of the distribution: one in the
+/// build environment installs its own, with nothing in its way. Until then
+/// the empty root counts as `ZoiOS`.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pure_build_has_the_os_release_of_its_packages() {
+    let found = pure_build_on_a_base(Some("ID=parlex"));
+    assert_eq!(found.distro, "zoios");
+    assert_eq!(found.os_release, "ID=parlex");
+    assert_eq!(found.programs, ["basetool"]);
+}
+
+/// Without such a package, the environment still says that it is `ZoiOS`,
+/// from the first recipe to the build.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pure_build_is_on_zoios_without_an_os_release() {
+    let found = pure_build_on_a_base(None);
+    assert_eq!(found.distro, "zoios");
+    assert!(
+        found.os_release.contains("ID=zoios\n"),
+        "{}",
+        found.os_release
+    );
+    assert_eq!(found.programs, ["basetool"]);
+}
