@@ -11,10 +11,10 @@ use serde_json::Value;
 
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::form::{self, Field, Group, Takes, Target};
-use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, link, list, panel, pill, pills, row, text
 };
+use crate::{machine, theme};
 
 /// The most packages listed.
 const PACKAGES: usize = 400;
@@ -115,6 +115,28 @@ impl SoftwareCenter {
                     .collect();
                 pills(all).into_any_element()
             }
+            Takes::Open => row()
+                .gap(px(12.))
+                .flex_shrink_0()
+                .child(
+                    text(field.shown(), 14., theme::secondary_foreground())
+                        .max_w(px(230.))
+                        .truncate()
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("open-{id}")),
+                        "Open the file",
+                        Look::Open
+                    )
+                    .aria_label(format!("Open the file with {}", field.title))
+                    .on_click(|_, _, cx| {
+                        if let Some(file) = machine::home_file() {
+                            cx.open_with_system(&file);
+                        }
+                    })
+                )
+                .into_any_element(),
             takes => {
                 let shown = match takes {
                     Takes::Choice(choices) => choices

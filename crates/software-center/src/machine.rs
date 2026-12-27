@@ -9,6 +9,9 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 use zoi_core::config_settings::{self as settings, Kind, SETTINGS, Setting};
 use zoi_core::types::Config;
+use zoi_system::home::desktop::{Desktop, name_of};
+use zoi_system::home::dotfile::Dotfile;
+use zoi_system::home::services::HomeService;
 
 use crate::form::{Field, Group, Takes, Target};
 
@@ -38,7 +41,10 @@ pub struct Personal {
 /// A `home.lua` that declares nothing.
 #[must_use]
 pub fn empty_home() -> Value {
-    json!({"packages": [], "dotfiles": {}, "env": {}})
+    json!({
+        "packages": [], "dotfiles": {}, "env": {}, "services": {},
+        "desktop": {}
+    })
 }
 
 /// Where the user's `home.lua` is, or would be.
@@ -239,6 +245,92 @@ impl Maker<'_> {
         }
     }
 
+    /// `block`'s entry `name`, if it is one of these.
+    fn entry<T: serde::de::DeserializeOwned>(
+        &self,
+        block: &str,
+        name: &str
+    ) -> Option<T> {
+        let value = self.now.get(block)?.get(name)?;
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    /// The dotfiles of a `home.lua`: where a link leads can be changed, the
+    /// rest is in the file.
+    fn dotfiles(&self) -> Vec<Field> {
+        const BLOCK: &str = "dotfiles";
+        self.names(BLOCK)
+            .iter()
+            .map(|name| match self.entry::<Dotfile>(BLOCK, name) {
+                Some(dotfile @ Dotfile::Table(_)) => {
+                    if dotfile.link().is_some() {
+                        let path = [BLOCK, name, "source"];
+                        return self.field(&path, name, "", Takes::Text);
+                    }
+                    Field {
+                        value: dotfile.origin().into(),
+                        ..self.field(&[BLOCK, name], name, "", Takes::Open)
+                    }
+                }
+                _ => self.field(&[BLOCK, name], name, "", Takes::Text)
+            })
+            .collect()
+    }
+
+    /// The services of a `home.lua`.
+    fn services(&self) -> Vec<Field> {
+        const BLOCK: &str = "services";
+        self.names(BLOCK)
+            .iter()
+            .map(|name| {
+                let service: HomeService =
+                    self.entry(BLOCK, name).unwrap_or_default();
+                let about = service.run.clone().unwrap_or_default();
+                Field {
+                    // It can be on without a word about that.
+                    value: service.is_enabled().into(),
+                    ..self.field(
+                        &[BLOCK, name, "enable"],
+                        name,
+                        &about,
+                        Takes::Switch
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// The desktop's settings of a `home.lua`.
+    fn desktop(&self) -> Vec<Field> {
+        let desktop: Desktop = self
+            .now
+            .get("desktop")
+            .and_then(|block| serde_json::from_value(block.clone()).ok())
+            .unwrap_or_default();
+        desktop
+            .settings()
+            .into_iter()
+            .map(|(place, written)| {
+                let mut path = vec!["desktop"];
+                path.extend(place.iter().map(String::as_str));
+                let field =
+                    self.field(&path, &name_of(&place), "", Takes::Text);
+                match field.value {
+                    Value::Bool(_) => Field {
+                        takes: Takes::Switch,
+                        ..field
+                    },
+                    Value::String(_) => field,
+                    _ => Field {
+                        takes: Takes::Open,
+                        value: written.into(),
+                        ..field
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// The names in the block `block`, in order.
     fn names(&self, block: &str) -> Vec<String> {
         let mut names: Vec<String> = match self.now.get(block) {
@@ -389,30 +481,46 @@ pub fn home(now: &Value) -> Vec<Group> {
         target: Target::Home,
         now
     };
-    let entries = |block: &'static str| {
-        make.names(block)
-            .iter()
-            .map(|name| make.field(&[block, name], name, "", Takes::Text))
-            .collect()
+    let desktop = Group {
+        title: "Desktop".to_string(),
+        about: "Settings of GNOME and KDE.".to_string(),
+        fields: make.desktop(),
+        ..Group::default()
     };
-    vec![
+    let mut groups = vec![
         Group {
             title: "Dotfiles".to_string(),
             about: "Files in your home folder that lead to where you keep \
-                    them."
+                    them, or that Zoi writes."
                 .to_string(),
-            fields: entries("dotfiles"),
+            fields: make.dotfiles(),
             adds: Some(("dotfiles", "Add a dotfile")),
             ..Group::default()
         },
         Group {
             title: "Environment".to_string(),
             about: "Variables for your shell.".to_string(),
-            fields: entries("env"),
+            fields: make
+                .names("env")
+                .iter()
+                .map(|name| make.field(&["env", name], name, "", Takes::Text))
+                .collect(),
             adds: Some(("env", "Add a variable")),
             ..Group::default()
         },
-    ]
+        Group {
+            title: "Background services".to_string(),
+            about: "What runs while you are logged in.".to_string(),
+            fields: make.services(),
+            adds: Some(("services", "Add a service")),
+            ..Group::default()
+        },
+    ];
+    // Nothing can be added to it here.
+    if !desktop.fields.is_empty() {
+        groups.push(desktop);
+    }
+    groups
 }
 
 /// What is asked for to add something to `block`: the first line's name,
@@ -506,6 +614,39 @@ mod tests {
         assert_eq!(shown("Drive at /", "Kind").as_deref(), Some("ext4"));
     }
 
+    /// Entries that are tables are shown for what they are, and what can be
+    /// changed on the page is where the file has it.
+    #[test]
+    fn a_home_lua_becomes_a_form() {
+        let text = "dotfiles({
+                a = '~/a', b = { source = '~/b' }, c = { text = 'secret' }
+            })
+            services({ d = { run = 'x' }, e = { enable = false } })
+            desktop({ gnome = { ['org.x'] = { f = true, g = { 1, 2 } } } })";
+        let config = zoi_system::home::parse_home_lua_at(
+            text,
+            std::path::Path::new("/x/home.lua")
+        )
+        .expect("valid");
+        let now = serde_json::to_value(config).expect("a value");
+        let shown: Vec<_> = home(&now)
+            .iter()
+            .flat_map(|group| &group.fields)
+            .map(|field| (field.id(), field.shown()))
+            .collect();
+        let expected = [
+            ("dotfiles.a", "~/a"),
+            ("dotfiles.b.source", "~/b"),
+            ("dotfiles.c", "written by Zoi"),
+            ("services.d.enable", "On"),
+            ("services.e.enable", "Off"),
+            ("desktop.gnome.org.x.f", "On"),
+            ("desktop.gnome.org.x.g", "[1, 2]")
+        ]
+        .map(|(id, value)| (id.to_string(), value.to_string()));
+        assert_eq!(shown, expected);
+    }
+
     /// Every setting shown is one `system.lua` takes, with a value of the
     /// kind it takes.
     #[test]
@@ -527,7 +668,7 @@ mod tests {
                     all.last().map(|(v, _)| v.clone()).unwrap_or_default()
                 }
                 Takes::List => json!(["x"]),
-                Takes::Text | Takes::Password => json!("x")
+                Takes::Text | Takes::Password | Takes::Open => json!("x")
             };
             edit(
                 File::System,

@@ -2946,8 +2946,26 @@ fn a_setup_is_applied(cx: &mut TestAppContext) {
     assert!(!shows(&opened, cx, "setup-save".into()));
     opened.update(cx, |c, _, _| testing::manage(c));
     assert!(shows(&opened, cx, "setup-save".into()));
-    let (args, scope) = told(&opened, cx, "home-apply", true);
-    assert_eq!((args, scope), (words(&["home", "apply"]), Scope::User));
+    assert!(shows(&opened, cx, "home-apply".into()));
+    // What Zoi says it does is what is asked about.
+    let plan = json!({
+        "sections": [{"title": "Files", "changes": [
+            {"kind": "remove", "text": ".vimrc", "lines": []}
+        ]}],
+        "warnings": [], "problems": []
+    });
+    opened.update(cx, |c, _, cx| c.ask_about_setup(Ok(plan.to_string()), cx));
+    let text = opened.read(cx, |c| match &c.dialog {
+        Some(Dialog::Confirm { text, .. }) => text.clone(),
+        other => panic!("{other:?}")
+    });
+    assert_eq!(text, "Files, removed: .vimrc.");
+    opened.click(cx, "confirm");
+    let task = task(&opened, cx).expect("something to do");
+    assert_eq!(
+        (task.args, task.scope),
+        (words(&["home", "apply"]), Scope::User)
+    );
 }
 
 /// `all` as arguments.
@@ -2961,22 +2979,42 @@ fn another_computers_setup_becomes_changes(cx: &mut TestAppContext) {
     let theirs = json!({
         "packages": ["@main/btop", "@main/kate"],
         "dotfiles": {".zshrc": "~/dotfiles/zshrc"},
-        "env": {"EDITOR": "vim", "TOKEN": "ZOISEC:v1:x"}
+        "env": {"EDITOR": "vim", "TOKEN": "ZOISEC:v1:x"},
+        "services": {
+            "notes": {"run": "/usr/bin/notes"},
+            "sync": {"run": "/dots/sync"},
+            "mail": {"run": "/usr/bin/mail", "env": {"KEY": "ZOISEC:v1:x"}}
+        },
+        "desktop": {"gnome": {"org.x": {"a": 1}}}
     });
     opened.update(cx, |c, window, cx| {
         testing::manage(c);
-        c.bring(Brought::Setup(theirs.clone()), window, cx);
+        let bring = |theirs: serde_json::Value| Brought::Setup {
+            theirs,
+            folder: "/dots".into()
+        };
+        c.bring(bring(theirs.clone()), window, cx);
         assert_eq!(c.jobs.len(), 0, "it is applied by hand");
         assert_eq!(
             form::told(&c.drafts.changes(Target::Home)),
-            ["packages: + @main/kate", "env > EDITOR: vim"]
+            [
+                "packages: + @main/kate",
+                "env > EDITOR: vim",
+                "services > notes: added",
+                "desktop > gnome > org.x > a: 1"
+            ]
         );
         let Some(Dialog::Output { log, .. }) = c.dialog.clone() else {
             panic!("{:?}", c.dialog);
         };
-        assert!(log.iter().any(|line| line.contains("TOKEN")), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|line| line.contains("TOKEN") && line.contains("mail")),
+            "{log:?}"
+        );
+        assert!(log.iter().any(|line| line.contains("sync")), "{log:?}");
         c.close_dialog(cx);
-        c.bring(Brought::Setup(json!({"packages": []})), window, cx);
+        c.bring(bring(json!({"packages": []})), window, cx);
         assert!(matches!(&c.dialog, Some(Dialog::Output { .. })), "nothing");
     });
 }

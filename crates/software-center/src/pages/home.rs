@@ -3,15 +3,12 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, px};
 use serde_json::Value;
-use zoi_core::types::Scope;
 use zoi_system::edit::same_package;
 
 use crate::app::SoftwareCenter;
 use crate::form::Target;
 use crate::machine;
-use crate::model::{Purpose, Task};
 use crate::moving::Saved;
-use crate::pages::chores::Press;
 use crate::pages::page_title;
 use crate::pages::review::listed;
 use crate::pages::setup::setting;
@@ -74,31 +71,27 @@ impl SoftwareCenter {
             .into_any_element()
     }
 
-    /// The names in `block` of the user's `home.lua`.
-    fn declared(&self, block: &str) -> Vec<String> {
-        match self.personal.home.get(block) {
-            Some(Value::Array(all)) => all
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-            Some(Value::Object(all)) => all.keys().cloned().collect(),
-            _ => Vec::new()
-        }
+    /// The packages the user's `home.lua` lists.
+    fn listed_packages(&self) -> Vec<String> {
+        self.personal
+            .home
+            .get("packages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            // Whether Flatpak has one is another question.
+            .filter(|package| !package.starts_with("flatpak:"))
+            .map(str::to_string)
+            .collect()
     }
 
     /// The row that carries out what `home.lua` says, as after it was copied
     /// here. Changes made on this page have a bar of their own.
     fn render_apply(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (packages, dotfiles, env) = (
-            self.declared("packages"),
-            self.declared("dotfiles"),
-            self.declared("env")
-        );
-        if self.drafts.count(Target::Home) > 0
-            || !self.personal.has_home
-            || packages.is_empty() && dotfiles.is_empty() && env.is_empty()
-        {
+        let packages = self.listed_packages();
+        // Also when it declares nothing: what is gone from it is removed.
+        if self.drafts.count(Target::Home) > 0 || !self.personal.has_home {
             return None;
         }
         let here = self.catalogue.ready()?;
@@ -116,45 +109,18 @@ impl SoftwareCenter {
             })
             .collect();
         let line = if missing.is_empty() {
-            "All its packages are installed. Applying it puts the dotfiles and \
-             variables in place again."
+            "All its packages are installed. Applying it brings the rest to \
+             what the file says, and removes what you took out of it."
                 .to_string()
         } else {
             format!("Not installed yet: {}.", listed(&missing))
         };
-        let mut does = Vec::new();
-        if !missing.is_empty() {
-            does.push(format!("It installs {} for you.", listed(&missing)));
-        }
-        if !dotfiles.is_empty() {
-            does.push(format!(
-                "It puts {} in your home folder. A file already there is kept \
-                 beside it, ending in .zoi-bak.",
-                listed(&dotfiles)
-            ));
-        }
-        if !env.is_empty() {
-            does.push(format!("It sets {} for your shell.", listed(&env)));
-        }
-        let press = Press::ask(
-            "Apply your setup?".to_string(),
-            does.join("\n\n"),
-            "Apply",
-            Task::new(
-                "Applying your setup",
-                &["home", "apply"],
-                Scope::User,
-                Purpose::Change
-            )
-        );
         let title = "Apply your setup";
-        let button = self.press_button(
-            "home-apply".to_string(),
-            "Apply",
-            title,
-            press,
-            cx
-        );
+        let button = button("home-apply", "Apply", Look::Open)
+            .aria_label(format!("{title}: Apply"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.preview_setup(window, cx);
+            }));
         Some(
             list(vec![setting(title, &line, button.into_any_element())])
                 .into_any_element()

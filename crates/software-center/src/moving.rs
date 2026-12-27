@@ -6,18 +6,25 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::{Context, PathPromptOptions, Window};
 use serde_json::{Map, Value};
+use zoi_core::types::Scope;
 
 use crate::app::{Dialog, SoftwareCenter};
 use crate::failure::Failure;
 use crate::form::Target;
-use crate::machine;
+use crate::model::{Action, Purpose, Task};
 use crate::pages::review::listed;
+use crate::{machine, zoi};
 
 /// What a file of another computer has.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Brought {
     /// What its `home.lua` declares.
-    Setup(Value),
+    Setup {
+        /// That.
+        theirs: Value,
+        /// The folder the file is in.
+        folder: PathBuf
+    },
     /// The packages somebody installed there, by source.
     Packages(Vec<String>)
 }
@@ -32,7 +39,11 @@ pub fn read(path: &Path) -> Result<Brought> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("lock"));
     if !is_lock {
-        return machine::read_home(path).map(Brought::Setup);
+        let folder = zoi_system::home::real_path(path);
+        return Ok(Brought::Setup {
+            theirs: machine::read_home(path)?,
+            folder: folder.parent().unwrap_or(&folder).to_path_buf()
+        });
     }
     let text = std::fs::read_to_string(path)?;
     let lock: Value =
@@ -57,6 +68,122 @@ pub fn read(path: &Path) -> Result<Brought> {
             })
             .collect()
     ))
+}
+
+/// Whether a text in `value` is one that `is_it`.
+fn has_text(value: &Value, is_it: &dyn Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => is_it(text),
+        Value::Array(all) => all.iter().any(|one| has_text(one, is_it)),
+        Value::Object(all) => all.values().any(|one| has_text(one, is_it)),
+        _ => false
+    }
+}
+
+/// Whether a path in `text` is one in `folder`.
+fn leads_into(text: &str, folder: &Path) -> bool {
+    let folder = folder.to_string_lossy();
+    text.match_indices(&*folder).any(|(at, _)| {
+        text.get(at + folder.len()..).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(['/', '\\'])
+        })
+    })
+}
+
+/// The entries `all` of the block at `path`, each with its own path. Those of
+/// `desktop` are single settings, further in.
+fn entries(
+    path: &[String],
+    all: Vec<(String, Value)>
+) -> Vec<(Vec<String>, Value)> {
+    let is_desktop = path.first().is_some_and(|block| block == "desktop");
+    all.into_iter()
+        .flat_map(|(name, value)| {
+            let mut path = path.to_vec();
+            path.push(name);
+            match value {
+                Value::Object(inner)
+                    if is_desktop
+                        && !inner.is_empty()
+                        && !inner.contains_key("raw") =>
+                {
+                    entries(&path, inner.into_iter().collect())
+                }
+                value => vec![(path, value)]
+            }
+        })
+        .collect()
+}
+
+/// What `zoi home apply --dry-run --json` prints.
+#[derive(Debug, serde::Deserialize)]
+struct Preview {
+    /// The changes, by what they are to.
+    sections: Vec<Section>,
+    /// What should be known.
+    warnings: Vec<String>,
+    /// What cannot be done.
+    problems: Vec<String>
+}
+
+/// The changes to one kind of thing.
+#[derive(Debug, serde::Deserialize)]
+struct Section {
+    /// What it is.
+    title: String,
+    /// The changes.
+    changes: Vec<Planned>
+}
+
+/// One change.
+#[derive(Debug, serde::Deserialize)]
+struct Planned {
+    /// Whether something is added, removed or changed, or only explained.
+    kind: String,
+    /// It in words.
+    text: String
+}
+
+/// What applying the setup does, by the plan `printed` that Zoi made of it:
+/// a question, or `None` when it does nothing.
+///
+/// # Errors
+///
+/// Returns an error if it is not such a plan.
+pub fn planned(printed: &str) -> Result<Option<String>> {
+    let plan: Preview =
+        serde_json::from_str(printed).context("Zoi's plan was not read")?;
+    let mut parts = Vec::new();
+    for section in &plan.sections {
+        for (kind, word) in
+            [("add", "new"), ("change", "changed"), ("remove", "removed")]
+        {
+            let texts: Vec<String> = section
+                .changes
+                .iter()
+                .filter(|change| change.kind == kind)
+                .map(|change| change.text.clone())
+                .collect();
+            if !texts.is_empty() {
+                parts.push(format!(
+                    "{}, {word}: {}.",
+                    section.title,
+                    listed(&texts)
+                ));
+            }
+        }
+    }
+    if parts.is_empty() && plan.problems.is_empty() {
+        return Ok(None);
+    }
+    parts.extend(plan.warnings);
+    if !plan.problems.is_empty() {
+        parts.push(format!(
+            "This cannot be done, and the rest is:\n{}",
+            plan.problems.join("\n")
+        ));
+    }
+    Ok(Some(parts.join("\n\n")))
 }
 
 /// The packages a `zoi.lock` records.
@@ -172,6 +299,55 @@ impl SoftwareCenter {
         .detach();
     }
 
+    /// Has Zoi look at what applying the setup would do, and asks about it.
+    pub fn preview_setup(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let printed = cx
+                .background_executor()
+                .spawn(async {
+                    zoi::ask(&["home", "apply", "--dry-run", "--json"])
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.ask_about_setup(printed, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Asks whether to apply the setup, by what Zoi `printed` about it.
+    pub fn ask_about_setup(
+        &mut self,
+        printed: Result<String>,
+        cx: &mut Context<Self>
+    ) {
+        let dialog = match printed.and_then(|printed| planned(&printed)) {
+            Ok(Some(text)) => Dialog::Confirm {
+                title: "Apply your setup?".to_string(),
+                text,
+                yes: "Apply".to_string(),
+                action: Action::Run(Task::new(
+                    "Applying your setup",
+                    &["home", "apply"],
+                    Scope::User,
+                    Purpose::Change
+                ))
+            },
+            Ok(None) => Dialog::Output {
+                title: "Your setup".to_string(),
+                log: vec![
+                    "Everything is as home.lua describes it.".to_string(),
+                ]
+            },
+            Err(error) => Dialog::Failure(Failure::new(
+                "Zoi could not tell what applying it would do",
+                format!("{error:#}")
+            ))
+        };
+        self.show_over(dialog, cx);
+        cx.notify();
+    }
+
     /// Takes in what another computer has: its setup as changes to this
     /// one's, to be looked at and applied, and its packages as a question.
     pub fn bring(
@@ -181,15 +357,23 @@ impl SoftwareCenter {
         cx: &mut Context<Self>
     ) {
         match brought {
-            Brought::Setup(theirs) => self.bring_setup(&theirs, cx),
+            Brought::Setup { theirs, folder } => {
+                self.bring_setup(&theirs, &folder, cx);
+            }
             Brought::Packages(theirs) => {
                 self.bring_packages(&theirs, window, cx);
             }
         }
     }
 
-    /// Changes the setup to have what `theirs` has too.
-    fn bring_setup(&mut self, theirs: &Value, cx: &mut Context<Self>) {
+    /// Changes the setup to have what `theirs`, which is from a file in
+    /// `folder`, has too.
+    fn bring_setup(
+        &mut self,
+        theirs: &Value,
+        folder: &Path,
+        cx: &mut Context<Self>
+    ) {
         let mine = self.personal.home.clone();
         let before = self.drafts.count(Target::Home);
         let names = |block: &str| -> Vec<(String, Value)> {
@@ -211,19 +395,23 @@ impl SoftwareCenter {
             self.drafts.list(Target::Home, &mine, package, true);
         }
         let mut secrets = Vec::new();
-        for block in ["dotfiles", "env"] {
-            for (name, value) in names(block) {
+        let mut beside = Vec::new();
+        for block in ["dotfiles", "env", "services", "desktop"] {
+            for (path, value) in entries(&[block.to_string()], names(block)) {
+                let name = path.get(1..).unwrap_or_default().join(" ");
                 // Only the computer it was encrypted on can read it.
-                if value.as_str().is_some_and(|v| v.starts_with("ZOISEC")) {
+                if has_text(&value, &|text| text.starts_with("ZOISEC")) {
                     secrets.push(name);
                     continue;
                 }
-                self.drafts.set(
-                    Target::Home,
-                    &mine,
-                    &[block.to_string(), name],
-                    Some(value)
-                );
+                // `HERE`, which is not where this computer's file is.
+                if folder.parent().is_some()
+                    && has_text(&value, &|text| leads_into(text, folder))
+                {
+                    beside.push(name);
+                    continue;
+                }
+                self.drafts.set(Target::Home, &mine, &path, Some(value));
             }
         }
         let options: Vec<String> = names("packages_v2")
@@ -239,6 +427,14 @@ impl SoftwareCenter {
                 "Left out, because only the other computer can read these \
                  secrets: {}",
                 listed(&secrets)
+            ));
+        }
+        if !beside.is_empty() {
+            log.push(format!(
+                "Left out, because they lead to files next to the other file: \
+                 {}. To have them, keep that folder here and make \
+                 ~/.config/zoi/home.lua a link to its home.lua.",
+                listed(&beside)
             ));
         }
         if !options.is_empty() {
@@ -340,6 +536,44 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_plan_is_told_in_words() {
+        let plan = |changes: Value, problems: Value| {
+            let sections = json!([{"title": "Files", "changes": changes}]);
+            let plan = json!({
+                "sections": sections, "warnings": [], "problems": problems
+            });
+            planned(&plan.to_string()).expect("a plan")
+        };
+        let change = |kind: &str, text: &str| json!({"kind": kind, "text": text, "lines": []});
+        assert_eq!(plan(json!([change("note", "x stays")]), json!([])), None);
+        let text = plan(
+            json!([
+                change("add", ".zshrc"),
+                change("remove", ".vimrc"),
+                change("add", ".bashrc")
+            ]),
+            json!(["'a' does not exist"])
+        )
+        .expect("a question");
+        assert_eq!(
+            text,
+            "Files, new: .zshrc and .bashrc.\n\nFiles, removed: \
+             .vimrc.\n\nThis cannot be done, and the rest is:\n'a' does not \
+             exist"
+        );
+        assert!(planned("{}").is_err());
+    }
+
+    #[test]
+    fn files_next_to_the_other_file_are_known() {
+        let folder = Path::new("/home/a/dots");
+        assert!(leads_into("/home/a/dots/zshrc", folder));
+        assert!(leads_into("sh /home/a/dots", folder));
+        assert!(!leads_into("/home/a/dotsold/x", folder));
+        assert!(!leads_into("~/dots/zshrc", folder));
+    }
 
     #[test]
     fn a_list_of_packages_goes_to_another_computer() {

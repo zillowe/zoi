@@ -40,7 +40,9 @@ pub enum Takes {
     /// Any number of texts.
     List,
     /// A password, of which only the hash is kept.
-    Password
+    Password,
+    /// More than fits on a line: it is changed in the file itself.
+    Open
 }
 
 impl Takes {
@@ -143,6 +145,7 @@ impl Field {
             Some("dotfiles" | "env" | "services" | "groups") => {
                 Some(("Remove", self.path.iter().take(2).cloned().collect()))
             }
+            Some("desktop") => Some(("Remove", self.path.clone())),
             _ if self.own && !self.locked => Some(("Reset", self.path.clone())),
             _ => None
         }
@@ -176,7 +179,9 @@ impl Field {
             )
             .map_err(|e| format!("{e:#}"))?
             .into(),
-            Takes::Switch | Takes::Choice(_) | Takes::Text => text.into()
+            Takes::Switch | Takes::Choice(_) | Takes::Text | Takes::Open => {
+                text.into()
+            }
         }))
     }
 }
