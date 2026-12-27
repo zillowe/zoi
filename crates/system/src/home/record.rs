@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::HomeConfig;
+use super::desktop::SettingEntry;
 use super::services::ServiceEntry;
 
 /// The version of the record this Zoi writes, and the newest it reads.
@@ -117,7 +118,10 @@ pub struct Record {
     pub shell_lines: BTreeMap<PathBuf, ShellLine>,
     /// The services Zoi enabled or disabled, by their names for the manager.
     #[serde(default)]
-    pub services: BTreeMap<String, ServiceEntry>
+    pub services: BTreeMap<String, ServiceEntry>,
+    /// The settings of the desktop.
+    #[serde(default)]
+    pub settings: Vec<SettingEntry>
 }
 
 /// Whether what the file `by` declared belongs to `file` now: it is the same
@@ -137,9 +141,11 @@ impl Record {
                 entry.by = file.to_path_buf();
             }
         }
-        for entry in self.services.values_mut() {
-            if entry.by != file && is_taken_over(&entry.by, file) {
-                entry.by = file.to_path_buf();
+        let services = self.services.values_mut().map(|entry| &mut entry.by);
+        let settings = self.settings.iter_mut().map(|entry| &mut entry.by);
+        for by in services.chain(settings) {
+            if by != file && is_taken_over(by, file) {
+                *by = file.to_path_buf();
             }
         }
         let gone: Vec<PathBuf> = self

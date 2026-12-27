@@ -12,13 +12,16 @@ use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 use zoi_core::types::{InstallManifest, InstallReason, Scope};
 use zoi_system::edit::{Change, same_package};
+use zoi_system::home::desktop::{self, DesktopPlan};
 use zoi_system::home::env::Places;
 use zoi_system::home::files::{self, FilePlan, Replace, Request, Want};
 use zoi_system::home::generations::Generations;
 use zoi_system::home::record::{Record, State, Store, joined};
 use zoi_system::home::services::{self, ServicePlan};
 use zoi_system::home::{self, HomeConfig};
-use zoi_system::plan::{self as changes, FILES, Plan, SERVICES, VARIABLES};
+use zoi_system::plan::{
+    self as changes, DESKTOP, FILES, Plan, SERVICES, VARIABLES
+};
 use zoi_uninstall::plan::{self, asked_for};
 
 use crate::cmd::home_shells::{self, LinePlan};
@@ -76,7 +79,14 @@ impl Touched {
         let mut only: BTreeSet<_> = [
             ("dotfiles", differing(&before.dotfiles, &after.dotfiles)),
             ("env", differing(&before.env, &after.env)),
-            ("services", differing(&before.services, &after.services))
+            ("services", differing(&before.services, &after.services)),
+            (
+                "desktop",
+                differing(
+                    &named_settings(before, &[]),
+                    &named_settings(after, &[])
+                )
+            )
         ]
         .into_iter()
         .flat_map(|(block, keys)| keys.into_iter().map(move |k| (block, k)))
@@ -86,6 +96,14 @@ impl Touched {
             else {
                 continue;
             };
+            if let [block, place @ ..] = path.as_slice()
+                && block == "desktop"
+            {
+                for config in [before, after] {
+                    let settings = named_settings(config, place);
+                    only.extend(settings.into_keys().map(|k| ("desktop", k)));
+                }
+            }
             if let [block, key, ..] = path.as_slice()
                 && let Some(block) = ["dotfiles", "env", "services"]
                     .into_iter()
@@ -128,6 +146,21 @@ impl Touched {
     }
 }
 
+/// The settings of the desktop `config` declares below `place`, by their
+/// names.
+fn named_settings(
+    config: &HomeConfig,
+    place: &[String]
+) -> HashMap<String, String> {
+    config
+        .desktop
+        .settings()
+        .into_iter()
+        .filter(|(other, _)| other.starts_with(place))
+        .map(|(place, value)| (desktop::name_of(&place), value))
+        .collect()
+}
+
 /// The packages listed in `list` but not in `others`.
 fn only_in(list: &[String], others: &[String]) -> Vec<String> {
     list.iter()
@@ -165,6 +198,13 @@ fn merged(
             None => config.services.remove(key)
         };
     }
+    let mut places: BTreeSet<_> = base.desktop.settings().into_keys().collect();
+    places.extend(after.desktop.settings().into_keys());
+    for place in places {
+        if touched.has("desktop", &desktop::name_of(&place)) {
+            config.desktop.take_from(&after.desktop, &place);
+        }
+    }
     config.packages = packages;
     config.packages_v2.extend(after.packages_v2.clone());
     config
@@ -196,6 +236,8 @@ pub struct Prepared {
     lines: LinePlan,
     /// What is done with services.
     services: ServicePlan,
+    /// What is done with settings of the desktop.
+    desktop: DesktopPlan,
     /// What is told, and what cannot be done.
     pub plan: Plan,
     /// Whether this is about an edit, which is taken back when nothing of it
@@ -378,6 +420,23 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
             )
         }));
     plan.problems.extend(services.problems.iter().cloned());
+    let kde_files = std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(|| home.join(".config"), PathBuf::from);
+    let desktop = desktop::plan(&desktop::Request {
+        record: &record,
+        file: &file,
+        desktop: &config.desktop,
+        touches: &|place| touched.has("desktop", &desktop::name_of(place)),
+        is_dotfile: &|name| {
+            let key = files::key_of(&home, &kde_files.join(name));
+            wanted
+                .keys()
+                .any(|other| Path::new(&key).starts_with(other))
+        }
+    });
+    plan.push(DESKTOP, desktop.changes());
+    plan.warnings.extend(desktop.warnings.iter().cloned());
+    plan.problems.extend(desktop.problems.iter().cloned());
     plan.problems.extend(files.problems.iter().cloned());
     plan.problems.extend(files.changed.iter().map(|key| {
         format!(
@@ -398,6 +457,7 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         files,
         lines,
         services,
+        desktop,
         plan,
         is_edit: job.edit.is_some(),
         back_to: job.back_to
@@ -531,6 +591,7 @@ impl Prepared {
         self.files.announce(&mut self.record);
         self.lines.announce(&mut self.record.shell_lines);
         self.services.announce(&mut self.record);
+        self.desktop.announce(&mut self.record);
         let all = joined(&self.config.packages, &self.listed);
         self.save(all.clone())
             .context("What Zoi does cannot be recorded, so nothing was done")?;
@@ -558,6 +619,7 @@ impl Prepared {
             &self.files,
             &mut self.record
         ));
+        problems.extend(self.desktop.carry_out(&mut self.record));
 
         let mut all_removed = true;
         if !self.gone.is_empty() && !all_installed {

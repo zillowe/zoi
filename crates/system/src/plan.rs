@@ -16,6 +16,7 @@ use zoi_project::config::PackageSpec;
 
 use crate::config::{SystemConfig, UserConfig};
 use crate::home::HomeConfig;
+use crate::home::desktop::name_of;
 use crate::home::dotfile::Dotfile;
 use crate::home::services::HomeService;
 
@@ -31,6 +32,9 @@ pub const SERVICES: &str = "Services";
 pub const FILES: &str = "Files";
 /// The title of the section for environment variables.
 pub const VARIABLES: &str = "Variables";
+
+/// The title of the section about settings of the desktop.
+pub const DESKTOP: &str = "Desktop";
 /// The title of the section for the boot files.
 pub const BOOT: &str = "Boot";
 
@@ -228,6 +232,16 @@ impl Plan {
             SERVICES,
             declared_home_services(&old.services, &new.services)
         );
+        let desktop = |home: &HomeConfig| {
+            let settings: Map<String, Value> = home
+                .desktop
+                .settings()
+                .into_iter()
+                .map(|(place, value)| (name_of(&place), Value::String(value)))
+                .collect();
+            Value::Object(settings)
+        };
+        plan.push(DESKTOP, value_changes("", &desktop(old), &desktop(new)));
         plan
     }
 
@@ -848,7 +862,8 @@ mod tests {
             services({
                 a = { run = 'x', env = { K = 'ZOISEC:v1:one' } },
                 b = { enable = true }
-            })"
+            })
+            desktop({ gnome = { s = { k = 1, l = 1 } } })"
         );
         let new = home(
             "packages({ 'b' }) dotfiles({ a = 'y' })
@@ -856,7 +871,8 @@ mod tests {
             services({
                 a = { run = 'y', env = { K = 'ZOISEC:v1:two' } },
                 c = { run = 'z' }
-            })"
+            })
+            desktop({ gnome = { s = { k = 2, l = 1 } } })"
         );
         let plan = Plan::between_homes(&old, &new);
         assert_eq!(lines(&plan, PACKAGES), ["- a", "+ b"]);
@@ -874,6 +890,7 @@ mod tests {
                 "+ c: z"
             ]
         );
+        assert_eq!(lines(&plan, DESKTOP), ["~ s k: 1 -> 2"]);
         assert!(Plan::between_homes(&old, &old).is_empty());
         let json = serde_json::to_value(&plan).expect("JSON");
         assert_eq!(

@@ -1,9 +1,9 @@
 ---
 title: home.lua Reference
-description: Guide to declaring your own packages, dotfiles, environment and services.
+description: Guide to declaring your own packages, dotfiles, environment, services and desktop settings.
 ---
 
-The `~/.config/zoi/home.lua` file declares your personal environment: your user-scoped packages, dotfiles, environment variables and background services. It works on every system Zoi runs on since Zoi 1.39.0; before, only on ZoiOS.
+The `~/.config/zoi/home.lua` file declares your personal environment: your user-scoped packages, dotfiles, environment variables, background services and desktop settings. It works on every system Zoi runs on since Zoi 1.39.0; before, only on ZoiOS.
 
 ## Core Functions
 
@@ -164,6 +164,44 @@ This works with systemd and launchd. With OpenRC and on Windows, Zoi says that i
 
 ---
 
+### `desktop(table)`
+
+Since Zoi 1.41.0: settings of GNOME and KDE.
+
+```lua
+desktop({
+    gnome = {
+        ["org.gnome.desktop.interface"] = {
+            ["color-scheme"] = "prefer-dark",
+            ["text-scaling-factor"] = 1.25,
+        },
+        ["org.gnome.desktop.input-sources"] = {
+            sources = { raw = "[('xkb', 'us'), ('xkb', 'de')]" },
+        },
+    },
+    kde = {
+        kdeglobals = { KDE = { SingleClick = false } },
+    },
+})
+```
+
+| Field   | Shape                                          | Set with                                  |
+| :------ | :--------------------------------------------- | :---------------------------------------- |
+| `gnome` | `{ [SCHEMA] = { [KEY] = value } }`             | `gsettings`                               |
+| `kde`   | `{ [FILE] = { [GROUP] = { [KEY] = value } } }` | `kwriteconfig6`, or else `kwriteconfig5`  |
+
+Values are text, numbers and booleans, and for GNOME also lists of these. A GNOME value of another type is written as `gsettings` takes it, in `{ raw = "..." }`. A schema that has a path is written as `["SCHEMA:/path/"]`. For KDE, the file is one in `~/.config`, and a table in a group is a group in it. A secret cannot be a setting, as every program can read those.
+
+To find the name of a setting, change it in the desktop's own settings while `dconf watch /` runs (GNOME), or compare the files in `~/.config` (KDE).
+
+What is not installed is skipped with a warning, so one file can serve several computers. Some settings of KDE show only after the next login. GNOME's need a running session: over SSH, they are reported and stay as they were.
+
+When an entry goes, the setting gets back the value it had before, or its default. If you changed it since, it stays. While `home.lua` has it, an apply sets it again, whatever you chose in between.
+
+A KDE file that is one of your `dotfiles` has its settings there, not here.
+
+---
+
 ### `SYSTEM` and `HERE`
 
 Since Zoi 1.41.0, one file can serve several computers and be kept in a repository:
@@ -205,7 +243,8 @@ Zoi will:
 2. **Create symlinks** for your dotfiles.
 3. **Write your environment variables** and have your shells load them.
 4. **Start your services**, and stop those that are gone.
-5. **Remove** what an earlier apply put there and the file no longer has.
+5. **Set the settings of your desktop.**
+6. **Remove** what an earlier apply put there and the file no longer has.
 
 A mistake in the file, such as wrong syntax, stops everything before anything is changed. After that, one part that fails does not stop the others: Zoi lists what went wrong at the end and exits with 1 (since Zoi 1.41.0; before, a package that failed stopped the rest).
 
@@ -221,7 +260,7 @@ zoi home apply --dry-run --json  # the same for programs
 zoi home diff                    # what the file says differently from the last apply
 ```
 
-A dry run changes nothing. It names the packages, files, variables and services that would come (`+`), go (`-`) or change (`~`). The content of private files and secrets are not shown. With `--json`, `sections` has the changes (`kind` is `add`, `remove`, `change` or `note`), `warnings` what should be known, and `problems` what cannot be done; the exit status is 0 then even with problems.
+A dry run changes nothing. It names the packages, files, variables, services and settings that would come (`+`), go (`-`) or change (`~`). The content of private files and secrets are not shown. With `--json`, `sections` has the changes (`kind` is `add`, `remove`, `change` or `note`), `warnings` what should be known, and `problems` what cannot be done; the exit status is 0 then even with problems.
 
 An apply does not update packages that are installed: use `zoi update`.
 
@@ -232,6 +271,7 @@ Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/
 - **Packages**, unless another package needs them. A package you had installed yourself and then listed counts as one of `home.lua`. Those you never listed stay.
 - **Links**, when they still lead where Zoi pointed them, and folders Zoi made for them, when they are empty. If Zoi had moved a file of yours to `.zoi-bak`, or replaced a link, that comes back.
 - **Services**: see [`services`](#servicestable).
+- **Desktop settings**: they go back to what they were: see [`desktop`](#desktoptable).
 - **The files with the variables**, and the lines that load them, with the last variable.
 - **Packages of other managers**, such as `cargo:ripgrep`, stay, as something else may need them. Zoi names the command that removes them.
 
@@ -255,7 +295,7 @@ zoi home rollback             # back to the one before
 zoi home rollback 3           # back to generation 3
 ```
 
-A rollback brings back links, files Zoi wrote, variables, services, and which packages are installed. It does not bring back older versions of packages (use `zoi rollback <package>`, or pin a version), or what a link leads to: that is yours, for example in Git. Of files that `source` was copied from, Zoi keeps the content, up to 1 MB each.
+A rollback brings back links, files Zoi wrote, variables, services, desktop settings, and which packages are installed. It does not bring back older versions of packages (use `zoi rollback <package>`, or pin a version), or what a link leads to: that is yours, for example in Git. Of files that `source` was copied from, Zoi keeps the content, up to 1 MB each.
 
 A rollback is a generation of its own, so another `zoi home rollback` takes it back. It does not change `home.lua`: the next apply brings the newer state back.
 
@@ -269,6 +309,7 @@ zoi home remove @main/bat             # take it out, and uninstall it
 zoi home set env.EDITOR nvim          # a block, and the key in it
 zoi home set 'dotfiles.".zshrc"' '~/code/dotfiles/zshrc'
 zoi home set services.syncthing.enable true
+zoi home set 'desktop.gnome."org.gnome.desktop.interface".color-scheme' prefer-dark
 zoi home unset env.EDITOR
 zoi home show                         # what the file declares, as JSON
 ```

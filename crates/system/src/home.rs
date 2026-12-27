@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use mlua::{Lua, LuaSerdeExt, Table};
 use serde::{Deserialize, Serialize};
 
+pub mod desktop;
 pub mod dotfile;
 pub mod env;
 pub mod files;
@@ -16,6 +17,7 @@ pub mod generations;
 pub mod record;
 pub mod services;
 
+use self::desktop::Desktop;
 use self::dotfile::Dotfile;
 use self::files::Want;
 use self::record::{Entry, Record, State};
@@ -34,7 +36,9 @@ pub struct HomeConfig {
     /// The `env({...})` block: variables written to the user's `env` file.
     pub env: HashMap<String, String>,
     /// The `services({...})` block: background services of the user.
-    pub services: HashMap<String, HomeService>
+    pub services: HashMap<String, HomeService>,
+    /// The `desktop({...})` block: settings of GNOME and KDE.
+    pub desktop: Desktop
 }
 
 /// `~/.config/zoi/home.lua`.
@@ -175,6 +179,8 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
             HashMap::<String, Dotfile>::new()
         ));
     let env_data = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let desktop_data =
+        std::sync::Arc::new(std::sync::Mutex::new(Desktop::default()));
     let services_data =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
 
@@ -326,6 +332,23 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
         .set("services", services_fn)
         .map_err(|e| anyhow!(e.to_string()))?;
 
+    // Define 'desktop' function
+    let k_clone = desktop_data.clone();
+    let desktop_fn = lua
+        .create_function(move |lua, table: mlua::Value| {
+            let mut data = k_clone.lock().map_err(|_| {
+                mlua::Error::runtime("home.lua configuration state is poisoned")
+            })?;
+            let desktop = Desktop::parse(lua.from_value(table)?)
+                .map_err(|e| mlua::Error::runtime(format!("{e:#}")))?;
+            data.extend(desktop);
+            Ok(())
+        })
+        .map_err(|e| anyhow!(e.to_string()))?;
+    lua.globals()
+        .set("desktop", desktop_fn)
+        .map_err(|e| anyhow!(e.to_string()))?;
+
     // The name is what `require` starts from.
     lua.load(content)
         .set_name(format!("@{}", path.display()))
@@ -350,6 +373,10 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
             .map_err(|_| anyhow!("home.lua configuration state is poisoned"))?
             .clone(),
         services: services_data
+            .lock()
+            .map_err(|_| anyhow!("home.lua configuration state is poisoned"))?
+            .clone(),
+        desktop: desktop_data
             .lock()
             .map_err(|_| anyhow!("home.lua configuration state is poisoned"))?
             .clone()

@@ -869,6 +869,156 @@ fn services_that_cannot_be_managed_stop_nothing_else() {
     zoi_home(&["apply"]).expect("OpenRC");
 }
 
+/// `gsettings` and `kwriteconfig6` as far as these tests need them: a value
+/// is a file, below `$STATE/default` or `$STATE/set`.
+const GSETTINGS: &str = r#"#!/bin/sh
+name="$2 $3"
+case "$2" in org.zt.*) ;; *) echo "No such schema “$2”" >&2; exit 1 ;; esac
+case $1 in
+get)
+    [ "$GSETTINGS_BACKEND" != memory ] && [ -e "$STATE/set/$name" ] &&
+        exec cat "$STATE/set/$name"
+    cat "$STATE/default/$name" ;;
+set)
+    [ -e "$STATE/no-session" ] || echo "$4" > "$STATE/set/$name" ;;
+reset) rm -f "$STATE/set/$name" ;;
+esac
+"#;
+
+/// Reads and writes for KDE, by the name it is called.
+const KCONFIG: &str = r#"#!/bin/sh
+name= default= delete=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --file=* | --group=* | --key=*) name="$name ${1#*=}" ;;
+    --default=*) default=${1#*=} ;;
+    --delete) delete=1 ;;
+    --notify) ;;
+    --) shift; value=$1 ;;
+    esac
+    shift
+done
+dir=${XDG_CONFIG_HOME:-$STATE/set}
+case $0 in
+*kread*)
+    if [ -e "$dir/$name" ]; then cat "$dir/$name"
+    elif [ -e "$STATE/default/$name" ]; then cat "$STATE/default/$name"
+    else echo "$default"; fi ;;
+*)
+    if [ -n "$delete" ]; then rm -f "$dir/$name"
+    else echo "$value" > "$dir/$name"; fi ;;
+esac
+"#;
+
+/// Settings are set, and go back to what they were: the value of before, the
+/// default, or what the user chose since.
+#[test]
+fn settings_of_the_desktop_go_back_to_what_they_were() {
+    let mut home = Home::new().with_systemd();
+    let programs = [
+        ("gsettings", GSETTINGS),
+        ("kreadconfig6", KCONFIG),
+        ("kwriteconfig6", KCONFIG)
+    ];
+    for (name, text) in programs {
+        let path = home.write(&format!("state/bin/{name}"), text);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+    }
+    home.ctx.remove_env_var("GSETTINGS_BACKEND");
+    for key in ["scheme", "scale", "font"] {
+        home.write(&format!("state/default/org.zt.ui {key}"), "'none'\n");
+    }
+    home.write("state/default/ zt-rc KDE Click", "false\n");
+    home.write("state/set/org.zt.ui font", "'mine'\n");
+    let set = |name: &str| {
+        fs::read_to_string(home.path(&format!("state/set/{name}")))
+            .map(|text| text.trim_end().to_string())
+            .ok()
+    };
+    home.declare(
+        r#"desktop({
+            gnome = {
+                ["org.zt.ui"] = { scheme = "dark", scale = 1.5, font = "Sans" },
+                ["org.other"] = { a = 1 }
+            },
+            kde = { ["zt-rc"] = { KDE = { Click = true, New = "x" } } }
+        })"#
+    );
+    zoi_home(&["apply", "--dry-run"]).expect("preview");
+    assert_eq!(set("org.zt.ui scheme"), None);
+    zoi_home(&["apply"]).expect("a schema that is not here is skipped");
+    assert_eq!(set("org.zt.ui scheme").as_deref(), Some("'dark'"));
+    assert_eq!(set("org.zt.ui scale").as_deref(), Some("1.5"));
+    assert_eq!(set(" zt-rc KDE Click").as_deref(), Some("true"));
+    zoi_home(&["unset", "desktop.kde.zt-rc.KDE.New"]).expect("unset");
+    assert_eq!(set(" zt-rc KDE New"), None);
+    assert_eq!(set(" zt-rc KDE Click").as_deref(), Some("true"));
+
+    home.write("state/set/org.zt.ui scale", "2.0\n");
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(set("org.zt.ui scheme"), None);
+    assert_eq!(set("org.zt.ui font").as_deref(), Some("'mine'"));
+    assert_eq!(set("org.zt.ui scale").as_deref(), Some("2.0"));
+    assert_eq!(set(" zt-rc KDE Click").as_deref(), Some("false"));
+
+    // Set, but it did not stay.
+    home.write("state/no-session", "");
+    home.declare("desktop({ gnome = { ['org.zt.ui'] = { font = 'Sans' } } })");
+    let error = zoi_home(&["apply"]).expect_err("no session").to_string();
+    assert!(error.contains("over SSH"), "{error}");
+}
+
+/// The real `gsettings`, where there is one, takes values as Zoi writes them
+/// and gives them back so that Zoi knows them.
+#[test]
+fn the_real_gsettings_takes_our_values() {
+    const SCHEMA: &str = "org.gnome.desktop.interface";
+    let mut home = Home::new();
+    home.ctx.set_env_var("GSETTINGS_BACKEND", "memory");
+    let has_it = std::process::Command::new("gsettings")
+        .args(["get", SCHEMA, "text-scaling-factor"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !has_it {
+        eprintln!("skipped: no gsettings with the schemas of GNOME");
+        return;
+    }
+    // Kept in a file in the home directory, so no session is needed.
+    home.ctx.set_env_var("GSETTINGS_BACKEND", "keyfile");
+    home.ctx
+        .set_env_var("XDG_CONFIG_HOME", home.dir.join(".config"));
+    home.declare(
+        r#"desktop({ gnome = {
+            ["org.gnome.desktop.interface"] = {
+                ["color-scheme"] = "prefer-dark",
+                ["text-scaling-factor"] = 1,
+                ["cursor-size"] = 32,
+                ["clock-show-date"] = false
+            },
+            ["org.gnome.desktop.input-sources"] = {
+                sources = { raw = "[('xkb', 'us')]" },
+                ["xkb-options"] = { "caps:escape" }
+            }
+        } })"#
+    );
+    let get = |key: &str| {
+        let output = std::process::Command::new("gsettings")
+            .args(["get", SCHEMA, key])
+            .output()
+            .expect("gsettings");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(get("color-scheme"), "'prefer-dark'");
+    assert_eq!(get("cursor-size"), "32");
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert_ne!(get("color-scheme"), "'prefer-dark'");
+    assert_eq!(get("clock-show-date"), "true");
+}
+
 /// `HERE` is where the repository is, also through a link to the file.
 #[test]
 fn a_repository_brings_its_files() {
