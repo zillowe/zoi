@@ -103,13 +103,13 @@ Defines personal environment variables. Since Zoi 1.41.0, they are active by the
 
 | Where                       | How                                                                                                                                                       |
 | :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| bash, zsh                   | `zoi/env` in your configuration directory, which a line in `.bashrc` (`.bash_profile` on macOS) or `.zshrc` loads                                         |
+| bash, zsh                   | `zoi/env` in your [configuration directory](/docs/zds/zoi/storage), which a line in `.bashrc` (`.bash_profile` on macOS) or `.zshrc` loads                |
 | fish                        | `zoi/env.fish`, which `~/.config/fish/conf.d/zoi-env.fish` loads                                                                                          |
 | PowerShell                  | `zoi/env.ps1`, which a line in your profile loads                                                                                                         |
 | Elvish                      | `zoi/env.elv`. Zoi shows the line to add to `rc.elv`                                                                                                      |
 | Programs the desktop starts | `~/.config/environment.d/60-zoi.conf`, on Linux with systemd, from the next login on. It has no secrets: every background service of yours would get them |
 
-Zoi adds its line for your shell and for others that have a startup file, below the comment `# Added by Zoi`, and removes it with the last variable. It adds none where the file already names `zoi/env`. A startup file that is one of your `dotfiles` is not changed, as it may be in a repository: Zoi shows the line to add.
+Zoi adds its line for your shell and for others that have a startup file, below the comment `# Added by Zoi`, and removes it with the last variable. It adds none where the file already loads `zoi/env`. A startup file that is one of your `dotfiles` is not changed, as it may be in a repository: Zoi shows the line to add.
 
 A value is text, not shell code: `$HOME` in it is not replaced. Only you can read the files with the values, since they hold your decrypted secrets.
 
@@ -268,7 +268,7 @@ An apply does not update packages that are installed: use `zoi update`.
 
 ### What Is Removed
 
-Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/state/zoi/home`. When you delete an entry and apply, what it had put there goes. Only what is in the record, and still as Zoi left it, is ever removed:
+Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/state/zoi/home` (`~/Library/Application Support/zoi/home` on macOS). When you delete an entry and apply, what it had put there goes. Only what is in the record, and still as Zoi left it, is ever removed:
 
 - **Packages**, unless another package needs them. A package you had installed yourself and then listed counts as one of `home.lua`. Those you never listed stay.
 - **Links**, when they still lead where Zoi pointed them, and folders Zoi made for them, when they are empty. If Zoi had moved a file of yours to `.zoi-bak`, or replaced a link, that comes back.
@@ -329,3 +329,5 @@ if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/zoi/env" ]; then
     source "${XDG_CONFIG_HOME:-$HOME/.config}/zoi/env"
 fi
 ```
+
+On macOS, the variables are in `~/Library/Application Support/zoi/env` unless `XDG_CONFIG_HOME` is set, so these lines find nothing there, and Zoi adds its own beside them. You can delete them.

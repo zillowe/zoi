@@ -578,6 +578,25 @@ fn a_shells_own_variable_stops_no_other() {
     }
 }
 
+/// The line our documentation showed names a file that is not there on macOS.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_line_for_another_place_does_not_count() {
+    let mut home = Home::new();
+    home.ctx.set_env_var("SHELL", "/bin/zsh");
+    let old = "[ -f ~/.config/zoi/env ] && source ~/.config/zoi/env\n";
+    home.write(".zshrc", old);
+    home.declare("env({ A = '1' })");
+    zoi_home(&["apply"]).expect("apply");
+    let zshrc = home.read(".zshrc");
+    assert!(zshrc.contains("Application Support/zoi/env"), "{zshrc}");
+    zoi_home(&["apply"]).expect("apply again");
+    assert_eq!(home.read(".zshrc"), zshrc);
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(home.read(".zshrc"), old);
+}
+
 /// Files are written with their secrets, which are nowhere else.
 #[test]
 fn files_are_written_with_their_values() {

@@ -56,6 +56,18 @@ fn wanted_lines(home: &Path, places: &Places) -> Vec<(PathBuf, String)> {
     lines
 }
 
+/// Whether `text`, of a startup file, loads the variables at `places`.
+fn loads(text: &str, home: &Path, places: &Places) -> bool {
+    // What our documentation told to add is `~/.config/zoi/env`, which is
+    // not where they are on macOS.
+    if cfg!(target_os = "macos")
+        && !places.posix.starts_with(config_home(home, &process_env))
+    {
+        return names(text, "Support/zoi/env");
+    }
+    names(text, "zoi/env") || names(text, "zoi\\env")
+}
+
 /// Decides which startup files load the variables, of which there are any
 /// when `needed`. `known` are the lines Zoi added before. `managed` gives
 /// the text a file will have when it is one of the user's dotfiles.
@@ -90,9 +102,7 @@ pub(crate) fn plan(
             let bytes = fs::read(&file).unwrap_or_default();
             String::from_utf8_lossy(&bytes).into_owned()
         });
-        // What our documentation told to add has it as well.
-        let loaded = names(&text, "zoi/env") || names(&text, "zoi\\env");
-        if loaded && !plan.remove.contains_key(&file) {
+        if loads(&text, home, &places) && !plan.remove.contains_key(&file) {
             continue;
         }
         if is_managed.is_some() {
@@ -111,7 +121,7 @@ pub(crate) fn plan(
     if needed && get_current_shell() == Some(Shell::Elvish) {
         let file = config_home(home, &process_env).join("elvish/rc.elv");
         let text = fs::read_to_string(&file).unwrap_or_default();
-        if !names(&text, "zoi/env") {
+        if !loads(&text, home, &places) {
             plan.said.push(format!(
                 "Add this line to {} to have the variables: eval (slurp < \
                  '{}')",
