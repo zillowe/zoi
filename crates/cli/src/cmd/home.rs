@@ -6,9 +6,10 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use zoi_system::home::{apply_home_config, home_lua_path, load_home_lua};
+use zoi_system::home::{home_lua_path, load_home_lua};
 
 use crate::cmd::declare::{self, DeclareSubcommands};
+use crate::cmd::home_apply::{self, Job};
 
 /// The root home management command.
 #[derive(Parser, Debug)]
@@ -25,7 +26,10 @@ pub enum HomeSubcommands {
     Apply {
         /// Path to the home configuration file
         #[arg(short, long)]
-        file: Option<String>
+        file: Option<String>,
+        /// Also replace files you changed since; yours are kept as .zoi-bak
+        #[arg(long)]
+        replace: bool
     },
     /// Show or change ~/.config/zoi/home.lua
     #[command(flatten)]
@@ -61,20 +65,20 @@ fn refuse_sudo(is_root: bool, invoked_by: Option<&str>) -> Result<()> {
     }
 }
 
-/// Run the home management command.
+/// Run the home management command. With `yes`, nothing is asked.
 ///
 /// # Errors
 ///
 /// Returns an error if it is run with sudo, if the home configuration cannot
 /// be loaded or changed, or if a part of it could not be applied.
-pub fn run(args: HomeCommand) -> Result<()> {
+pub fn run(args: HomeCommand, yes: bool) -> Result<()> {
     let invoked_by = ["SUDO_USER", "DOAS_USER"]
         .iter()
         .find_map(|name| std::env::var(name).ok());
     refuse_sudo(zoi_core::utils::is_effective_root(), invoked_by.as_deref())?;
     match args.command {
-        HomeSubcommands::Declare(command) => declare::run_home(command)?,
-        HomeSubcommands::Apply { file } => {
+        HomeSubcommands::Declare(command) => declare::run_home(command, yes)?,
+        HomeSubcommands::Apply { file, replace } => {
             let path = match file {
                 Some(file) => file.into(),
                 None => home_lua_path()?
@@ -85,23 +89,15 @@ pub fn run(args: HomeCommand) -> Result<()> {
             );
             let config = load_home_lua(&path)?;
 
-            // One part that fails does not stop the others.
-            let problems: Vec<String> = [
-                declare::install_user_packages(&config, &config.packages),
-                apply_home_config(&config)
-            ]
-            .into_iter()
-            .filter_map(Result::err)
-            .map(|e| format!("{e:#}"))
-            .collect();
-            if !problems.is_empty() {
-                bail!(
-                    "Not all of {} could be applied:\n  {}",
-                    path.display(),
-                    problems.join("\n").replace('\n', "\n  ")
-                );
-            }
-            println!("{}", "User environment applied successfully.".green());
+            let job = Job {
+                file: &path,
+                config: &config,
+                edit: None,
+                replace,
+                yes
+            };
+            let problems = home_apply::prepare(&job, false)?.carry_out()?;
+            home_apply::report(&path, &problems)?;
         }
     }
 

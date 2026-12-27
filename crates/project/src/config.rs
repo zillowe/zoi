@@ -77,7 +77,7 @@ pub struct PackageExportSpec {
 }
 
 /// Specification for a package dependency.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct PackageSpec {
     /// The build type to use when the package is built from source (as
     /// `zoi install --type`).

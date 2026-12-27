@@ -1,10 +1,23 @@
+//! `home.lua`: what it declares, and the parts of carrying it out that need
+//! no packages.
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use mlua::{Lua, LuaSerdeExt, Table};
 use serde::{Deserialize, Serialize};
+
+pub mod files;
+pub mod record;
+
+use self::files::Want;
+use self::record::{Entry, Record, State};
+
+/// How the file with the variables starts, by which it is known as Zoi's.
+const ENV_HEADER: &str =
+    "# Zoi Environment Variables\n# Generated from home.lua\n";
 
 /// Appends formatted output to a `String` without an intermediate allocation.
 ///
@@ -18,8 +31,9 @@ fn emit(content: &mut String, args: std::fmt::Arguments<'_>) {
         .expect("writing into a String cannot fail");
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 /// A fully parsed `home.lua`.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+#[serde(default)]
 pub struct HomeConfig {
     /// Packages this record refers to.
     pub packages: Vec<String>,
@@ -225,6 +239,18 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
             for pair in table.pairs::<String, String>() {
                 let (k, v) =
                     pair.map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let place = files::normal_key(&k)
+                    .map_err(|e| mlua::Error::runtime(e.to_string()))?;
+                let other = data.keys().find(|other| {
+                    **other != k
+                        && files::normal_key(other)
+                            .is_ok_and(|other| other == place)
+                });
+                if let Some(other) = other {
+                    return Err(mlua::Error::runtime(format!(
+                        "dotfiles: '{k}' and '{other}' are the same place"
+                    )));
+                }
                 data.insert(k, v);
             }
             Ok(())
@@ -312,79 +338,6 @@ fn backup_path(target: &Path) -> PathBuf {
         .unwrap_or(first)
 }
 
-/// Points `target` at `source` with a symlink.
-///
-/// An existing symlink is replaced, and where it led is reported. A real file
-/// or directory there is never deleted: it is moved aside to [`backup_path`]
-/// first, and the move is reported. It is moved back if the link cannot be
-/// created.
-///
-/// # Errors
-///
-/// Returns an error if there is no `source` or it is `target` itself, if the
-/// existing target cannot be moved or if the link cannot be created. A file or
-/// directory there is then as it was.
-pub fn link_dotfile(source: &Path, target: &Path) -> Result<()> {
-    // A relative source counts from the directory the link is in.
-    let resolved = target.parent().unwrap_or(target).join(source);
-    if !resolved.exists() {
-        return Err(anyhow!(
-            "'{}' does not exist, so '{}' is not linked to it",
-            source.display(),
-            target.display()
-        ));
-    }
-    if is_same_place(&resolved, target) {
-        bail!(
-            "'{}' cannot be a link to itself: name the file it is kept in",
-            target.display()
-        );
-    }
-    let link = || {
-        if resolved.is_dir() {
-            zoi_core::utils::symlink_dir(source, target)
-        } else {
-            zoi_core::utils::symlink_file(source, target)
-        }
-    };
-    if target.is_symlink() {
-        let current = fs::read_link(target)?;
-        if current == source {
-            return Ok(());
-        }
-        zoi_core::utils::remove_link(target)?;
-        link()?;
-        eprintln!(
-            "Replaced the link '{}', which led to '{}'.",
-            target.display(),
-            current.display()
-        );
-        return Ok(());
-    } else if target.exists() {
-        let backup = backup_path(target);
-        fs::rename(target, &backup).map_err(|e| {
-            anyhow!(
-                "Could not move '{}' aside to '{}': {e}",
-                target.display(),
-                backup.display()
-            )
-        })?;
-        if let Err(e) = link() {
-            fs::rename(&backup, target)?;
-            return Err(e.into());
-        }
-        eprintln!(
-            "Moved existing '{}' to '{}'.",
-            target.display(),
-            backup.display()
-        );
-        return Ok(());
-    }
-
-    link()?;
-    Ok(())
-}
-
 /// Whether `source` is in the place `target`, or inside it, where it would be
 /// gone once a link takes that place.
 fn is_same_place(source: &Path, target: &Path) -> bool {
@@ -433,74 +386,143 @@ pub fn dotfile_target(home: &Path, target: &str) -> Result<PathBuf> {
     })
 }
 
-/// Links one dotfile of `home.lua`: `target` in `home_dir` to `source`.
-fn apply_dotfile(home_dir: &Path, target: &str, source: &str) -> Result<()> {
-    let target_path = dotfile_target(home_dir, target)?;
-
-    // Decrypt source path if it's a secret
-    let decrypted_source = crate::secret::decrypt_secret(source)?;
-    let expanded_source = zoi_core::utils::expand_tilde(&decrypted_source);
-
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    link_dotfile(Path::new(&expanded_source), &target_path)
-}
-
-/// Symlinks the configured dotfiles and writes the environment file.
+/// The name of the file with the variables in the record.
 ///
 /// # Errors
 ///
-/// Returns an error if a dotfile symlink or the environment file cannot
-/// be written, or if a declared secret cannot be decrypted. A dotfile or
-/// secret that fails does not stop the others.
-pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
-    // Manage dotfiles symlinks
-    let home_dir = home_dir()?;
+/// Returns an error if there is no configuration directory for the user.
+pub fn env_key(home: &Path) -> Result<String> {
+    let path = zoi_core::utils::get_user_config_dir()?.join("env");
+    Ok(files::key_of(home, &path))
+}
 
-    let dotfiles: BTreeMap<&String, &String> = config.dotfiles.iter().collect();
-    let mut failed = Vec::new();
-    for (target, source) in dotfiles {
-        if let Err(e) = apply_dotfile(&home_dir, target, source) {
-            failed.push(format!("{e:#}"));
-        }
+/// Where the link for the dotfile `source` leads.
+fn link_source(source: &str) -> Result<PathBuf> {
+    let source = crate::secret::decrypt_secret(source)?;
+    Ok(zoi_core::utils::expand_tilde(source))
+}
+
+/// The files `config` declares, by their names in the record. The variables
+/// of the `others`, which were applied from other files, stay set. What is
+/// second is wrong with the variables.
+///
+/// # Errors
+///
+/// Returns an error if there is no configuration directory for the user.
+pub fn wanted_files<'a>(
+    config: &'a HomeConfig,
+    others: impl Iterator<Item = &'a HomeConfig>,
+    home: &Path
+) -> Result<(BTreeMap<String, Result<Want, String>>, Vec<String>)> {
+    let mut wanted = BTreeMap::new();
+    for (target, source) in &config.dotfiles {
+        let want = link_source(source)
+            .map(|to| Want::Link { to })
+            .map_err(|e| format!("'{target}' is not linked: {e:#}"));
+        wanted.insert(files::normal_key(target)?, want);
     }
-
-    // Apply Environment Variables
-    let zoi_env_path = zoi_core::utils::get_user_config_dir()?.join("env");
-    let mut env_content = String::from(
-        "# Zoi Environment Variables\n# Generated from home.lua\n\n"
-    );
 
     // In a fixed order, so the file changes only when a value does.
-    let env: BTreeMap<&String, &String> = config.env.iter().collect();
-    for (key, value) in env {
-        let decrypted_value = match crate::secret::decrypt_secret(value) {
-            Ok(value) => value,
-            Err(e) => {
-                failed.push(format!("The variable {key} is not set: {e:#}"));
-                continue;
-            }
-        };
-        // Escape single quotes for shell safety
-        let escaped_value = decrypted_value.replace('\'', "'\\''");
-        emit(
-            &mut env_content,
-            format_args!("export {key}='{escaped_value}'\n")
+    let mut env: BTreeMap<&String, &String> =
+        others.flat_map(|other| &other.env).collect();
+    env.extend(&config.env);
+    if env.is_empty() {
+        return Ok((wanted, Vec::new()));
+    }
+    let (content, mut problems) = env_content(&env);
+    let key = env_key(home)?;
+    if wanted.contains_key(&key) {
+        problems.push(format!(
+            "'{key}' is where Zoi writes the variables of `env`: it cannot be \
+             in `dotfiles` too"
+        ));
+    } else {
+        wanted.insert(
+            key,
+            Ok(Want::File {
+                content: content.into_bytes(),
+                // Only its owner may read it: the secrets in it are
+                // decrypted.
+                mode: 0o600,
+                private: true,
+                header: Some(ENV_HEADER)
+            })
         );
     }
+    Ok((wanted, problems))
+}
 
-    // Only its owner may read it: the secrets in it are decrypted. An
-    // existing file keeps its mode when it is replaced, so that is set first.
-    #[cfg(unix)]
-    if zoi_env_path.exists() {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&zoi_env_path, fs::Permissions::from_mode(0o600))?;
+/// The text of the file with the variables `env`, and which could not be
+/// decrypted.
+fn env_content(env: &BTreeMap<&String, &String>) -> (String, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut content = format!("{ENV_HEADER}\n");
+    for (key, value) in env {
+        match crate::secret::decrypt_secret(value) {
+            // Escape single quotes for shell safety
+            Ok(value) => emit(
+                &mut content,
+                format_args!(
+                    "export {key}='{}'\n",
+                    value.replace('\'', "'\\''")
+                )
+            ),
+            Err(e) => {
+                problems.push(format!("The variable {key} is not set: {e:#}"));
+            }
+        }
     }
-    zoi_core::atomic::write(&zoi_env_path, env_content, 0o600)?;
+    (content, problems)
+}
 
-    if !failed.is_empty() {
-        return Err(anyhow!("{}", failed.join("\n")));
+/// Takes what the entries of `before` that `touches` names put in `home`
+/// into `record`, when an earlier Zoi, which kept no record, did so.
+///
+/// # Errors
+///
+/// Returns an error if there is no configuration directory for the user.
+pub fn adopt(
+    record: &mut Record,
+    home: &Path,
+    file: &Path,
+    before: &HomeConfig,
+    touches: impl Fn(&str, &str) -> bool
+) -> Result<()> {
+    let mut add = |key: String, state: State| {
+        record.files.entry(key).or_insert_with(|| Entry {
+            state,
+            earlier: None,
+            pending: false,
+            before: None,
+            dir: None,
+            by: file.to_path_buf()
+        });
+    };
+    for (target, source) in &before.dotfiles {
+        let (true, Ok(key), Ok(to)) = (
+            touches("dotfiles", target),
+            files::normal_key(target),
+            link_source(source)
+        ) else {
+            continue;
+        };
+        if fs::read_link(home.join(&key)).is_ok_and(|current| current == to) {
+            add(key, State::Link { to });
+        }
+    }
+    let key = env_key(home)?;
+    if before.env.keys().any(|name| touches("env", name))
+        && let Ok(content) = fs::read(home.join(&key))
+        && content.starts_with(ENV_HEADER.as_bytes())
+    {
+        add(
+            key,
+            State::File {
+                hash: files::hash(&content),
+                mode: "0600".to_string(),
+                private: true
+            }
+        );
     }
     Ok(())
 }
@@ -527,54 +549,18 @@ mod tests {
         }
     }
 
-    /// A real file or directory in the way is moved aside (numbered when a
-    /// backup exists), never deleted, and the link is created; an existing
-    /// link is replaced.
+    /// A file cannot lead to itself, nor a folder to something in it.
     #[test]
-    fn link_dotfile_backs_up_files_and_directories() {
+    fn a_place_is_not_its_own_source() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let source_file = dir.path().join("zshrc");
-        let source_dir = dir.path().join("nvim");
-        fs::write(&source_file, "new").expect("source");
-        fs::create_dir_all(&source_dir).expect("source dir");
-
-        let target_file = dir.path().join(".zshrc");
-        fs::write(&target_file, "mine").expect("target");
-        fs::write(dir.path().join(".zshrc.zoi-bak"), "older").expect("bak");
-        link_dotfile(&source_file, &target_file).expect("link file");
-        assert_eq!(
-            fs::read_link(&target_file).expect("is a link"),
-            source_file
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join(".zshrc.zoi-bak.1"))
-                .expect("backup"),
-            "mine"
-        );
-
-        let target_dir = dir.path().join(".config-nvim");
-        fs::create_dir_all(&target_dir).expect("target dir");
-        fs::write(target_dir.join("init.lua"), "mine").expect("file");
-        link_dotfile(&source_dir, &target_dir).expect("link dir");
-        assert_eq!(fs::read_link(&target_dir).expect("is a link"), source_dir);
-        assert!(dir.path().join(".config-nvim.zoi-bak/init.lua").is_file());
-
-        // A file cannot lead to itself, and stays as it is.
-        let own = dir.path().join(".vimrc");
-        fs::write(&own, "mine").expect("file");
-        for source in [&own, &dir.path().join("./.vimrc")] {
-            assert!(link_dotfile(source, &own).is_err());
-            assert_eq!(fs::read_to_string(&own).expect("file"), "mine");
-        }
-        // Nor can a folder be replaced by something in it.
-        let inside = dir.path().join("folder/inside");
-        fs::create_dir_all(&inside).expect("folder");
-        assert!(link_dotfile(&inside, &dir.path().join("folder")).is_err());
-        assert!(inside.is_dir());
-
-        // Re-linking over the link backs nothing up.
-        link_dotfile(&source_file, &target_file).expect("relink");
-        assert!(!dir.path().join(".zshrc.zoi-bak.2").exists());
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir_all(at("folder/inside")).expect("folder");
+        fs::write(at(".vimrc"), "mine").expect("file");
+        assert!(is_same_place(&at(".vimrc"), &at(".vimrc")));
+        assert!(is_same_place(&at("folder/../.vimrc"), &at(".vimrc")));
+        assert!(is_same_place(&at("folder/inside"), &at("folder")));
+        assert!(!is_same_place(&at(".vimrc"), &at("folder/.vimrc")));
+        assert!(!is_same_place(&at("folder"), &at("folder/inside")));
     }
 
     /// `SYSTEM`, `HERE` and `require` go by the computer and by where the
@@ -619,5 +605,14 @@ mod tests {
         assert!(error("env({ ['1A'] = 'x' })").contains("'1A'"));
         assert!(error("if SYSTEM.DE == 'kde' then end").contains("SSH"));
         assert!(error("env({ A = SYSTEM.HOTS })").contains("SYSTEM.HOTS"));
+        let twice = "dotfiles({ ['a/b'] = 'x', ['a//b'] = 'y' })";
+        assert!(error(twice).contains("same place"));
+        assert!(error("dotfiles({ ['/etc/x'] = 'x' })").contains("inside"));
+        // One call can still change what another said.
+        let again = "env({ A = '1' }) env({ A = '2' })
+            dotfiles({ a = 'x' }) dotfiles({ a = 'y' })";
+        let config = parse_home_lua_at(again, Path::new("/nowhere/home.lua"))
+            .expect("the last one counts");
+        assert_eq!(config.dotfiles.get("a").expect("one"), "y");
     }
 }

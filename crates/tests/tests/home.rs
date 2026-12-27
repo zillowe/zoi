@@ -5,6 +5,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -78,7 +79,23 @@ hooks({{ pre_install = {{ "{hook}" }} }})"#
 /// Runs `zoi home` with `args`.
 fn zoi_home(args: &[&str]) -> Result<()> {
     let args = ["home"].iter().chain(args);
-    zoi::cmd::home::run(HomeCommand::try_parse_from(args).expect("arguments"))
+    zoi::cmd::home::run(
+        HomeCommand::try_parse_from(args).expect("arguments"),
+        false
+    )
+}
+
+/// Installs the recipe at `source` for this user, without `home.lua`.
+fn install(source: &str) {
+    zoi::install_sources(
+        &[source.to_string()],
+        &zoi::SourceInstallOptions {
+            yes: true,
+            scope_override: Some(zoi::Scope::User),
+            ..Default::default()
+        }
+    )
+    .expect("install");
 }
 
 /// The names of this user's installed packages.
@@ -194,6 +211,195 @@ fn a_dotfile_that_is_its_own_source_stays() {
     let error = zoi_home(&["apply"]).expect_err("itself").to_string();
     assert!(error.contains("itself"), "{error}");
     assert_eq!(home.read(".zshrc"), "mine");
+}
+
+/// Only its owner reads the file with the variables, and one of the user's in
+/// its place is kept.
+#[test]
+fn the_variables_are_private_and_sorted() {
+    let home = Home::new();
+    home.write(".config/zoi/env", "mine");
+    let secret = zoi_system::secret::encrypt_secret("two").expect("encrypt");
+    home.declare(&format!(
+        "env({{ B = '{secret}', A = 'one', C = 'three' }})"
+    ));
+    zoi_home(&["apply"]).expect("apply");
+    let mode = |name: &str| {
+        let meta = fs::metadata(home.path(name)).expect("stat");
+        meta.permissions().mode() & 0o777
+    };
+    assert_eq!(mode(".config/zoi/env"), 0o600);
+    assert!(
+        env_file("env")
+            .ends_with("export A='one'\nexport B='two'\nexport C='three'\n")
+    );
+    assert_eq!(home.read(".config/zoi/env.zoi-bak"), "mine");
+    let record = home.read(".local/state/zoi/home/applied.json");
+    assert!(
+        record.contains(&secret) && !record.contains("two"),
+        "{record}"
+    );
+    assert_eq!(mode(".local/state/zoi/home/applied.json"), 0o600);
+}
+
+/// Deleting a line by hand and applying removes what it had put there, and
+/// nothing else.
+#[test]
+fn what_is_deleted_by_hand_goes() {
+    let home = Home::new();
+    let (tool, other) =
+        (home.recipe("tool", "true"), home.recipe("other", "true"));
+    let own = home.recipe("own", "true");
+    install(&own);
+    home.write("dots/zshrc", "zsh");
+    home.write(".zshrc", "mine");
+    home.declare(&format!(
+        "packages({{ '{tool}', '{other}' }})
+        dotfiles({{ ['.zshrc'] = '~/dots/zshrc', ['.a/b'] = '~/dots/zshrc' }})
+        env({{ EDITOR = 'nvim' }})"
+    ));
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(installed(), ["other", "own", "tool"]);
+    home.declare(&format!("packages({{ '{other}' }})"));
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(installed(), ["other", "own"]);
+    assert_eq!(home.read(".zshrc"), "mine");
+    assert!(!home.path(".a").exists());
+    assert!(!home.path(".config/zoi/env").exists());
+    assert!(home.path("dots/zshrc").exists());
+}
+
+/// What an earlier Zoi left behind is not guessed at.
+#[test]
+fn the_first_apply_removes_nothing() {
+    let home = Home::new();
+    let own = home.recipe("own", "true");
+    install(&own);
+    home.write("dots/a", "a");
+    for name in ["old", "new"] {
+        std::os::unix::fs::symlink(home.path("dots/a"), home.path(name))
+            .expect("link");
+    }
+    home.declare("dotfiles({ new = '~/dots/a' })");
+    zoi_home(&["apply"]).expect("apply");
+    assert!(home.path("old").exists() && installed() == ["own"]);
+    // From now on it is known what is Zoi's.
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert!(home.path("old").exists() && !home.path("new").exists());
+}
+
+/// A damaged record removes nothing, and is kept.
+#[test]
+fn a_damaged_record_removes_nothing() {
+    let home = Home::new();
+    home.write("dots/a", "a");
+    home.declare("dotfiles({ a = '~/dots/a' })");
+    zoi_home(&["apply"]).expect("apply");
+    home.write(".local/state/zoi/home/applied.json", "{");
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert!(home.path("a").exists());
+    assert!(home.path(".local/state/zoi/home/applied.json.old").exists());
+}
+
+/// When a package cannot be installed, none is removed, until it can.
+#[test]
+fn nothing_is_removed_before_its_replacement_is_there() {
+    let home = Home::new();
+    let tool = home.recipe("tool", "true");
+    home.declare(&format!("packages({{ '{tool}' }})"));
+    zoi_home(&["apply"]).expect("apply");
+    // The recipe itself is read once.
+    let is_ready = home.path("ready");
+    let new = home.recipe("new", &format!("test -e {}", is_ready.display()));
+    home.declare(&format!("packages({{ '{new}' }})"));
+    let error = zoi_home(&["apply"]).expect_err("broken").to_string();
+    assert!(error.contains("No package is removed"), "{error}");
+    assert_eq!(installed(), ["tool"]);
+    home.write("ready", "");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(installed(), ["new"]);
+}
+
+/// Each file has its own entries, until it is gone.
+#[test]
+fn another_file_removes_nothing_of_the_first() {
+    let home = Home::new();
+    home.write("dots/a", "a");
+    home.declare("dotfiles({ a = '~/dots/a' }) env({ A = '1' })");
+    let work = home.write("work.lua", "env({ B = '2' })");
+    zoi_home(&["apply"]).expect("apply");
+    let work = work.to_string_lossy().into_owned();
+    zoi_home(&["apply", "--file", &work]).expect("apply the other");
+    assert!(home.path("a").exists());
+    let env = env_file("env");
+    assert!(env.contains("A='1'") && env.contains("B='2'"), "{env}");
+    // The first one is moved: what it had belongs to who comes next.
+    fs::remove_file(home.path(".config/zoi/home.lua")).expect("rm");
+    zoi_home(&["apply", "--file", &work]).expect("apply the other");
+    assert!(!home.path("a").exists());
+    assert!(!env_file("env").contains("A='1'"));
+}
+
+/// A command that changes the file does not carry out what else was edited.
+#[test]
+fn a_command_carries_out_only_its_change() {
+    let home = Home::new();
+    let (tool, other) =
+        (home.recipe("tool", "true"), home.recipe("other", "true"));
+    home.write("dots/a", "a");
+    home.declare("dotfiles({ a = '~/dots/a' })\nenv({ A = '1' })\n");
+    zoi_home(&["apply"]).expect("apply");
+    home.declare(&format!(
+        "packages({{ '{other}' }})\ndotfiles({{ b = '~/dots/a' }})\nenv({{ A \
+         = '1' }})\n"
+    ));
+    zoi_home(&["set", "env.B", "2"]).expect("set");
+    zoi_home(&["set", "env.C", "1.10"]).expect("set");
+    zoi_home(&["add", &tool]).expect("add");
+    assert_eq!(installed(), ["tool"]);
+    assert!(home.path("a").exists() && !home.path("b").exists());
+    let env = env_file("env");
+    assert!(env.contains("B='2'") && env.contains("C='1.10'"), "{env}");
+    // The whole file does.
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(installed(), ["other", "tool"]);
+    assert!(!home.path("a").exists() && home.path("b").exists());
+    zoi_home(&["remove", &tool]).expect("remove");
+    zoi_home(&["unset", "dotfiles.b"]).expect("unset");
+    assert_eq!(installed(), ["other"]);
+    assert!(!home.path("b").exists());
+}
+
+/// A command whose package fails leaves the file and the record as they were.
+#[test]
+fn a_failed_command_is_taken_back() {
+    let home = Home::new();
+    let broken = home.recipe("broken", "exit 3");
+    home.declare("env({ A = '1' })\n");
+    zoi_home(&["apply"]).expect("apply");
+    let record = home.read(".local/state/zoi/home/applied.json");
+    zoi_home(&["add", &broken]).expect_err("broken");
+    assert_eq!(home.read(".config/zoi/home.lua"), "env({ A = '1' })\n");
+    assert_eq!(home.read(".local/state/zoi/home/applied.json"), record);
+}
+
+/// A link the user pointed elsewhere stays, unless it is to be replaced.
+#[test]
+fn what_the_user_changed_is_named_and_stays() {
+    let home = Home::new();
+    home.write("dots/a", "a");
+    home.declare("dotfiles({ a = '~/dots/a' })");
+    zoi_home(&["apply"]).expect("apply");
+    fs::remove_file(home.path("a")).expect("rm");
+    home.write("a", "mine");
+    let error = zoi_home(&["apply"]).expect_err("changed").to_string();
+    assert!(error.contains("--replace"), "{error}");
+    assert_eq!(home.read("a"), "mine");
+    zoi_home(&["apply", "--replace"]).expect("replace");
+    assert_eq!(home.read("a"), "a");
+    assert_eq!(home.read("a.zoi-bak"), "mine");
 }
 
 /// `HERE` is where the repository is, also through a link to the file.

@@ -41,7 +41,7 @@ packages({
 
 Manages symbolic links for configuration files. Zoi will automatically create the symlink and its parent directories. Supports `~/` expansion for the source path.
 
-Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories. A source that does not exist, or that is the target itself (since Zoi 1.41.0), is an error, and what is at the target stays; the other dotfiles and `env` are still applied.
+Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. What was there comes back when the entry goes (since Zoi 1.41.0). Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories. A source that does not exist, or that is the target itself (since Zoi 1.41.0), is an error, and what is at the target stays; the other dotfiles and `env` are still applied.
 
 | Key                      | Value                          |
 | :----------------------- | :----------------------------- |
@@ -110,15 +110,35 @@ To apply your user configuration:
 zoi home apply
 ```
 
+Since Zoi 1.41.0, this also removes what is no longer in the file: see [What Is Removed](#what-is-removed).
+
 Zoi will:
 
 1. **Resolve and install** the listed packages to your user store.
 2. **Create symlinks** for your dotfiles.
 3. **Generate the user configuration `zoi/env` file** with your decrypted environment variables.
+4. **Remove** what an earlier apply put there and the file no longer has.
 
 A mistake in the file, such as wrong syntax, stops everything before anything is changed. After that, one part that fails does not stop the others: Zoi lists what went wrong at the end and exits with 1 (since Zoi 1.41.0; before, a package that failed stopped the rest).
 
 Run it as yourself. `sudo zoi home` is refused since Zoi 1.41.0: it mixed your home with root's records, and left files in it that belonged to root.
+
+### What Is Removed
+
+Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/state/zoi/home`. When you delete an entry and apply, what it had put there goes. Only what is in the record, and still as Zoi left it, is ever removed:
+
+- **Packages**, unless another package needs them. A package you had installed yourself and then listed counts as one of `home.lua`. Those you never listed stay.
+- **Links**, when they still lead where Zoi pointed them, and folders Zoi made for them, when they are empty. If Zoi had moved a file of yours to `.zoi-bak`, or replaced a link, that comes back.
+- **The `zoi/env` file**, with the last variable.
+- **Packages of other managers**, such as `cargo:ripgrep`, stay, as something else may need them. Zoi names the command that removes them.
+
+If you changed a link or file Zoi had put there, it stays yours. While `home.lua` still has it, Zoi asks whether to replace it. Without a terminal, or with `-y`, it stays and is reported. `zoi home apply --replace` replaces all such files; yours are kept as `.zoi-bak`.
+
+The first apply with Zoi 1.41.0 removes nothing: there is no record of what earlier versions did. Links that already lead where the file says are taken into it.
+
+With `-f`, each file has its own entries: applying `work.lua` does not remove what `home.lua` put there. If a file no longer exists, its entries belong to the one that is applied next, so a repository can be moved.
+
+If an apply is interrupted, apply again: it finishes the work.
 
 ### Changing It from the Command Line
 
@@ -133,7 +153,7 @@ zoi home unset env.EDITOR
 zoi home show                         # what the file declares, as JSON
 ```
 
-The file is created if you have none. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file, and `edit --dry-run` only shows what the changes would do (since Zoi 1.40.0).
+They carry out only their own change, not others you made to the file by hand since the last apply (since Zoi 1.41.0). The file is created if you have none. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file, and `edit --dry-run` only shows what the changes would do (since Zoi 1.40.0).
 
 ### Shell Integration
 

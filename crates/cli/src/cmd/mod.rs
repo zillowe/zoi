@@ -49,6 +49,8 @@ pub mod helper;
 pub mod history;
 /// The `home` command.
 pub mod home;
+/// Carrying a `home.lua` out.
+pub mod home_apply;
 /// The `info` command.
 pub mod info;
 /// The `init` command.

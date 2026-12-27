@@ -2375,7 +2375,7 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Repo(args) => cmd::repo::run(args),
             Commands::Registry(args) => cmd::registry::run(args),
             Commands::Config(args) => cmd::config::run(args),
-            Commands::Home(args) => cmd::home::run(args),
+            Commands::Home(args) => cmd::home::run(args, cli.yes),
             Commands::System(args) => cmd::system::run(args, cli.yes),
             Commands::Telemetry { command } => {
                 use cmd::telemetry::{CrashCommand, TelemetryCommand, run};

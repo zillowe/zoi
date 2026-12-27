@@ -1,0 +1,572 @@
+//! Carrying a `home.lua` out: the order of the steps, for `zoi home apply`
+//! and for the commands that change the file.
+//!
+//! [`prepare`] decides and changes nothing. [`Prepared::carry_out`] does what
+//! was decided, and first writes down everything that may be Zoi's then, so
+//! that an interrupted apply can be finished or undone.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use colored::Colorize;
+use zoi_core::types::{InstallManifest, InstallReason, Scope};
+use zoi_system::edit::{Change, same_package};
+use zoi_system::home::files::{self, FilePlan, Replace, Request};
+use zoi_system::home::record::{Record, Store, joined};
+use zoi_system::home::{self, HomeConfig};
+use zoi_system::plan::{FILES, Plan};
+use zoi_uninstall::plan::{self, asked_for};
+
+/// What is to be carried out.
+pub struct Job<'a> {
+    /// The `home.lua`.
+    pub file: &'a Path,
+    /// What it declares.
+    pub config: &'a HomeConfig,
+    /// The edit only which is carried out; `None` for the whole file.
+    pub edit: Option<Edit<'a>>,
+    /// Whether files the user changed are replaced.
+    pub replace: bool,
+    /// Whether nothing is asked.
+    pub yes: bool
+}
+
+/// An edit of the file.
+#[derive(Clone, Copy)]
+pub struct Edit<'a> {
+    /// What the file declared before it.
+    pub before: &'a HomeConfig,
+    /// The changes made.
+    pub changes: &'a [Change]
+}
+
+/// The entries of a `home.lua` that are carried out.
+enum Touched {
+    /// All of them.
+    All,
+    /// These, by their block and their name in it.
+    Only(BTreeSet<(&'static str, String)>)
+}
+
+impl Touched {
+    /// The entries `edit` is about, which led to `after`: those that differ,
+    /// and those it names although they were so already.
+    fn by(edit: &Edit, after: &HomeConfig) -> Self {
+        let mut only = BTreeSet::new();
+        let before = edit.before;
+        for key in before.dotfiles.keys().chain(after.dotfiles.keys()) {
+            if before.dotfiles.get(key) != after.dotfiles.get(key) {
+                only.insert(("dotfiles", key.clone()));
+            }
+        }
+        for key in before.env.keys().chain(after.env.keys()) {
+            if before.env.get(key) != after.env.get(key) {
+                only.insert(("env", key.clone()));
+            }
+        }
+        for change in edit.changes {
+            let (Change::Set { path, .. } | Change::Unset { path }) = change
+            else {
+                continue;
+            };
+            if let [block, key, ..] = path.as_slice()
+                && let Some(block) =
+                    ["dotfiles", "env"].into_iter().find(|b| b == block)
+            {
+                only.insert((block, key.clone()));
+            }
+        }
+        Self::Only(only)
+    }
+
+    /// Whether anything in `block` is carried out.
+    fn any(&self, block: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(only) => only.iter().any(|(b, _)| *b == block)
+        }
+    }
+
+    /// The names of the entries of `block` when not all are carried out.
+    fn only(&self, block: &str) -> impl Iterator<Item = &String> {
+        let only = match self {
+            Self::All => None,
+            Self::Only(only) => Some(only)
+        };
+        only.into_iter()
+            .flatten()
+            .filter(move |(b, _)| *b == block)
+            .map(|(_, key)| key)
+    }
+}
+
+/// The packages listed in `list` but not in `others`.
+fn only_in(list: &[String], others: &[String]) -> Vec<String> {
+    list.iter()
+        .filter(|p| !others.iter().any(|other| same_package(p, other)))
+        .cloned()
+        .collect()
+}
+
+/// `base` with the entries `touched` as they are in `after`.
+fn merged(
+    base: &HomeConfig,
+    after: &HomeConfig,
+    touched: &Touched,
+    packages: Vec<String>
+) -> HomeConfig {
+    let mut config = base.clone();
+    for key in touched.only("dotfiles") {
+        let place = files::normal_key(key).ok();
+        config
+            .dotfiles
+            .retain(|other, _| files::normal_key(other).ok() != place);
+        if let Some(value) = after.dotfiles.get(key) {
+            config.dotfiles.insert(key.clone(), value.clone());
+        }
+    }
+    for key in touched.only("env") {
+        match after.env.get(key) {
+            Some(value) => config.env.insert(key.clone(), value.clone()),
+            None => config.env.remove(key)
+        };
+    }
+    config.packages = packages;
+    config.packages_v2.extend(after.packages_v2.clone());
+    config
+}
+
+/// What will be done, and what is known about the computer.
+pub struct Prepared {
+    /// The real path of the `home.lua`.
+    file: PathBuf,
+    /// The home directory.
+    home: PathBuf,
+    /// Where the record is kept.
+    store: Store,
+    /// The record as it was.
+    saved: Record,
+    /// The record that is worked on.
+    record: Record,
+    /// What the record will say that the file declares.
+    config: HomeConfig,
+    /// The packages the file declared when it was applied before.
+    listed: Vec<String>,
+    /// The packages that are installed.
+    pub install: Vec<String>,
+    /// The packages that go.
+    pub gone: Vec<InstallManifest>,
+    /// What is done with files.
+    files: FilePlan,
+    /// What is told, and what cannot be done.
+    pub plan: Plan,
+    /// Whether this is about an edit, which is taken back when nothing of it
+    /// can be carried out.
+    is_edit: bool
+}
+
+/// Decides what `job` takes. `dry_run` leaves even a damaged record alone.
+///
+/// # Errors
+///
+/// Returns an error if what Zoi did before or what is installed is not
+/// known.
+pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
+    let store = Store::open()?;
+    let loaded = store.load(!dry_run)?;
+    let saved = loaded.record;
+    let mut record = saved.clone();
+    let file = home::real_path(job.file);
+    record.take_over(&file);
+    let home = zoi_core::utils::get_user_home()
+        .ok_or_else(|| anyhow!("Could not find home directory"))?;
+    let mut plan = Plan {
+        warnings: loaded.warnings,
+        ..Plan::default()
+    };
+
+    let applied = record.configs.get(&file).cloned();
+    let elsewhere: Vec<String> = record
+        .others(&file)
+        .flat_map(|config| config.packages.iter().cloned())
+        .collect();
+    let (touched, config, install, dropped) = match &job.edit {
+        None => {
+            let before = applied.as_ref().map(|c| c.packages.as_slice());
+            let dropped =
+                only_in(before.unwrap_or_default(), &job.config.packages);
+            let install = job.config.packages.clone();
+            (Touched::All, job.config.clone(), install, dropped)
+        }
+        Some(edit) => {
+            let touched = Touched::by(edit, job.config);
+            let dropped = only_in(&edit.before.packages, &job.config.packages);
+            let mut install =
+                only_in(&job.config.packages, &edit.before.packages);
+            for change in edit.changes {
+                if let Change::AddPackage { package } = change {
+                    let package = package.trim().to_string();
+                    if !install.contains(&package) {
+                        install.push(package);
+                    }
+                }
+            }
+            let base = applied.as_ref().unwrap_or(edit.before);
+            let packages = joined(
+                &only_in(&base.packages, &joined(&dropped, &install)),
+                &install
+            );
+            let config = merged(base, job.config, &touched, packages);
+            home::adopt(
+                &mut record,
+                &home,
+                &file,
+                edit.before,
+                |block, key| match &touched {
+                    Touched::All => true,
+                    Touched::Only(only) => {
+                        only.iter().any(|(b, k)| *b == block && k == key)
+                    }
+                }
+            )?;
+            (touched, config, install, dropped)
+        }
+    };
+
+    let kept = joined(&config.packages, &elsewhere);
+    let gone = dropped_packages(&dropped, &kept)?;
+    plan.warnings.extend(
+        only_in(&dropped, &kept)
+            .iter()
+            .filter_map(|entry| left_installed(entry))
+    );
+
+    let (wanted, problems) =
+        home::wanted_files(&config, record.others(&file), &home)?;
+    if touched.any("env") {
+        plan.problems.extend(problems);
+    }
+    let env = home::env_key(&home)?;
+    let own_files: BTreeSet<String> = touched
+        .only("dotfiles")
+        .filter_map(|key| files::normal_key(key).ok())
+        .collect();
+    let concerns = |key: &str| match &touched {
+        Touched::All => true,
+        Touched::Only(_) if key == env => touched.any("env"),
+        Touched::Only(_) => own_files.contains(key)
+    };
+    let mut replace = if job.replace {
+        Replace::All
+    } else {
+        Replace::None
+    };
+    let plan_files = |replace: &Replace| {
+        files::plan(&Request {
+            home: &home,
+            record: &record,
+            file: &file,
+            wanted: &wanted,
+            touches: &concerns,
+            replace
+        })
+    };
+    let mut files = plan_files(&replace);
+    if !files.changed.is_empty() && !dry_run && !job.yes {
+        let chosen: BTreeSet<String> = files
+            .changed
+            .iter()
+            .filter(|key| {
+                zoi_core::utils::ask_for_confirmation(
+                    &format!(
+                        "You changed ~/{key} since Zoi put it there. Replace \
+                         it, and keep yours as .zoi-bak?"
+                    ),
+                    false
+                )
+            })
+            .cloned()
+            .collect();
+        if !chosen.is_empty() {
+            replace = Replace::These(chosen);
+            files = plan_files(&replace);
+        }
+    }
+    plan.push(FILES, files.changes());
+    plan.problems.extend(files.problems.iter().cloned());
+    plan.problems.extend(files.changed.iter().map(|key| {
+        format!(
+            "'{key}' stays as you changed it: `zoi home apply --replace` \
+             replaces it, and keeps yours as .zoi-bak"
+        )
+    }));
+    Ok(Prepared {
+        file,
+        home,
+        store,
+        saved,
+        record,
+        listed: applied.map(|config| config.packages).unwrap_or_default(),
+        config,
+        install,
+        gone,
+        files,
+        plan,
+        is_edit: job.edit.is_some()
+    })
+}
+
+impl Prepared {
+    /// Writes the record.
+    fn save(&self, packages: Vec<String>) -> Result<()> {
+        let mut record = self.record.clone();
+        record.file = Some(self.file.clone());
+        record.configs.insert(
+            self.file.clone(),
+            HomeConfig {
+                packages,
+                ..self.config.clone()
+            }
+        );
+        self.store.save(&record)
+    }
+
+    /// Does what was decided. One part that fails does not stop the others.
+    /// Returns what failed or could not be done.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if nothing was done: the record cannot be written,
+    /// or the packages of an edit cannot be installed.
+    pub fn carry_out(mut self) -> Result<Vec<String>> {
+        let mut problems = std::mem::take(&mut self.plan.problems);
+        self.plan.print();
+
+        // Everything that may be Zoi's, old and new, before anything is.
+        self.files.announce(&mut self.record);
+        let all = joined(&self.config.packages, &self.listed);
+        self.save(all.clone())
+            .context("What Zoi does cannot be recorded, so nothing was done")?;
+
+        let installed = install_user_packages(&self.config, &self.install);
+        let all_installed = installed.is_ok();
+        if let Err(e) = installed {
+            if self.is_edit {
+                self.store.save(&self.saved)?;
+                return Err(e);
+            }
+            problems.push(format!("{e:#}"));
+        }
+
+        problems.extend(self.files.write(&mut self.record));
+        problems.extend(self.files.remove(&self.home, &mut self.record));
+
+        let mut all_removed = true;
+        if !self.gone.is_empty() && !all_installed {
+            all_removed = false;
+            problems.push(
+                "No package is removed, as others could not be installed"
+                    .to_string()
+            );
+        } else {
+            for (package, e) in crate::cmd::system::remove_packages(
+                std::mem::take(&mut self.gone)
+            ) {
+                all_removed = false;
+                problems.push(format!("Failed to remove {package}: {e:#}"));
+            }
+        }
+        // What is still to be removed is not forgotten.
+        let packages = if all_removed {
+            self.config.packages.clone()
+        } else {
+            all
+        };
+        if let Err(e) = self.save(packages) {
+            problems.push(format!("What was done is not recorded: {e:#}"));
+        }
+        Ok(problems)
+    }
+}
+
+/// Fails with `problems` about the file at `path`, if there are any.
+///
+/// # Errors
+///
+/// Returns an error that names them.
+pub fn report(path: &Path, problems: &[String]) -> Result<()> {
+    if problems.is_empty() {
+        println!("{}", "User environment applied successfully.".green());
+        return Ok(());
+    }
+    bail!(
+        "Not all of {} could be carried out:\n  {}",
+        path.display(),
+        problems.join("\n").replace('\n', "\n  ")
+    )
+}
+
+/// Installs `packages`, which `config` lists, for the user, with the
+/// options their entries carry.
+///
+/// # Errors
+///
+/// Returns an error if the install fails (it is then rolled back).
+fn install_user_packages(
+    config: &HomeConfig,
+    packages: &[String]
+) -> Result<()> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    println!(
+        "{} Installing {} user packages...",
+        "::".bold().blue(),
+        packages.len().to_string().cyan()
+    );
+    crate::cmd::install::run(
+        packages,
+        None,
+        false,
+        false,
+        true, // yes
+        Some(crate::cli::InstallScope::User),
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+        false,
+        false,
+        3,
+        false,
+        false,
+        false,
+        Some(user_project(config, packages))
+    )
+    .map(|_| ())
+}
+
+/// `packages` of `config` as a project, which carries the options of table
+/// entries to the install.
+fn user_project(
+    config: &HomeConfig,
+    packages: &[String]
+) -> zoi_project::config::ProjectConfig {
+    zoi_project::config::ProjectConfig {
+        name: "home".to_string(),
+        registries: std::collections::HashMap::new(),
+        packages: Vec::new(),
+        pkgs: packages.to_vec(),
+        pkgs_v2: config.packages_v2.clone(),
+        config: zoi_project::config::ProjectLocalConfig::default(),
+        commands: Vec::new(),
+        environments: Vec::new(),
+        shell: Some(zoi_project::config::ShellSpec::default()),
+        imports: std::collections::BTreeMap::default(),
+        package_export: None
+    }
+}
+
+/// This user's installed packages that the entries `dropped` name and those
+/// in `kept` do not. Only those the user installed: a dependency goes with
+/// what needs it.
+pub(crate) fn dropped_packages(
+    dropped: &[String],
+    kept: &[String]
+) -> Result<Vec<InstallManifest>> {
+    if dropped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let installed = zoi_resolver::local::get_installed_packages()?;
+    let own = installed.iter().filter(|m| m.scope == Scope::User);
+    let listed = |entries: &[String]| -> Vec<_> {
+        entries
+            .iter()
+            .filter(|entry| external(entry).is_none())
+            .filter_map(|p| zoi_resolver::resolve::parse_source_string(p).ok())
+            .flat_map(|request| asked_for(&request, own.clone()))
+            .collect()
+    };
+    let (known, kept) = (listed(dropped), listed(kept));
+    Ok(own
+        .clone()
+        .filter(|m| {
+            let is_in = |list: &[&InstallManifest]| {
+                list.iter().any(|listed| plan::same_package(listed, m))
+            };
+            matches!(m.reason, InstallReason::Direct)
+                && is_in(&known)
+                && !is_in(&kept)
+        })
+        .cloned()
+        .collect())
+}
+
+/// The other package manager the entry `entry` of `packages` is for, and
+/// its name there.
+fn external(entry: &str) -> Option<(&str, &str)> {
+    let (manager, _) = entry.split_once(':')?;
+    zoi_deps::MANAGERS.get(manager)?;
+    let dep = zoi_deps::parse_dependency_string(entry).ok()?;
+    Some((manager, dep.package))
+}
+
+/// What to say when `entry` is of another package manager and no longer
+/// listed. Zoi cannot tell who else uses it, so it does not remove it.
+fn left_installed(entry: &str) -> Option<String> {
+    let (manager, package) = external(entry)?;
+    let command = zoi_deps::MANAGERS
+        .get(manager)?
+        .uninstall
+        .replace("{package}", package);
+    Some(format!(
+        "{entry} is no longer listed but stays installed, as something else \
+         may need it. This removes it: {command}"
+    ))
+}
+
+/// Which packages are meant.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_managers_package_is_named_with_its_command() {
+        let said = left_installed("cargo:ripgrep").expect("cargo's");
+        assert!(said.ends_with("cargo uninstall ripgrep"), "{said}");
+        for entry in ["@core/bat", "gcc:libs", "/tmp/a.pkg.lua"] {
+            assert!(left_installed(entry).is_none(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn an_edit_carries_out_only_itself() {
+        let config = |text: &str| {
+            home::parse_home_lua_at(text, Path::new("/x/home.lua"))
+                .expect("home.lua")
+        };
+        let base = config("env({ A = '1', B = '1' })");
+        let before = config("env({ A = '2', B = '1', C = '1' })");
+        let after = config("env({ A = '2', B = '2', C = '1' })");
+        let changes = [Change::Set {
+            path: vec!["env".into(), "C".into()],
+            value: "1".into()
+        }];
+        let edit = Edit {
+            before: &before,
+            changes: &changes
+        };
+        let touched = Touched::by(&edit, &after);
+        let merged = merged(&base, &after, &touched, Vec::new());
+        let expected = config("env({ A = '1', B = '2', C = '1' })");
+        assert_eq!(merged, expected);
+        assert!(!touched.any("dotfiles"));
+    }
+}

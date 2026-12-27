@@ -22,6 +22,8 @@ pub const ACCOUNTS: &str = "Users and groups";
 pub const SETTINGS: &str = "Settings";
 /// The title of the section for services.
 pub const SERVICES: &str = "Services";
+/// The title of the section for the files of a home directory.
+pub const FILES: &str = "Files";
 /// The title of the section for the boot files.
 pub const BOOT: &str = "Boot";
 

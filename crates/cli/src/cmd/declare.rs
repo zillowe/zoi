@@ -14,12 +14,10 @@ use clap::Subcommand;
 use colored::Colorize;
 use serde_json::Value;
 use zoi_core::progress::Code;
-use zoi_core::types::Scope;
 use zoi_system::edit::{self, Change, File, same_package};
-use zoi_system::home::{
-    HomeConfig, apply_home_config, home_lua_path, parse_home_lua
-};
-use zoi_uninstall::plan::{self, asked_for};
+use zoi_system::home::{HomeConfig, home_lua_path, parse_home_lua};
+
+use crate::cmd::home_apply::{self, Edit, Job};
 
 /// What `zoi home` writes at the top of a `home.lua` it creates.
 const NEW_HOME: &str = "-- This user's packages, dotfiles and \
@@ -118,13 +116,17 @@ impl DeclareSubcommands {
                 key,
                 value,
                 no_apply
-            } => (
-                vec![Change::Set {
-                    path: edit::parse_path(&key)?,
-                    value: read_value(&value)
-                }],
-                !no_apply
-            ),
+            } => {
+                let path = edit::parse_path(&key)?;
+                let mut read = read_value(&value);
+                // Variables are always text: `1.10` is no number there.
+                if path.first().is_some_and(|block| block == "env")
+                    && !read.is_string()
+                {
+                    read = Value::from(value);
+                }
+                (vec![Change::Set { path, value: read }], !no_apply)
+            }
             Self::Unset { key, no_apply } => (
                 vec![Change::Unset {
                     path: edit::parse_path(&key)?
@@ -368,13 +370,13 @@ fn is_unreachable(error: &anyhow::Error) -> bool {
 // MARK: home.lua
 
 /// Runs a subcommand for `~/.config/zoi/home.lua`, creating the file with
-/// the first change.
+/// the first change. With `yes`, nothing is asked.
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or changed, or if applying
 /// it fails.
-pub fn run_home(command: DeclareSubcommands) -> Result<()> {
+pub fn run_home(command: DeclareSubcommands, yes: bool) -> Result<()> {
     let path = home_lua_path()?;
     let existing = match std::fs::read_to_string(&path) {
         Ok(source) => Some(source),
@@ -410,45 +412,29 @@ pub fn run_home(command: DeclareSubcommands) -> Result<()> {
         return Ok(());
     }
 
-    // Packages first: they are what can fail before anything changed.
-    let added: Vec<String> = changes
-        .iter()
-        .filter_map(|change| match change {
-            Change::AddPackage { package } => Some(package.trim().to_string()),
-            _ => None
-        })
-        .collect();
-    if let Err(e) = install_user_packages(&after, &added) {
-        return Err(match &existing {
+    let job = Job {
+        file: &path,
+        config: &after,
+        edit: Some(Edit {
+            before: &before,
+            changes: &changes
+        }),
+        replace: false,
+        yes
+    };
+    let done = home_apply::prepare(&job, false)
+        .and_then(home_apply::Prepared::carry_out);
+    match done {
+        Ok(problems) => home_apply::report(&path, &problems),
+        // Nothing was done.
+        Err(e) => Err(match &existing {
             Some(source) => put_back(&path, source, &e),
             None => match std::fs::remove_file(&path) {
                 Ok(()) => e,
                 Err(_) => put_back(&path, NEW_HOME, &e)
             }
-        });
+        })
     }
-    let mut problems: Vec<String> =
-        crate::cmd::system::remove_packages(dropped_packages(&before, &after)?)
-            .into_iter()
-            .map(|(package, e)| format!("Failed to remove {package}: {e:#}"))
-            .collect();
-    if before.dotfiles != after.dotfiles || before.env != after.env {
-        problems.extend(
-            unlink_dotfiles(&before, &after)
-                .and_then(|()| apply_home_config(&after))
-                .err()
-                .map(|e| format!("{e:#}"))
-        );
-    }
-    if !problems.is_empty() {
-        bail!(
-            "{} was changed, but not all of it could be carried out:\n  {}",
-            path.display(),
-            problems.join("\n  ")
-        );
-    }
-    println!("{}", "User environment applied successfully.".green());
-    Ok(())
 }
 
 /// Shows what going from `before` to `after` would do, changing nothing.
@@ -463,13 +449,17 @@ fn preview_home(before: &HomeConfig, after: &HomeConfig) -> Result<()> {
         .filter(|new| !before.packages.iter().any(|p| same_package(p, new)))
         .map(|new| format!("{} install {new}", "+".green()))
         .collect();
-    lines.extend(dropped_packages(before, after)?.iter().map(|old| {
-        format!(
-            "{} remove {}",
-            "-".red(),
-            zoi_uninstall::unversioned_manifest_source(old)
-        )
-    }));
+    lines.extend(
+        home_apply::dropped_packages(&before.packages, &after.packages)?
+            .iter()
+            .map(|old| {
+                format!(
+                    "{} remove {}",
+                    "-".red(),
+                    zoi_uninstall::unversioned_manifest_source(old)
+                )
+            })
+    );
     if before.dotfiles != after.dotfiles {
         lines.push(format!("{} link the dotfiles again", "~".yellow()));
     }
@@ -488,118 +478,6 @@ fn preview_home(before: &HomeConfig, after: &HomeConfig) -> Result<()> {
             "Dry run: nothing was changed."
         }
     );
-    Ok(())
-}
-
-/// Installs `packages`, which `config` lists, for the user, with the
-/// options their entries carry.
-///
-/// # Errors
-///
-/// Returns an error if the install fails (it is then rolled back).
-pub fn install_user_packages(
-    config: &HomeConfig,
-    packages: &[String]
-) -> Result<()> {
-    if packages.is_empty() {
-        return Ok(());
-    }
-    println!(
-        "{} Installing {} user packages...",
-        "::".bold().blue(),
-        packages.len().to_string().cyan()
-    );
-    let project_config = zoi_project::config::ProjectConfig {
-        name: "home".to_string(),
-        registries: std::collections::HashMap::new(),
-        packages: Vec::new(),
-        pkgs: packages.to_vec(),
-        pkgs_v2: config.packages_v2.clone(),
-        config: zoi_project::config::ProjectLocalConfig::default(),
-        commands: Vec::new(),
-        environments: Vec::new(),
-        shell: Some(zoi_project::config::ShellSpec::default()),
-        imports: std::collections::BTreeMap::default(),
-        package_export: None
-    };
-    crate::cmd::install::run(
-        packages,
-        None,
-        false,
-        false,
-        true, // yes
-        Some(crate::cli::InstallScope::User),
-        false,
-        false,
-        false,
-        false,
-        false,
-        None,
-        false,
-        None,
-        false,
-        false,
-        false,
-        false,
-        3,
-        false,
-        false,
-        false,
-        Some(project_config)
-    )
-    .map(|_| ())
-}
-
-/// This user's installed packages that `before` lists and `after` does not.
-/// Only those the user installed: a dependency goes with what needs it.
-fn dropped_packages(
-    before: &HomeConfig,
-    after: &HomeConfig
-) -> Result<Vec<zoi_core::types::InstallManifest>> {
-    let installed = zoi_resolver::local::get_installed_packages()?;
-    let own = installed.iter().filter(|m| m.scope == Scope::User);
-    let listed = |config: &HomeConfig| -> Vec<_> {
-        config
-            .packages
-            .iter()
-            .filter_map(|p| zoi_resolver::resolve::parse_source_string(p).ok())
-            .flat_map(|request| asked_for(&request, own.clone()))
-            .collect()
-    };
-    let (known, kept) = (listed(before), listed(after));
-    Ok(own
-        .clone()
-        .filter(|m| {
-            let is_in = |list: &[&zoi_core::types::InstallManifest]| {
-                list.iter().any(|listed| plan::same_package(listed, m))
-            };
-            matches!(m.reason, zoi_core::types::InstallReason::Direct)
-                && is_in(&known)
-                && !is_in(&kept)
-        })
-        .cloned()
-        .collect())
-}
-
-/// Removes the links of the dotfiles `after` no longer has. Only a link
-/// that still leads where `before` pointed it is removed.
-fn unlink_dotfiles(before: &HomeConfig, after: &HomeConfig) -> Result<()> {
-    let home = zoi_core::utils::get_user_home()
-        .ok_or_else(|| anyhow!("Could not find home directory"))?;
-    for (target, source) in &before.dotfiles {
-        if after.dotfiles.contains_key(target) {
-            continue;
-        }
-        let target = zoi_system::home::dotfile_target(&home, target)?;
-        let source = zoi_system::secret::decrypt_secret(source)?;
-        let source = zoi_core::utils::expand_tilde(&source);
-        if std::fs::read_link(&target)
-            .is_ok_and(|current| current == Path::new(&source))
-        {
-            std::fs::remove_file(&target)
-                .with_context(|| format!("removing {}", target.display()))?;
-        }
-    }
     Ok(())
 }
 
