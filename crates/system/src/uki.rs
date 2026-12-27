@@ -126,8 +126,8 @@ pub fn build_ukis(
 ) -> Result<Vec<String>> {
     if !crate::kernel::has_binary(root, "ukify") {
         bail!(
-            "ukify is not installed in {}: install systemd's ukify (on \
-             Parlex, @core/systemd:ukify) to build unified kernel images",
+            "ukify is not installed in {}: install systemd's ukify \
+             (@core/systemd:ukify in Zoidberg) to build unified kernel images",
             root.display()
         );
     }

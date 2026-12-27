@@ -24,8 +24,9 @@ fn test_is_zoios_detection() {
         .expect("unwrap failed");
     assert!(!utils::is_zoios());
 
-    // Test 2: Parlex (ID)
-    fs::write(&os_release_path, "ID=parlex\n").expect("unwrap failed");
+    // Test 2: a distribution made with ZoiOS, as Parlex Linux
+    fs::write(&os_release_path, "ID=parlex\nID_LIKE=zoios\n")
+        .expect("unwrap failed");
     assert!(utils::is_zoios());
 
     // Test 3: ZoiOS (ID)

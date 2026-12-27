@@ -38,7 +38,7 @@ fn test_install_default_scoping_system_on_zoios() {
     // Mock ZoiOS
     let os_release_dir = root.join("etc");
     fs::create_dir_all(&os_release_dir).expect("unwrap failed");
-    fs::write(os_release_dir.join("os-release"), "ID=parlex\n")
+    fs::write(os_release_dir.join("os-release"), "ID=zoios\n")
         .expect("unwrap failed");
 
     let scope = utils::resolve_fallback_scope();

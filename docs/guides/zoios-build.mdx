@@ -289,6 +289,6 @@ sync
 
 You might wonder why you can't run `zoi system apply` on a standard Ubuntu or macOS host.
 
-Zoi includes a **ZoiOS Environment Guard**. Commands like `zoi system apply`, `list`, and `rollback` check for specific OS markers (like `ID=zoios`, `ID=parlex` or `ID_LIKE=zoios` in `/etc/os-release`, or `/usr/lib/os-release`). If the system is not a recognized ZoiOS distribution, these commands are safely disabled to prevent accidental damage to a standard generic Linux environment.
+Zoi includes a **ZoiOS Environment Guard**. Commands like `zoi system apply`, `list`, and `rollback` check for specific OS markers (`ID=zoios`, or `zoios` in `ID_LIKE`, in `/etc/os-release`, or `/usr/lib/os-release`). If the system is not a recognized ZoiOS distribution, these commands are safely disabled to prevent accidental damage to a standard generic Linux environment.
 
 The `zoi system distro build` command is explicitly allowed on generic systems so that you can bootstrap new disks, and its primary job is to establish that initial marker so the target disk becomes a valid ZoiOS environment.

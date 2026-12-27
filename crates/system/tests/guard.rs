@@ -25,8 +25,8 @@ fn test_zoios_guard() {
         .expect("write zoios marker");
     assert!(is_zoios());
 
-    // Test Parlex (ID=parlex)
-    fs::write(&os_release, "ID=parlex\nNAME=Parlex Linux\n")
+    // Test Parlex Linux
+    fs::write(&os_release, "ID=parlex\nID_LIKE=zoios\nNAME=Parlex Linux\n")
         .expect("write parlex marker");
     assert!(is_zoios());
 

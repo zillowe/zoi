@@ -350,8 +350,8 @@ fn ntp_services(root: &Path, ntp: bool, services: &mut BTreeMap<String, bool>) {
 /// Adds `apparmor.service` to `services` as `security({...})` asks (see
 /// [`crate::security`]): enabled when `AppArmor` is on, so its profiles are
 /// loaded at boot, and disabled when something else is asked for. `AppArmor`
-/// without the service, or `SELinux` without a policy, is a warning naming
-/// the package.
+/// without the service, `SELinux` without a policy, or neither installed when
+/// nothing is asked for, is a warning naming the package.
 fn access_control_service(
     w: &mut Writer,
     config: &SystemConfig,
@@ -361,6 +361,17 @@ fn access_control_service(
     let service = crate::security::APPARMOR_SERVICE.to_string();
     let installed = crate::security::has_apparmor(w.root);
     let chosen = crate::security::access_control(w.root, security);
+    if chosen.is_none() {
+        w.warn(
+            "Nothing limits what programs can do: neither SELinux (or \
+             /etc/selinux/config turns it off) nor AppArmor is installed. Add \
+             the selinux-policy or the apparmor package to packages({...}), \
+             or say that you want neither with security({ access_control = \
+             \"none\" })"
+                .to_string()
+        );
+        return;
+    }
     if chosen == Some(AccessControl::Apparmor) {
         if installed {
             services.insert(service, true);
@@ -384,7 +395,7 @@ fn access_control_service(
                 .to_string()
         );
     }
-    if installed && chosen.is_some() {
+    if installed {
         services.insert(service, false);
     }
 }
@@ -1185,6 +1196,53 @@ mod tests {
         assert_eq!(services.get(NTP_SERVICE), Some(&true));
         assert!(!services.contains_key("chronyd.service"));
     }
+
+    #[test]
+    fn a_system_without_access_control_is_warned_about() {
+        let root = tempfile::tempdir().expect("root");
+        let mut config = SystemConfig::default();
+        let warnings = |config: &SystemConfig| {
+            apply_settings(root.path(), config, true).warnings
+        };
+        let warned = |config: &SystemConfig| {
+            let warnings = warnings(config);
+            warnings.iter().any(|w| {
+                w.contains("selinux-policy")
+                    && w.contains("apparmor package")
+                    && w.contains("access_control = \"none\"")
+            })
+        };
+        assert!(warned(&config));
+
+        // A policy that is turned off protects nothing either.
+        let labels = root.path().join("etc/selinux/targeted/contexts/files");
+        fs::create_dir_all(&labels).expect("mkdir");
+        fs::write(labels.join("file_contexts"), "").expect("labels");
+        let selinux = |state: &str| {
+            fs::write(
+                root.path().join("etc/selinux/config"),
+                format!("SELINUX={state}\nSELINUXTYPE=targeted\n")
+            )
+            .expect("config");
+        };
+        selinux("disabled");
+        assert!(warned(&config));
+        selinux("enforcing");
+        assert_eq!(warnings(&config), [] as [String; 0]);
+        selinux("disabled");
+        install(root.path(), crate::security::APPARMOR_SERVICE, None);
+        assert_eq!(warnings(&config), [] as [String; 0]);
+
+        // Asked for, it is no loss.
+        let root = tempfile::tempdir().expect("root");
+        config.security = Some(crate::config::SecurityConfig {
+            access_control: Some(AccessControl::Off),
+            ..Default::default()
+        });
+        let report = apply_settings(root.path(), &config, true);
+        assert_eq!(report.warnings, [] as [String; 0]);
+    }
+
     #[test]
     fn a_block_without_an_end_loses_nothing_below_it() {
         let text = format!("a\n{BLOCK_BEGIN}\nold\nb\n");

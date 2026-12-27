@@ -1489,12 +1489,12 @@ pub fn get_linux_distribution() -> Option<String> {
     get_linux_distribution_info().and_then(|info| info.get("ID").cloned())
 }
 
-/// Returns true if the current system is a ZoiOS-based distribution (like
-/// Parlex).
+/// Returns true if the current system is a ZoiOS-based distribution: its
+/// `os-release` has `zoios` as `ID` or in `ID_LIKE` (as Parlex Linux's).
 pub fn is_zoios() -> bool {
     if let Some(info) = get_linux_distribution_info() {
         if let Some(id) = info.get("ID")
-            && (id == "zoios" || id == "parlex")
+            && id == "zoios"
         {
             return true;
         }

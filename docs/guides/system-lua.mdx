@@ -200,7 +200,7 @@ kernel lockdown.
 
 | Field            | Type      | Description                                                                                                                                           |
 | :--------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `access_control` | `string`  | `"selinux"`, `"apparmor"` or `"none"` (since Zoi 1.40). Optional: `"selinux"` for Parlex Linux (`ID=parlex` in `os-release`), nothing elsewhere.      |
+| `access_control` | `string`  | `"selinux"`, `"apparmor"` or `"none"` (since Zoi 1.40). Optional: see "not set" below.                                                                |
 | `apparmor`       | `boolean` | The setting before Zoi 1.40, still read when `access_control` is not there: `true` is `"apparmor"`, `false` is `"none"`.                              |
 | `lockdown`       | `string`  | `"auto"` (the default): on (integrity) when Secure Boot is, off otherwise. `"integrity"` or `"confidentiality"` turn it on always. `"off"` see below. |
 
@@ -218,13 +218,19 @@ The choice reaches the kernel command line, and is in use from the next start:
 | `"selinux"`      | `lsm=landlock,lockdown,yama,integrity,selinux,bpf`  | `@core/selinux-policy`                         |
 | `"apparmor"`     | `lsm=landlock,lockdown,yama,integrity,apparmor,bpf` | `@core/apparmor` and `@core/apparmor:profiles` |
 | `"none"`         | `apparmor=0 selinux=0`                              |                                                |
-| not set          | `apparmor=0`, outside Parlex                        |                                                |
+| not set          | as what is installed, else `apparmor=0`             |                                                |
 
 The `lsm=` list is given explicitly rather than relying on the kernel's built-in
 `CONFIG_LSM`, so the choice works with any kernel that has it built in; names a
-kernel does not know are skipped. A Parlex system without the setting that has
-AppArmor installed and no SELinux policy keeps AppArmor. Applying a
-configuration whose packages are missing warns.
+kernel does not know are skipped. Applying a configuration whose packages are
+missing warns.
+
+Without the setting, a system uses what it has: SELinux with a policy that
+`/etc/selinux/config` does not turn off, else AppArmor when it is installed.
+With neither, `zoi system apply` warns that nothing limits programs and names
+the packages; `access_control = "none"` says that this is on purpose.
+Before Zoi 1.41.0 only Parlex Linux had a default. The installers always write
+the setting.
 
 **AppArmor** loads its profiles with `apparmor.service`, which is enabled with
 it and disabled with the other choices.

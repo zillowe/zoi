@@ -25,7 +25,6 @@
 //! none takes it back ([`lockdown_note`]); for others `lockdown=integrity`
 //! is put on the command line.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,21 +55,6 @@ pub const APPARMOR_SERVICE: &str = "apparmor.service";
 /// `SELinux` label every file.
 const AUTORELABEL: &str = ".autorelabel";
 
-/// Whether the system under `root` is Parlex Linux (`ID` or `ID_LIKE` in its
-/// `os-release` name `parlex`).
-fn is_parlex(root: &Path) -> bool {
-    zoi_core::utils::os_release_in(root)
-        .is_some_and(|fields| os_release_is_parlex(&fields))
-}
-
-/// Whether the fields of an `os-release` describe Parlex Linux or a
-/// derivative.
-fn os_release_is_parlex(fields: &HashMap<String, String>) -> bool {
-    let field = |key| fields.get(key).map_or("", String::as_str);
-    field("ID") == "parlex"
-        || field("ID_LIKE").split_whitespace().any(|id| id == "parlex")
-}
-
 /// Whether `apparmor.service` is installed under `root`.
 #[must_use]
 pub fn has_apparmor(root: &Path) -> bool {
@@ -84,9 +68,9 @@ pub fn has_apparmor(root: &Path) -> bool {
 }
 
 /// What confines programs in the system under `root` configured with
-/// `security`. `None` when nothing is asked for and the distribution is not
-/// Parlex Linux, whose default is `SELinux` (`AppArmor` on a system that has
-/// only that installed).
+/// `security`. When nothing is asked for it is what the system has: `SELinux`
+/// with a policy its configuration does not turn off, else `AppArmor`, else
+/// `None`.
 #[must_use]
 pub fn access_control(
     root: &Path,
@@ -102,14 +86,11 @@ pub fn access_control(
     security
         .and_then(|s| s.access_control.or_else(|| s.apparmor.map(old)))
         .or_else(|| {
-            is_parlex(root).then(|| {
-                if selinux::file_contexts(root).is_none() && has_apparmor(root)
-                {
-                    AccessControl::Apparmor
-                } else {
-                    AccessControl::Selinux
-                }
-            })
+            if selinux::file_contexts(root).is_some() {
+                Some(AccessControl::Selinux)
+            } else {
+                has_apparmor(root).then_some(AccessControl::Apparmor)
+            }
         })
 }
 
@@ -597,29 +578,30 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
     }
 
     #[test]
-    fn selinux_is_the_default_on_parlex_only() {
-        let is_parlex = |text| {
-            os_release_is_parlex(&zoi_core::utils::parse_os_release(text))
-        };
-        assert!(is_parlex("NAME=\"Parlex Linux\"\nID=parlex\n"));
-        assert!(is_parlex("ID=\"parlex-gaming\"\nID_LIKE=parlex"));
-        assert!(!is_parlex("ID=arch\nID_LIKE=\"archlinux\"\n"));
+    fn what_is_installed_is_the_default() {
         let root = tempfile::tempdir().expect("tempdir");
         assert_eq!(access_control(root.path(), None), None);
         let units = root.path().join("usr/lib/systemd/system");
         fs::create_dir_all(&units).expect("mkdir");
-        fs::write(root.path().join("usr/lib/os-release"), "ID=parlex\n")
-            .expect("write");
-        assert_eq!(
-            access_control(root.path(), None),
-            Some(AccessControl::Selinux)
-        );
-        // A system from before it had SELinux keeps AppArmor.
         fs::write(units.join(APPARMOR_SERVICE), "").expect("unit");
         assert_eq!(
             access_control(root.path(), None),
             Some(AccessControl::Apparmor)
         );
+        // SELinux before it, unless its configuration turns it off.
+        let labels = root.path().join("etc/selinux/targeted/contexts/files");
+        fs::create_dir_all(&labels).expect("mkdir");
+        fs::write(labels.join("file_contexts"), "").expect("labels");
+        let selinux = |state: &str| {
+            fs::write(
+                root.path().join("etc/selinux/config"),
+                format!("SELINUX={state}\nSELINUXTYPE=targeted\n")
+            )
+            .expect("config");
+            access_control(root.path(), None)
+        };
+        assert_eq!(selinux("disabled"), Some(AccessControl::Apparmor));
+        assert_eq!(selinux("enforcing"), Some(AccessControl::Selinux));
         let mut asked = SecurityConfig {
             apparmor: Some(false),
             ..Default::default()
