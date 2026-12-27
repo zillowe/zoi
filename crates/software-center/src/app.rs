@@ -471,6 +471,8 @@ pub struct SoftwareCenter {
     pub runtimes_open: Vec<Scope>,
     /// The software all of whose add-ons are listed.
     pub add_ons_open: Option<String>,
+    /// Whether those are fetched next time however new they are.
+    pub fetch_lists: bool,
     /// How often Flatpak was looked at.
     flatpak_round: usize,
     /// What was changed.
@@ -622,6 +624,7 @@ impl SoftwareCenter {
             fetching: false,
             runtimes_open: Vec::new(),
             add_ons_open: None,
+            fetch_lists: false,
             flatpak_round: 0,
             history: Load::Loading,
             pictures,
@@ -962,14 +965,23 @@ impl SoftwareCenter {
             };
             // Last, as nothing that is installed waits for it.
             let known = Known::clone(&newest);
+            let Ok(all) = this.read_with(cx, |this, _| this.fetch_lists) else {
+                return;
+            };
             let known = cx
-                .background_spawn(async move { known.refreshed(&cache) })
+                .background_spawn(async move { known.refreshed(&cache, all) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.flatpak_round == round && known != *newest {
-                    this.learn_flatpak(Arc::new(known));
-                    cx.notify();
+                if this.flatpak_round != round {
+                    return;
                 }
+                if all {
+                    this.fetch_lists = false;
+                }
+                if known != *newest {
+                    this.learn_flatpak(Arc::new(known));
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2792,6 +2804,7 @@ impl SoftwareCenter {
     /// Looks for newer versions again.
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
         self.zoi_checked = false;
+        self.fetch_lists = true;
         self.start(Action::Refresh { scope: Scope::User }, cx);
     }
 

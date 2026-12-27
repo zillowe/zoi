@@ -64,7 +64,11 @@ fn look(flatpak: &Flatpak, dir: &Path) -> Known {
     let cache = dir.join("cache");
     // The catalogue is looked for once a day otherwise.
     let _ = std::fs::remove_dir_all(&cache);
-    let known = flatpak.clone().known(&cache).newest().refreshed(&cache);
+    let known = flatpak
+        .clone()
+        .known(&cache)
+        .newest()
+        .refreshed(&cache, false);
     assert_eq!(known.unread, [] as [String; 0]);
     assert_eq!(known.unasked, [] as [String; 0]);
     known

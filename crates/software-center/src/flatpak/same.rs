@@ -87,11 +87,13 @@ fn pairs(software: &[Software], apps: &[App<'_>]) -> HashMap<usize, usize> {
 /// The entry of an application that only Flatpak has.
 fn entry(app: App<'_>) -> Software {
     let about = app.about.into_owned();
+    // What is here comes first: the list of what is on offer can be a day
+    // older than that.
     let version = app
-        .offers
+        .copies
         .first()
-        .and_then(|offer| offer.version.clone())
-        .or_else(|| app.copies.first().and_then(|c| c.version.clone()));
+        .and_then(|copy| copy.version.clone())
+        .or_else(|| app.offers.first().and_then(|o| o.version.clone()));
     Software {
         source: format!("{PREFIX}{}", app.id),
         name: app.id.to_string(),
@@ -270,6 +272,25 @@ mod tests {
         assert_eq!(other.source, "flatpak:org.example.Other");
         assert!(other.is_flatpak() && !other.is_installed());
         assert_eq!(other.offered_scopes(), []);
+    }
+
+    /// The list of what is on offer is a day old at times, and names the
+    /// version before the update.
+    #[test]
+    fn the_version_is_the_installed_one() {
+        let version = |known: &Known| {
+            merge(Vec::new(), known)
+                .into_iter()
+                .find(|one| one.title == "GIMP")
+                .map(|one| one.version)
+        };
+        let mut known = testing::flatpaks(None);
+        assert_eq!(version(&known).as_deref(), Some("3.2.6"));
+        let gimp = known.on_disk.first_mut().expect("gimp");
+        gimp.version = Some("3.4".to_string());
+        assert_eq!(version(&known).as_deref(), Some("3.4"));
+        known.on_disk.clear();
+        assert_eq!(version(&known).as_deref(), Some("3.2.6"));
     }
 
     #[test]

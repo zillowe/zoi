@@ -184,7 +184,8 @@ impl Flatpak {
         &self,
         remotes: &[Remote],
         cache: &Path,
-        now: SystemTime
+        now: SystemTime,
+        all: bool
     ) -> Vec<String> {
         let mut failed = Vec::new();
         for remote in remotes.iter().filter(|r| r.enabled && !r.hidden) {
@@ -199,7 +200,9 @@ impl Flatpak {
                     .and_then(|time| now.duration_since(time).ok())
                     .is_some_and(|age| age < FRESH)
             };
-            if fresh(&looked) || theirs.is_some_and(|path| fresh(&path)) {
+            if !all
+                && (fresh(&looked) || theirs.is_some_and(|path| fresh(&path)))
+            {
                 continue;
             }
             let option = remote.installation.option();
@@ -464,7 +467,10 @@ mod tests {
         fake.catalogue("flathub", "one", &app("Paint"));
         // What is noted meanwhile is not in the future.
         let now = SystemTime::now;
-        assert_eq!(flatpak.refresh(&remotes, &cache, now()), [] as [String; 0]);
+        assert_eq!(
+            flatpak.refresh(&remotes, &cache, now(), false),
+            [] as [String; 0]
+        );
         assert_eq!(
             refreshed(),
             [
@@ -472,15 +478,21 @@ mod tests {
                 "update --appstream --system fedora"
             ]
         );
-        assert_eq!(flatpak.refresh(&remotes, &cache, now()), [] as [String; 0]);
+        assert_eq!(
+            flatpak.refresh(&remotes, &cache, now(), false),
+            [] as [String; 0]
+        );
         assert_eq!(refreshed().len(), 2);
+        let asked = flatpak.refresh(&remotes, &cache, now(), true);
+        assert_eq!(asked, [] as [String; 0]);
+        assert_eq!(refreshed().len(), 5);
         let tomorrow = now() + FRESH + Duration::from_mins(1);
         fake.answer("update --appstream --system", "error: Offline", 1);
         assert_eq!(
-            flatpak.refresh(&remotes, &cache, tomorrow),
+            flatpak.refresh(&remotes, &cache, tomorrow, false),
             ["Fedora Flatpaks: Offline", "Flathub: Offline"]
         );
-        assert_eq!(refreshed().len(), 5);
+        assert_eq!(refreshed().len(), 8);
     }
 
     #[test]
@@ -490,7 +502,8 @@ mod tests {
         let flatpak = fake.flatpak();
         let remotes = flatpak.read().remotes;
         let refresh = || {
-            let failed = flatpak.refresh(&remotes, &cache, SystemTime::now());
+            let failed =
+                flatpak.refresh(&remotes, &cache, SystemTime::now(), false);
             assert_eq!(failed, [] as [String; 0]);
             fake.asked()
                 .iter()

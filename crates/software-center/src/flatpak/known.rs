@@ -308,15 +308,15 @@ impl Known {
         self
     }
 
-    /// It, with newer catalogues where those are older than a day. That can
-    /// take minutes on a bad network.
+    /// It, with newer catalogues where those are older than a day, or of
+    /// `all` remotes. That can take minutes on a bad network.
     #[must_use]
-    pub fn refreshed(mut self, cache: &Path) -> Self {
+    pub fn refreshed(mut self, cache: &Path, all: bool) -> Self {
         let Found::Ready(flatpak) = &self.found else {
             return self;
         };
         let remotes = &self.state.remotes;
-        let failed = flatpak.refresh(remotes, cache, SystemTime::now());
+        let failed = flatpak.refresh(remotes, cache, SystemTime::now(), all);
         let (offerings, mut unread) = flatpak.offerings(remotes, cache);
         unread.extend(self.state.unread.iter().cloned());
         unread.extend(failed);
@@ -491,7 +491,7 @@ mod tests {
             .flatpak()
             .known(&fake.path().join("cache"))
             .newest()
-            .refreshed(&fake.path().join("cache"));
+            .refreshed(&fake.path().join("cache"), false);
         let apps = known.apps();
         let gimp = apps
             .iter()

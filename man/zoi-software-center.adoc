@@ -26,7 +26,8 @@ either. The search also finds applications by their names and keywords in other
 languages. The page of an application says which remote it is from, whether
 Flathub has checked that it comes from who makes it, whether its code is open
 and whether it still gets updates. Flatpak's lists of applications are updated
-once a day. Without Flatpak, nothing of this is shown.
+once a day, and since Zoi 1.41.0 whenever Check again is pressed. Without
+Flatpak, nothing of this is shown.
 
 Where an application can come from several sources, a menu beside Install has
 them, with the version and size of each; Zoi comes first. It says that an
