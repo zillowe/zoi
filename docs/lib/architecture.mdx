@@ -138,13 +138,13 @@ Each line is one event: a JSON object with a single key that names it. Reading t
 {"inPlace":true}
 ```
 
-| Event | Meaning |
-| --- | --- |
-| `begin` | Always the first: the transaction's `id`, its `start_time` and the `directory` it began in. |
-| `pending` | The package operations now in progress, replacing the previous list. After an interruption, these are the ones to undo or finish. |
-| `operation` | A package operation finished: an `operation` (see below), and the `pending` ones that are left, if any. |
-| `inPlace` | Whether all packages are in place, so that only the steps after them are left. |
-| `failedSteps` | Steps after the packages that failed. |
+| Event         | Meaning                                                                                                                           |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `begin`       | Always the first: the transaction's `id`, its `start_time` and the `directory` it began in.                                       |
+| `pending`     | The package operations now in progress, replacing the previous list. After an interruption, these are the ones to undo or finish. |
+| `operation`   | A package operation finished: an `operation` (see below), and the `pending` ones that are left, if any.                           |
+| `inPlace`     | Whether all packages are in place, so that only the steps after them are left.                                                    |
+| `failedSteps` | Steps after the packages that failed.                                                                                             |
 
 ### Operation Types
 

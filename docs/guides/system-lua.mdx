@@ -198,11 +198,11 @@ bootloader({
 Mandatory access control (what limits programs, even those running as root) and
 kernel lockdown.
 
-| Field            | Type      | Description                                                                                                                                                    |
-| :--------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `access_control` | `string`  | `"selinux"`, `"apparmor"` or `"none"` (since Zoi 1.40). Optional: `"selinux"` for Parlex Linux (`ID=parlex` in `os-release`), nothing elsewhere.               |
-| `apparmor`       | `boolean` | The setting before Zoi 1.40, still read when `access_control` is not there: `true` is `"apparmor"`, `false` is `"none"`.                                       |
-| `lockdown`       | `string`  | `"auto"` (the default): on (integrity) when Secure Boot is, off otherwise. `"integrity"` or `"confidentiality"` turn it on always. `"off"` see below.         |
+| Field            | Type      | Description                                                                                                                                           |
+| :--------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `access_control` | `string`  | `"selinux"`, `"apparmor"` or `"none"` (since Zoi 1.40). Optional: `"selinux"` for Parlex Linux (`ID=parlex` in `os-release`), nothing elsewhere.      |
+| `apparmor`       | `boolean` | The setting before Zoi 1.40, still read when `access_control` is not there: `true` is `"apparmor"`, `false` is `"none"`.                              |
+| `lockdown`       | `string`  | `"auto"` (the default): on (integrity) when Secure Boot is, off otherwise. `"integrity"` or `"confidentiality"` turn it on always. `"off"` see below. |
 
 ```lua
 security({

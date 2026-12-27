@@ -156,13 +156,13 @@ dependencies({
 })
 ```
 
-| Operator              | Meaning                                                                                                                                                                                     |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operator              | Meaning                                                                                                                                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `a or b [or c ...]`   | One of them. The solver takes an alternative that is already installed, else the first one written that works with the rest of the transaction; when one conflicts, or needs a package that cannot be found, it moves on to the next. |
-| `a and b`             | All of them.                                                                                                                                                                                |
-| `a with b`            | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect.                           |
-| `a if c [else b]`     | `a` when `c` holds, else `b` (or nothing).                                                                                                                                                  |
-| `a unless c [else b]` | `a` when `c` does not hold, else `b` (or nothing).                                                                                                                                          |
+| `a and b`             | All of them.                                                                                                                                                                                                                          |
+| `a with b`            | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect.                                                                     |
+| `a if c [else b]`     | `a` when `c` holds, else `b` (or nothing).                                                                                                                                                                                            |
+| `a unless c [else b]` | `a` when `c` does not hold, else `b` (or nothing).                                                                                                                                                                                    |
 
 - Terms are ordinary dependency strings (`manager:package[@version]`), without descriptions; a description goes after the closing parenthesis.
 - Keywords are separate words. Different operators cannot be mixed without parentheses (`(a or b and c)` is an error), as in RPM.
