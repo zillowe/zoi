@@ -7,7 +7,7 @@
 
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -127,7 +127,7 @@ impl Running {
     }
 
     /// What it ended with, if it does in time.
-    fn end(&mut self) -> Option<std::process::ExitStatus> {
+    fn end(&mut self) -> Option<ExitStatus> {
         self.input = None;
         let end = Instant::now() + self.ending;
         loop {
@@ -167,9 +167,30 @@ fn complaints(pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
     told
 }
 
-/// Why a helper ended that had not done what it was asked, when it exited
-/// with `code` and complained of `said`.
-fn why_ended(code: Option<i32>, said: &str) -> anyhow::Error {
+/// How a program ended, in words.
+fn how_ended(status: ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        use nix::sys::signal::Signal;
+
+        if let Some(number) = status.signal() {
+            return Signal::try_from(number).map_or_else(
+                |_| format!("It was ended by the signal {number}."),
+                |signal| format!("It was ended by {signal}.")
+            );
+        }
+    }
+    status
+        .code()
+        .map_or_else(String::new, |code| format!("Its exit code was {code}."))
+}
+
+/// Why a helper ended that had not done what it was asked, when it ended with
+/// `status`, if that is known, and complained of `said`.
+fn why_ended(status: Option<ExitStatus>, said: &str) -> anyhow::Error {
+    let code = status.and_then(|status| status.code());
     // glibc: `error while loading shared libraries: libflatpak.so.0: …`;
     // musl: `Error loading shared library libflatpak.so.0: …`.
     if code == Some(127) && said.contains("loading shared librar") {
@@ -183,7 +204,8 @@ fn why_ended(code: Option<i32>, said: &str) -> anyhow::Error {
     let end = "The part of the Software Center that works with Flatpak ended \
                too early.";
     if last.is_empty() {
-        anyhow!("{end}")
+        let how = status.map(how_ended).unwrap_or_default();
+        anyhow!("{}", format!("{end} {how}").trim_end())
     } else {
         anyhow!("{end} It said: {last}")
     }
@@ -297,12 +319,12 @@ impl Flatpak {
                 // It ended.
                 _ => {
                     stopper.set(None);
-                    let code = running.end().and_then(|end| end.code());
+                    let status = running.end();
                     let said = errors
                         .recv_timeout(Duration::from_secs(1))
                         .unwrap_or_default();
                     let said = String::from_utf8_lossy(&said).into_owned();
-                    return Err(why_ended(code, &said));
+                    return Err(why_ended(status, &said));
                 }
             };
             heard = Instant::now();
@@ -390,6 +412,16 @@ fn nonsense() -> &'static str {
 mod tests {
     use super::*;
 
+    /// The status `raw`, as the system has it: the signal, or the exit code
+    /// in the next byte.
+    #[cfg(unix)]
+    fn status(raw: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        ExitStatus::from_raw(raw)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_missing_library_is_told_from_a_crash() {
         for missing in [
@@ -397,18 +429,38 @@ mod tests {
              open shared object file: No such file or directory",
             "Error loading shared library libflatpak.so.0: No such file"
         ] {
-            assert!(why_ended(Some(127), missing).is::<NoLibrary>());
+            assert!(
+                why_ended(Some(status(127 << 8)), missing).is::<NoLibrary>()
+            );
         }
-        for (code, said) in [
-            (Some(127), "x: symbol lookup error: undefined symbol: a"),
-            (Some(1), "loading shared libraries"),
+        for (status, said) in [
+            (
+                Some(status(127 << 8)),
+                "x: symbol lookup error: undefined symbol: a"
+            ),
+            (Some(status(1 << 8)), "loading shared libraries"),
             (None, "")
         ] {
-            let error = why_ended(code, said);
+            let error = why_ended(status, said);
             assert!(!error.is::<NoLibrary>(), "{error:#}");
             assert!(error.to_string().contains("ended too early"));
             assert!(error.to_string().contains(said));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_says_nothing_is_told_of_by_how_it_ended() {
+        for (raw, how) in [
+            (1 << 8, "ended too early. Its exit code was 1."),
+            (11, "ended too early. It was ended by SIGSEGV."),
+            (64, "ended too early. It was ended by the signal 64.")
+        ] {
+            let error = why_ended(Some(status(raw)), "\n").to_string();
+            assert!(error.ends_with(how), "{error}");
+        }
+        let error = why_ended(Some(status(11)), "assertion failed").to_string();
+        assert!(error.ends_with("It said: assertion failed"), "{error}");
     }
 
     #[test]
