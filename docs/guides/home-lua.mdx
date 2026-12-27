@@ -41,7 +41,7 @@ packages({
 
 Manages symbolic links for configuration files. Zoi will automatically create the symlink and its parent directories. Supports `~/` expansion for the source path.
 
-Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories. A source that does not exist is an error, and what is at the target stays (since Zoi 1.40.0); the other dotfiles and `env` are still applied.
+Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories. A source that does not exist, or that is the target itself (since Zoi 1.41.0), is an error, and what is at the target stays; the other dotfiles and `env` are still applied.
 
 | Key                      | Value                          |
 | :----------------------- | :----------------------------- |
@@ -64,6 +64,8 @@ dotfiles({
 
 Defines personal environment variables. Zoi writes these to the user configuration directory under `zoi/env`, which you can source in your shell profile. Only you can read the file, since it holds your decrypted secrets.
 
+A name can have letters, digits and `_`, and does not start with a digit. A secret that cannot be decrypted, because another computer's key encrypted it, leaves out that variable only and is reported (since Zoi 1.41.0; before, no variable was written).
+
 ```lua
 env({
     EDITOR = "nvim",
@@ -72,6 +74,31 @@ env({
     OPENAI_API_KEY = "ZOISEC:v1:..."
 })
 ```
+
+---
+
+### `SYSTEM` and `HERE`
+
+Since Zoi 1.41.0, one file can serve several computers and be kept in a repository:
+
+| Value                                    | Meaning                                                                                                  |
+| :--------------------------------------- | :------------------------------------------------------------------------------------------------------- |
+| `SYSTEM.OS`, `SYSTEM.ARCH`               | The system and processor, such as `linux` and `amd64`, as in recipes                                      |
+| `SYSTEM.DISTRO`                          | The Linux distribution, such as `fedora`                                                                  |
+| `SYSTEM.HOST`, `SYSTEM.USER`             | The names of the computer and the user                                                                    |
+| `HERE`                                   | The folder `home.lua` is in. When `~/.config/zoi/home.lua` is a link, the folder the link leads to        |
+
+```lua
+dotfiles({ [".zshrc"] = HERE .. "/zshrc" })
+
+if SYSTEM.HOST == "laptop" then
+    packages({ "@main/powertop" })
+end
+```
+
+Other names in `SYSTEM` are an error. There is no `SYSTEM.DE`: over SSH there is no desktop, so a condition on it would differ there.
+
+`require("./more")` runs `more.lua` or `more.luau` next to `home.lua` and gives what it returns. Before Zoi 1.41.0, it started from the current directory.
 
 ---
 
@@ -88,6 +115,10 @@ Zoi will:
 1. **Resolve and install** the listed packages to your user store.
 2. **Create symlinks** for your dotfiles.
 3. **Generate the user configuration `zoi/env` file** with your decrypted environment variables.
+
+A mistake in the file, such as wrong syntax, stops everything before anything is changed. After that, one part that fails does not stop the others: Zoi lists what went wrong at the end and exits with 1 (since Zoi 1.41.0; before, a package that failed stopped the rest).
+
+Run it as yourself. `sudo zoi home` is refused since Zoi 1.41.0: it mixed your home with root's records, and left files in it that belonged to root.
 
 ### Changing It from the Command Line
 

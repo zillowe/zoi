@@ -16,7 +16,9 @@ use serde_json::Value;
 use zoi_core::progress::Code;
 use zoi_core::types::Scope;
 use zoi_system::edit::{self, Change, File, same_package};
-use zoi_system::home::{HomeConfig, apply_home_config, parse_home_lua};
+use zoi_system::home::{
+    HomeConfig, apply_home_config, home_lua_path, parse_home_lua
+};
 use zoi_uninstall::plan::{self, asked_for};
 
 /// What `zoi home` writes at the top of a `home.lua` it creates.
@@ -365,17 +367,6 @@ fn is_unreachable(error: &anyhow::Error) -> bool {
 
 // MARK: home.lua
 
-/// `~/.config/zoi/home.lua`.
-///
-/// # Errors
-///
-/// Returns an error if the user has no home directory.
-pub fn home_path() -> Result<PathBuf> {
-    Ok(zoi_core::utils::get_user_home()
-        .ok_or_else(|| anyhow!("Could not determine user home directory."))?
-        .join(".config/zoi/home.lua"))
-}
-
 /// Runs a subcommand for `~/.config/zoi/home.lua`, creating the file with
 /// the first change.
 ///
@@ -384,7 +375,7 @@ pub fn home_path() -> Result<PathBuf> {
 /// Returns an error if the file cannot be read or changed, or if applying
 /// it fails.
 pub fn run_home(command: DeclareSubcommands) -> Result<()> {
-    let path = home_path()?;
+    let path = home_lua_path()?;
     let existing = match std::fs::read_to_string(&path) {
         Ok(source) => Some(source),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

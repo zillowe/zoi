@@ -3,10 +3,10 @@
 //! This module provides commands for managing user-specific declarative
 //! configuration, including dotfiles and user-level package installations.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use zoi_system::home::{apply_home_config, load_home_lua};
+use zoi_system::home::{apply_home_config, home_lua_path, load_home_lua};
 
 use crate::cmd::declare::{self, DeclareSubcommands};
 
@@ -43,34 +43,81 @@ impl HomeCommand {
     }
 }
 
+/// Refuses `sudo zoi home`: the home directory is the invoking user's then,
+/// while Zoi's records are root's, and what is written would belong to root.
+/// `invoked_by` is the user `sudo` or `doas` was run by.
+///
+/// # Errors
+///
+/// Returns an error if root acts for another user.
+fn refuse_sudo(is_root: bool, invoked_by: Option<&str>) -> Result<()> {
+    match invoked_by {
+        Some(user) if is_root && user != "root" => bail!(
+            "`zoi home` is about the home of the user who runs it, and with \
+             sudo that would be a mix of {user}'s and root's: run it without \
+             sudo"
+        ),
+        _ => Ok(())
+    }
+}
+
 /// Run the home management command.
 ///
 /// # Errors
 ///
-/// Returns an error if the home configuration cannot be loaded, changed or
-/// applied, or if user packages fail to install.
+/// Returns an error if it is run with sudo, if the home configuration cannot
+/// be loaded or changed, or if a part of it could not be applied.
 pub fn run(args: HomeCommand) -> Result<()> {
+    let invoked_by = ["SUDO_USER", "DOAS_USER"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok());
+    refuse_sudo(zoi_core::utils::is_effective_root(), invoked_by.as_deref())?;
     match args.command {
         HomeSubcommands::Declare(command) => declare::run_home(command)?,
         HomeSubcommands::Apply { file } => {
-            let config_path = match file {
-                Some(file) => file,
-                None => declare::home_path()?.to_string_lossy().into_owned()
+            let path = match file {
+                Some(file) => file.into(),
+                None => home_lua_path()?
             };
-
             println!(
                 "Reading user configuration from {}...",
-                config_path.cyan()
+                path.display().to_string().cyan()
             );
-            let config = load_home_lua(&config_path)?;
+            let config = load_home_lua(&path)?;
 
-            declare::install_user_packages(&config, &config.packages)?;
-
-            // Apply dotfiles and env
-            apply_home_config(&config)?;
+            // One part that fails does not stop the others.
+            let problems: Vec<String> = [
+                declare::install_user_packages(&config, &config.packages),
+                apply_home_config(&config)
+            ]
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|e| format!("{e:#}"))
+            .collect();
+            if !problems.is_empty() {
+                bail!(
+                    "Not all of {} could be applied:\n  {}",
+                    path.display(),
+                    problems.join("\n").replace('\n', "\n  ")
+                );
+            }
             println!("{}", "User environment applied successfully.".green());
         }
     }
 
     Ok(())
+}
+
+/// Who may run it.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_sudo_for_another_user_is_refused() {
+        assert!(refuse_sudo(true, Some("alex")).is_err());
+        assert!(refuse_sudo(true, Some("root")).is_ok());
+        assert!(refuse_sudo(true, None).is_ok());
+        assert!(refuse_sudo(false, Some("alex")).is_ok());
+    }
 }
