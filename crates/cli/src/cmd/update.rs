@@ -2173,6 +2173,53 @@ pub(crate) fn upgrade_of(
     resolve_upgrade(source, installed, &new_pkg, &version, yes).map(Some)
 }
 
+/// Updates `installed`, each with the other installed sub-packages of its
+/// package, in one transaction, so that a file can move from one to another
+/// and they can need each other. Asks nothing but what a check asks. Returns
+/// `false`, with nothing done, when one of them cannot be updated like this,
+/// as it was moved or is in no registry.
+///
+/// # Errors
+///
+/// Returns an error if an update does not fit the others or fails; nothing is
+/// updated then.
+pub(crate) fn update_together(
+    installed: &[types::InstallManifest],
+    yes: bool
+) -> Result<bool> {
+    let _kept_manifests = local::keep_manifests();
+    let mut candidates: Vec<UpdateCandidate> = Vec::new();
+    for manifest in installed {
+        for part in local::get_installed_manifests_in_scope(manifest.scope)? {
+            let is_known = candidates.iter().any(|c| {
+                same_package(&c.old_manifest, &part)
+                    && c.old_manifest.scope == part.scope
+                    && c.old_manifest.sub_package == part.sub_package
+            });
+            if is_known || !same_package(manifest, &part) {
+                continue;
+            }
+            match scan_for_update(part) {
+                Scanned::Update(candidate) => candidates.push(*candidate),
+                Scanned::Skipped(_) => return Ok(false),
+                Scanned::Pinned(_) | Scanned::UpToDate(_) => {}
+            }
+        }
+    }
+    let resolved = resolve_upgrades(candidates, yes)?;
+    if let Some(held) = resolved.held_back.first() {
+        return Err(anyhow!(
+            "{} cannot be updated: {}",
+            held.source,
+            held.held_for
+                .as_deref()
+                .unwrap_or("other packages do not work with its new version")
+        ));
+    }
+    apply_upgrades(resolved.groups, yes, 0, Some("zoi install"))?;
+    Ok(true)
+}
+
 /// Logic for updating a single package.
 ///
 /// Returns whether the package was upgraded or skipped (already up to date,
@@ -3541,7 +3588,7 @@ fn run_update_all_logic(
         let interrupts = crate::interrupt::start();
         let itself = resolve_upgrades(itself, yes)?;
         itself.print_held_back();
-        apply_upgrades(itself.groups, yes, skipped, true)?;
+        apply_upgrades(itself.groups, yes, skipped, Some(UPDATE_ALL))?;
         if zoi_core::process::stop_requested() {
             return Err(Code::Cancelled.mark(anyhow!(
                 "Interrupted: Zoi itself is updated, the rest is not. Run the \
@@ -3564,10 +3611,14 @@ fn run_update_all_logic(
         );
         let rest = resolve_upgrades(rest, yes)?;
         rest.print_held_back();
-        return apply_upgrades(rest.groups, yes, skipped, false);
+        apply_upgrades(rest.groups, yes, skipped, None)?;
+        crate::cmd::update_notice::clear();
+        return Ok(());
     }
     // The run before the update of Zoi itself took the snapshot of `/`.
-    apply_upgrades(resolved.groups, unasked, skipped, approved.is_none())?;
+    let snapshot = approved.is_none().then_some(UPDATE_ALL);
+    apply_upgrades(resolved.groups, unasked, skipped, snapshot)?;
+    crate::cmd::update_notice::clear();
     left_out.finish_replaced();
     Ok(())
 }
@@ -4670,12 +4721,15 @@ fn check_files(
     )
 }
 
+/// The command whose snapshots [`apply_upgrades`] takes for all updates.
+const UPDATE_ALL: &str = "zoi update --all";
+
 /// Upgrades `groups` in one transaction, one group after the other: Phase 2
 /// of `zoi update --all`. Everything is checked, downloaded and verified
 /// before the first package changes. `skipped` counts the packages left out
 /// (pinned, not checked, held back, up to date) for the summary; with
-/// `snapshot`, a snapshot of `/` is taken first when the `snapshots` setting
-/// asks for one.
+/// `snapshot`, the command that updates, a snapshot of `/` is taken first when
+/// the `snapshots` setting asks for one.
 ///
 /// # Errors
 ///
@@ -4685,7 +4739,7 @@ fn apply_upgrades(
     mut groups: Vec<UpgradeGroup>,
     yes: bool,
     skipped: usize,
-    snapshot: bool
+    snapshot: Option<&str>
 ) -> Result<()> {
     if groups.is_empty() {
         return Ok(());
@@ -4719,14 +4773,14 @@ fn apply_upgrades(
 
     // A snapshot of `/` before system packages change, when the `snapshots`
     // setting asks for one (held until the upgrade ends).
-    let _snapshot = (snapshot
-        && groups.iter().any(|g| g.scope == types::Scope::System))
-    .then(|| {
-        crate::cmd::snapshot::PreSnapshot::take(
-            zoi_system::snapshot::Trigger::Update,
-            "zoi update --all"
-        )
-    });
+    let _snapshot = snapshot
+        .filter(|_| groups.iter().any(|g| g.scope == types::Scope::System))
+        .map(|command| {
+            crate::cmd::snapshot::PreSnapshot::take(
+                zoi_system::snapshot::Trigger::Update,
+                command
+            )
+        });
 
     // Preserve the current kernel before anything removes it: upgrading the
     // kernel package deletes the previous version's files, and with them the
@@ -4822,7 +4876,6 @@ fn apply_upgrades(
             &problems
         ));
     }
-    crate::cmd::update_notice::clear();
     Ok(())
 }
 

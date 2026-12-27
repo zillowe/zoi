@@ -153,6 +153,21 @@ impl Fixture {
         Self::publish_hash(name, &checksum(&archive));
     }
 
+    /// Has the index list `files` for `name`, as a registry does.
+    fn list_files(name: &str, files: &[&str]) {
+        let conn = zoi_db::open_connection(REGISTRY).expect("index");
+        let id = conn
+            .query_row(
+                "SELECT id FROM packages WHERE name = ?1",
+                [name],
+                |row| row.get(0)
+            )
+            .expect("a package of the index");
+        let files: Vec<String> =
+            files.iter().map(ToString::to_string).collect();
+        zoi_db::index_package_files(&conn, id, &files).expect("file list");
+    }
+
     /// Gives the registry a trusted key, which its archives have to be
     /// signed with from now on, and returns the file of its secret part.
     fn trust_a_key(&self) -> PathBuf {
@@ -1074,6 +1089,117 @@ fn a_file_may_move_between_packages_of_an_update() {
     assert_eq!(version_of("first").as_deref(), Some("2.0.0"));
     assert_eq!(version_of("second").as_deref(), Some("2.0.0"));
     assert_eq!(read_at(SHARED), "second");
+}
+
+/// krb5 had libverto's library until libverto was a package of its own.
+#[test]
+fn a_file_may_move_from_an_installed_package_to_a_new_one() {
+    let fixture = Fixture::new(true);
+    fixture.publish_with_deps("owner", &["zoi:@core/piece"]);
+    fixture.publish_files("piece", "", &[(SHARED, "piece")]);
+    fixture.publish_with_deps("app", &["zoi:@core/piece"]);
+    fixture.installed_with("owner", &[(SHARED, "owner")]);
+
+    // Nothing says that the new build of the owner gives it up.
+    let error = format!("{:#}", install(&["@core/app"]).expect_err("refused"));
+    assert!(error.contains("owned by owner"), "{error}");
+    assert_eq!(version_of("owner").as_deref(), Some("1.0.0"));
+    assert_eq!(read_at(SHARED), "owner");
+
+    Fixture::list_files("owner", &["${pkgstore}/share/data.txt"]);
+    Fixture::list_files("piece", &[SHARED]);
+    install(&["@core/app"]).expect("the owner is updated first");
+    for name in ["owner", "piece", "app"] {
+        assert_eq!(version_of(name).as_deref(), Some("2.0.0"), "{name}");
+    }
+    assert_eq!(read_at(SHARED), "piece");
+}
+
+/// The owner is not updated when its new build still has the file.
+#[test]
+fn an_owner_that_keeps_its_file_is_not_updated_for_an_install() {
+    let fixture = Fixture::new(true);
+    fixture.publish_files("owner", "", &[(SHARED, "new owner")]);
+    fixture.publish_files("piece", "", &[(SHARED, "piece")]);
+    fixture.installed_with("owner", &[(SHARED, "owner")]);
+    Fixture::list_files("owner", &[SHARED]);
+    Fixture::list_files("piece", &[SHARED]);
+
+    let error =
+        format!("{:#}", install(&["@core/piece"]).expect_err("refused"));
+
+    assert!(error.contains("owned by owner"), "{error}");
+    assert_eq!(version_of("owner").as_deref(), Some("1.0.0"));
+    assert_eq!(read_at(SHARED), "owner");
+}
+
+/// Dependencies that are too old are updated in one transaction.
+#[test]
+fn a_file_may_move_between_dependencies_that_are_updated_first() {
+    let fixture = Fixture::new(true);
+    fixture.publish_files("aaa", "", &[(SHARED, "aaa")]);
+    fixture.publish_update("bbb");
+    fixture
+        .publish_with_deps("app", &["zoi:@core/aaa@>=2", "zoi:@core/bbb@>=2"]);
+    fixture.installed("aaa", "1.0.0", Scope::User);
+    fixture.installed_with("bbb", &[(SHARED, "bbb")]);
+
+    install(&["@core/app"]).expect("both are updated");
+
+    for name in ["aaa", "bbb", "app"] {
+        assert_eq!(version_of(name).as_deref(), Some("2.0.0"), "{name}");
+    }
+    assert_eq!(read_at(SHARED), "aaa");
+}
+
+/// Runs `zoi install -y --scope user --dry-run` for `source`.
+fn plan_install(source: &str) -> anyhow::Result<cmd::install::Outcome> {
+    cmd::install::run(
+        &[source.to_string()],
+        None,
+        false,
+        false,
+        true,
+        Some(InstallScope::User),
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        true,
+        None,
+        false,
+        false,
+        false,
+        false,
+        3,
+        false,
+        false,
+        false,
+        None
+    )
+}
+
+#[test]
+fn a_dry_run_does_not_update_what_an_install_needs() {
+    let fixture = Fixture::new(true);
+    fixture.publish_files("aaa", "", &[(SHARED, "aaa")]);
+    fixture.publish_update("bbb");
+    fixture
+        .publish_with_deps("app", &["zoi:@core/aaa@>=2", "zoi:@core/bbb@>=2"]);
+    fixture.installed("aaa", "1.0.0", Scope::User);
+    fixture.installed_with("bbb", &[(SHARED, "bbb")]);
+
+    plan_install("@core/app").expect("a plan");
+
+    for name in ["aaa", "bbb"] {
+        assert_eq!(version_of(name).as_deref(), Some("1.0.0"), "{name}");
+    }
+    assert_eq!(version_of("app"), None);
+    assert_eq!(read_at(SHARED), "bbb");
+    let made = transaction::list_transactions().expect("transactions");
+    assert_eq!(made.len(), 0, "{made:?}");
 }
 
 #[test]

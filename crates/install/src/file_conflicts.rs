@@ -83,9 +83,20 @@ pub fn gate<'a>(nodes: impl IntoIterator<Item = &'a InstallNode>) -> Gate {
 /// The list covers every scope. `${usrroot}` is the system's: other scopes
 /// cannot write there.
 fn stays_in_store(node: &InstallNode) -> bool {
-    if node.pkg.install_private {
-        return true;
-    }
+    node.pkg.install_private
+        || listed_files(node).is_some_and(|files| {
+            files.iter().all(|file| {
+                file.starts_with("${pkgstore}")
+                    || file.starts_with("${usrroot}")
+            })
+        })
+}
+
+/// The files the registry's index lists for the build `node` installs, of
+/// every scope and with their placeholders. `None` when it lists none, or
+/// those of another build.
+#[must_use]
+pub fn listed_files(node: &InstallNode) -> Option<Vec<String>> {
     let sub = node.sub_package.as_deref();
     let (handle, name, repo) =
         (&node.registry_handle, &node.pkg.name, &node.pkg.repo);
@@ -94,17 +105,11 @@ fn stays_in_store(node: &InstallNode) -> bool {
         .ok()
         .flatten();
     if listed.as_deref() != Some(node.store_version().as_str()) {
-        return false;
+        return None;
     }
     db::get_package_files_from_db(handle, name, sub, repo)
         .ok()
         .flatten()
-        .is_some_and(|files| {
-            files.iter().all(|file| {
-                file.starts_with("${pkgstore}")
-                    || file.starts_with("${usrroot}")
-            })
-        })
 }
 
 /// What one package of the transaction installs outside the package store.

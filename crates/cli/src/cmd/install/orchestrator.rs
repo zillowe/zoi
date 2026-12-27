@@ -429,21 +429,32 @@ impl FirstUpdate {
             false
         );
         updated.map_err(|e| self.failed(&e))?;
+        if options.dry_run {
+            return Ok(());
+        }
+        self.check_updated()
+    }
+
+    /// Checks that it was updated, if it has to be.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it was not.
+    fn check_updated(&self) -> Result<()> {
         let Some((reason, version)) = &self.needed else {
             return Ok(());
         };
         // An update the user declines is not an error to `zoi update`.
-        let still_old = !options.dry_run
-            && local::is_package_installed(
-                &self.installed.name,
-                Some(&self.installed.repo),
-                self.installed.sub_package.as_deref(),
-                self.scope
-            )?
-            .is_none_or(|now| {
-                now.version != *version
-                    || now.store_version() == self.installed.store_version()
-            });
+        let still_old = local::is_package_installed(
+            &self.installed.name,
+            Some(&self.installed.repo),
+            self.installed.sub_package.as_deref(),
+            self.scope
+        )?
+        .is_none_or(|now| {
+            now.version != *version
+                || now.store_version() == self.installed.store_version()
+        });
         if still_old {
             return Err(anyhow!("{reason}, and it was not updated."));
         }
@@ -585,7 +596,8 @@ struct FirstUpdates {
 }
 
 impl FirstUpdates {
-    /// Makes `updates`.
+    /// Makes `updates`: several in one transaction, as files can move between
+    /// them, when all of them can be updated like that.
     ///
     /// # Errors
     ///
@@ -605,11 +617,47 @@ impl FirstUpdates {
                 .collect())
         };
         let before = logs()?;
-        let result = updates.iter().try_for_each(|update| update.run(options));
+        let result = Self::run(updates, options);
         made.transactions = logs()?.difference(&before).cloned().collect();
         // The IDs sort by the time they were made.
         made.transactions.sort_unstable();
         result.map(|()| made)
+    }
+
+    /// Does the work of [`FirstUpdates::make`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an update fails.
+    fn run(
+        updates: &[FirstUpdate],
+        options: &InstallOptions<'_>
+    ) -> Result<()> {
+        // `update_together` knows no dry run.
+        if updates.len() > 1 && !options.dry_run {
+            let installed: Vec<types::InstallManifest> = updates
+                .iter()
+                .map(|update| types::InstallManifest {
+                    scope: update.scope,
+                    ..update.installed.clone()
+                })
+                .collect();
+            let done =
+                crate::cmd::update::update_together(&installed, options.yes)
+                    .map_err(|e| {
+                        let names: Vec<String> =
+                            installed.iter().map(installed_label).collect();
+                        let message = anyhow!(
+                            "could not update {} first: {e:#}",
+                            names.join(", ")
+                        );
+                        Code::keep(&e, message)
+                    })?;
+            if done {
+                return updates.iter().try_for_each(FirstUpdate::check_updated);
+            }
+        }
+        updates.iter().try_for_each(|update| update.run(options))
     }
 
     /// Keeps them: the install is done.
@@ -693,6 +741,120 @@ fn outdated_dependencies(
         }
     }
     Ok(updates)
+}
+
+/// The installed packages that have a file of a package `graph` installs, and
+/// whose newest build no longer has it: it moved from one to the other, as
+/// `libverto.so.1` did from krb5 to libverto. They are updated first.
+///
+/// Found by the file lists of the registry's index. Without them the check of
+/// the archives refuses the install.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn owners_of_moved_files(
+    graph: &resolver::DependencyGraph,
+    options: &InstallOptions<'_>
+) -> Result<Vec<FirstUpdate>> {
+    use zoi_install::file_conflicts::listed_files;
+
+    let place = |file: &str, scope| {
+        zoi_core::utils::expand_placeholders(
+            file,
+            std::path::Path::new(""),
+            scope
+        )
+        .ok()
+    };
+    let name_of = |file: &str| file.rsplit('/').next().map(str::to_string);
+    let mut wanted: HashMap<(types::Scope, String), &resolver::InstallNode> =
+        HashMap::new();
+    // To leave out most files of the installed packages quickly.
+    let mut names: HashSet<String> = HashSet::new();
+    for node in graph.nodes.values().filter(|n| !n.pkg.install_private) {
+        let scope = node.pkg.scope;
+        for file in listed_files(node).unwrap_or_default() {
+            let is_elsewhere = file.starts_with("${pkgstore}")
+                || (file.starts_with("${usrroot}")
+                    && scope != types::Scope::System);
+            if !is_elsewhere && let Some(path) = place(&file, scope) {
+                names.extend(name_of(&file));
+                wanted.insert((scope, path), node);
+            }
+        }
+    }
+    let mut found: Vec<FirstUpdate> = Vec::new();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+    for manifest in local::get_installed_packages()? {
+        let is_same = |node: &resolver::InstallNode| {
+            node.pkg.scope == manifest.scope
+                && node.registry_handle == manifest.registry_handle
+                && node.pkg.repo.eq_ignore_ascii_case(&manifest.repo)
+                && node.pkg.name.eq_ignore_ascii_case(&manifest.name)
+        };
+        if manifest.registry_handle == "local"
+            || graph.nodes.values().any(is_same)
+            || found.iter().any(|update| update.is_of(&manifest))
+        {
+            continue;
+        }
+        let taken: HashMap<(types::Scope, String), &resolver::InstallNode> =
+            manifest
+                .installed_files
+                .iter()
+                .filter(|file| {
+                    !file.starts_with("${pkgstore}")
+                        && name_of(file).is_some_and(|n| names.contains(&n))
+                })
+                .filter_map(|file| {
+                    let at = (manifest.scope, place(file, manifest.scope)?);
+                    let node = *wanted.get(&at)?;
+                    Some((at, node))
+                })
+                .collect();
+        let Some(new_owner) = taken.values().next() else {
+            continue;
+        };
+        let Ok(Some(upgrade)) =
+            crate::cmd::update::upgrade_of(&manifest, options.yes)
+        else {
+            continue;
+        };
+        let builds: Vec<&resolver::InstallNode> = upgrade
+            .graph
+            .nodes
+            .values()
+            .filter(|n| is_same(n))
+            .collect();
+        let gives_up = builds.iter().all(|build| {
+            build.store_version() != manifest.store_version()
+                && listed_files(build).is_some_and(|files| {
+                    !files.iter().any(|file| {
+                        place(file, manifest.scope).is_some_and(|path| {
+                            taken.contains_key(&(manifest.scope, path))
+                        })
+                    })
+                })
+        });
+        if let Some(build) = builds.first().filter(|_| gives_up) {
+            let reason = format!(
+                "'{}' {} has files that are now in '{}'",
+                installed_label(&manifest),
+                manifest.store_version(),
+                zoi_install::compat::display_name(new_owner)
+            );
+            println!("{} {reason}. It is updated first.", "::".bold().blue());
+            found.push(FirstUpdate {
+                scope: manifest.scope,
+                needed: Some((reason, build.version.clone())),
+                installed: manifest
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// Has the solver take the first entry of an options group nobody chose
@@ -2039,8 +2201,11 @@ impl<'a> Orchestrator<'a> {
         // siblings of what is installed at an older one are updated first.
         // A frozen install installs exactly the lockfile, and a plan only
         // describes this install.
+        // So are packages that have a file which moved to one of these.
         if !options.frozen && !options.plan_json {
-            for update in outdated_siblings(&graph, scope_override, options)? {
+            let siblings = outdated_siblings(&graph, scope_override, options)?;
+            let owners = owners_of_moved_files(&graph, options)?;
+            for update in siblings.into_iter().chain(owners) {
                 if !first.iter().any(|f| f.is_of(&update.installed)) {
                     first.push(update);
                 }
