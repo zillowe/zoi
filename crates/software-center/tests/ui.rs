@@ -23,6 +23,8 @@ use zoi_software_center::flatpak::terms::Changed;
 use zoi_software_center::flatpak::updates::{Wanted, runtimes};
 use zoi_software_center::flatpak::{Installation, Order, Ref};
 use zoi_software_center::form::Target;
+#[cfg(target_os = "linux")]
+use zoi_software_center::handover::Request;
 use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Returning, Task, Update
 };
@@ -2569,6 +2571,40 @@ fn a_link_leads_to_an_application(cx: &mut TestAppContext) {
     });
     assert_eq!(opened.view(cx), blanket);
     assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
+}
+
+/// What the program is started for again goes to the window that is open.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_second_start_leads_the_open_window_on(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| testing::add_flatpak(c, None));
+    let ask = |show: Option<&str>, updates| Request {
+        show: show.map(ToString::to_string),
+        updates,
+        token: None
+    };
+    for (what, source) in [
+        (
+            "appstream:org.example.Blanket",
+            "flatpak:org.example.Blanket"
+        ),
+        ("btop", "#zoidberg@main/btop")
+    ] {
+        opened.update(cx, |c, window, cx| {
+            c.receive(ask(Some(what), false), window, cx);
+        });
+        assert_eq!(opened.view(cx), View::Details(source.to_string()));
+    }
+    opened.update(cx, |c, window, cx| {
+        c.closing = Closing::WhenDone;
+        c.receive(ask(None, true), window, cx);
+    });
+    assert_eq!(opened.view(cx), View::Updates);
+    assert_eq!(opened.read(cx, |c| c.closing), Closing::No);
+    // One that only starts it again changes nothing.
+    opened.update(cx, |c, window, cx| c.receive(ask(None, false), window, cx));
+    assert_eq!(opened.view(cx), View::Updates);
 }
 
 /// With nothing on offer, the front page says so and what to do.

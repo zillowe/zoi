@@ -4,11 +4,15 @@
 
 use gpui_kit::{AppContext as _, Context};
 
+#[cfg(target_os = "linux")]
+use crate::app::Closing;
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::failure::Failure;
 use crate::flatpak::links::{File, Link, Wish};
 use crate::flatpak::repo::Repo;
 use crate::flatpak::{Change, Installation, Remote};
+#[cfg(target_os = "linux")]
+use crate::handover::{self, Request};
 use crate::model::Action;
 use crate::pages::sources;
 
@@ -49,6 +53,53 @@ pub struct Purpose {
 }
 
 impl SoftwareCenter {
+    /// Does what later starts of the program are for, as they come.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn serve(
+        requests: async_channel::Receiver<Request>,
+        window: &gpui_kit::Window,
+        cx: &mut Context<Self>
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(request) = requests.recv().await {
+                let done = this.update_in(cx, |this, window, cx| {
+                    handover::raise(window, request.token.as_deref());
+                    this.receive(request, window, cx);
+                });
+                if done.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Shows in the open window what `request` asks for.
+    #[cfg(target_os = "linux")]
+    pub fn receive(
+        &mut self,
+        request: Request,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>
+    ) {
+        // It is wanted again.
+        if self.closing == Closing::WhenDone {
+            self.closing = Closing::No;
+        }
+        if request.updates {
+            self.go_top(View::Updates, window, cx);
+        }
+        if let Some(show) = request.show {
+            self.open_link(Link::read(&show), cx);
+            // Otherwise it is looked for once that was read.
+            if self.wanted.is_some() && self.catalogue.ready().is_some() {
+                self.list_all();
+                self.arrive(cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Shows what `link` leads to, as soon as that is known.
     pub fn open_link(&mut self, link: Link, cx: &mut Context<Self>) {
         match link {

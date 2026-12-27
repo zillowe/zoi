@@ -154,6 +154,11 @@ The window shows changes made elsewhere, such as by *zoi* in a terminal,
 after a few seconds. Closed while something is being installed, updated or
 removed, it asks whether to stay open or to close once that is done.
 
+Since Zoi 1.41.0 there is one window for each desktop on Linux: started again,
+such as by opening a file or a link, the program hands that over to the window
+that is open, which comes to the front. With *--config* it always opens a
+window of its own.
+
 While Zoi works, the window shows how far it is. An installation, removal or
 update can be cancelled until it starts to change packages. It cannot when it
 also changes *home.lua* or *system.lua*, nor for the whole system on macOS.

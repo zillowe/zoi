@@ -324,6 +324,19 @@ image = { version = "0.25.10", default-features = false, features = [
 roxmltree = { version = "0.21.3", default-features = false, features = [
     "std",
 ] }
+# Only zoi-software-center uses these, in the versions gpui-kit does: handing
+# over to the window that is open, and raising that on Wayland.
+async-channel = { version = "2.5.0", default-features = false, features = [
+    "std",
+] }
+raw-window-handle = { version = "0.6.2", default-features = false }
+wayland-client = { version = "0.31.11", default-features = false, features = [
+    "system",
+] }
+wayland-protocols = { version = "0.32.9", default-features = false, features = [
+    "client",
+    "staging",
+] }
 
 zoi-common = { path = "crates/common", version = "1.41.0" }
 zoi-core = { path = "crates/core", version = "1.41.0" }

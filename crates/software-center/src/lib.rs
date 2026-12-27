@@ -15,6 +15,8 @@ pub mod config;
 pub mod failure;
 pub mod flatpak;
 pub mod form;
+#[cfg(target_os = "linux")]
+pub mod handover;
 pub mod inside;
 pub mod launch;
 pub mod look;
@@ -180,6 +182,17 @@ pub fn run(args: &Args) -> Result<()> {
     if args.notify {
         return notify::run(&options);
     }
+    // One with a set-up of its own is a window of its own.
+    #[cfg(target_os = "linux")]
+    let requests = match handover::socket().filter(|_| args.config.is_none()) {
+        Some(socket) => {
+            match handover::start(&socket, &handover::Request::new(args)) {
+                handover::Start::HandedOver => return Ok(()),
+                handover::Start::Open(requests) => requests
+            }
+        }
+        None => None
+    };
     let title = options.config.name.clone();
     let args = args.clone();
     gpui_kit::application().with_assets(ASSETS).run(move |cx| {
@@ -204,6 +217,10 @@ pub fn run(args: &Args) -> Result<()> {
                 if let Some(package) = &args.package {
                     let link = flatpak::links::Link::read(package);
                     center.open_link(link, cx);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(requests) = requests {
+                    SoftwareCenter::serve(requests, window, cx);
                 }
                 center
             })

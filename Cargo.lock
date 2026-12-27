@@ -11504,6 +11504,7 @@ name = "zoi-software-center"
 version = "1.41.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "base64 0.23.1",
  "clap",
  "dirs 7.0.0",
@@ -11513,11 +11514,14 @@ dependencies = [
  "jiff 1.1.1",
  "napled",
  "nix",
+ "raw-window-handle",
  "reqwest 0.13.5",
  "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
+ "wayland-client",
+ "wayland-protocols",
  "winresource",
  "yaml_serde",
  "zoi-core",

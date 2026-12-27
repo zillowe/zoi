@@ -97,5 +97,11 @@ tempfile.workspace = true
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["term"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+async-channel.workspace = true
+raw-window-handle.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

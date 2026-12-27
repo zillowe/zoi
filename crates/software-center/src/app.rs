@@ -1147,7 +1147,7 @@ impl SoftwareCenter {
     }
 
     /// Starts the new page at its top.
-    fn arrive(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn arrive(&mut self, cx: &mut Context<Self>) {
         self.filter = Filter::default();
         self.chosen = None;
         self.shown = PAGE;
