@@ -29,6 +29,10 @@ const APPS: &str = include_str!("../../tests/data/flatpak-apps.tsv");
 /// The runtimes for everyone.
 const RUNTIMES: &str = include_str!("../../tests/data/flatpak-runtimes.tsv");
 
+/// What a remote offers: ref, commit, bytes to download and on disk, runtime
+/// and options.
+const OFFERED: &str = include_str!("../../tests/data/flatpak-offered.tsv");
+
 /// What it prints while it installs something and the runtime it needs.
 const INSTALLING: &str = "\
 Installing 1/2…
@@ -81,8 +85,10 @@ impl Fake {
             ("list --user --runtime", ""),
             ("list --system --app", APPS),
             ("list --system --runtime", RUNTIMES),
+            ("remote-ls", OFFERED),
             ("install", INSTALLING),
             ("update", INSTALLING),
+            ("update --appstream", ""),
             ("uninstall", REMOVING)
         ] {
             fake.answer(args, text, 0);
@@ -128,6 +134,37 @@ impl Fake {
             fs::write(answers.join(format!("{name}.{kind}")), content)
                 .expect("an answer");
         }
+    }
+
+    /// Puts a catalogue of the applications `components` (XML) where Flatpak
+    /// has the one of `remote` for everyone, as its version `commit`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it cannot be written.
+    pub fn catalogue(&self, remote: &str, commit: &str, components: &str) {
+        let dir = self
+            .system()
+            .join("appstream")
+            .join(remote)
+            .join(crate::flatpak::index::ARCH);
+        let icons = dir.join(commit).join("icons/128x128");
+        fs::create_dir_all(&icons).expect("a directory");
+        let file = fs::File::create(dir.join(commit).join("appstream.xml.gz"))
+            .expect("a catalogue");
+        let mut packed =
+            flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let text = format!(
+            "<?xml version=\"1.0\"?>\n<components version=\"0.16\" \
+             origin=\"flatpak\">{components}</components>"
+        );
+        std::io::Write::write_all(&mut packed, text.as_bytes())
+            .expect("a catalogue");
+        packed.finish().expect("a catalogue");
+        let active = dir.join("active");
+        let _ = fs::remove_file(&active);
+        std::os::unix::fs::symlink(commit, active).expect("a link");
+        fs::write(dir.join(".timestamp"), "").expect("a file");
     }
 
     /// Has changes stop in the middle of a download, until they are

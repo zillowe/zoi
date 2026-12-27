@@ -3,13 +3,15 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
 use crate::form::Target;
 
 /// Where a picture is.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Picture {
     /// A file on this computer.
     File(PathBuf),
@@ -18,7 +20,7 @@ pub enum Picture {
 }
 
 /// A screenshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shot {
     /// The picture.
     pub picture: Picture,
@@ -38,7 +40,8 @@ pub enum Kind {
 }
 
 /// What software is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Category {
     /// Drawing, photos, 3D.
     Create,

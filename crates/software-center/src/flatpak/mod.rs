@@ -8,6 +8,7 @@
 //! this in the window.
 
 pub mod change;
+pub mod index;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use zoi_core::types::Scope;
 
 pub use self::change::Change;
+pub use self::index::Offering;
 use crate::process::{flatpak_error, in_english};
 
 /// The oldest Flatpak that can be used.
@@ -142,6 +144,9 @@ pub struct Remote {
     pub installation: Installation,
     /// Whether it is in use.
     pub enabled: bool,
+    /// Whether it wants no one to look through what it offers, like the one
+    /// Flatpak sets up for an application installed from a file.
+    pub hidden: bool,
     /// Whether what it offers is signed.
     pub signed: bool,
     /// Whether it is a registry of container images, which has its
@@ -438,6 +443,7 @@ fn read_remote(line: &str, installation: &Installation) -> Option<Remote> {
             .to_string(),
         installation: installation.clone(),
         enabled: !options.contains(&"disabled"),
+        hidden: options.contains(&"no-enumerate"),
         // Flatpak does not check signatures of container images.
         signed: !oci && !options.contains(&"no-gpg-verify"),
         oci

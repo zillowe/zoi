@@ -3,22 +3,35 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read as _;
+use std::io::{BufRead, Read as _};
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use flate2::read::GzDecoder;
 use roxmltree::{Document, Node};
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Category, Picture, Shot};
 
 /// The most of a catalogue that is read, unpacked.
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The most of one component that is read. The largest in Fedora's and
+/// Flathub's catalogues have a third of it.
+const MAX_PIECE: u64 = 4 * 1024 * 1024;
+
+/// What ends a component.
+const END: &[u8] = b"</component>";
+
 /// What a component says about itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Component {
-    /// The package that installs it (`name`, or `name:sub`).
+    /// Its ID (`org.gimp.GIMP`).
+    pub id: String,
+    /// The other IDs it goes by.
+    pub provides: Vec<String>,
+    /// The package that installs it (`name`, or `name:sub`), if one does.
     pub package: String,
     /// The name people see.
     pub title: String,
@@ -38,6 +51,18 @@ pub struct Component {
     pub website: Option<String>,
     /// Words to find it by.
     pub keywords: Vec<String>,
+    /// Its names and the words to find it by in other languages.
+    pub translated: Vec<String>,
+    /// Its newest version.
+    pub version: Option<String>,
+    /// Its SPDX licence expression.
+    pub license: Option<String>,
+    /// Its source code.
+    pub code: Option<String>,
+    /// What Flatpak installs it by (`app/org.gimp.GIMP/x86_64/stable`).
+    pub flatpak: Option<String>,
+    /// Whether Flathub says that it comes from who makes it.
+    pub verified: bool,
     /// Its desktop entry, to start it by.
     pub launch: Option<String>,
     /// It has a window.
@@ -66,12 +91,160 @@ pub fn read(path: &Path, icons: &Path) -> Result<Vec<Component>> {
 /// Returns an error if it is not valid XML.
 pub fn parse(text: &str, icons: &Path) -> Result<Vec<Component>> {
     let document = Document::parse(text)?;
-    Ok(document
-        .root_element()
+    let root = document.root_element();
+    let media = media(root);
+    Ok(root
         .children()
         .filter(|n| n.has_tag_name("component"))
-        .filter_map(|node| component(node, icons))
+        .filter_map(|node| component(node, icons, media))
+        .filter(|component| !component.package.is_empty())
         .collect())
+}
+
+/// Reads the applications in the compressed catalogue `path` that Flatpak
+/// installs, with their icons in `icons`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read to its end, or nothing in it
+/// is a catalogue.
+pub fn read_flatpaks(path: &Path, icons: &Path) -> Result<Vec<Component>> {
+    let file = fs::File::open(path)?;
+    let unpacked = GzDecoder::new(file).take(2 * MAX_BYTES);
+    flatpaks(std::io::BufReader::new(unpacked), icons)
+        .with_context(|| format!("reading {}", path.display()))
+}
+
+/// Reads a catalogue piece by piece: Flathub's has 54 MB, of which only one
+/// component at a time is kept. One that cannot be read is left out.
+fn flatpaks(
+    mut catalogue: impl BufRead,
+    icons: &Path
+) -> Result<Vec<Component>> {
+    let mut found = Vec::new();
+    let mut piece = Vec::new();
+    let mut too_large = false;
+    let mut base = None;
+    let mut is_one = false;
+    loop {
+        let count = catalogue
+            .by_ref()
+            .take(MAX_PIECE)
+            .read_until(b'>', &mut piece)?;
+        if count == 0 {
+            break;
+        }
+        if !is_one && let Some(header) = header(&piece) {
+            is_one = true;
+            base = Document::parse(&format!("{header}</components>"))
+                .ok()
+                .and_then(|d| media(d.root_element()).map(String::from));
+            piece.clear();
+        } else if piece.ends_with(END) {
+            if !std::mem::take(&mut too_large) {
+                found.extend(one_flatpak(&piece, icons, base.as_deref()));
+            }
+            piece.clear();
+        } else if piece.len() as u64 > MAX_PIECE {
+            too_large = true;
+            // Its end may have begun.
+            piece.drain(..piece.len().saturating_sub(END.len()));
+        }
+    }
+    ensure!(is_one, "it is not a catalogue");
+    Ok(found)
+}
+
+/// The tag `<components …>`, when `piece` ends with it.
+fn header(piece: &[u8]) -> Option<&str> {
+    let start = piece.iter().rposition(|byte| *byte == b'<')?;
+    std::str::from_utf8(piece.get(start..)?)
+        .ok()
+        .filter(|tag| tag.starts_with("<components") && tag.ends_with('>'))
+}
+
+/// Reads the component that `piece` ends with; `None` when Flatpak does not
+/// install it.
+fn one_flatpak(
+    piece: &[u8],
+    icons: &Path,
+    media: Option<&str>
+) -> Option<Component> {
+    let text = std::str::from_utf8(piece).ok()?;
+    let document =
+        Document::parse(text.get(text.find("<component")?..)?).ok()?;
+    component(document.root_element(), icons, media)
+        .filter(|component| component.flatpak.is_some())
+}
+
+/// Where the pictures of the catalogue `root` are that it names without an
+/// address.
+fn media<'a>(root: Node<'a, '_>) -> Option<&'a str> {
+    root.attribute("media_baseurl")
+        .filter(|base| base.starts_with("https://"))
+}
+
+/// The address of the picture `name`, which may be one in `media`.
+fn address(name: &str, media: Option<&str>) -> Option<String> {
+    if name.starts_with("https://") {
+        return Some(name.to_string());
+    }
+    let base = media?.trim_end_matches('/');
+    (!name.is_empty() && !name.contains("://"))
+        .then(|| format!("{base}/{}", name.trim_start_matches('/')))
+}
+
+/// Whether `node` is a translation.
+fn is_translation(node: Node<'_, '_>) -> bool {
+    node.attributes().any(|a| a.name() == "lang")
+}
+
+/// The names of a component and the words to find it by in other languages,
+/// each once. Some catalogues translate the list of words, some each word.
+fn translated(node: Node<'_, '_>) -> Vec<String> {
+    let names = node
+        .children()
+        .filter(|n| n.has_tag_name("name") && is_translation(*n));
+    let words = node
+        .children()
+        .filter(|n| n.has_tag_name("keywords"))
+        .flat_map(|list| {
+            list.children().filter(move |n| {
+                n.is_element() && (is_translation(list) || is_translation(*n))
+            })
+        });
+    let mut all: Vec<String> = names.chain(words).map(all_text).collect();
+    all.retain(|word| !word.is_empty());
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// The newest version that is not a preview, else the newest.
+fn version(node: Node<'_, '_>) -> Option<String> {
+    let releases = || {
+        node.children()
+            .filter(|n| n.has_tag_name("releases"))
+            .flat_map(|n| n.children())
+            .filter(|n| n.has_tag_name("release"))
+    };
+    releases()
+        .find(|n| n.attribute("type") != Some("development"))
+        .or_else(|| releases().next())
+        .and_then(|n| n.attribute("version"))
+        .map(crate::process::plain)
+        .filter(|version| !version.is_empty())
+}
+
+/// Whether Flathub has checked who a component comes from.
+fn verified(node: Node<'_, '_>) -> bool {
+    node.children()
+        .filter(|n| n.has_tag_name("custom") || n.has_tag_name("metadata"))
+        .flat_map(|n| n.children())
+        .any(|n| {
+            n.attribute("key") == Some("flathub::verification::verified")
+                && all_text(n) == "true"
+        })
 }
 
 /// The children of `node` named `name` that are not translations.
@@ -79,9 +252,8 @@ fn untranslated<'a, 'i: 'a>(
     node: Node<'a, 'i>,
     name: &'a str
 ) -> impl Iterator<Item = Node<'a, 'i>> {
-    node.children().filter(move |n| {
-        n.has_tag_name(name) && !n.attributes().any(|a| a.name() == "lang")
-    })
+    node.children()
+        .filter(move |n| n.has_tag_name(name) && !is_translation(*n))
 }
 
 /// The text of the first child of `node` named `name`.
@@ -101,9 +273,13 @@ fn all_text(node: Node<'_, '_>) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Reads one component; `None` when it is not software of its own or names
-/// no package.
-fn component(node: Node<'_, '_>, icons: &Path) -> Option<Component> {
+/// Reads one component, with its pictures in `icons` and at `media`; `None`
+/// when it is not software of its own.
+fn component(
+    node: Node<'_, '_>,
+    icons: &Path,
+    media: Option<&str>
+) -> Option<Component> {
     let kind = node.attribute("type").unwrap_or("generic");
     if !matches!(
         kind,
@@ -130,14 +306,32 @@ fn component(node: Node<'_, '_>, icons: &Path) -> Option<Component> {
         .find(|n| n.has_tag_name("developer"))
         .and_then(|n| text_of(n, "name"))
         .or_else(|| text_of(node, "developer_name"));
-    let website = node
+    let url = |kind| {
+        node.children()
+            .find(|n| {
+                n.has_tag_name("url") && n.attribute("type") == Some(kind)
+            })
+            .map(all_text)
+    };
+    let provides = node
+        .children()
+        .filter(|n| n.has_tag_name("provides"))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name("id"))
+        .map(all_text)
+        .collect();
+    let flatpak = node
         .children()
         .find(|n| {
-            n.has_tag_name("url") && n.attribute("type") == Some("homepage")
+            n.has_tag_name("bundle") && n.attribute("type") == Some("flatpak")
         })
         .map(all_text);
     let keywords = untranslated(node, "keywords")
-        .flat_map(|n| n.children().filter(Node::is_element).map(all_text))
+        .flat_map(|n| {
+            n.children()
+                .filter(|n| n.is_element() && !is_translation(*n))
+                .map(all_text)
+        })
         .collect();
     let launch = node
         .children()
@@ -147,26 +341,38 @@ fn component(node: Node<'_, '_>, icons: &Path) -> Option<Component> {
         })
         .map(all_text);
     Some(Component {
-        package: text_of(node, "pkgname")?,
+        id: text_of(node, "id").unwrap_or_default(),
+        provides,
+        package: text_of(node, "pkgname").unwrap_or_default(),
         title: text_of(node, "name")?,
         summary: text_of(node, "summary").unwrap_or_default(),
         description: untranslated(node, "description")
             .next()
             .map(markdown)
             .unwrap_or_default(),
-        icon: icon(node, icons),
-        screenshots: screenshots(node),
+        icon: icon(node, icons, media),
+        screenshots: screenshots(node, media),
         categories,
         author,
-        website,
+        website: url("homepage"),
         keywords,
+        translated: translated(node),
+        version: version(node),
+        license: text_of(node, "project_license"),
+        code: url("vcs-browser"),
+        flatpak,
+        verified: verified(node),
         launch,
         graphical: kind != "console-application"
     })
 }
 
 /// The largest icon of a component that is in `icons`, else its remote one.
-fn icon(node: Node<'_, '_>, icons: &Path) -> Option<Picture> {
+fn icon(
+    node: Node<'_, '_>,
+    icons: &Path,
+    media: Option<&str>
+) -> Option<Picture> {
     let named = || node.children().filter(|n| n.has_tag_name("icon"));
     let mut cached: Vec<(u32, String)> = named()
         .filter(|n| n.attribute("type") == Some("cached"))
@@ -187,14 +393,13 @@ fn icon(node: Node<'_, '_>, icons: &Path) -> Option<Picture> {
         .or_else(|| {
             named()
                 .find(|n| n.attribute("type") == Some("remote"))
-                .map(all_text)
-                .filter(|url| url.starts_with("https://"))
+                .and_then(|n| address(&all_text(n), media))
                 .map(Picture::Url)
         })
 }
 
 /// The screenshots of a component, the default one first.
-fn screenshots(node: Node<'_, '_>) -> Vec<Shot> {
+fn screenshots(node: Node<'_, '_>, media: Option<&str>) -> Vec<Shot> {
     let mut found: Vec<(bool, Shot)> = node
         .children()
         .filter(|n| n.has_tag_name("screenshots"))
@@ -202,15 +407,14 @@ fn screenshots(node: Node<'_, '_>) -> Vec<Shot> {
         .filter(|n| n.has_tag_name("screenshot"))
         .filter_map(|n| {
             let mut images: Vec<_> = untranslated(n, "image")
-                .map(|i| {
+                .filter_map(|i| {
                     let width = i
                         .attribute("width")
                         .and_then(|w| w.parse::<u32>().ok())
                         .unwrap_or(0);
                     let source = i.attribute("type") == Some("source");
-                    (width, source, all_text(i))
+                    Some((width, source, address(&all_text(i), media)?))
                 })
-                .filter(|(_, _, url)| url.starts_with("https://"))
                 .collect();
             // Wide enough for the large view, and no larger than needed.
             images.sort_by_key(|(width, source, _)| {
@@ -234,10 +438,7 @@ fn screenshots(node: Node<'_, '_>) -> Vec<Shot> {
 /// Markdown.
 fn markdown(node: Node<'_, '_>) -> String {
     let mut out = String::new();
-    for block in node
-        .children()
-        .filter(|n| !n.attributes().any(|a| a.name() == "lang"))
-    {
+    for block in node.children().filter(|n| !is_translation(*n)) {
         match block.tag_name().name() {
             "p" => {
                 let _ = write!(out, "{}\n\n", inline(block));
@@ -308,7 +509,7 @@ mod tests {
             )
         ] {
             let document = Document::parse(text).expect("valid XML");
-            let shots = screenshots(document.root_element());
+            let shots = screenshots(document.root_element(), None);
             assert!(shots.len() >= 3, "{shots:?}");
             assert!(shots.iter().all(|shot| !shot.caption.is_empty()));
         }
@@ -410,5 +611,125 @@ mod tests {
             draw.icon,
             Some(Picture::Url("https://example.org/icon.png".into()))
         );
+    }
+
+    /// A catalogue as Flatpak's remotes have them: an application, one that
+    /// is broken, an add-on, a tool and a package of the distribution.
+    const FLATPAKS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.16" origin="flatpak" media_baseurl="https://media.example.org/media/">
+  <component type="desktop-application">
+    <id>org.example.Paint</id>
+    <name>Paint</name><name xml:lang="de">Farbe &amp; Pinsel</name>
+    <description><p>For &lt;everyone&gt;.</p></description>
+    <keywords><keyword>draw</keyword><keyword xml:lang="fr">dessin</keyword></keywords>
+    <keywords xml:lang="de"><keyword>malen</keyword></keywords>
+    <provides><binary>paint</binary><id>org.example.paint.desktop</id></provides>
+    <project_license>GPL-3.0-or-later</project_license>
+    <url type="vcs-browser">https://example.org/paint.git</url>
+    <icon type="remote" width="128" height="128">org/paint.png</icon>
+    <screenshots><screenshot type="default"><image type="source">org/shot.png</image></screenshot></screenshots>
+    <releases>
+      <release type="development" version="3.1~rc1"/>
+      <release version="3.0"/><release version="2.9"/>
+    </releases>
+    <metadata><value key="flathub::verification::verified">true</value></metadata>
+    <bundle type="flatpak" runtime="org.gnome.Platform/x86_64/51">app/org.example.Paint/x86_64/stable</bundle>
+  </component>
+  <component type="desktop-application"><id>org.example.Broken</id><name>&nothing;</name>
+    <bundle type="flatpak">app/org.example.Broken/x86_64/stable</bundle></component>
+  <component type="addon"><id>org.example.Paint.Brushes</id><name>Brushes</name>
+    <bundle type="flatpak">runtime/org.example.Paint.Brushes/x86_64/stable</bundle></component>
+  <component type="console-application"><id>org.example.tool</id><name>tool</name>
+    <bundle type="flatpak">app/org.example.tool/x86_64/stable</bundle></component>
+  <component type="desktop-application"><id>org.example.Other</id><name>Other</name>
+    <pkgname>other</pkgname></component>
+</components>"#;
+
+    /// The titles in `catalogue`, read in steps of `step` bytes.
+    fn titles(catalogue: &str, step: usize) -> Vec<String> {
+        let reader =
+            std::io::BufReader::with_capacity(step, catalogue.as_bytes());
+        flatpaks(reader, Path::new("/nonexistent"))
+            .expect("a catalogue")
+            .into_iter()
+            .map(|component| component.title)
+            .collect()
+    }
+
+    #[test]
+    fn a_catalogue_of_flatpaks_is_read_piece_by_piece() {
+        for step in [1, 7, 64, 1 << 20] {
+            assert_eq!(titles(FLATPAKS, step), ["Paint", "tool"], "{step}");
+        }
+        let none = Path::new("/nonexistent");
+        assert!(flatpaks(&b"<html>Sign in</html>"[..], none).is_err());
+        assert!(flatpaks(&b""[..], none).is_err());
+        let empty = "<components version=\"0.16\"/>";
+        assert!(titles(empty, 64).is_empty());
+    }
+
+    #[test]
+    fn a_component_that_is_too_large_is_left_out() {
+        let large = usize::try_from(MAX_PIECE).expect("a size") + 100;
+        for filling in ["x".repeat(large), "<p/>".repeat(large / 4)] {
+            let start = FLATPAKS.find("<component type").expect("one");
+            let (head, rest) = FLATPAKS.split_at(start);
+            let catalogue = format!(
+                "{head}<component \
+                 type=\"desktop\"><name>Large</name>{filling}<bundle \
+                 type=\"flatpak\">app/org.example.Large/x86_64/stable</\
+                 bundle></component>{rest}"
+            );
+            assert_eq!(titles(&catalogue, 1 << 16), ["Paint", "tool"]);
+        }
+    }
+
+    #[test]
+    fn a_flatpak_says_what_it_is_and_where_it_is_from() {
+        let found = flatpaks(FLATPAKS.as_bytes(), Path::new("/nonexistent"))
+            .expect("a catalogue");
+        let paint = found.first().expect("paint");
+        assert_eq!(paint.id, "org.example.Paint");
+        assert_eq!(paint.provides, ["org.example.paint.desktop"]);
+        assert_eq!(
+            paint.flatpak.as_deref(),
+            Some("app/org.example.Paint/x86_64/stable")
+        );
+        assert_eq!(paint.version.as_deref(), Some("3.0"));
+        assert_eq!(paint.license.as_deref(), Some("GPL-3.0-or-later"));
+        assert_eq!(
+            paint.code.as_deref(),
+            Some("https://example.org/paint.git")
+        );
+        assert!(paint.verified);
+        assert!(!found.get(1).expect("tool").verified);
+        assert_eq!(paint.keywords, ["draw"]);
+        assert_eq!(paint.translated, ["Farbe & Pinsel", "dessin", "malen"]);
+        assert_eq!(paint.description, "For \\<everyone>.");
+        assert_eq!(
+            paint.icon,
+            Some(Picture::Url(
+                "https://media.example.org/media/org/paint.png".into()
+            ))
+        );
+        assert_eq!(
+            paint.screenshots.first().map(|shot| &shot.picture),
+            Some(&Picture::Url(
+                "https://media.example.org/media/org/shot.png".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_picture_is_only_fetched_from_https() {
+        let media = Some("https://example.org/media");
+        assert_eq!(
+            address("a.png", media).as_deref(),
+            Some("https://example.org/media/a.png")
+        );
+        assert_eq!(address("a.png", None), None);
+        assert_eq!(address("http://example.org/a.png", media), None);
+        assert_eq!(address("file:///etc/passwd", media), None);
+        assert_eq!(address("", media), None);
     }
 }
