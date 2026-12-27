@@ -9,10 +9,12 @@ use anyhow::{Context, Result, anyhow};
 use mlua::{Lua, LuaSerdeExt, Table};
 use serde::{Deserialize, Serialize};
 
+pub mod dotfile;
 pub mod env;
 pub mod files;
 pub mod record;
 
+use self::dotfile::Dotfile;
 use self::files::Want;
 use self::record::{Entry, Record, State};
 
@@ -24,9 +26,8 @@ pub struct HomeConfig {
     pub packages: Vec<String>,
     /// Packages v2.
     pub packages_v2: HashMap<String, zoi_project::config::PackageSpec>,
-    /// The `dotfiles({...})` block: files copied or symlinked into the home
-    /// directory.
-    pub dotfiles: HashMap<String, String>,
+    /// The `dotfiles({...})` block: links and files in the home directory.
+    pub dotfiles: HashMap<String, Dotfile>,
     /// The `env({...})` block: variables written to the user's `env` file.
     pub env: HashMap<String, String>
 }
@@ -165,7 +166,9 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
     let packages_v2_data =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
     let dotfiles_data =
-        std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        std::sync::Arc::new(std::sync::Mutex::new(
+            HashMap::<String, Dotfile>::new()
+        ));
     let env_data = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     // Define 'packages' function
@@ -217,13 +220,29 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
     // Define 'dotfiles' function
     let d_clone = dotfiles_data.clone();
     let dotfiles_fn = lua
-        .create_function(move |_, table: Table| {
+        .create_function(move |lua, table: Table| {
             let mut data = d_clone.lock().map_err(|_| {
                 mlua::Error::runtime("home.lua configuration state is poisoned")
             })?;
-            for pair in table.pairs::<String, String>() {
-                let (k, v) =
-                    pair.map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            for pair in table.pairs::<String, mlua::Value>() {
+                let (k, v) = pair?;
+                let wrong = |e: &dyn std::fmt::Display| {
+                    mlua::Error::runtime(format!("dotfiles: '{k}' {e}"))
+                };
+                let v = match v {
+                    mlua::Value::String(source) => {
+                        Dotfile::Link(source.to_str()?.to_string())
+                    }
+                    mlua::Value::Table(_) => {
+                        Dotfile::Table(lua.from_value(v).map_err(|e| {
+                            wrong(&format!("is not understood: {e}"))
+                        })?)
+                    }
+                    _ => {
+                        return Err(wrong(&"is neither a path nor a table"));
+                    }
+                };
+                v.check().map_err(|e| wrong(&e))?;
                 let place = files::normal_key(&k)
                     .map_err(|e| mlua::Error::runtime(e.to_string()))?;
                 let other = data.keys().find(|other| {
@@ -371,12 +390,6 @@ pub fn dotfile_target(home: &Path, target: &str) -> Result<PathBuf> {
     })
 }
 
-/// Where the link for the dotfile `source` leads.
-fn link_source(source: &str) -> Result<PathBuf> {
-    let source = crate::secret::decrypt_secret(source)?;
-    Ok(zoi_core::utils::expand_tilde(source))
-}
-
 /// The files `config` declares, by their names in the record. The variables
 /// of the `others`, which were applied from other files, stay set. What is
 /// second is wrong with the variables.
@@ -390,11 +403,12 @@ pub fn wanted_files<'a>(
     home: &Path
 ) -> Result<(BTreeMap<String, Result<Want, String>>, Vec<String>)> {
     let mut wanted = BTreeMap::new();
-    for (target, source) in &config.dotfiles {
-        let want = link_source(source)
-            .map(|to| Want::Link { to })
-            .map_err(|e| format!("'{target}' is not linked: {e:#}"));
-        wanted.insert(files::normal_key(target)?, want);
+    for (target, dotfile) in &config.dotfiles {
+        let key = files::normal_key(target)?;
+        let want = dotfile
+            .want(&home.join(&key))
+            .map_err(|e| format!("'{target}' stays as it is: {e:#}"));
+        wanted.insert(key, want);
     }
 
     // In a fixed order, so the file changes only when a value does.
@@ -443,11 +457,11 @@ pub fn adopt(
             by: file.to_path_buf()
         });
     };
-    for (target, source) in &before.dotfiles {
-        let (true, Ok(key), Ok(to)) = (
+    for (target, dotfile) in &before.dotfiles {
+        let (true, Ok(key), Some(Ok(to))) = (
             touches("dotfiles", target),
             files::normal_key(target),
-            link_source(source)
+            dotfile.link_target()
         ) else {
             continue;
         };
@@ -533,7 +547,11 @@ mod tests {
             assert_eq!(config.env.get("EDITOR").expect("required"), "nvim");
             assert!(config.env.contains_key("OS"));
             assert_eq!(
-                config.dotfiles.get(".zshrc").map(PathBuf::from),
+                config
+                    .dotfiles
+                    .get(".zshrc")
+                    .and_then(Dotfile::link)
+                    .map(PathBuf::from),
                 Some(dots.join("zshrc"))
             );
         }
@@ -559,6 +577,6 @@ mod tests {
             dotfiles({ a = 'x' }) dotfiles({ a = 'y' })";
         let config = parse_home_lua_at(again, Path::new("/nowhere/home.lua"))
             .expect("the last one counts");
-        assert_eq!(config.dotfiles.get("a").expect("one"), "y");
+        assert_eq!(config.dotfiles.get("a"), Some(&"y".into()));
     }
 }

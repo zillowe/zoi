@@ -58,6 +58,41 @@ dotfiles({
 })
 ```
 
+Since Zoi 1.41.0, the value can also be a table, and Zoi then writes the file itself:
+
+```lua
+dotfiles({
+    [".config/git/config"] = {
+        text = [[
+[user]
+    name = Alex
+    email = {{email}}
+]],
+        values = { email = "alex@example.org" },
+    },
+
+    -- A file from the repository, with a secret in it
+    [".config/app/token.toml"] = {
+        source = HERE .. "/token.toml",
+        values = { token = "ZOISEC:v1:..." },
+    },
+
+    [".local/bin/hello"] = { text = "#!/bin/sh\necho hello\n", mode = "0755" },
+})
+```
+
+| Field    | Type    | Meaning                                                                                                                          |
+| :------- | :------ | :------------------------------------------------------------------------------------------------------------------------------- |
+| `source` | string  | The file it comes from, absolute or `~/`. Alone it is a link, like the short form                                                |
+| `text`   | string  | The content itself. Not together with `source`                                                                                   |
+| `values` | table   | Replaces `{{name}}` in the content with a text or number. A `ZOISEC` value is decrypted                                          |
+| `copy`   | boolean | `true` writes a copy of `source` instead of a link; `values` does that by itself. For files, not folders                         |
+| `mode`   | string  | Permissions, such as `"0755"`. By default `"0644"`, and `"0600"` for a file with a secret, which others may not read. Not for links |
+
+`{{other}}` that is not in `values` stays as it is, for files that use `{{ }}` themselves. A value that appears nowhere is an error. For conditions and loops, use Lua. Secrets go into `values`, or are the whole `text`; `ZOISEC` strings elsewhere are not decrypted.
+
+Zoi before 1.41.0 cannot read a `home.lua` with such a table, and changes nothing then.
+
 ---
 
 ### `env(table)`

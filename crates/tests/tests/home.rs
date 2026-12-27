@@ -537,6 +537,59 @@ fn a_repository_is_not_edited() {
     assert_eq!(home.read(".bashrc"), own);
 }
 
+/// Files are written with their secrets, which are nowhere else.
+#[test]
+fn files_are_written_with_their_values() {
+    let home = Home::new();
+    let secret =
+        zoi_system::secret::encrypt_secret("hunter2").expect("encrypt");
+    home.write("dots/token", "key = {{token}} # {{ not ours }}\n");
+    let file = |email: &str| {
+        format!(
+            "dotfiles({{
+                ['.config/git/config'] = {{
+                    text = 'email = {{{{email}}}}',
+                    values = {{ email = '{email}' }}
+                }},
+                ['.token'] = {{
+                    source = '~/dots/token', values = {{ token = '{secret}' }}
+                }},
+                ['.local/bin/hello'] = {{
+                    text = '#!/bin/sh\\necho hello\\n', mode = '0755'
+                }}
+            }})"
+        )
+    };
+    home.declare(&file("a@example.org"));
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(home.read(".config/git/config"), "email = a@example.org");
+    assert_eq!(home.read(".token"), "key = hunter2 # {{ not ours }}\n");
+    let mode = |name: &str| {
+        let meta = fs::metadata(home.path(name)).expect("stat");
+        meta.permissions().mode() & 0o777
+    };
+    assert_eq!(mode(".token"), 0o600);
+    assert_eq!(mode(".config/git/config"), 0o644);
+    assert_eq!(mode(".local/bin/hello"), 0o755);
+    let elsewhere: Vec<String> = everything(&home.dir)
+        .into_iter()
+        .filter(|file| file.contains("hunter2"))
+        .collect();
+    assert_eq!(elsewhere.len(), 1, "{elsewhere:?}");
+
+    // One the user changed stays; the others are brought up to date.
+    fs::write(home.path(".token"), "mine").expect("write");
+    home.declare(&file("b@example.org"));
+    let error = zoi_home(&["apply"]).expect_err("changed").to_string();
+    assert!(error.contains(".token"), "{error}");
+    assert_eq!(home.read(".token"), "mine");
+    assert_eq!(home.read(".config/git/config"), "email = b@example.org");
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(home.read(".token"), "mine");
+    assert!(!home.path(".config/git").exists());
+}
+
 /// `HERE` is where the repository is, also through a link to the file.
 #[test]
 fn a_repository_brings_its_files() {

@@ -16,6 +16,7 @@ use zoi_project::config::PackageSpec;
 
 use crate::config::{SystemConfig, UserConfig};
 use crate::home::HomeConfig;
+use crate::home::dotfile::Dotfile;
 
 /// The title of the section for packages.
 pub const PACKAGES: &str = "Packages";
@@ -219,10 +220,7 @@ impl Plan {
                 (&new.packages, &new.packages_v2)
             )
         );
-        plan.push(
-            FILES,
-            value_changes("", &json(&old.dotfiles), &json(&new.dotfiles))
-        );
+        plan.push(FILES, declared_dotfiles(&old.dotfiles, &new.dotfiles));
         plan.push(VARIABLES, declared_env(&old.env, &new.env));
         plan
     }
@@ -341,6 +339,39 @@ fn list_changes<'a>(
     let removed = old.difference(&new).map(|item| Change::remove(item));
     let added = new.difference(&old).map(|item| Change::add(item));
     removed.chain(added).collect()
+}
+
+/// The entries of `dotfiles({...})` that differ. Secrets are not shown.
+fn declared_dotfiles(
+    old: &HashMap<String, Dotfile>,
+    new: &HashMap<String, Dotfile>
+) -> Vec<Change> {
+    let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let (before, after) = (old.get(key), new.get(key));
+            if before == after {
+                return None;
+            }
+            let Some(after) = after else {
+                return Some(Change::remove(key));
+            };
+            if let Some(text) = after.text() {
+                let old = before.map(|old| old.text().unwrap_or_default());
+                return Some(Change::file(key, old, text));
+            }
+            let origin = after.origin();
+            Some(match before.map(Dotfile::origin) {
+                None => Change::add(&format!("{key}: {origin}")),
+                Some(old) if old == origin => Change::update(&format!(
+                    "{key}: {origin}, with other values or another mode"
+                )),
+                Some(old) => {
+                    Change::update(&format!("{key}: {old} -> {origin}"))
+                }
+            })
+        })
+        .collect()
 }
 
 /// The variables of `env({...})` that differ. Secrets are only named.
