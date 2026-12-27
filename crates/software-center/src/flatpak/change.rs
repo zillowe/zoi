@@ -300,7 +300,7 @@ mod tests {
         fn a_failure_is_told_in_flatpak_s_words() {
             let fake = Fake::new();
             fake.answer(
-                "install --user",
+                "install -y --user",
                 "Warning: something else\nerror: No space left",
                 1
             );
