@@ -298,10 +298,10 @@ fn keep(kept: &Keeping<'_>, file: &Path) -> Result<()> {
 fn tidy(cache: &Path, in_use: &HashSet<String>) {
     for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.contains('+')
-            && name.ends_with(".json")
-            && !in_use.contains(&name)
-        {
+        // When a remote was looked for is noted next to them.
+        let is_kept = name.contains('+')
+            && Path::new(&name).extension() == Some("json".as_ref());
+        if is_kept && !in_use.contains(&name) {
             // It is only there to save time.
             let _ = fs::remove_file(entry.path());
         }
@@ -425,7 +425,7 @@ mod tests {
         fake.catalogue("flathub", "one", &app("Paint"));
         // What is noted meanwhile is not in the future.
         let now = SystemTime::now;
-        assert!(flatpak.refresh(&remotes, &cache, now()).is_empty());
+        assert_eq!(flatpak.refresh(&remotes, &cache, now()), [] as [String; 0]);
         assert_eq!(
             refreshed(),
             [
@@ -433,7 +433,7 @@ mod tests {
                 "update --appstream --system fedora"
             ]
         );
-        assert!(flatpak.refresh(&remotes, &cache, now()).is_empty());
+        assert_eq!(flatpak.refresh(&remotes, &cache, now()), [] as [String; 0]);
         assert_eq!(refreshed().len(), 2);
         let tomorrow = now() + FRESH + Duration::from_mins(1);
         fake.answer("update --appstream --system", "error: Offline", 1);

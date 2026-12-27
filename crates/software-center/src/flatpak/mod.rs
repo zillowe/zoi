@@ -689,7 +689,7 @@ mod tests {
             ["The repository is broken", "The repository is broken"]
         );
         assert_eq!(state.remotes.len(), 4);
-        assert!(!state.installed.is_empty());
+        assert_ne!(state.installed, []);
     }
 
     #[cfg(unix)]

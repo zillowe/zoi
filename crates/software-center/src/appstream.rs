@@ -665,7 +665,7 @@ mod tests {
         assert!(flatpaks(&b"<html>Sign in</html>"[..], none).is_err());
         assert!(flatpaks(&b""[..], none).is_err());
         let empty = "<components version=\"0.16\"/>";
-        assert!(titles(empty, 64).is_empty());
+        assert_eq!(titles(empty, 64), [] as [String; 0]);
     }
 
     #[test]
