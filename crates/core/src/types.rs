@@ -1293,14 +1293,33 @@ impl Package {
     }
 
     /// The `replaces` entries of sub-package `sub` (see
-    /// [`Package::effective_sub_package`]): its `sub_replaces` entry, or else
-    /// the package's `replaces`.
+    /// [`Package::effective_sub_package`]): those of its `sub_replaces`, then
+    /// the package's `replaces` for the packages that it does not name.
+    ///
+    /// Both count: a split package that was renamed can have taken in another
+    /// one as a sub-package before.
     #[must_use]
-    pub fn replaces_for(&self, sub: Option<&str>) -> &[String] {
-        self.effective_sub_package(sub)
+    pub fn replaces_for(&self, sub: Option<&str>) -> Vec<String> {
+        let id = |entry: &String| {
+            crate::dependency::parse_dependency_string(entry.trim(), |m| {
+                m == "zoi"
+            })
+            .map_or_else(|_| entry.clone(), |dep| dep.package.to_string())
+        };
+        let mut entries = self
+            .effective_sub_package(sub)
             .and_then(|sub| self.sub_replaces.as_ref()?.get(sub))
-            .or(self.replaces.as_ref())
-            .map_or(&[], Vec::as_slice)
+            .cloned()
+            .unwrap_or_default();
+        let named: Vec<String> = entries.iter().map(id).collect();
+        entries.extend(
+            self.replaces
+                .iter()
+                .flatten()
+                .filter(|entry| !named.contains(&id(entry)))
+                .cloned()
+        );
+        entries
     }
 
     /// Narrows `bins`, `provides`, `conflicts`, `backup`, `replaces`, `zoios`
@@ -1337,10 +1356,12 @@ impl Package {
         {
             self.backup = Some(backup.clone());
         }
-        if let Some(replaces) =
-            self.sub_replaces.as_ref().and_then(|m| m.get(&sub))
+        if self
+            .sub_replaces
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&sub))
         {
-            self.replaces = Some(replaces.clone());
+            self.replaces = Some(self.replaces_for(Some(&sub)));
         }
         // Each sub-package has its own archive, so its own detected
         // dependencies, or none known.

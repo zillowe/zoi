@@ -99,6 +99,16 @@ fn sub_replaces_moves_a_package_to_that_sub_package() {
         ["@core/device-mapper<=2.03"]
     );
     assert_eq!(pkg.replaces_for(None), ["@core/device-mapper"]);
+
+    // The package itself was renamed as well: that counts for all of them.
+    let mut renamed = pkg;
+    let old_name = "@core/lvm<=2.03".to_string();
+    renamed.replaces.get_or_insert_default().push(old_name);
+    let of_mapper = ["@core/device-mapper<=2.03", "@core/lvm<=2.03"];
+    assert_eq!(renamed.replaces_for(Some("device-mapper")), of_mapper);
+    renamed.apply_sub_package(Some("device-mapper"));
+    assert_eq!(renamed.replaces, Some(of_mapper.map(String::from).to_vec()));
+    assert_eq!(renamed.replaces_for(Some("device-mapper")), of_mapper);
 }
 
 #[test]

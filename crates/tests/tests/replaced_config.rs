@@ -1926,6 +1926,41 @@ fn a_package_becomes_a_part_of_another_one() {
     }
 }
 
+/// A split package is renamed, one of whose sub-packages took in another
+/// package before: `sub_replaces` still names that. Each sub-package takes the
+/// files of the one it was.
+#[test]
+fn a_split_package_with_a_merged_one_is_renamed() {
+    let fixture = Fixture::new();
+    let split = "sub_packages = { \"bpf\", \"perf\" }, main_subs = { \"bpf\", \
+                 \"perf\" },";
+    let sub_replaces = "sub_replaces = { bpf = { \"@core/bpf<=1.0.0\" } },";
+    let fields = format!(
+        "{split} replaces = {{ \"@core/bpf<=1.0.0\" }}, {sub_replaces}"
+    );
+    let files = [("bpf", TOOL, "1"), ("perf", LIB, "1")];
+    fixture.publish("linux-tools", "1.0.0", &fields, "", &files);
+    install("@core/linux-tools");
+    fixture.retire("linux-tools");
+    let fields = format!(
+        "{split} replaces = {{ \"@core/linux-tools<=1.0.0\", \
+         \"@core/bpf<=1.0.0\" }}, {sub_replaces}"
+    );
+    let files = [("bpf", TOOL, "2"), ("perf", LIB, "2")];
+    fixture.publish_in("core/linux", "tools", "1.0.0", &fields, "", &files);
+
+    update_all();
+
+    let all = ["@core/linux/tools:bpf", "@core/linux/tools:perf"];
+    assert_eq!(ids(false), all);
+    assert_eq!(ids(true), all);
+    assert_eq!(recorded(), all);
+    assert_eq!(read(TOOL).as_deref(), Some("2"));
+    assert_eq!(read(LIB).as_deref(), Some("2"));
+    assert_eq!(owners(TOOL), ["tools:bpf"]);
+    update_again();
+}
+
 /// What the user asked for stays that when its successor was installed as a
 /// dependency before.
 #[test]
