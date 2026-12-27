@@ -471,13 +471,13 @@ impl Flatpak {
     }
 }
 
-/// Reads a line of `flatpak remotes`.
+/// Reads a line of `flatpak remotes`. An empty title is left out.
 fn read_remote(line: &str, installation: &Installation) -> Option<Remote> {
     let mut cells = line.splitn(4, '\t');
     let name = cells.next().filter(|name| is_name(name))?;
     let url = cells.next()?;
     let options: Vec<&str> = cells.next()?.split(',').collect();
-    let title = crate::process::plain(cells.next()?);
+    let title = crate::process::plain(cells.next().unwrap_or_default());
     let oci = options.contains(&"oci");
     Some(Remote {
         name: name.to_string(),
@@ -500,6 +500,7 @@ fn read_remote(line: &str, installation: &Installation) -> Option<Remote> {
 }
 
 /// Reads a line of `flatpak list`, which has no kind in front of the ref.
+/// Flatpak leaves out empty cells at the end of a line.
 fn read_installed(
     line: &str,
     installation: &Installation,
@@ -511,7 +512,8 @@ fn read_installed(
     let origin = cells.next()?.to_string();
     let commit = cells.next()?.to_string();
     let size = bytes(cells.next()?).unwrap_or_default();
-    let runtime = Ref::parse(&format!("runtime/{}", cells.next()?));
+    let runtime = cells.next().unwrap_or_default();
+    let runtime = Ref::parse(&format!("runtime/{runtime}"));
     Some(Installed {
         reference,
         installation: installation.clone(),
@@ -519,7 +521,7 @@ fn read_installed(
         commit,
         size,
         runtime,
-        end_of_life: end_of_life(cells.next()?)
+        end_of_life: end_of_life(cells.next().unwrap_or_default())
     })
 }
 

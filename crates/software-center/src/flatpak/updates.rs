@@ -721,7 +721,7 @@ mod tests {
                 .find(|line| line.starts_with("app/org.gimp.GIMP"))
                 .expect("gimp")
                 .to_string()
-                + "eol-rebase=app/org.gimp.New/x86_64/stable";
+                + "\teol-rebase=app/org.gimp.New/x86_64/stable";
             fake.answer("remote-ls", &line, 0);
             let error =
                 carry_out(&fake, &order(Vec::new())).expect_err("it stops");

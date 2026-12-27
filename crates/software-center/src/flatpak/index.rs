@@ -254,20 +254,22 @@ impl Flatpak {
     }
 }
 
-/// Reads a line of `flatpak remote-ls`.
+/// Reads a line of `flatpak remote-ls`. Flatpak leaves out empty cells at the
+/// end of a line.
 fn read_details(line: &str) -> Option<(Ref, Details)> {
     let mut cells = line.splitn(6, '\t');
     let reference = Ref::parse(cells.next()?)?;
     let commit = cells.next()?.to_string();
     let download = bytes(cells.next()?);
     let size = bytes(cells.next()?);
-    let runtime = Ref::parse(&format!("runtime/{}", cells.next()?));
+    let runtime = cells.next().unwrap_or_default();
+    let runtime = Ref::parse(&format!("runtime/{runtime}"));
     let details = Details {
         commit,
         download,
         size,
         runtime,
-        end_of_life: end_of_life(cells.next()?)
+        end_of_life: end_of_life(cells.next().unwrap_or_default())
     };
     Some((reference, details))
 }
