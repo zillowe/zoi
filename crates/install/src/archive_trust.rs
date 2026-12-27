@@ -372,7 +372,9 @@ pub fn check_identity(
 /// and share one place in the archive cache.
 ///
 /// A definition that names no repository passes: the registry's path says it
-/// then.
+/// then. For a package from a git repository, which is installed under the
+/// name of that (`git/<name>`, `git:<url>`), only the name is compared: its
+/// definition has the repository it is written for.
 ///
 /// # Errors
 ///
@@ -381,8 +383,11 @@ pub fn check_package(
     found: &types::Package,
     wanted: &types::Package
 ) -> Result<()> {
+    let is_from_git =
+        wanted.repo.starts_with("git/") || wanted.repo.starts_with("git:");
     if found.name.eq_ignore_ascii_case(&wanted.name)
-        && (found.repo.is_empty()
+        && (is_from_git
+            || found.repo.is_empty()
             || found.repo.eq_ignore_ascii_case(&wanted.repo))
     {
         return Ok(());

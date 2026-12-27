@@ -2295,6 +2295,60 @@ fn serve(files: BTreeMap<String, Vec<u8>>) -> String {
     format!("http://{address}")
 }
 
+/// A package from a git repository is installed under the name of that, not
+/// under the repository its definition has. Another package is still refused.
+#[test]
+fn a_package_from_a_git_repository_is_installed() {
+    for repo in ["git/mine", "git:example.org/me/mine"] {
+        let fixture = Fixture::new();
+        fixture.publish("tool", "1.0.0", "", "", &[("", TOOL, "1")]);
+        fixture.publish("other", "1.0.0", "", "", &[("", LIB, "1")]);
+        let clone = zoi_core::utils::get_git_base_dir(Scope::User)
+            .expect("directory")
+            .join("mine");
+        fs::create_dir_all(&clone).expect("mkdir");
+        let recipe = fixture.recipe_dir("core", "tool").join("tool.pkg.lua");
+        fs::copy(recipe, clone.join("tool.pkg.lua")).expect("copy");
+        let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+            &["#git@mine/tool".to_string()],
+            Some(Scope::User),
+            true,
+            true,
+            false,
+            None,
+            true,
+            None
+        )
+        .expect("resolves");
+        let mut node = graph.nodes.values().next().expect("its node").clone();
+        assert_eq!(node.pkg.repo, "git/mine");
+        // The other one is what `#git:example.org/me/mine@tool` gets.
+        node.pkg.repo = repo.to_string();
+        let platform = zoi_core::utils::get_platform().expect("platform");
+        let cache = zoi_core::cache::get_archive_cache_root().expect("cache");
+        let install_it = |name: &str| {
+            let archive = format!("{name}-1.0.0-1-{platform}.zpa");
+            let prepared = zoi_install::installer::PreparedNode {
+                archive_path: cache.join(archive),
+                install_method: "source".to_string(),
+                is_build: false,
+                signature_verified: false
+            };
+            zoi_install::installer::install_prepared_node(
+                &node, &prepared, None, true, true, true, false
+            )
+        };
+
+        let error = install_it("other").expect_err("another package");
+        assert!(format!("{error:#}").contains("the archive is of"));
+        assert_eq!(installed(), Vec::<String>::new());
+        let manifest = install_it("tool").expect("it is the one");
+
+        assert_eq!(manifest.repo, repo);
+        assert_eq!(read(TOOL).as_deref(), Some("1"));
+    }
+}
+
 /// Two packages of one name, in two repositories and at the same version,
 /// have archives of the same name. In one transaction the second download
 /// takes the place of the first in the cache, after that was checked: this is
