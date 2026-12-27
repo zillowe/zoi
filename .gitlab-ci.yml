@@ -332,12 +332,18 @@ test:linux-amd64:
     - *base_apt
     # zoid's D-Bus interface is tested with pkcon on a bus of its own.
     - apt-get install -y --no-install-recommends bubblewrap dbus-daemon packagekit-tools
+    # The Software Center is tested with a real Flatpak.
+    - apt-get install -y --no-install-recommends dbus flatpak gpg gpg-agent python3
     - *mold
     - *system_libs
     - export RUSTUP_TOOLCHAIN="$RUST_VERSION"
   script:
     # Every test binary runs, so one push shows every failure.
     - cargo test --workspace --all-targets --all-features --no-fail-fast
+    # After the others, which are to find no system bus.
+    - mkdir -p /run/dbus
+    - dbus-daemon --system --fork
+    - ZOI_REAL_FLATPAK=1 dbus-run-session -- cargo test --workspace --all-features --test flatpak -- --nocapture
   after_script:
     - *trim_target
   rules:
