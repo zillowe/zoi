@@ -19,6 +19,99 @@ use super::files::{Want, key_of};
 pub(super) const HEADER: &str =
     "# Zoi Environment Variables\n# Generated from home.lua\n";
 
+/// Variables of zsh itself that nothing can be assigned to, or no text.
+const OWNED: &[&str] = &[
+    "ARGC",
+    "EGID",
+    "EUID",
+    "GID",
+    "HISTCMD",
+    "LINENO",
+    "PPID",
+    "TTYIDLE",
+    "UID",
+    "ZSH_EVAL_CONTEXT",
+    "ZSH_SUBSHELL",
+    "aliases",
+    "argv",
+    "builtins",
+    "cdpath",
+    "commands",
+    "dis_aliases",
+    "dis_builtins",
+    "dis_functions",
+    "dis_functions_source",
+    "dis_galiases",
+    "dis_patchars",
+    "dis_reswords",
+    "dis_saliases",
+    "fignore",
+    "fpath",
+    "funcfiletrace",
+    "funcsourcetrace",
+    "funcstack",
+    "functions",
+    "functions_source",
+    "functrace",
+    "galiases",
+    "history",
+    "historywords",
+    "jobdirs",
+    "jobstates",
+    "jobtexts",
+    "keymaps",
+    "mailpath",
+    "manpath",
+    "module_path",
+    "modules",
+    "nameddirs",
+    "options",
+    "parameters",
+    "patchars",
+    "path",
+    "pipestatus",
+    "psvar",
+    "reswords",
+    "saliases",
+    "signals",
+    "status",
+    "termcap",
+    "terminfo",
+    "userdirs",
+    "usergroups",
+    "widgets",
+    "zsh_eval_context",
+    "zsh_scheduled_events"
+];
+
+/// Variables of zsh itself that are numbers.
+const NUMBERS: &[&str] = &[
+    "COLUMNS",
+    "FUNCNEST",
+    "HISTSIZE",
+    "KEYTIMEOUT",
+    "LINES",
+    "LISTMAX",
+    "MAILCHECK",
+    "OPTIND",
+    "RANDOM",
+    "SAVEHIST",
+    "SECONDS",
+    "SHLVL",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT"
+];
+
+/// Whether a shell may refuse `value` for its own variable `name`. Without
+/// care, zsh reads nothing more of a file then.
+#[must_use]
+pub fn is_refused(name: &str, value: &str) -> bool {
+    OWNED.contains(&name)
+        || (NUMBERS.contains(&name)
+            && !value.is_empty()
+            && value.parse::<i64>().is_err())
+}
+
 /// The files with the variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Places {
@@ -189,7 +282,15 @@ fn wanted_for(
     };
     add(
         &places.posix,
-        text(&|key, value| format!("export {key}={}", posix_quote(value))),
+        text(&|key, value| {
+            let line = format!("export {key}={}", posix_quote(value));
+            if is_refused(key, value) {
+                // An error in there ends only that.
+                format!("eval {}", posix_quote(&line))
+            } else {
+                line
+            }
+        }),
         true
     );
     add(
@@ -243,14 +344,23 @@ mod tests {
     use super::*;
 
     /// Values that need quoting.
-    const VALUES: [(&str, &str); 4] = [
+    const VALUES: [(&str, &str); 5] = [
         ("PLAIN", "nvim"),
         ("QUOTES", "it's \"q\" `x` \\n \\' é"),
         ("DOLLAR", "$HOME ${HOME} $$ %h"),
-        ("LINES", "two\nlines\\")
+        ("ROWS", "two\nlines\\"),
+        ("zzz", "last")
     ];
 
-    /// The files for [`VALUES`], written below `home`.
+    /// Values for variables of the shells themselves, which they may refuse.
+    const REFUSED: [(&str, &str); 4] = [
+        ("HISTSIZE", "1 x"),
+        ("LINES", "two\nlines"),
+        ("path", "a"),
+        ("status", "b")
+    ];
+
+    /// The files for [`VALUES`] and [`REFUSED`], written below `home`.
     fn write(home: &Path) -> Places {
         let config = home.join(".config");
         let places = Places {
@@ -261,7 +371,11 @@ mod tests {
             elvish: config.join("zoi/env.elv"),
             desktop: config.join("environment.d/60-zoi.conf")
         };
-        let values = VALUES.map(|(k, v)| (k.to_string(), v.to_string()));
+        let values: Vec<(String, String)> = VALUES
+            .iter()
+            .chain(&REFUSED)
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
         let env = values.iter().map(|(k, v)| (k, v)).collect();
         let used = Used {
             fish: true,
@@ -304,8 +418,8 @@ mod tests {
         let places = write(home);
         let expected: String =
             VALUES.iter().flat_map(|(_, value)| [*value, "|"]).collect();
-        let print =
-            "printf '%s|' \"$PLAIN\" \"$QUOTES\" \"$DOLLAR\" \"$LINES\"";
+        let print = "printf '%s|' \"$PLAIN\" \"$QUOTES\" \"$DOLLAR\" \
+                     \"$ROWS\" \"$zzz\"";
         let file = quoted_path(home, &places.posix);
         let script = format!("[ -f {file} ] && . {file}; {print}");
         for (shell, args) in [
@@ -344,9 +458,22 @@ mod tests {
             "PLAIN=nvim",
             r#"QUOTES="it's \"q\" \`x\` \\n \\' é""#,
             r#"DOLLAR="\$HOME \${HOME} \$\$ %h""#,
-            r#"LINES="two\nlines\\""#
+            r#"ROWS="two\nlines\\""#
         ] {
             assert!(said.contains(line), "{line}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_shells_own_variables_are_known() {
+        for (name, value, refused) in [
+            ("LINES", "two", true),
+            ("LINES", "40", false),
+            ("HISTSIZE", "", false),
+            ("UID", "1", true),
+            ("EDITOR", "nvim", false)
+        ] {
+            assert_eq!(is_refused(name, value), refused, "{name}={value}");
         }
     }
 

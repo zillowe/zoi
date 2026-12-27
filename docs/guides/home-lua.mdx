@@ -113,7 +113,7 @@ Zoi adds its line for your shell and for others that have a startup file, below 
 
 A value is text, not shell code: `$HOME` in it is not replaced. Only you can read the files with the values, since they hold your decrypted secrets.
 
-A name can have letters, digits and `_`, and does not start with a digit. A secret that cannot be decrypted, because another computer's key encrypted it, leaves out that variable only and is reported (since Zoi 1.41.0; before, no variable was written).
+A name can have letters, digits and `_`, and does not start with a digit. Do not use the names of variables the shell itself has: zsh takes no text for `LINES` or `HISTSIZE`, and nothing for `UID`, `path` or `status`. Zoi warns of them, and your other variables are not affected. A secret that cannot be decrypted, because another computer's key encrypted it, leaves out that variable only and is reported (since Zoi 1.41.0; before, no variable was written).
 
 ```lua
 env({

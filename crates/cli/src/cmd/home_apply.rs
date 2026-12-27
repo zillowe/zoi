@@ -13,7 +13,7 @@ use colored::Colorize;
 use zoi_core::types::{InstallManifest, InstallReason, Scope};
 use zoi_system::edit::{Change, same_package};
 use zoi_system::home::desktop::{self, DesktopPlan};
-use zoi_system::home::env::Places;
+use zoi_system::home::env::{self, Places};
 use zoi_system::home::files::{self, FilePlan, Replace, Request, Want};
 use zoi_system::home::flatpak::{self, FlatpakPlan};
 use zoi_system::home::generations::Generations;
@@ -432,6 +432,21 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
     file_changes.extend(lines.changes(&home));
     plan.push(FILES, file_changes);
     plan.warnings.extend(lines.said.iter().cloned());
+    if touched.any("env") {
+        let mut refused: Vec<&String> = config
+            .env
+            .iter()
+            .filter(|(name, value)| env::is_refused(name, value))
+            .map(|(name, _)| name)
+            .collect();
+        refused.sort();
+        plan.warnings.extend(refused.into_iter().map(|name| {
+            format!(
+                "The variable {name} is one of the shell's own: zsh, for one, \
+                 does not take this value. Give it another name"
+            )
+        }));
+    }
     let before = applied.as_ref().map(|c| c.env.clone());
     plan.push(
         VARIABLES,

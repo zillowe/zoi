@@ -560,6 +560,24 @@ fn a_repository_is_not_edited() {
     assert_eq!(home.read(BASHRC), own);
 }
 
+/// A name that belongs to the shell is warned of, and stops no other.
+#[test]
+fn a_shells_own_variable_stops_no_other() {
+    let mut home = Home::new();
+    home.ctx.set_env_var("SHELL", "/bin/zsh");
+    home.declare("env({ LINES = 'two lines', path = 'x', zzz = 'last' })");
+    zoi_home(&["apply"]).expect("apply");
+    let env = env_file("env");
+    assert!(env.ends_with("\nexport zzz='last'\n"), "{env}");
+    if zoi_core::utils::command_exists("zsh") {
+        let output = std::process::Command::new("zsh")
+            .args(["-f", "-c", ". ~/.zshrc; printf %s \"$zzz\""])
+            .output()
+            .expect("zsh runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "last");
+    }
+}
+
 /// Files are written with their secrets, which are nowhere else.
 #[test]
 fn files_are_written_with_their_values() {
