@@ -154,7 +154,7 @@ The VM is a normal ZoiOS system, and Zoi is its package manager:
 
 ```sh
 zoi sync
-zoi install @extra/fastfetch
+zoi install @main/fastfetch
 fastfetch
 ```
 
@@ -261,7 +261,7 @@ To change the system, either change it inside the VM, or change the folder
 from the host and create the image again:
 
 ```sh
-sudo zoi install --root ./zoios-vm @extra/fastfetch
+sudo zoi install --root ./zoios-vm @main/fastfetch
 rm -f zoios-vm.img && truncate -s 6G zoios-vm.img
 sudo mkfs.ext4 -q -F -L zoios -d ./zoios-vm zoios-vm.img
 ```

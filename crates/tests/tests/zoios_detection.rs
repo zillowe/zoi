@@ -191,7 +191,7 @@ fn zoios_errors_list_every_package_and_what_pulled_it_in() {
     let mut graph = DependencyGraph::default();
     graph.nodes.insert(
         "fastfetch".to_string(),
-        node("fastfetch", "extra", InstallReason::Direct)
+        node("fastfetch", "main", InstallReason::Direct)
     );
     graph.nodes.insert(
         "filesystem".to_string(),
@@ -211,7 +211,7 @@ fn zoios_errors_list_every_package_and_what_pulled_it_in() {
         message.contains("cannot be installed on\nNixOS 26.05:"),
         "{message}"
     );
-    assert!(message.contains("@extra/fastfetch"), "{message}");
+    assert!(message.contains("@main/fastfetch"), "{message}");
     assert!(
         message.contains("@core/filesystem (needed by fastfetch)"),
         "{message}"

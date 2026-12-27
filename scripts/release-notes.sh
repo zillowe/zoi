@@ -21,7 +21,7 @@ plain() {
 }
 
 if ! command -v git-cliff >/dev/null 2>&1; then
-    zoi install @extra/git-cliff --scope user --yes >&2 || plain
+    zoi install @main/git-cliff --scope user --yes >&2 || plain
 fi
 # The release's own section, without the changelog's header and footer, and
 # without its version heading: the release page already shows the version.
