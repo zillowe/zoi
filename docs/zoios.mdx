@@ -685,8 +685,8 @@ needs migrating ships as the packages' own upgrade hooks.
 
 ### Update notices
 
-Zoi never installs updates by itself. On the desktops, Discover and GNOME
-Software notify when there are some. For the other systems, since Zoi 1.40.0,
+Zoi never installs updates by itself. On Parlex Linux's desktops the Software
+Center notifies when there are some. For the other systems, since Zoi 1.40.0,
 `zoi-update-notice.timer` syncs the registries five minutes after the start and
 then daily, and writes how many updates there are, and how many of them fix a
 known security problem, to `/run/motd.d/60-zoi-updates`, which is shown at
@@ -698,19 +698,19 @@ login:
 ```
 
 Packages held by `zoi pin` are not counted. `zoi update --all` removes the
-notice. The installer enables the timer in the `minimal`, `server` and `gnome`
-profiles (GNOME Software shows the updates the sync
-finds; Discover looks for them itself); `sudo systemctl disable --now zoi-update-notice.timer`,
+notice. The installer enables the timer in Parlex Linux's `minimal` and `server`
+profiles (before Zoi 1.41.0 also in `gnome`); `sudo systemctl disable --now zoi-update-notice.timer`,
 or `["zoi-update-notice.timer"] = { enable = false }` in `services({...})`,
 turns it off.
 
 The Software Center (`zoi-software-center`) has a timer of its own for each
 user since Zoi 1.40.0, `zoi-software-center-notify.timer`. It syncs the user's
 registries once a day and sends a desktop notification when there are updates
-the user was not told of yet, security fixes first. It is off on Parlex Linux,
-as Discover and GNOME Software notify there. **Tell me about updates** in the
-Software Center's settings, or `systemctl --user enable --now
-zoi-software-center-notify.timer`, turns it on. It does nothing while
+the user was not told of yet, security fixes first. Parlex Linux's desktops turn
+it on for every user since Zoi 1.41.0, when they stopped installing Discover and
+GNOME Software. **Tell me about updates** in the Software Center's settings
+changes it for a user, and so does `systemctl --user enable --now
+zoi-software-center-notify.timer` where it is off. It does nothing while
 `zoi-update-notice.timer` is enabled, and the settings do not show it then.
 
 ### Offline updates
