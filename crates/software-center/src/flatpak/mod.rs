@@ -11,17 +11,24 @@ pub mod change;
 pub mod index;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use zoi_core::types::Scope;
 
 pub use self::change::Change;
 pub use self::index::Offering;
-use crate::process::{flatpak_error, in_english};
+use crate::process::{flatpak_error, in_english, output_within};
 
 /// The oldest Flatpak that can be used.
 pub const OLDEST: (u32, u32) = (1, 12);
+
+/// How long Flatpak may take to read what is on this computer.
+const HERE: Duration = Duration::from_secs(30);
+
+/// How long it may take to ask a remote something.
+const THERE: Duration = Duration::from_mins(2);
 
 /// Where Flatpak's further installations for everyone are set up.
 const INSTALLATIONS: &str = "/etc/flatpak/installations.d";
@@ -348,17 +355,24 @@ impl Flatpak {
             .map(|(_, dir)| dir.as_path())
     }
 
-    /// What Flatpak prints for `args`, a command that only reads.
+    /// What Flatpak prints for `args`, a command that only reads what is on
+    /// this computer.
     ///
     /// # Errors
     ///
     /// Returns why it could not be told, in Flatpak's words when it has any.
     pub fn ask(&self, args: &[&str]) -> Result<String> {
-        let output = in_english(&mut Command::new(&self.program))
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .context("Flatpak could not be started")?;
+        self.ask_within(args, HERE)
+    }
+
+    /// [`Self::ask`] for a command that may need the network, which can take
+    /// `limit`.
+    fn ask_within(&self, args: &[&str], limit: Duration) -> Result<String> {
+        let output = output_within(
+            in_english(&mut Command::new(&self.program)).args(args),
+            limit
+        )
+        .context("Flatpak could not be asked")?;
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);
             bail!("{}", flatpak_error(&said));
@@ -690,6 +704,21 @@ mod tests {
         );
         assert_eq!(state.remotes.len(), 4);
         assert_ne!(state.installed, []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flatpak_that_does_not_answer_is_not_waited_for() {
+        let fake = crate::testing::fake::Fake::new();
+        let flatpak = fake.flatpak();
+        fake.hang("remote-ls");
+        let before = std::time::Instant::now();
+        let error = flatpak
+            .ask_within(&["remote-ls", "flathub"], Duration::from_millis(200))
+            .expect_err("it hangs");
+        assert!(before.elapsed() < Duration::from_secs(20));
+        assert!(format!("{error:#}").contains("no answer in time"));
+        assert!(flatpak.ask(&["--version"]).is_ok());
     }
 
     #[cfg(unix)]

@@ -1,8 +1,9 @@
 //! Runs commands, hears what they say and cancels them.
 
 use std::io::{BufRead as _, BufReader};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use zoi_core::progress::{self, Cancel, Changed, Code, Details, Event, Phase};
@@ -157,6 +158,68 @@ pub(crate) fn without_console(command: &mut Command) -> &mut Command {
 /// them.
 pub(crate) fn in_english(command: &mut Command) -> &mut Command {
     command.env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE")
+}
+
+/// What `command` prints, when it ends within `limit`; otherwise it is ended.
+/// It reads nothing. For commands that only look something up: one that waits
+/// for a network that does not answer must not wait for ever.
+///
+/// # Errors
+///
+/// Returns an error if it does not start or takes too long.
+pub(crate) fn output_within(
+    command: &mut Command,
+    limit: Duration
+) -> Result<Output> {
+    let end = Instant::now() + limit;
+    let mut child = without_console(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().map(collected);
+    let stderr = child.stderr.take().map(collected);
+    let read = |printed: Option<mpsc::Receiver<Vec<u8>>>| match printed {
+        // A program it started can keep the pipe open.
+        Some(printed) => printed
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .ok(),
+        None => Some(Vec::new())
+    };
+    let printed = read(stdout).zip(read(stderr));
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if printed.is_none() || Instant::now() >= end => break None,
+            None => std::thread::sleep(Duration::from_millis(5))
+        }
+    };
+    if let (Some((stdout, stderr)), Some(status)) = (printed, status) {
+        return Ok(Output {
+            status,
+            stdout,
+            stderr
+        });
+    }
+    // It may have ended just now.
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(anyhow!("There was no answer in time."))
+}
+
+/// All that `pipe` brings, read by a thread of its own: a full pipe would
+/// stop the command.
+fn collected(
+    mut pipe: impl std::io::Read + Send + 'static
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        // Nobody waits any more when it took too long.
+        let _ = tell.send(bytes);
+    });
+    told
 }
 
 /// Where Flatpak stops downloading a part and starts to put it in place, in
@@ -558,6 +621,33 @@ mod tests {
     #[cfg(unix)]
     const CAN_CANCEL: &str =
         r#"echo '{"event":"phase","phase":"download","cancel":"now"}'"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_does_not_answer_is_ended() {
+        let run = |script: &str, limit| {
+            output_within(Command::new("sh").args(["-c", script]), limit)
+        };
+        let long = Duration::from_secs(30);
+        let output = run("echo one; echo two >&2; exit 3", long).expect("runs");
+        assert_eq!(output.stdout, b"one\n");
+        assert_eq!(output.stderr, b"two\n");
+        assert_eq!(output.status.code(), Some(3));
+        // More than a pipe holds.
+        let much = run("head -c 1000000 /dev/zero", long).expect("runs");
+        assert_eq!(much.stdout.len(), 1_000_000);
+
+        let before = Instant::now();
+        for script in [
+            "exec sleep 60",
+            // It has closed its output, or left it to another.
+            "exec >&- 2>&-; exec sleep 60",
+            "sleep 60 & exit 0"
+        ] {
+            assert!(run(script, Duration::from_millis(200)).is_err());
+        }
+        assert!(before.elapsed() < Duration::from_secs(20));
+    }
 
     #[cfg(unix)]
     #[test]

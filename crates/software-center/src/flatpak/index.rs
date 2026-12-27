@@ -28,6 +28,10 @@ const FORMAT: u32 = 1;
 /// How old a catalogue may be before Flatpak is asked for a newer one.
 const FRESH: Duration = Duration::from_hours(24);
 
+/// How long fetching a catalogue may take: Flathub's has 12 MB, and as much
+/// again in icons.
+const FETCHING: Duration = Duration::from_mins(5);
+
 /// What Flatpak calls this computer's processor.
 pub(crate) const ARCH: &str = if cfg!(target_arch = "x86") {
     "i386"
@@ -193,7 +197,8 @@ impl Flatpak {
                 continue;
             }
             let option = remote.installation.option();
-            match self.ask(&["update", "--appstream", &option, &remote.name]) {
+            let args = ["update", "--appstream", &option, &remote.name];
+            match self.ask_within(&args, FETCHING) {
                 Ok(_) => {
                     // Without the note it is only looked for again.
                     let _ = fs::create_dir_all(cache)
@@ -212,14 +217,17 @@ impl Flatpak {
     ///
     /// Returns why Flatpak could not tell.
     pub fn details(&self, remote: &Remote) -> Result<HashMap<Ref, Details>> {
-        let printed = self.ask(&[
+        let option = remote.installation.option();
+        let args = [
             "remote-ls",
-            &remote.installation.option(),
+            &option,
             "--cached",
             "--all",
             "--columns=ref,commit,download-size,installed-size,runtime,options",
             &remote.name
-        ])?;
+        ];
+        // What it does not have yet it fetches.
+        let printed = self.ask_within(&args, super::THERE)?;
         Ok(printed.lines().filter_map(read_details).collect())
     }
 }

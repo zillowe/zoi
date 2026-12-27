@@ -177,6 +177,15 @@ impl Fake {
         fs::write(self.path().join("slow"), "").expect("a file");
     }
 
+    /// Has it not answer arguments that start with `args`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if that cannot be noted.
+    pub fn hang(&self, args: &str) {
+        self.answer(args, "hang", 255);
+    }
+
     /// What it was asked, one line of arguments each.
     #[must_use]
     pub fn asked(&self) -> Vec<String> {

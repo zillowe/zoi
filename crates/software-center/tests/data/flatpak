@@ -12,6 +12,8 @@ for args in "$dir"/answers/*.args; do
   esac
   answer=${args%.args}
   read -r status < "$answer.status"
+  # Does not answer.
+  [ "$status" = 255 ] && exec sleep 60
   if [ "$status" != 0 ]; then
     cat "$answer.text" >&2
     exit "$status"
