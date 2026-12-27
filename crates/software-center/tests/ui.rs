@@ -24,10 +24,10 @@ use zoi_software_center::model::{
 use zoi_software_center::moving::Brought;
 use zoi_software_center::pages::{history, maintenance, sources};
 use zoi_software_center::plan::Planned;
+use zoi_software_center::process::Said;
 use zoi_software_center::questions::Question;
 use zoi_software_center::reads::Known;
 use zoi_software_center::settings::Appearance;
-use zoi_software_center::zoi::Said;
 use zoi_software_center::{form, testing, theme, upkeep};
 
 /// An open window.

@@ -17,7 +17,7 @@ use zoi_core::version::{
 };
 
 use crate::model::{Action, Returning, Task};
-use crate::zoi::{Cancelled, Said};
+use crate::process::{Cancelled, Said};
 
 /// What the notices of a recipe begin with. A question follows that `--yes`
 /// answers.

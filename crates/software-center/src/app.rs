@@ -34,11 +34,12 @@ use crate::pages::settings::set_up_terminal;
 use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
 use crate::plan::Planned;
+use crate::process::{Cancelled, Said, Stopper};
 use crate::questions::Question;
 use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
 use crate::upkeep::{self, Place, Upkeep};
-use crate::zoi::{self, Knowledge, Offered, Said, Source, Stopper};
+use crate::zoi::{self, Knowledge, Offered, Source};
 use crate::{theme, timer};
 
 /// How much of a long list is shown at first, and added at a time.
@@ -1645,7 +1646,7 @@ impl SoftwareCenter {
                         cx.notify();
                     }
                     match outcome {
-                        Some(Err(e)) if e.is::<zoi::Cancelled>() => {
+                        Some(Err(e)) if e.is::<Cancelled>() => {
                             this.stopped(cx);
                         }
                         Some(outcome) => this.finish(outcome, cx),

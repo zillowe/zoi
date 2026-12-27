@@ -11,8 +11,8 @@ use zoi_core::types::Scope;
 
 use crate::app::Options;
 use crate::model::{Action, Choices, Update, scope_name};
-use crate::zoi::{self, Stopper};
-use crate::{APP_ID, timer};
+use crate::process::Stopper;
+use crate::{APP_ID, timer, zoi};
 
 /// The most updates named in a notification.
 const NAMED: usize = 3;

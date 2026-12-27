@@ -26,6 +26,7 @@ pub mod pages;
 pub mod palette;
 pub mod pictures;
 pub mod plan;
+pub mod process;
 pub mod questions;
 pub mod reads;
 pub mod settings;
