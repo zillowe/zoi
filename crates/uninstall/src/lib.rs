@@ -403,7 +403,7 @@ fn list_stored_version_manifests(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == "latest" || name == "dependents" {
+        if name == "latest" || name == "dependents" || name.starts_with('.') {
             continue;
         }
         let version_dir = entry.path();

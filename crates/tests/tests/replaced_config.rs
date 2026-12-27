@@ -2396,6 +2396,32 @@ fn serve(files: BTreeMap<String, Vec<u8>>) -> String {
     format!("http://{address}")
 }
 
+/// Killed while it replaces the `latest` link, Zoi leaves the new one under
+/// another name. That is no version of the package.
+#[cfg(unix)]
+#[test]
+fn a_link_an_interrupted_install_left_is_no_version() {
+    let fixture = Fixture::new();
+    fixture.publish("tool", "1.0.0", "", "", &[("", TOOL, "1")]);
+    install("@core/tool");
+    let tool = build_of("tool");
+    let dir = local::get_package_dir(
+        tool.scope,
+        &tool.registry_handle,
+        &tool.repo,
+        &tool.name
+    )
+    .expect("directory");
+    std::os::unix::fs::symlink("1.0.0-1", dir.join(".latest-a1b2c3"))
+        .expect("link");
+
+    uninstall("tool");
+
+    assert_eq!(installed(), Vec::<String>::new());
+    assert_eq!(read(TOOL), None);
+    assert!(!dir.exists(), "nothing is left of it");
+}
+
 /// A package from a git repository is installed under the name of that, not
 /// under the repository its definition has. Another package is still refused.
 #[test]

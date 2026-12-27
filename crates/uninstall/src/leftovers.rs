@@ -112,7 +112,9 @@ pub fn remove(dir: &Path) -> std::io::Result<()> {
     let only_links = fs::read_dir(package_dir).is_ok_and(|entries| {
         entries.flatten().all(|entry| {
             let name = entry.file_name();
-            name == "latest" || name == "dependents"
+            name == "latest"
+                || name == "dependents"
+                || name.to_string_lossy().starts_with(".latest-")
         })
     });
     if only_links && !package_dir.join("latest").exists() {

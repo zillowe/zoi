@@ -408,6 +408,7 @@ fn search_store_for_version(
                             v_entry.file_name().to_string_lossy().to_string();
                         if v_name != "latest"
                             && v_name != "dependents"
+                            && !v_name.starts_with('.')
                             && v_entry.path().is_dir()
                             && store_version_matches(&v_name, version)
                         {

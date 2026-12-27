@@ -146,7 +146,8 @@ pub fn build_blocking_http_client(
 ///
 /// On Unix the old link is replaced in one step: packages are installed in
 /// parallel, and to another one that looks at this one in between it would not
-/// be installed.
+/// be installed. A kill can leave the new link behind as `.latest-*`: names
+/// that start with a dot are no versions.
 ///
 /// # Errors
 ///

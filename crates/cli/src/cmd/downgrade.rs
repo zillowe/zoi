@@ -184,6 +184,7 @@ pub fn run(
                 && let Some(v_str) = path.file_name().and_then(|s| s.to_str())
                 && v_str != "latest"
                 && v_str != "dependents"
+                && !v_str.starts_with('.')
                 && parse_full_version(v_str).is_some()
                 // Other sub-packages' builds are not this one's.
                 && local::find_store_manifest(
