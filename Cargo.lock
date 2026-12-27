@@ -11571,6 +11571,7 @@ dependencies = [
  "async-io",
  "base64 0.23.1",
  "blake2",
+ "clap_complete",
  "colored",
  "flate2",
  "hex",
