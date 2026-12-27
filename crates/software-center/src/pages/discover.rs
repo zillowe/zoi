@@ -1,6 +1,7 @@
 //! The front page: today's application, the categories, and rows of
 //! software.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
@@ -12,7 +13,7 @@ use napled::ThemeMode;
 use crate::app::{SoftwareCenter, View};
 use crate::catalogue::{Filter, List, Order};
 use crate::model::{Category, Kind, Software};
-use crate::pages::loading;
+use crate::pages::{empty, loading, sources};
 use crate::palette::Palette;
 use crate::theme;
 use crate::widgets::{
@@ -279,6 +280,35 @@ impl SoftwareCenter {
             .collect()
     }
 
+    /// What the front page says when no source offers anything.
+    fn render_nothing(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.checking || self.listing || !self.knows_flatpak() {
+            return loading("Fetching what is on offer…");
+        }
+        column()
+            .child(empty(
+                IconName::Compass,
+                "Nothing is on offer",
+                "Your sources could not be reached, or there are none yet. \
+                 Look whether this computer is online, then check again.",
+                Some(
+                    button("discover-check", "Check again", Look::Primary)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.check_again(cx))
+                        )
+                )
+            ))
+            .child(row().mt(px(14.)).justify_center().child(
+                link("discover-sources", "See your sources").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let tab = sources::Tab::Registries;
+                        this.go_top(View::Sources(tab), window, cx);
+                    })
+                )
+            ))
+            .into_any_element()
+    }
+
     /// The front page.
     pub fn render_discover(
         &mut self,
@@ -292,6 +322,10 @@ impl SoftwareCenter {
             .featured()
             .cloned()
             .and_then(|s| self.render_featured(&s, window, cx));
+        let rows = self.render_rows(window, cx);
+        if featured.is_none() && rows.is_empty() {
+            return self.render_nothing(cx);
+        }
         column()
             .gap(px(20.))
             .map(|page| match featured {
@@ -299,7 +333,7 @@ impl SoftwareCenter {
                 None => page.child(heading("Discover", 29.).mt(px(4.)))
             })
             .child(self.render_categories(window, cx))
-            .children(self.render_rows(window, cx))
+            .children(rows)
             .into_any_element()
     }
 }

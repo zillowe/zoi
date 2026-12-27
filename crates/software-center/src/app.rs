@@ -471,6 +471,8 @@ pub struct SoftwareCenter {
     pub runtimes_open: Vec<Scope>,
     /// The software all of whose add-ons are listed.
     pub add_ons_open: Option<String>,
+    /// Whether the lists of what Flatpak's remotes offer are being fetched.
+    pub listing: bool,
     /// Whether those are fetched next time however new they are.
     pub fetch_lists: bool,
     /// How often Flatpak was looked at.
@@ -624,6 +626,7 @@ impl SoftwareCenter {
             fetching: false,
             runtimes_open: Vec::new(),
             add_ons_open: None,
+            listing: false,
             fetch_lists: false,
             flatpak_round: 0,
             history: Load::Loading,
@@ -936,6 +939,7 @@ impl SoftwareCenter {
                 this.learn_flatpak(Arc::clone(&known));
                 this.go_on_after_reading(cx);
                 this.asking = known.found.ready().is_some();
+                this.listing = this.asking;
                 cx.notify();
                 Some(known)
             });
@@ -975,6 +979,7 @@ impl SoftwareCenter {
                 if this.flatpak_round != round {
                     return;
                 }
+                this.listing = false;
                 if all {
                     this.fetch_lists = false;
                 }

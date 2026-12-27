@@ -33,7 +33,7 @@ use zoi_software_center::process::Said;
 use zoi_software_center::questions::Question;
 use zoi_software_center::reads::Known;
 use zoi_software_center::settings::Appearance;
-use zoi_software_center::{flatpak, form, testing, theme, upkeep};
+use zoi_software_center::{flatpak, form, testing, theme, upkeep, zoi};
 
 /// An open window.
 struct Opened {
@@ -2569,6 +2569,34 @@ fn a_link_leads_to_an_application(cx: &mut TestAppContext) {
     });
     assert_eq!(opened.view(cx), blanket);
     assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
+}
+
+/// With nothing on offer, the front page says so and what to do.
+#[gpui_kit::test]
+fn an_empty_front_page_leads_on(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let has =
+        |cx: &mut TestAppContext| shows(&opened, cx, "discover-check".into());
+    opened.update(cx, |c, _, _| testing::add_flatpak(c, None));
+    assert!(!has(cx));
+    opened.update(cx, |c, _, cx| {
+        c.learn(zoi::Knowledge::default());
+        c.learn_flatpak(std::sync::Arc::default());
+        c.listing = true;
+        cx.notify();
+    });
+    assert!(!has(cx), "the lists are still on their way");
+    opened.update(cx, |c, _, cx| {
+        c.listing = false;
+        cx.notify();
+    });
+    assert!(has(cx));
+    opened.click(cx, "discover-sources");
+    assert_eq!(opened.view(cx), View::Sources(sources::Tab::Registries));
+    opened.update(cx, |c, window, cx| c.go_top(View::Discover, window, cx));
+    opened.click(cx, "discover-check");
+    assert!(opened.read(cx, |c| c.fetch_lists), "however new they are");
+    assert_eq!(opened.actions(cx), [Action::Refresh { scope: Scope::User }]);
 }
 
 #[gpui_kit::test]
