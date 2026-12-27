@@ -83,12 +83,12 @@ dotfiles({
 })
 ```
 
-| Field    | Type    | Meaning                                                                                                                          |
-| :------- | :------ | :------------------------------------------------------------------------------------------------------------------------------- |
-| `source` | string  | The file it comes from, absolute or `~/`. Alone it is a link, like the short form                                                |
-| `text`   | string  | The content itself. Not together with `source`                                                                                   |
-| `values` | table   | Replaces `{{name}}` in the content with a text or number. A `ZOISEC` value is decrypted                                          |
-| `copy`   | boolean | `true` writes a copy of `source` instead of a link; `values` does that by itself. For files, not folders                         |
+| Field    | Type    | Meaning                                                                                                                             |
+| :------- | :------ | :---------------------------------------------------------------------------------------------------------------------------------- |
+| `source` | string  | The file it comes from, absolute or `~/`. Alone it is a link, like the short form                                                   |
+| `text`   | string  | The content itself. Not together with `source`                                                                                      |
+| `values` | table   | Replaces `{{name}}` in the content with a text or number. A `ZOISEC` value is decrypted                                             |
+| `copy`   | boolean | `true` writes a copy of `source` instead of a link; `values` does that by itself. For files, not folders                            |
 | `mode`   | string  | Permissions, such as `"0755"`. By default `"0644"`, and `"0600"` for a file with a secret, which others may not read. Not for links |
 
 `{{other}}` that is not in `values` stays as it is, for files that use `{{ }}` themselves. A value that appears nowhere is an error. For conditions and loops, use Lua. Secrets go into `values`, or are the whole `text`; `ZOISEC` strings elsewhere are not decrypted.
@@ -101,13 +101,13 @@ Zoi before 1.41.0 cannot read a `home.lua` with such a table, and changes nothin
 
 Defines personal environment variables. Since Zoi 1.41.0, they are active by themselves: open a new terminal after the first apply.
 
-| Where                         | How                                                                                                                                                    |
-| :---------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| bash, zsh                     | `zoi/env` in your configuration directory, which a line in `.bashrc` (`.bash_profile` on macOS) or `.zshrc` loads                                       |
-| fish                          | `zoi/env.fish`, which `~/.config/fish/conf.d/zoi-env.fish` loads                                                                                       |
-| PowerShell                    | `zoi/env.ps1`, which a line in your profile loads                                                                                                      |
-| Elvish                        | `zoi/env.elv`. Zoi shows the line to add to `rc.elv`                                                                                                   |
-| Programs the desktop starts   | `~/.config/environment.d/60-zoi.conf`, on Linux with systemd, from the next login on. It has no secrets: every background service of yours would get them |
+| Where                       | How                                                                                                                                                       |
+| :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| bash, zsh                   | `zoi/env` in your configuration directory, which a line in `.bashrc` (`.bash_profile` on macOS) or `.zshrc` loads                                         |
+| fish                        | `zoi/env.fish`, which `~/.config/fish/conf.d/zoi-env.fish` loads                                                                                          |
+| PowerShell                  | `zoi/env.ps1`, which a line in your profile loads                                                                                                         |
+| Elvish                      | `zoi/env.elv`. Zoi shows the line to add to `rc.elv`                                                                                                      |
+| Programs the desktop starts | `~/.config/environment.d/60-zoi.conf`, on Linux with systemd, from the next login on. It has no secrets: every background service of yours would get them |
 
 Zoi adds its line for your shell and for others that have a startup file, below the comment `# Added by Zoi`, and removes it with the last variable. It adds none where the file already names `zoi/env`. A startup file that is one of your `dotfiles` is not changed, as it may be in a repository: Zoi shows the line to add.
 
@@ -143,12 +143,12 @@ services({
 })
 ```
 
-| Field                        | Type    | Meaning                                                                                                    |
-| :--------------------------- | :------ | :--------------------------------------------------------------------------------------------------------- |
-| `enable`                     | boolean | Start it at login, and now; `false` stops it. `true` by default with `run`, and needed without             |
-| `run`                        | string  | The command. With it Zoi writes the service, which is called `zoi-home-NAME`                               |
-| `working_dir`                | string  | The folder it runs in                                                                                      |
-| `env`                        | table   | Its variables. `ZOISEC` values are decrypted, and only you can read the file of the service then           |
+| Field                        | Type    | Meaning                                                                                                         |
+| :--------------------------- | :------ | :-------------------------------------------------------------------------------------------------------------- |
+| `enable`                     | boolean | Start it at login, and now; `false` stops it. `true` by default with `run`, and needed without                  |
+| `run`                        | string  | The command. With it Zoi writes the service, which is called `zoi-home-NAME`                                    |
+| `working_dir`                | string  | The folder it runs in                                                                                           |
+| `env`                        | table   | Its variables. `ZOISEC` values are decrypted, and only you can read the file of the service then                |
 | `log_path`, `error_log_path` | string  | Files for what it prints and for its errors, in a folder that exists. Without them, `zoi service logs` has both |
 
 `~/` works in `run`, `working_dir` and the log paths. `run` is not a shell command: for `|`, `>` or `$NAME`, write `sh -c '...'`. A program without a path is looked up among your own packages first. The variables of `env({...})` that are secrets are not given to services.
@@ -187,10 +187,10 @@ desktop({
 })
 ```
 
-| Field   | Shape                                          | Set with                                  |
-| :------ | :--------------------------------------------- | :---------------------------------------- |
-| `gnome` | `{ [SCHEMA] = { [KEY] = value } }`             | `gsettings`                               |
-| `kde`   | `{ [FILE] = { [GROUP] = { [KEY] = value } } }` | `kwriteconfig6`, or else `kwriteconfig5`  |
+| Field   | Shape                                          | Set with                                 |
+| :------ | :--------------------------------------------- | :--------------------------------------- |
+| `gnome` | `{ [SCHEMA] = { [KEY] = value } }`             | `gsettings`                              |
+| `kde`   | `{ [FILE] = { [GROUP] = { [KEY] = value } } }` | `kwriteconfig6`, or else `kwriteconfig5` |
 
 Values are text, numbers and booleans, and for GNOME also lists of these. A GNOME value of another type is written as `gsettings` takes it, in `{ raw = "..." }`. A schema that has a path is written as `["SCHEMA:/path/"]`. For KDE, the file is one in `~/.config`, and a table in a group is a group in it. A secret cannot be a setting, as every program can read those.
 
@@ -208,12 +208,12 @@ A KDE file that is one of your `dotfiles` has its settings there, not here.
 
 Since Zoi 1.41.0, one file can serve several computers and be kept in a repository:
 
-| Value                                    | Meaning                                                                                                  |
-| :--------------------------------------- | :------------------------------------------------------------------------------------------------------- |
-| `SYSTEM.OS`, `SYSTEM.ARCH`               | The system and processor, such as `linux` and `amd64`, as in recipes                                      |
-| `SYSTEM.DISTRO`                          | The Linux distribution, such as `fedora`                                                                  |
-| `SYSTEM.HOST`, `SYSTEM.USER`             | The names of the computer and the user                                                                    |
-| `HERE`                                   | The folder `home.lua` is in. When `~/.config/zoi/home.lua` is a link, the folder the link leads to        |
+| Value                        | Meaning                                                                                            |
+| :--------------------------- | :------------------------------------------------------------------------------------------------- |
+| `SYSTEM.OS`, `SYSTEM.ARCH`   | The system and processor, such as `linux` and `amd64`, as in recipes                               |
+| `SYSTEM.DISTRO`              | The Linux distribution, such as `fedora`                                                           |
+| `SYSTEM.HOST`, `SYSTEM.USER` | The names of the computer and the user                                                             |
+| `HERE`                       | The folder `home.lua` is in. When `~/.config/zoi/home.lua` is a link, the folder the link leads to |
 
 ```lua
 dotfiles({ [".zshrc"] = HERE .. "/zshrc" })
@@ -280,7 +280,7 @@ Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/
 
 If you changed a link or file Zoi had put there, it stays yours. While `home.lua` still has it, Zoi asks whether to replace it. Without a terminal, or with `-y`, it stays and is reported. `zoi home apply --replace` replaces all such files, and `--replace=.zshrc` only that one; yours are kept as `.zoi-bak`.
 
-The first apply with Zoi 1.41.0 removes nothing: there is no record of what earlier versions did. Links that already lead where the file says are taken into it.
+The first apply with Zoi 1.41.0 removes nothing: there is no record of what earlier versions did. Links that already are exactly as the file says are taken into it. Others, such as the relative links of GNU Stow, are replaced by links to the same file.
 
 With `-f`, each file has its own entries: applying `work.lua` does not remove what `home.lua` put there. If a file no longer exists, its entries belong to the one that is applied next, so a repository can be moved.
 
