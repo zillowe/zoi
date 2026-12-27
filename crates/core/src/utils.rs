@@ -144,26 +144,33 @@ pub fn build_blocking_http_client(
 /// once that system boots, and a relative `--root` made every link dangle
 /// immediately.
 ///
+/// On Unix the old link is replaced in one step: packages are installed in
+/// parallel, and to another one that looks at this one in between it would not
+/// be installed.
+///
 /// # Errors
 ///
 /// Returns an error if the link cannot be replaced.
 pub fn link_latest(package_dir: &Path, version: &str) -> std::io::Result<()> {
-    let link = package_dir.join("latest");
     #[cfg(unix)]
     {
-        if link.exists() || link.is_symlink() {
-            if link.is_dir() && !link.is_symlink() {
-                fs::remove_dir_all(&link)?;
-            } else {
-                fs::remove_file(&link)?;
-            }
+        let link = package_dir.join("latest");
+        if link.is_dir() && !link.is_symlink() {
+            fs::remove_dir_all(&link)?;
         }
-        std::os::unix::fs::symlink(version, &link)
+        tempfile::Builder::new()
+            .prefix(".latest-")
+            .make_in(package_dir, |path| {
+                std::os::unix::fs::symlink(version, path)
+            })?
+            .into_temp_path()
+            .persist(&link)
+            .map_err(|e| e.error)
     }
     #[cfg(not(unix))]
     {
         // Junctions need an absolute target.
-        symlink_dir(&package_dir.join(version), &link)
+        symlink_dir(&package_dir.join(version), &package_dir.join("latest"))
     }
 }
 
@@ -3217,6 +3224,48 @@ fn trusted_shell_name(shell_path: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever looks at a package while it is updated finds one version of it
+    /// or the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_has_a_latest_version_at_any_time() {
+        let package = tempfile::tempdir().expect("package directory");
+        for version in ["1.0-1", "1.0-2"] {
+            let dir = package.path().join(version);
+            fs::create_dir(&dir).expect("version directory");
+            fs::write(dir.join("manifest.json"), version).expect("manifest");
+        }
+        // A directory in its place, as an early Zoi made it, is replaced too.
+        let latest = package.path().join("latest");
+        fs::create_dir(&latest).expect("directory");
+        link_latest(package.path(), "1.0-1").expect("link");
+        let manifest = latest.join("manifest.json");
+        std::thread::scope(|scope| {
+            let updates = scope.spawn(|| {
+                for _ in 0..2000 {
+                    for version in ["1.0-2", "1.0-1"] {
+                        link_latest(package.path(), version).expect("link");
+                    }
+                }
+            });
+            while !updates.is_finished() {
+                let read = fs::read_to_string(&manifest);
+                // macOS says this when a link is replaced while it is
+                // followed. It is not the same as nothing being there.
+                if cfg!(target_os = "macos")
+                    && read.as_ref().is_err_and(|e| {
+                        e.kind() == std::io::ErrorKind::InvalidInput
+                    })
+                {
+                    continue;
+                }
+                assert!(read.is_ok(), "{read:?}");
+            }
+        });
+        assert_eq!(fs::read_link(&latest).ok(), Some("1.0-1".into()));
+        assert_eq!(fs::read_dir(package.path()).expect("read").count(), 3);
+    }
 
     /// `PowerShell` ends a quoted word at each of its single quotes.
     #[test]
