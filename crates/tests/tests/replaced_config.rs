@@ -1543,31 +1543,73 @@ fn an_install_that_needs_a_part_of_a_whole_package_leaves_it() {
     assert_eq!(installed(), ["acl:libs", "acl:main", "app", "tool"]);
 }
 
+/// Set where a test runs in a process of its own (see [`run_again`]).
+const AGAIN: &str = "ZOI_TEST_AGAIN";
+
+/// The test `name` of this file, as the test program calls it: the files can
+/// be in one program (`scripts/one-test-program.sh`).
+fn full_name(name: &str) -> String {
+    module_path!()
+        .split_once("::")
+        .map_or_else(|| name.to_string(), |(_, file)| format!("{file}::{name}"))
+}
+
+/// Runs the test `name` in a process of its own, changed by `prepare`, and
+/// returns what it printed.
+fn run_again(
+    name: &str,
+    prepare: impl FnOnce(&mut std::process::Command)
+) -> String {
+    let mut command = std::process::Command::new(
+        std::env::current_exe().expect("this program")
+    );
+    command
+        .args(["--exact", &full_name(name), "--nocapture"])
+        .env(AGAIN, "1");
+    prepare(&mut command);
+    let output = command.output().expect("starts");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.status.success(), "{name}: {printed}");
+    // No test of that name is a success, too.
+    assert!(
+        printed.contains("1 passed"),
+        "{name} did not run: {printed}"
+    );
+    printed
+}
+
 /// The user asks for a sub-package that is new since the package was split:
 /// it is not said to be there, but how to get it.
 #[test]
 fn a_part_the_whole_package_never_had_needs_its_update_first() {
+    if std::env::var_os(AGAIN).is_none() {
+        let printed = run_again(
+            "a_part_the_whole_package_never_had_needs_its_update_first",
+            |_| {}
+        );
+        let warnings: Vec<&str> = printed
+            .lines()
+            .filter(|line| line.contains("installed in one piece"))
+            .collect();
+        // By the first of the two installations, not the one after the update.
+        assert_eq!(warnings.len(), 1, "{printed}");
+        for part in ["'acl' 1.0.0-1", "(zoi update acl)", "'acl:docs'"] {
+            assert!(
+                warnings.iter().all(|line| line.contains(part)),
+                "{part}: {printed}"
+            );
+        }
+        return;
+    }
     let fixture = Fixture::new();
     fixture.publish_whole();
     install("@core/acl");
     fixture.publish_split();
     let manual = "${usrhome}/share/acl/manual";
-    let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
-        &["@core/acl:docs".to_string()],
-        Some(Scope::User),
-        true,
-        true,
-        false,
-        None,
-        true,
-        None
-    )
-    .expect("resolves");
-    let node = graph.nodes.values().next().expect("its node");
-    let message = zoi_install::split::update_first(node, &build_of("acl"));
-    assert!(message.contains("(zoi update acl)"), "{message}");
-    assert!(message.contains("'acl:docs'"), "{message}");
-
     install("@core/acl:docs");
 
     assert_eq!(installed(), ["acl"], "it stays in one piece");
@@ -2688,15 +2730,6 @@ fn an_archive_of_another_package_is_not_installed() {
     assert_eq!(read(MODULE).as_deref(), Some("core/python"));
 }
 
-/// The test `name` of this file, as the test program calls it: the files can
-/// be in one program (`scripts/one-test-program.sh`).
-#[cfg(unix)]
-fn full_name(name: &str) -> String {
-    module_path!()
-        .split_once("::")
-        .map_or_else(|| name.to_string(), |(_, file)| format!("{file}::{name}"))
-}
-
 /// Runs the test `name` again as a user without rights when this is root,
 /// which never needs `sudo`, and says so.
 #[cfg(unix)]
@@ -2705,17 +2738,13 @@ fn ran_as_a_user(name: &str) -> bool {
     if !zoi_core::utils::is_admin() {
         return false;
     }
-    let status = std::process::Command::new(
-        std::env::current_exe().expect("this program")
-    )
-    .args(["--exact", &full_name(name), "--nocapture"])
-    .current_dir("/")
-    .env("HOME", "/")
-    .uid(65534)
-    .gid(65534)
-    .status()
-    .expect("starts");
-    assert!(status.success(), "{name} as another user");
+    run_again(name, |command| {
+        command
+            .current_dir("/")
+            .env("HOME", "/")
+            .uid(65534)
+            .gid(65534);
+    });
     true
 }
 
