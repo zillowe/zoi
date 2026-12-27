@@ -1485,6 +1485,12 @@ fn finish_upgrades(
         write_reasons: false,
         moved: false
     };
+    // Before the old build goes: it says who asked for it.
+    for (old, new) in upgrades {
+        if split::is_piece_of_installed(new, old) {
+            take_over_reason(old, new_pkg)?;
+        }
+    }
     let escalate = upgrades.iter().any(|(_, new)| {
         zoi_core::utils::system_scope_needs_escalation(new.scope)
     });
@@ -3548,15 +3554,21 @@ struct LeftOut {
 }
 
 impl LeftOut {
-    /// Clears away what is left of the packages in `replaced`, where this
-    /// user may.
+    /// Clears away what is left of the packages in `replaced`. What fails is a
+    /// warning: the next update tries it again.
     fn finish_replaced(&self) {
         if download_only() {
             return;
         }
         for (whole, new) in &self.replaced {
-            if !zoi_core::utils::system_scope_needs_escalation(whole.scope) {
-                split::finish_lost(whole, new);
+            if let Err(e) = finish_lost(whole, new) {
+                eprintln!(
+                    "{} could not clear away what is left of the earlier '{}' \
+                     {}: {e:#}",
+                    "Warning:".yellow().bold(),
+                    whole.name,
+                    whole.store_version()
+                );
             }
         }
     }
@@ -3565,6 +3577,105 @@ impl LeftOut {
     fn count(&self) -> usize {
         self.pinned.len() + self.skipped.len() + self.up_to_date
     }
+}
+
+/// The package in one piece that is finished as root, through `zoi helper
+/// finish-split`.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FinishSplit {
+    /// The package, as it was installed.
+    pub whole: types::InstallManifest,
+    /// The new build of it.
+    pub new: types::Package
+}
+
+/// Finishes what an earlier version of Zoi left of `whole`, whose new build
+/// `new` is installed in pieces (see [`split::finish_lost`]), as root when that
+/// is needed. They are there for the reason it was.
+///
+/// # Errors
+///
+/// Returns an error if the store cannot be written or the root helper fails.
+fn finish_lost(
+    whole: &types::InstallManifest,
+    new: &types::Package
+) -> Result<()> {
+    take_over_reason(whole, new)?;
+    if !zoi_core::utils::system_scope_needs_escalation(whole.scope) {
+        split::finish_lost(whole, new);
+        return Ok(());
+    }
+    println!(
+        "{} Clearing away what is left of the earlier '{}' {}...",
+        "::".bold().blue(),
+        whole.name.cyan(),
+        whole.store_version()
+    );
+    crate::pkg::helper::run_helper_as_root(
+        "finish-split",
+        &FinishSplit {
+            whole: whole.clone(),
+            new: new.clone()
+        }
+    )?;
+    split::forget_lost(whole);
+    Ok(())
+}
+
+/// The part of [`finish_lost`] that root does.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read, or, changing
+/// nothing, if `whole` is not one that an earlier version of Zoi left behind
+/// or `new` is another package.
+pub fn finish_split_in_store(work: &FinishSplit) -> Result<()> {
+    let FinishSplit { whole, new } = work;
+    let installed = local::get_installed_manifests_in_scope(whole.scope)?;
+    let lost = split::lost(&installed).into_iter().find(|lost| {
+        same_package(lost, whole)
+            && lost.store_version() == whole.store_version()
+            && lost.name.eq_ignore_ascii_case(&new.name)
+            && lost.repo.eq_ignore_ascii_case(&new.repo)
+    });
+    let Some(lost) = lost else {
+        return Err(anyhow!(
+            "nothing is left of '{}' {}",
+            whole.name,
+            whole.store_version()
+        ));
+    };
+    split::finish_lost(&lost, new);
+    Ok(())
+}
+
+/// Makes the sub-packages of `new` that stand for `whole` packages the user
+/// asked for when that was one. An earlier version of Zoi installed them as
+/// something others need.
+///
+/// # Errors
+///
+/// Returns an error as [`hand_over`] does.
+fn take_over_reason(
+    whole: &types::InstallManifest,
+    new: &types::Package
+) -> Result<()> {
+    let is_direct = |m: &types::InstallManifest| {
+        matches!(m.reason, types::InstallReason::Direct)
+    };
+    if !is_direct(whole) {
+        return Ok(());
+    }
+    let to: Vec<_> = split::mains_of(whole, new)
+        .into_iter()
+        .flatten()
+        .filter(|main| !is_direct(main))
+        .map(|main| (main, true))
+        .collect();
+    if to.is_empty() {
+        return Ok(());
+    }
+    hand_over(whole, to, new)
 }
 
 /// Ends a `zoi update --all` with nothing to install, which is because of

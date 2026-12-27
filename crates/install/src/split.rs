@@ -260,10 +260,15 @@ fn full_version(
     )
 }
 
-/// Whether the lockfile or the database lists `manifest` as installed.
+/// Whether the lockfile or the database lists `manifest` as installed. For a
+/// user who may not write system packages it is only the lockfile: root does
+/// not change their database, which can still list what root replaced.
 fn is_on_record(manifest: &InstallManifest) -> bool {
-    zoi_core::recorder::is_recorded(manifest).unwrap_or(false)
-        || db::open_connection("local").is_ok_and(|conn| {
+    if zoi_core::recorder::is_recorded(manifest).unwrap_or(false) {
+        return true;
+    }
+    !zoi_core::utils::system_scope_needs_escalation(manifest.scope)
+        && db::open_connection("local").is_ok_and(|conn| {
             db::get_package_id_scoped(
                 &conn,
                 &manifest.name,
@@ -533,7 +538,8 @@ pub fn is_replaced(whole: &InstallManifest, pkg: &Package) -> bool {
 }
 
 /// [`installed_mains`] of `pkg`, the new build of `whole`, in its scope.
-fn mains_of(
+#[must_use]
+pub fn mains_of(
     whole: &InstallManifest,
     pkg: &Package
 ) -> Option<Vec<InstallManifest>> {
@@ -545,7 +551,8 @@ fn mains_of(
 }
 
 /// Finishes what an earlier version of Zoi left of the package `whole` (see
-/// [`lost`]): files only it had, and the records of it.
+/// [`lost`]): files only it had, and the records of it. For a system package
+/// this needs the right to write the system.
 ///
 /// Changes nothing unless [`is_replaced`]: the files can be those of a piece
 /// that is missing.
@@ -561,6 +568,13 @@ pub fn finish_lost(whole: &InstallManifest, pkg: &Package) {
         first,
         true
     );
+    unrecord(whole);
+}
+
+/// Takes the package `whole`, which a root helper finished (see
+/// [`finish_lost`]), out of the records of this user.
+pub fn forget_lost(whole: &InstallManifest) {
+    disown(whole);
     unrecord(whole);
 }
 

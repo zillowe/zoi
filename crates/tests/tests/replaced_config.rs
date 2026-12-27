@@ -1670,6 +1670,9 @@ fn assert_audit_is_split() {
         assert_eq!(read(file).as_deref(), Some("2"), "{file}");
     }
     assert_eq!(read(GONE), None, "only the old build has it");
+    // The user asked for the package.
+    assert!(is_direct("audit:main") && is_direct("audit:rules"));
+    assert!(!is_direct("audit:libs"));
     uninstall("audit:rules");
     update_all();
     assert_eq!(installed(), ["audit:libs", "audit:main"]);
@@ -2751,6 +2754,52 @@ fn a_system_package_is_renamed_by_a_user() {
         "{dependents:?}"
     );
     assert!(fixture.helpers().contains("helper hand-over"));
+    fixture.unprotect_system();
+}
+
+/// What Zoi before 1.40.1 left of a system package is cleared away for a user
+/// without rights, too, and its sub-packages are there for its reason.
+#[cfg(unix)]
+#[test]
+fn what_is_left_of_a_system_package_is_cleared_away_for_a_user() {
+    if ran_as_a_user(
+        "what_is_left_of_a_system_package_is_cleared_away_for_a_user"
+    ) {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let (tool, rules, gone) = (
+        "${usrroot}/usr/bin/tool",
+        "${usrroot}/usr/share/rules",
+        "${usrroot}/usr/share/gone"
+    );
+    let scopes = "scopes = { \"system\" },";
+    let files = [("", tool, "1"), ("", rules, "1"), ("", gone, "1")];
+    fixture.publish("audit", "1.0.0", scopes, "", &files);
+    install_in("@core/audit", InstallScope::System);
+    let whole = build_of("audit");
+    let fields = format!(
+        "{scopes} sub_packages = {{ \"main\", \"rules\" }}, main_subs = {{ \
+         \"main\", \"rules\" }},"
+    );
+    let files = [("main", tool, "2"), ("rules", rules, "2")];
+    fixture.publish("audit", "2.0.0", &fields, "", &files);
+    fixture.installed_by_earlier_zoi(&whole, "main", tool, "2");
+    fixture.installed_by_earlier_zoi(&whole, "rules", rules, "2");
+    fixture.protect_system();
+
+    update_all();
+
+    assert_eq!(installed(), ["audit:main", "audit:rules"]);
+    assert_eq!(read(gone), None, "only the old build has it");
+    assert_eq!(read(tool).as_deref(), Some("2"));
+    assert_eq!(read(rules).as_deref(), Some("2"));
+    assert!(is_direct("audit:main") && is_direct("audit:rules"));
+    assert!(!zoi_core::recorder::is_recorded(&whole).expect("record"));
+    let helpers = fixture.helpers();
+    assert!(helpers.contains("helper finish-split"), "{helpers}");
+    update_all();
+    assert_eq!(fixture.helpers(), helpers, "nothing was left to do");
     fixture.unprotect_system();
 }
 

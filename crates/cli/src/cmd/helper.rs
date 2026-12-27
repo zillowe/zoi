@@ -59,6 +59,11 @@ pub enum HelperCommands {
     #[command(hide = true)]
     HandOver(InputJsonCommand),
 
+    /// Internal: Clear away what an earlier Zoi left of a system package
+    /// that was split, as root
+    #[command(hide = true)]
+    FinishSplit(InputJsonCommand),
+
     /// Internal: Run a system package's pre-upgrade hooks as root
     #[command(hide = true)]
     PreUpgradeHooks(InputJsonCommand),
@@ -310,6 +315,12 @@ fn run_command(args: HelperCommand) -> Result<()> {
         HelperCommands::HandOver(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
             crate::cmd::update::hand_over_in_store(&serde_json::from_str(
+                &input
+            )?)
+        }
+        HelperCommands::FinishSplit(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            crate::cmd::update::finish_split_in_store(&serde_json::from_str(
                 &input
             )?)
         }
