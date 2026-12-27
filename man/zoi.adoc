@@ -847,8 +847,10 @@ when the previous build is in the archive cache.
 *abi-diff* _OLD_ _NEW_::
   Compare the shared libraries of two builds (`.zpa` archives) and report
   each library the new build no longer provides, or that lost symbol
-  versions, which would stop programs linked against the old one from
-  starting. Exits with status 2 when there is any, 0 otherwise.
+  versions or symbols, which would stop programs linked against the old one
+  from starting. Exits with status 2 when there is any, 0 otherwise. Lost
+  copies of C++ inline functions and templates are mentioned but do not count
+  (since Zoi 1.41.0).
 
 *lint* _ARCHIVES_... [_OPTIONS_]::
   Check built `.zpa` archives for packaging faults (hardening, RPATH,

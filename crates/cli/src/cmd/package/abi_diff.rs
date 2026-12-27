@@ -22,14 +22,26 @@ pub struct AbiDiffCommand {
 }
 
 /// Runs the `package abi-diff` command: prints each library the new build
-/// no longer provides, or that lost symbol versions, and exits with status
-/// 2 when there is any (0 when there is none).
+/// no longer provides, or that lost symbol versions or symbols, and exits with
+/// status 2 when there is any (0 when there is none). Lost copies of C++
+/// inline functions are only mentioned.
 ///
 /// # Errors
 ///
 /// Returns an error if either archive cannot be read.
 pub fn run(cmd: &AbiDiffCommand) -> Result<()> {
-    let breaks = crate::pkg::abi::diff_archives(&cmd.old, &cmd.new)?;
+    use crate::pkg::abi;
+
+    let old = abi::libraries(&cmd.old)?;
+    let new = abi::libraries(&cmd.new)?;
+    for (soname, count) in abi::inline_copies_removed(&old, &new) {
+        println!(
+            "{} {soname} exports {count} fewer C++ inline functions and \
+             templates, of which programs have their own copies.",
+            "::".bold().blue()
+        );
+    }
+    let breaks = abi::compare(&old, &new);
     if breaks.is_empty() {
         println!(
             "{} No library of the previous build is missing or lost symbol \

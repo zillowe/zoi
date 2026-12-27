@@ -187,6 +187,26 @@ pub fn soname(data: &[u8]) -> Option<String> {
 /// dynamic section with contents.
 #[must_use]
 pub fn exported_symbols(data: &[u8]) -> BTreeSet<String> {
+    exported_where(data, |_, _| true)
+}
+
+/// Those of the [`exported_symbols`] of `data` that are copies of C++ inline
+/// functions, templates and their tables: weak symbols with a C++ name. Every
+/// program and library that uses one has its own copy, so a library may stop
+/// exporting them, as it does when LTO inlines them all. Weak symbols of C
+/// (`write` in glibc) are not among them: programs do need those.
+#[must_use]
+pub fn exported_inline_copies(data: &[u8]) -> BTreeSet<String> {
+    exported_where(data, |name, binding| {
+        binding == STB_WEAK && name.starts_with("_Z")
+    })
+}
+
+/// The [`exported_symbols`] of `data` whose name and binding `wanted` takes.
+fn exported_where(
+    data: &[u8],
+    wanted: impl Fn(&str, u8) -> bool
+) -> BTreeSet<String> {
     let mut exported = BTreeSet::new();
     let Some(elf) = parse(data) else {
         return exported;
@@ -205,7 +225,7 @@ pub fn exported_symbols(data: &[u8]) -> BTreeSet<String> {
         let Some(name) = strings.get(sym.st_name) else {
             continue;
         };
-        if name.is_empty() {
+        if name.is_empty() || !wanted(name, sym.st_bind()) {
             continue;
         }
         let version = elf

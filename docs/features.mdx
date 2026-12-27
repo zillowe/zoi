@@ -774,7 +774,7 @@ Build, create, and manage Zoi packages.
   - `--ignore <CHECKS>`: Checks to leave out, comma-separated.
   - `--strict`: Fail on warnings too.
   - `--json`: Output the findings as JSON.
-- `abi-diff <old_archive> <new_archive>`: Compare the shared libraries of two builds of a package and report each library the new build no longer provides, or that lost symbol versions (which would stop programs linked against the old build from starting). Exits with status 2 when there is any, 0 otherwise.
+- `abi-diff <old_archive> <new_archive>`: Compare the shared libraries of two builds of a package and report each library the new build no longer provides, or that lost symbol versions or symbols (which would stop programs linked against the old build from starting). Exits with status 2 when there is any, 0 otherwise. Copies of C++ inline functions and templates that are gone, as LTO removes them, are mentioned but do not count since Zoi 1.41.0: programs have their own.
 - `inspect <package_file>`: Parse a package definition and output its fully resolved metadata.
   - `--json`: Output as pretty-printed JSON (ideal for CI/CD and automation).
   - `--platform <PLATFORM>`: Resolve metadata for a specific platform.

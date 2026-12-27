@@ -8,6 +8,9 @@
 //! the old library then fails to start (or to resolve the symbol) once the
 //! new one is installed, until it is rebuilt.
 //!
+//! Copies of C++ inline functions and templates are no such symbols: programs
+//! have their own ([`inline_copies_removed`]).
+//!
 //! Comparing a new build's archive with the one it replaces finds both
 //! before the new build is published, so its dependents can be rebuilt with
 //! it.
@@ -39,7 +42,8 @@ pub enum AbiBreak {
         versions: Vec<String>
     },
     /// The library keeps its shared object name but no longer exports
-    /// these symbols (`name@version` when versioned). Only reported for
+    /// these symbols (`name@version` when versioned), other than copies of
+    /// C++ inline functions ([`Library::inline_copies`]). Only reported for
     /// versions it still defines; a dropped version is reported as
     /// [`AbiBreak::VersionsRemoved`] instead.
     SymbolsRemoved {
@@ -98,7 +102,11 @@ pub struct Library {
     /// The symbol versions it defines.
     pub versions: BTreeSet<String>,
     /// The symbols it exports, `name@version` when versioned.
-    pub symbols: BTreeSet<String>
+    pub symbols: BTreeSet<String>,
+    /// Those of `symbols` that are copies of C++ inline functions and
+    /// templates, of which every program has its own (see
+    /// [`zoi_core::elf_versions::exported_inline_copies`]).
+    pub inline_copies: BTreeSet<String>
 }
 
 /// The shared libraries in the pool of the `.zpa` at `path`, by shared
@@ -119,6 +127,9 @@ pub fn libraries(path: &Path) -> Result<BTreeMap<String, Library>> {
             library
                 .symbols
                 .extend(zoi_core::elf_versions::exported_symbols(data));
+            library
+                .inline_copies
+                .extend(zoi_core::elf_versions::exported_inline_copies(data));
         }
     }
     Ok(libraries)
@@ -169,7 +180,8 @@ fn stem(soname: &str) -> &str {
 
 /// How the libraries `new` (as [`libraries`] reads them) break programs
 /// built against `old`. Empty when every old library is still there with
-/// all its symbol versions and exported symbols; additions are fine.
+/// all its symbol versions and exported symbols; additions are fine, and so
+/// is the loss of [`Library::inline_copies`].
 #[must_use]
 pub fn compare(
     old: &BTreeMap<String, Library>,
@@ -198,6 +210,7 @@ pub fn compare(
         let symbols: Vec<String> = old_library
             .symbols
             .difference(&new_library.symbols)
+            .filter(|symbol| !old_library.inline_copies.contains(*symbol))
             .filter(|symbol| {
                 symbol.split_once('@').is_none_or(|(_, version)| {
                     !versions.iter().any(|v| v == version)
@@ -219,6 +232,24 @@ pub fn compare(
         }
     }
     breaks
+}
+
+/// The libraries of `old` that are still in `new` but export fewer copies of
+/// C++ inline functions there, and how many fewer. No break by itself; but a
+/// template its header declares `extern` is one the library alone has, and
+/// its symbols look the same.
+#[must_use]
+pub fn inline_copies_removed(
+    old: &BTreeMap<String, Library>,
+    new: &BTreeMap<String, Library>
+) -> Vec<(String, usize)> {
+    old.iter()
+        .filter_map(|(soname, library)| {
+            let symbols = &new.get(soname)?.symbols;
+            let gone = library.inline_copies.difference(symbols).count();
+            (gone > 0).then(|| (soname.clone(), gone))
+        })
+        .collect()
 }
 
 /// How the `.zpa` at `new` breaks programs built against the libraries of

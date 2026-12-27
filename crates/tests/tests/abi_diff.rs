@@ -35,7 +35,8 @@ fn lib(
         soname.to_string(),
         Library {
             versions: versions.iter().map(|v| (*v).to_string()).collect(),
-            symbols: symbols.iter().map(|s| (*s).to_string()).collect()
+            symbols: symbols.iter().map(|s| (*s).to_string()).collect(),
+            ..Library::default()
         }
     )])
 }
@@ -108,6 +109,69 @@ fn a_removed_symbol_is_a_break() {
         breaks.first().map(ToString::to_string).as_deref(),
         Some("libfoo.so.1 no longer exports 1 symbol: foo_close")
     );
+}
+
+/// LTO inlines every use of a C++ template in boost, mpdecimal and projectM,
+/// and the library's weak copy goes. Programs have their own.
+#[test]
+fn a_lost_copy_of_an_inline_function_is_no_break() {
+    use zoi::pkg::abi::inline_copies_removed;
+
+    let mut old = lib("libfoo.so.1", &[], &["_ZN3foo3runEv", "_Z3maxIiET_S0_"]);
+    for library in old.values_mut() {
+        library.inline_copies.insert("_Z3maxIiET_S0_".to_string());
+    }
+    let new = lib("libfoo.so.1", &[], &["_ZN3foo3runEv"]);
+    assert_eq!(compare(&old, &new), [] as [AbiBreak; 0]);
+    assert_eq!(
+        inline_copies_removed(&old, &new),
+        [("libfoo.so.1".to_string(), 1)]
+    );
+    // What only the library has still counts.
+    let new = lib("libfoo.so.1", &[], &["_Z3maxIiET_S0_"]);
+    assert_eq!(
+        compare(&old, &new),
+        [AbiBreak::SymbolsRemoved {
+            soname: "libfoo.so.1".to_string(),
+            symbols: vec!["_ZN3foo3runEv".to_string()]
+        }]
+    );
+}
+
+/// Read from a real library: a C++ inline function is a copy, a weak C
+/// function and an ordinary C++ one are not.
+#[cfg(target_os = "linux")]
+#[test]
+fn inline_copies_are_read_from_real_files() {
+    use zoi_core::elf_versions::{exported_inline_copies, exported_symbols};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("copies.cc");
+    let lib = tmp.path().join("libcopies.so.1");
+    std::fs::write(
+        &src,
+        "inline int twice(int x) { return 2 * x; }\nint (*use())(int) { \
+         return twice; }\nextern \"C\" __attribute__((weak)) int plain() { \
+         return 1; }\n"
+    )
+    .expect("source");
+    let built = std::process::Command::new("c++")
+        .args(["-shared", "-fPIC", "-Wl,-soname,libcopies.so.1", "-o"])
+        .arg(&lib)
+        .arg(&src)
+        .status();
+    if !built.is_ok_and(|status| status.success()) {
+        eprintln!("skipping: no C++ compiler");
+        return;
+    }
+    let data = std::fs::read(&lib).expect("library");
+    let copies: Vec<String> =
+        exported_inline_copies(&data).into_iter().collect();
+    assert_eq!(copies, ["_Z5twicei"]);
+    let symbols = exported_symbols(&data);
+    for name in ["_Z5twicei", "_Z3usev", "plain"] {
+        assert!(symbols.contains(name), "{name}");
+    }
 }
 
 /// The symbols of a dropped version are reported as the version, once.
