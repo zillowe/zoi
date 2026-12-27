@@ -7,7 +7,7 @@
 //! put back as it was, so it keeps describing the machine.
 
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
@@ -260,7 +260,7 @@ pub fn run_system(command: DeclareSubcommands) -> Result<()> {
     use zoi_system::config::parse_system_lua;
     use zoi_system::protocol::{NOTHING_CHANGED, Request, Response};
 
-    let path = PathBuf::from("/etc/zoi/system.lua");
+    let path = std::path::PathBuf::from("/etc/zoi/system.lua");
     let source = std::fs::read_to_string(&path).map_err(|e| {
         match e.kind() {
             std::io::ErrorKind::PermissionDenied => anyhow!(
