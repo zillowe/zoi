@@ -1,6 +1,7 @@
 //! What Flatpak has of an application, on its page: who offers it, whether
 //! that is who makes it, and the copies that are installed.
 
+mod leftovers;
 mod remotes;
 mod review;
 
@@ -20,6 +21,7 @@ use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::{Change, Newer, Offer, OnDisk};
 use crate::model::{Action, Software};
 use crate::pages::setup::setting;
+use crate::settings::Prefers;
 use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, list, row, size, terminal_note, text
@@ -257,7 +259,8 @@ fn installed(copy: &OnDisk) -> String {
 
 impl SoftwareCenter {
     /// The ways to install `software` that are left, the best first: each
-    /// goes to whom the settings prefer, where that is possible.
+    /// goes to whom the settings prefer, where that is possible, and what is
+    /// from where they prefer comes first.
     #[must_use]
     pub fn ways(&self, software: &Software) -> Vec<Way> {
         let preferred = self.settings.scope;
@@ -319,6 +322,11 @@ impl SoftwareCenter {
                     source: software.source.clone(),
                     change: offer.install()
                 }
+            });
+        }
+        if self.settings.prefers == Prefers::Flatpak {
+            ways.sort_by_key(|way| {
+                matches!(way.dialog, Dialog::Install { .. })
             });
         }
         ways
@@ -533,6 +541,10 @@ impl SoftwareCenter {
                     .child(remove)
                     .into_any_element()
             ));
+        }
+        if let Some(copy) = software.copies.first() {
+            let id = &copy.installed.reference.id;
+            rows.push(self.render_reset(&software.title, id, cx));
         }
         let ways = self.ways(software);
         let busy = self.is_busy(&software.source);

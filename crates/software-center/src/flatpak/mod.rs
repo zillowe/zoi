@@ -10,6 +10,7 @@
 pub mod change;
 pub mod index;
 pub mod known;
+pub mod leftovers;
 pub mod permissions;
 pub mod repo;
 pub mod same;

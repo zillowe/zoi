@@ -19,15 +19,18 @@ use zoi_system::secure_boot::{self, SecureBootState};
 use zoi_system::snapshot::{self, BtrfsLayout, SnapshotInfo};
 
 use crate::app::Load;
+use crate::flatpak::leftovers::{Leftovers, data_dir};
 use crate::inside::{self, Linked};
 use crate::pages::maintenance::Tab;
-use crate::zoi;
+use crate::{flatpak, zoi};
 
 /// What was read, each once its tab was opened.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Upkeep {
     /// What takes up the disk.
     pub space: Option<Space>,
+    /// What Flatpak left, where there is one.
+    pub leftovers: Option<Leftovers>,
     /// The services of installed packages.
     pub services: Option<Load<Vec<Service>>>,
     /// The copies of the system.
@@ -43,6 +46,9 @@ pub struct Upkeep {
 pub enum Place {
     /// A tab of Maintenance.
     Tab(Tab),
+    /// The part of the tab about space that Flatpak has to be asked for,
+    /// which can take longer.
+    Flatpak,
     /// The System page.
     System
 }
@@ -52,6 +58,8 @@ pub enum Place {
 pub enum Found {
     /// What takes up the disk.
     Space(Space),
+    /// What Flatpak left; `None` without Flatpak.
+    Leftovers(Option<Leftovers>),
     /// The services, or why they cannot be told.
     Services(Load<Vec<Service>>),
     /// The copies of the system.
@@ -67,6 +75,7 @@ impl Upkeep {
     pub fn take(&mut self, found: Found) {
         match found {
             Found::Space(space) => self.space = Some(space),
+            Found::Leftovers(leftovers) => self.leftovers = leftovers,
             Found::Services(services) => self.services = Some(services),
             Found::Snapshots(snapshots) => self.snapshots = Some(snapshots),
             Found::Startup(startup) => self.startup = Some(startup),
@@ -81,6 +90,11 @@ pub fn read(place: Place) -> Option<Found> {
     Some(match place {
         Place::Tab(Tab::Health) => return None,
         Place::Tab(Tab::Space) => Found::Space(space()),
+        Place::Flatpak => Found::Leftovers(
+            flatpak::find()
+                .ready()
+                .map(|flatpak| flatpak.leftovers(data_dir().as_deref()))
+        ),
         Place::Tab(Tab::Services) => Found::Services(load(services())),
         Place::Tab(Tab::Snapshots) => Found::Snapshots(Snapshots {
             all: snapshots(Path::new(snapshot::SNAPSHOTS_DIR)),
@@ -173,7 +187,7 @@ fn space() -> Space {
 }
 
 /// The bytes of the files under `dir`, without following links.
-fn size_of(dir: &Path) -> u64 {
+pub(crate) fn size_of(dir: &Path) -> u64 {
     fs::read_dir(dir)
         .into_iter()
         .flatten()

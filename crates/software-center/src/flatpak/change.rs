@@ -7,7 +7,7 @@ use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
 use super::repo::Repo;
-use super::{Flatpak, Installation, Ref, is_name};
+use super::{Flatpak, Installation, Ref, is_id, is_name};
 use crate::process::{Said, Stopper, Way, run_command};
 
 /// Something the user asked for.
@@ -62,6 +62,23 @@ pub enum Change {
         at: Installation,
         /// Whether it is used from then on.
         on: bool
+    },
+    /// Remove runtimes nothing needs.
+    RemoveUnused {
+        /// Which.
+        references: Vec<Ref>,
+        /// Where from.
+        from: Installation
+    },
+    /// Delete what an application that is gone kept.
+    DeleteData {
+        /// Its ID.
+        id: String
+    },
+    /// Forget what the user allowed an application when it asked.
+    ResetPermissions {
+        /// Its ID.
+        id: String
     }
 }
 
@@ -71,7 +88,13 @@ impl Change {
     pub fn installation(&self) -> &Installation {
         match self {
             Self::Install { to, .. } | Self::AddRemote { to, .. } => to,
-            Self::Remove { from, .. } | Self::RemoveRemote { from, .. } => from,
+            Self::Remove { from, .. }
+            | Self::RemoveRemote { from, .. }
+            | Self::RemoveUnused { from, .. } => from,
+            // Both are the user's own.
+            Self::DeleteData { .. } | Self::ResetPermissions { .. } => {
+                &Installation::User
+            }
             Self::Update { at, .. } | Self::TurnRemote { at, .. } => at
         }
     }
@@ -88,10 +111,13 @@ impl Change {
         match self {
             Self::Install { reference, .. }
             | Self::Remove { reference, .. } => std::slice::from_ref(reference),
-            Self::Update { references, .. } => references,
+            Self::Update { references, .. }
+            | Self::RemoveUnused { references, .. } => references,
             Self::AddRemote { .. }
             | Self::RemoveRemote { .. }
-            | Self::TurnRemote { .. } => &[]
+            | Self::TurnRemote { .. }
+            | Self::DeleteData { .. }
+            | Self::ResetPermissions { .. } => &[]
         }
     }
 
@@ -102,9 +128,16 @@ impl Change {
             Self::AddRemote { name, .. }
             | Self::RemoveRemote { name, .. }
             | Self::TurnRemote { name, .. } => Some(name),
-            Self::Install { .. }
-            | Self::Remove { .. }
-            | Self::Update { .. } => None
+            _ => None
+        }
+    }
+
+    /// The ID it is about, when no version of it is.
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::DeleteData { id } | Self::ResetPermissions { id } => Some(id),
+            _ => None
         }
     }
 
@@ -115,7 +148,8 @@ impl Change {
     /// for a password either, and what needs one fails.
     ///
     /// Those for remotes ask nothing: one that something is installed from is
-    /// not removed.
+    /// not removed. Of deleting data, Flatpak's part is to forget what the
+    /// application was allowed.
     #[must_use]
     pub fn arguments(&self, yes: bool) -> Vec<String> {
         let place = self.installation().option();
@@ -136,11 +170,14 @@ impl Change {
                     .map(ToString::to_string)
                     .to_vec();
             }
+            Self::DeleteData { id } | Self::ResetPermissions { id } => {
+                return vec!["permission-reset".to_string(), id.clone()];
+            }
             _ => {}
         }
         let command = match self {
             Self::Install { .. } => "install",
-            Self::Remove { .. } => "uninstall",
+            Self::Remove { .. } | Self::RemoveUnused { .. } => "uninstall",
             _ => "update"
         };
         let mut args = vec![command.to_string()];
@@ -152,6 +189,10 @@ impl Change {
             Self::Install { remote, .. } => args.push(remote.clone()),
             Self::Remove { data: true, .. } => {
                 args.push("--delete-data".to_string());
+            }
+            // Only what was shown goes.
+            Self::RemoveUnused { .. } => {
+                args.push("--no-related".to_string());
             }
             _ => {}
         }
@@ -176,6 +217,7 @@ impl Change {
             Self::Install { remote, .. } => is_name(remote),
             _ => self.remote().is_none_or(is_name)
         };
+        let id = self.id().is_none_or(is_id);
         let place = match self.installation() {
             Installation::Named(name) => is_name(name),
             Installation::User | Installation::System => true
@@ -183,7 +225,10 @@ impl Change {
         // Without a name an update is one of everything.
         remote
             && place
-            && (self.remote().is_some() || !self.references().is_empty())
+            && id
+            && (self.remote().is_some()
+                || self.id().is_some()
+                || !self.references().is_empty())
             && self
                 .references()
                 .iter()

@@ -7,6 +7,7 @@
 use anyhow::{Context as _, Result, bail};
 use zoi_core::progress::Code;
 
+use super::leftovers::data_dir;
 use super::permissions::Permissions;
 use super::updates::{Wanted, is_same_build};
 use super::{Change, Flatpak, Installation, Known, Ref, THERE, bytes};
@@ -278,6 +279,14 @@ impl Flatpak {
             if stopper.is_asked() {
                 return Err(Cancelled.into());
             }
+        }
+        if let Change::RemoveUnused { references, from } = &order.change {
+            self.ensure_unused(references, from)?;
+        }
+        if let Change::DeleteData { id } = &order.change {
+            let dir = data_dir().context("There is no home folder")?;
+            self.delete_data(id, &dir)?;
+            return Ok(Vec::new());
         }
         self.run(&order.change, stopper, say).map_err(marked)
     }

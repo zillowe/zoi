@@ -1692,6 +1692,98 @@ fn space_is_made(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_flatpak_left_is_removed_when_asked(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Space);
+    let unused = "flatpak-unused--system";
+    let data = "flatpak-data-org.example.Game";
+    // Without Flatpak there is none of it.
+    assert!(!shows(&opened, cx, unused.into()));
+    opened.update(cx, |c, _, cx| {
+        c.upkeep.leftovers = Some(testing::leftovers());
+        cx.notify();
+    });
+    for id in [unused, data] {
+        opened.click(cx, id);
+        opened.click(cx, "confirm");
+    }
+    let changes: Vec<flatpak::Change> = opened
+        .actions(cx)
+        .into_iter()
+        .map(|action| match action {
+            Action::Flatpak(order) => order.change,
+            other => panic!("{other:?}")
+        })
+        .collect();
+    let sdk = Ref::parse("runtime/org.gnome.Sdk/x86_64/49").expect("a ref");
+    assert_eq!(
+        changes,
+        [
+            flatpak::Change::RemoveUnused {
+                references: vec![sdk],
+                from: Installation::System
+            },
+            flatpak::Change::DeleteData {
+                id: "org.example.Game".to_string()
+            }
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn what_was_allowed_is_forgotten_when_asked(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        testing::add_flatpak(c, None);
+        let source = c
+            .catalogue
+            .ready()
+            .and_then(|all| all.named("flatpak:org.example.Local"))
+            .map(|software| software.source.clone())
+            .expect("it is installed");
+        c.go(View::Details(source), cx);
+    });
+    opened.click(cx, "flatpak-reset");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "confirm");
+    let id = "org.example.Local".to_string();
+    assert_eq!(
+        opened.actions(cx),
+        [Action::Flatpak(
+            flatpak::Change::ResetPermissions { id }.into()
+        )]
+    );
+}
+
+#[gpui_kit::test]
+fn flatpak_can_be_preferred(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, window, cx| {
+        c.go_top(View::Settings, window, cx);
+    });
+    // Without Flatpak there is nothing to choose.
+    assert!(!shows(&opened, cx, "prefers-flatpak".into()));
+    opened.update(cx, |c, _, cx| {
+        testing::add_flatpak(c, None);
+        cx.notify();
+    });
+    let first = |cx: &mut TestAppContext| {
+        opened.read(cx, |c| {
+            let both = c
+                .catalogue
+                .ready()
+                .and_then(|all| all.named("inkscape"))
+                .expect("inkscape");
+            c.ways(both).first().map(|way| way.title.clone())
+        })
+    };
+    assert_eq!(first(cx).as_deref(), Some("Zoi"));
+    opened.click(cx, "prefers-flatpak");
+    assert_eq!(first(cx).as_deref(), Some("Flathub"));
+    opened.click(cx, "prefers-zoi");
+    assert_eq!(first(cx).as_deref(), Some("Zoi"));
+}
+
+#[gpui_kit::test]
 fn services_are_started_and_stopped(cx: &mut TestAppContext) {
     let opened = maintain(cx, maintenance::Tab::Services);
     opened.click(cx, tab("services-user", "0"));

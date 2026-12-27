@@ -49,6 +49,12 @@ does not sign what it offers can only be added in a terminal. Remotes are
 turned on and off there, and removed once nothing is installed from them.
 Without *flatpak*, the tab says how to install it.
 
+Since Zoi 1.40.2 Maintenance lists, under Space, the runtimes of *flatpak* that
+nothing needs, and the data in *~/.var/app* of applications that are gone. Both
+are only removed when asked. The page of an application forgets what it was
+allowed when it asked, such as the camera. The settings choose whether Zoi or
+*flatpak* comes first for what both have.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

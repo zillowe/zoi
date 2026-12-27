@@ -905,6 +905,16 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         testing::manage(c);
         c.go_top(View::Home, window, cx);
     });
+    shots.shot_after(
+        "19d-maintenance-flatpak",
+        wide,
+        |c, _, cx| {
+            c.upkeep.leftovers = Some(testing::leftovers());
+            c.go(View::Maintenance(maintenance::Tab::Space), cx);
+        },
+        &[],
+        true
+    );
     for tab in maintenance::Tab::ALL {
         let name = format!("19-maintenance-{}", tab.title().to_lowercase());
         shots.shot(&name, wide, move |c, window, cx| {

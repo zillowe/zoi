@@ -323,6 +323,7 @@ impl SoftwareCenter {
                 left_rows(space),
                 cx
             ))
+            .children(self.render_leftovers(cx))
             .into_any_element()
     }
 }

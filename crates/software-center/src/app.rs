@@ -1108,20 +1108,24 @@ impl SoftwareCenter {
         }
         self.looks += 1;
         let looks = self.looks;
-        cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_spawn(async move { upkeep::read(place) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.looks == looks
-                    && let Some(found) = found
-                {
-                    this.upkeep.take(found);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        let more = (place == Place::Tab(maintenance::Tab::Space))
+            .then_some(Place::Flatpak);
+        for place in [Some(place), more].into_iter().flatten() {
+            cx.spawn(async move |this, cx| {
+                let found = cx
+                    .background_spawn(async move { upkeep::read(place) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.looks == looks
+                        && let Some(found) = found
+                    {
+                        this.upkeep.take(found);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// Reads what the package is made of whose page is open, keeping what is
@@ -1967,6 +1971,15 @@ impl SoftwareCenter {
             flatpak::Change::Update { .. } => "Updating",
             flatpak::Change::AddRemote { repo, .. } => {
                 return format!("Adding {}", repo.title);
+            }
+            flatpak::Change::RemoveUnused { .. } => {
+                return "Removing runtimes nothing needs".to_string();
+            }
+            flatpak::Change::DeleteData { id } => {
+                return format!("Deleting the data of {id}");
+            }
+            flatpak::Change::ResetPermissions { id } => {
+                return format!("Forgetting what you allowed {id}");
             }
             flatpak::Change::TurnRemote { on: true, .. } => "Turning on",
             flatpak::Change::TurnRemote { on: false, .. } => "Turning off"

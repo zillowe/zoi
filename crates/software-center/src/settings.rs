@@ -23,6 +23,19 @@ pub enum Appearance {
     Night
 }
 
+/// Whose software is chosen first when both have it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Prefers {
+    /// Zoi's packages.
+    #[default]
+    Zoi,
+    /// What Flatpak's remotes have.
+    Flatpak
+}
+
 /// The settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +44,8 @@ pub struct Settings {
     pub appearance: Appearance,
     /// Where software goes when it can go anywhere.
     pub scope: Scope,
+    /// Whose software is chosen first when both have it.
+    pub prefers: Prefers,
     /// Whether it was offered to have the terminal find the commands that
     /// are installed for the user.
     pub told_of_terminal: bool
@@ -41,6 +56,7 @@ impl Default for Settings {
         Self {
             appearance: Appearance::Desktop,
             scope: Scope::User,
+            prefers: Prefers::Zoi,
             told_of_terminal: false
         }
     }
@@ -79,6 +95,7 @@ mod tests {
         let settings = Settings {
             appearance: Appearance::Light,
             scope: Scope::System,
+            prefers: Prefers::Flatpak,
             told_of_terminal: true
         };
         settings.save(&path).expect("saved");

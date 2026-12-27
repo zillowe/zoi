@@ -24,6 +24,7 @@ use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
 use crate::flatpak::index::{Details, Offering};
+use crate::flatpak::leftovers::{Data, Leftovers};
 use crate::flatpak::permissions::Permissions;
 use crate::flatpak::updates::Want;
 use crate::flatpak::{
@@ -419,6 +420,30 @@ pub fn flatpak_with(keep: impl Fn(&Remote) -> bool) -> Known {
     known
 }
 
+/// What Flatpak left: a runtime for everyone, and the data of a game.
+#[must_use]
+pub fn leftovers() -> Leftovers {
+    let sdk = Ref::parse("runtime/org.gnome.Sdk/x86_64/49").map(|reference| {
+        crate::flatpak::Installed {
+            reference,
+            installation: Installation::System,
+            origin: "flathub".to_string(),
+            commit: "fe65dc43ba21".to_string(),
+            size: 1_900_000_000,
+            runtime: None,
+            end_of_life: None
+        }
+    });
+    Leftovers {
+        runtimes: vec![(Installation::System, sdk.into_iter().collect())],
+        data: vec![Data {
+            id: "org.example.Game".to_string(),
+            bytes: 512_000_000
+        }],
+        unread: Vec::new()
+    }
+}
+
 /// [`flatpaks`] with newer builds: a new version of GIMP, a build of Mail
 /// that brings a new runtime, one of Tunes, which is for everyone, and the
 /// runtimes.
@@ -803,6 +828,7 @@ pub fn upkeep() -> Upkeep {
                 size: "38.20 MiB".to_string()
             }))
         }),
+        leftovers: None,
         services: Some(Load::Ready(vec![
             Service {
                 state: State::Failed,

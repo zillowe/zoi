@@ -431,6 +431,18 @@ impl SoftwareCenter {
             )
             .children(unfinished)
             .child(list(rows))
+            // Its own history is only for administrators to read.
+            .when(!self.flatpak.state.installed.is_empty(), |c| {
+                c.child(
+                    text(
+                        "What was done with Flatpak is not listed, and cannot \
+                         be undone here.",
+                        13.5,
+                        theme::muted_foreground()
+                    )
+                    .mt(px(14.))
+                )
+            })
             .into_any_element()
     }
 }

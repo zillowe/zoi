@@ -14,7 +14,7 @@ use crate::pages::chores::{Chore, Does, Press};
 use crate::pages::page_title;
 use crate::pages::setup::setting;
 use crate::pages::terminal::{Topic, to_terminal};
-use crate::settings::Appearance;
+use crate::settings::{Appearance, Prefers};
 use crate::widgets::{
     Look, button, column, heading, link, list, notice, pill, pills, row, text
 };
@@ -118,6 +118,30 @@ impl SoftwareCenter {
                 pills(scope).into_any_element()
             ),
         ];
+        // Without Flatpak there is nothing to choose.
+        if self.flatpak.state.remotes.iter().any(|r| r.enabled) {
+            let prefers = [
+                ("prefers-zoi", "Zoi", Prefers::Zoi),
+                ("prefers-flatpak", "Flatpak", Prefers::Flatpak)
+            ]
+            .map(|(id, label, value)| {
+                pill(id, label, self.settings.prefers == value).on_change(
+                    cx.listener(move |this, _: &bool, window, cx| {
+                        this.change_settings(
+                            |settings| settings.prefers = value,
+                            window,
+                            cx
+                        );
+                    })
+                )
+            });
+            own.push(setting(
+                "Where software comes from",
+                "Chosen first when both Zoi and Flatpak have it. The arrow \
+                 beside Install has the other.",
+                pills(prefers).into_any_element()
+            ));
+        }
         // Only where it can be changed.
         if self.notifies.is_some() {
             own.push(setting(
