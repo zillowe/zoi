@@ -14,6 +14,7 @@ use zoi_core::types::{InstallManifest, InstallReason, Scope};
 use zoi_system::edit::{Change, same_package};
 use zoi_system::home::env::Places;
 use zoi_system::home::files::{self, FilePlan, Replace, Request, Want};
+use zoi_system::home::generations::Generations;
 use zoi_system::home::record::{Record, State, Store, joined};
 use zoi_system::home::{self, HomeConfig};
 use zoi_system::plan::{self as changes, FILES, Plan, VARIABLES};
@@ -30,6 +31,8 @@ pub struct Job<'a> {
     pub config: &'a HomeConfig,
     /// The edit only which is carried out; `None` for the whole file.
     pub edit: Option<Edit<'a>>,
+    /// The generation this goes back to, and `config` is of.
+    pub back_to: Option<u32>,
     /// Whether files the user changed are replaced.
     pub replace: bool,
     /// Whether nothing is asked.
@@ -169,7 +172,9 @@ pub struct Prepared {
     pub plan: Plan,
     /// Whether this is about an edit, which is taken back when nothing of it
     /// can be carried out.
-    is_edit: bool
+    is_edit: bool,
+    /// The generation this goes back to.
+    back_to: Option<u32>
 }
 
 /// Decides what `job` takes. `dry_run` leaves even a damaged record alone.
@@ -341,7 +346,8 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         files,
         lines,
         plan,
-        is_edit: job.edit.is_some()
+        is_edit: job.edit.is_some(),
+        back_to: job.back_to
     })
 }
 
@@ -402,6 +408,19 @@ impl Prepared {
             }
         );
         self.store.save(&record)
+    }
+
+    /// Keeps this apply as a generation, if it is another than the last.
+    fn keep(&self) -> Result<()> {
+        let generations = Generations::of(&self.store);
+        let source = match self.back_to {
+            Some(id) => generations.source(id)?,
+            None => std::fs::read_to_string(&self.file)
+                .with_context(|| format!("reading {}", self.file.display()))?
+        };
+        generations
+            .add(&self.home, &self.file, &self.config, &source, self.back_to)
+            .map(|_| ())
     }
 
     /// Shows what would be done, and changes nothing. As `json` it is for
@@ -500,19 +519,28 @@ impl Prepared {
         if let Err(e) = self.save(packages) {
             problems.push(format!("What was done is not recorded: {e:#}"));
         }
+        if let Err(e) = self.keep() {
+            problems.push(format!("This apply is not kept: {e:#}"));
+        }
         Ok(problems)
     }
 }
 
 /// Shows what the `home.lua` at `path`, which declares `config`, says
-/// differently from when it was applied last.
+/// differently from generation `id`, or from when it was applied last.
 ///
 /// # Errors
 ///
-/// Returns an error if it was never applied, or if the record cannot be
-/// read.
-pub fn diff(path: &Path, config: &HomeConfig) -> Result<()> {
-    let mut record = Store::open()?.load(false)?.record;
+/// Returns an error if it was never applied, or if the record or generation
+/// cannot be read.
+pub fn diff(path: &Path, config: &HomeConfig, id: Option<u32>) -> Result<()> {
+    let store = Store::open()?;
+    if let Some(id) = id {
+        let old = Generations::of(&store).config(id)?;
+        show_diff(path, &old, config, &format!("generation {id}"));
+        return Ok(());
+    }
+    let mut record = store.load(false)?.record;
     let file = home::real_path(path);
     record.take_over(&file);
     let old = record.configs.get(&file).ok_or_else(|| {
@@ -522,14 +550,114 @@ pub fn diff(path: &Path, config: &HomeConfig) -> Result<()> {
             path.display()
         )
     })?;
-    let plan = Plan::between_homes(old, config);
+    show_diff(path, old, config, "what was applied last");
+    Ok(())
+}
+
+/// Prints how `new`, which the file at `path` declares, differs from `old`,
+/// which is `what`.
+fn show_diff(path: &Path, old: &HomeConfig, new: &HomeConfig, what: &str) {
+    let plan = Plan::between_homes(old, new);
     if plan.is_empty() {
-        println!("{} declares what was applied last.", path.display());
+        println!("{} declares the same as {what}.", path.display());
     } else {
-        println!("From what was applied last to {}:", path.display());
+        println!("From {what} to {}:", path.display());
         plan.print();
     }
+}
+
+/// Lists the generations, the newest last.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be read.
+pub fn list_generations(json: bool) -> Result<()> {
+    let all = Generations::of(&Store::open()?).list()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&all)?);
+        return Ok(());
+    }
+    if all.is_empty() {
+        println!("Nothing was applied yet.");
+        return Ok(());
+    }
+    let current = all.last().map(|generation| generation.id);
+    let one_file = all.windows(2).all(|pair| match pair {
+        [a, b] => a.file == b.file,
+        _ => true
+    });
+    println!("{:<5} {:<24} Changes", "ID", "Created At");
+    println!("{:-<70}", "");
+    for generation in all {
+        let mut words = Vec::new();
+        if let Some(id) = generation.back_to {
+            words.push(format!("back to {id}"));
+        }
+        words.extend(generation.changes.iter().take(3).cloned());
+        if generation.changes.len() > 3 {
+            words.push(format!("{} more", generation.changes.len() - 3));
+        }
+        if !one_file {
+            words.push(format!("from {}", generation.file.display()));
+        }
+        println!(
+            "{:<5} {:<24} {}{}",
+            generation.id,
+            generation.created_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            words.join(", "),
+            if current == Some(generation.id) {
+                " (current)"
+            } else {
+                ""
+            }
+        );
+    }
     Ok(())
+}
+
+/// Goes back to generation `id`, or to the one before. That is an apply of
+/// what it declared, and a generation of its own.
+///
+/// # Errors
+///
+/// Returns an error if there is no such generation, or if a part of it could
+/// not be carried out.
+pub fn rollback(
+    id: Option<u32>,
+    replace: bool,
+    dry_run: bool,
+    yes: bool
+) -> Result<()> {
+    let generations = Generations::of(&Store::open()?);
+    let id = id.map_or_else(|| generations.before_last(), Ok)?;
+    let generation = generations.read(id)?;
+    let home = zoi_core::utils::get_user_home()
+        .ok_or_else(|| anyhow!("Could not find home directory"))?;
+    let config = generations.config_to_apply(id, &home)?;
+    println!(
+        "Going back to generation {id} of {}...",
+        generation.file.display().to_string().cyan()
+    );
+    let job = Job {
+        file: &generation.file,
+        config: &config,
+        edit: None,
+        back_to: Some(id),
+        replace,
+        yes
+    };
+    let prepared = prepare(&job, dry_run)?;
+    if dry_run {
+        return prepared.preview(false);
+    }
+    let problems = prepared.carry_out()?;
+    println!(
+        "{} {} still says what it said: the next `zoi home apply` brings that \
+         back.",
+        "::".bold().blue(),
+        generation.file.display()
+    );
+    report(&generation.file, &problems)
 }
 
 /// Fails with `problems` about the file at `path`, if there are any.

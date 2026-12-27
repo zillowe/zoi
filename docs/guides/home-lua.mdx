@@ -201,6 +201,22 @@ With `-f`, each file has its own entries: applying `work.lua` does not remove wh
 
 If an apply is interrupted, apply again: it finishes the work.
 
+### Going Back
+
+Since Zoi 1.41.0, the last 20 applies that changed something are kept:
+
+```sh
+zoi home generations          # their number, date and what changed
+zoi home diff 3               # what the file says differently from generation 3
+zoi home rollback --dry-run   # what going back would change
+zoi home rollback             # back to the one before
+zoi home rollback 3           # back to generation 3
+```
+
+A rollback brings back links, files Zoi wrote, variables, and which packages are installed. It does not bring back older versions of packages (use `zoi rollback <package>`, or pin a version), or what a link leads to: that is yours, for example in Git. Of files that `source` was copied from, Zoi keeps the content, up to 1 MB each.
+
+A rollback is a generation of its own, so another `zoi home rollback` takes it back. It does not change `home.lua`: the next apply brings the newer state back.
+
 ### Changing It from the Command Line
 
 Since Zoi 1.39.0, commands can edit the file for you and apply the change at once. They touch only the lines concerned, so your comments and layout stay:

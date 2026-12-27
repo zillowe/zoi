@@ -1193,7 +1193,9 @@ Manage a declarative user environment, `~/.config/zoi/home.lua`. Works on every 
 **Subcommands:**
 
 - `apply`: Install the listed packages, link the dotfiles and write the environment. What the file no longer has is removed (since Zoi 1.41.0). `-f`, `--file <FILE>` uses another file. `--replace` also replaces files you changed since, keeping yours as `.zoi-bak`. `--dry-run` only shows what would change; `--json` prints that for programs.
-- `diff`: Show what the file says differently from the last apply (since Zoi 1.41.0).
+- `diff [N]`: Show what the file says differently from the last apply, or from generation `N` (since Zoi 1.41.0).
+- `generations` (alias: `list`): List the last 20 applies that changed something. `--json` prints them for programs (since Zoi 1.41.0).
+- `rollback [N]`: Go back to generation `N`, or to the one before. `--dry-run` only shows what would change (since Zoi 1.41.0).
 - `show`: Print what the file declares, as JSON (without password hashes).
 - `add <packages>...`: Add packages to the file and install them.
 - `remove <packages>...` (alias: `rm`): Remove packages from the file and uninstall them.

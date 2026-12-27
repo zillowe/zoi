@@ -41,9 +41,29 @@ pub enum HomeSubcommands {
     },
     /// Show what the file says differently from the last apply
     Diff {
+        /// Compare with this generation instead
+        generation: Option<u32>,
         /// Path to the home configuration file
         #[arg(short, long)]
         file: Option<String>
+    },
+    /// List the applies that are kept
+    #[command(alias = "list")]
+    Generations {
+        /// Print them as JSON
+        #[arg(long)]
+        json: bool
+    },
+    /// Go back to an earlier apply
+    Rollback {
+        /// Its number, as `generations` lists it; else the one before
+        generation: Option<u32>,
+        /// Also replace files you changed since; yours are kept as .zoi-bak
+        #[arg(long)]
+        replace: bool,
+        /// Only show what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool
     },
     /// Show or change ~/.config/zoi/home.lua
     #[command(flatten)]
@@ -55,8 +75,10 @@ impl HomeCommand {
     #[must_use]
     pub fn needs_lock(&self) -> bool {
         match &self.command {
-            HomeSubcommands::Apply { dry_run, .. } => !dry_run,
-            HomeSubcommands::Diff { .. } => false,
+            HomeSubcommands::Apply { dry_run, .. }
+            | HomeSubcommands::Rollback { dry_run, .. } => !dry_run,
+            HomeSubcommands::Diff { .. }
+            | HomeSubcommands::Generations { .. } => false,
             HomeSubcommands::Declare(command) => {
                 !command.is_read_only() && !command.is_dry_run()
             }
@@ -100,9 +122,17 @@ pub fn run(args: HomeCommand, yes: bool) -> Result<()> {
     refuse_sudo(zoi_core::utils::is_effective_root(), invoked_by.as_deref())?;
     match args.command {
         HomeSubcommands::Declare(command) => declare::run_home(command, yes)?,
-        HomeSubcommands::Diff { file } => {
+        HomeSubcommands::Generations { json } => {
+            home_apply::list_generations(json)?;
+        }
+        HomeSubcommands::Rollback {
+            generation,
+            replace,
+            dry_run
+        } => home_apply::rollback(generation, replace, dry_run, yes)?,
+        HomeSubcommands::Diff { generation, file } => {
             let path = path_of(file)?;
-            home_apply::diff(&path, &load_home_lua(&path)?)?;
+            home_apply::diff(&path, &load_home_lua(&path)?, generation)?;
         }
         HomeSubcommands::Apply {
             file,
@@ -123,6 +153,7 @@ pub fn run(args: HomeCommand, yes: bool) -> Result<()> {
                 file: &path,
                 config: &config,
                 edit: None,
+                back_to: None,
                 replace,
                 yes
             };

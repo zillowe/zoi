@@ -2708,6 +2708,8 @@ mod tests {
             &["zoi", "home", "apply", "--dry-run", "--json"],
             &["zoi", "home", "edit", "-", "--dry-run"],
             &["zoi", "home", "diff"],
+            &["zoi", "home", "generations"],
+            &["zoi", "home", "rollback", "--dry-run"],
             &["zoi", "home", "show"]
         ] {
             assert!(!super::needs_store_lock(&command(argv)), "{argv:?}");

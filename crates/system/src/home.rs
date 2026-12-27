@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub mod dotfile;
 pub mod env;
 pub mod files;
+pub mod generations;
 pub mod record;
 
 use self::dotfile::Dotfile;

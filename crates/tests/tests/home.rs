@@ -590,6 +590,56 @@ fn files_are_written_with_their_values() {
     assert!(!home.path(".config/git").exists());
 }
 
+/// Going back brings back what was there, and can be taken back.
+#[test]
+fn a_rollback_goes_back_and_forward() {
+    let home = Home::new();
+    let (tool, other) =
+        (home.recipe("tool", "true"), home.recipe("other", "true"));
+    let secret =
+        zoi_system::secret::encrypt_secret("hunter2").expect("encrypt");
+    home.write("dots/a", "one {{key}}");
+    home.declare(&format!(
+        "packages({{ '{tool}' }}) env({{ A = '1' }})
+        dotfiles({{
+            a = {{ source = '~/dots/a', values = {{ key = '{secret}' }} }},
+            b = {{ text = 'b' }}
+        }})"
+    ));
+    zoi_home(&["rollback"]).expect_err("nothing to go back to");
+    zoi_home(&["apply"]).expect("apply");
+    home.write("dots/a", "two");
+    home.declare(&format!(
+        "packages({{ '{other}' }}) env({{ B = '1' }})
+        dotfiles({{ a = {{ source = '~/dots/a', copy = true }} }})"
+    ));
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(home.read("a"), "two");
+    assert_eq!(installed(), ["other"]);
+    // Its source is gone from the repository since.
+    fs::remove_file(home.path("dots/a")).expect("rm");
+
+    zoi_home(&["rollback", "1", "--dry-run"]).expect("preview");
+    assert_eq!(home.read("a"), "two");
+    zoi_home(&["rollback", "1"]).expect("back");
+    assert_eq!(home.read("a"), "one hunter2");
+    assert_eq!(home.read("b"), "b");
+    assert_eq!(installed(), ["tool"]);
+    assert!(env_file("env").contains("A='1'"));
+
+    zoi_home(&["rollback"]).expect("forward again");
+    assert_eq!(home.read("a"), "two");
+    assert!(!home.path("b").exists());
+    assert_eq!(installed(), ["other"]);
+    assert!(!env_file("env").contains("A='1'"));
+    zoi_home(&["generations"]).expect("list");
+    zoi_home(&["diff", "1"]).expect("diff");
+
+    let kept = everything(&home.path(".local/state/zoi/home"));
+    assert!(kept.iter().any(|file| file.contains("one {{key}}")));
+    assert!(!kept.iter().any(|file| file.contains("hunter2")));
+}
+
 /// `HERE` is where the repository is, also through a link to the file.
 #[test]
 fn a_repository_brings_its_files() {

@@ -49,7 +49,8 @@ pub enum Kind {
 
 impl Kind {
     /// The sign before the line.
-    fn sign(self) -> char {
+    #[must_use]
+    pub fn sign(self) -> char {
         match self {
             Self::Add => '+',
             Self::Remove => '-',

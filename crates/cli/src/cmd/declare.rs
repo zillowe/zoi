@@ -408,6 +408,7 @@ pub fn run_home(command: DeclareSubcommands, yes: bool) -> Result<()> {
             before: &before,
             changes: &changes
         }),
+        back_to: None,
         replace: false,
         yes
     };

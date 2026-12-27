@@ -208,6 +208,12 @@ impl Store {
         Self { dir }
     }
 
+    /// The folder.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Where the record is.
     #[must_use]
     pub fn path(&self) -> PathBuf {
