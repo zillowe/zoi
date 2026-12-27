@@ -95,6 +95,76 @@ pub(super) fn open(path: &std::path::Path) -> Result<String> {
     take(std::fs::File::open(path)?)
 }
 
+/// The computer that `url` leads to, without a name or password before it:
+/// `https://flathub.org@example.org/` is at `example.org`.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let place = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    place.rsplit('@').next().unwrap_or(place)
+}
+
+/// Whether people would read `title` as that of Flathub, also when it is
+/// written with letters that only look like those.
+fn looks_like_flathub(title: &str) -> bool {
+    let letters: String = title
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            // A dotless i, and Cyrillic and Greek letters.
+            '1' | 'i' | '|' | '\u{131}' | '\u{456}' | '\u{4cf}' | '\u{3b9}' => {
+                'l'
+            }
+            '\u{430}' | '\u{3b1}' => 'a',
+            '\u{442}' | '\u{3c4}' => 't',
+            '\u{4bb}' | '\u{43d}' | '\u{3b7}' => 'h',
+            '\u{3c5}' => 'u',
+            '\u{432}' | '\u{44c}' | '\u{3b2}' => 'b',
+            c => c
+        })
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    letters.contains("flathub")
+}
+
+/// What people see as the title of the remote at `url`, which calls itself
+/// `title`. Only Flathub itself is shown as that; another that says so is
+/// shown by where it is.
+pub(super) fn shown_title(title: &str, url: &str, is_flathub: bool) -> String {
+    if is_flathub || !looks_like_flathub(title) {
+        return title.to_string();
+    }
+    let host = plain(host(url));
+    if host.contains('.') {
+        return host;
+    }
+    let url = plain(url);
+    if url.is_empty() {
+        "Unknown source".to_string()
+    } else {
+        url
+    }
+}
+
+/// `text` with only what the name of a remote can have.
+fn as_name(text: &str) -> String {
+    let name: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(60)
+        .collect();
+    if is_name(&name) {
+        name
+    } else {
+        "source".to_string()
+    }
+}
+
 impl Repo {
     /// Flathub.
     ///
@@ -150,7 +220,7 @@ impl Repo {
             .into_iter()
             .map(|key| plain(of(key)))
             .find(|text| !text.is_empty());
-        Ok(Self {
+        let mut repo = Self {
             title: if title.is_empty() { plain(url) } else { title },
             url: url.to_string(),
             about: about.unwrap_or_default(),
@@ -158,7 +228,9 @@ impl Repo {
             source: source.to_string(),
             text: kept,
             suggested: None
-        })
+        };
+        repo.title = shown_title(&repo.title, url, repo.is_flathub());
+        Ok(repo)
     }
 
     /// The remote that the file of an application tells of in `values`, to
@@ -187,8 +259,7 @@ impl Repo {
         }
         // The title in there is that of the application.
         let url = values.get("Url").copied().unwrap_or_default();
-        let host = url.split('/').nth(2).unwrap_or(url);
-        text = format!("{text}Title={host}\n");
+        text = format!("{text}Title={}\n", host(url));
         let repo = Self::read(&text, source)?;
         if repo.is_flathub() {
             return Self::flathub();
@@ -224,7 +295,8 @@ impl Repo {
     }
 
     /// A name for the remote that is not among `taken`: that of the file, as
-    /// everyone calls it.
+    /// everyone calls it. Only Flathub itself is called `flathub`, as what
+    /// is installed from that in a terminal has to be from there.
     #[must_use]
     pub fn name(&self, taken: &[&str]) -> String {
         let file = self.source.split(['?', '#']).next().unwrap_or_default();
@@ -232,22 +304,16 @@ impl Repo {
         let stem = self.suggested.as_deref().unwrap_or_else(|| {
             file.strip_suffix(".flatpakrepo").unwrap_or(file)
         });
-        let name: String = stem
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_') {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .take(60)
-            .collect();
-        let name = if is_name(&name) {
-            name
-        } else {
-            "source".into()
+        let is_free = |name: &str| {
+            self.is_flathub() || !name.eq_ignore_ascii_case("flathub")
         };
+        let mut name = as_name(stem);
+        if !is_free(&name) {
+            name = as_name(host(&self.url));
+        }
+        if !is_free(&name) {
+            name.push_str("-source");
+        }
         if !taken.contains(&name.as_str()) {
             return name;
         }
@@ -294,6 +360,52 @@ mod tests {
         let other = other.expect("a file");
         assert!(!other.is_flathub());
         assert_eq!(other.name(&[]), "a-b");
+        assert_eq!(other.title, "example.org");
+    }
+
+    #[test]
+    fn only_flathub_is_called_flathub() {
+        let named = |url: &str, file: &str| {
+            let text =
+                FLATHUB_FILE.replace("https://dl.flathub.org/repo/", url);
+            let repo = Repo::read(&text, &format!("/tmp/{file}.flatpakrepo"));
+            repo.expect("a file").name(&[])
+        };
+        for file in ["flathub", "Flathub", "FLATHUB"] {
+            assert_eq!(named("https://example.org/a/", file), "example.org");
+        }
+        let hidden = "https://flathub@example.org/";
+        assert_eq!(named(hidden, "flathub"), "example.org");
+        assert_eq!(named("https://flathub/", "flathub"), "flathub-source");
+        // Flathub's other one is known by this name.
+        let beta = "https://dl.flathub.org/beta-repo/";
+        assert_eq!(named(beta, "flathub-beta"), "flathub-beta");
+        assert_eq!(named("https://dl.flathub.org/repo/", "flathub"), "flathub");
+        // The address alone does not make it Flathub.
+        let mut repo = Repo::flathub().expect("flathub");
+        repo.keys = vec!["0".repeat(40)];
+        assert_eq!(repo.name(&[]), "dl.flathub.org");
+    }
+
+    #[test]
+    fn only_flathub_is_shown_as_flathub() {
+        let url = "https://flathub.org@apps.example.org/repo/";
+        for title in [
+            "Flathub",
+            "FLATHUB",
+            " Flat-hub (official)",
+            "FIathub",
+            "Fl\u{430}thub",
+            "Flat\u{200b}hub"
+        ] {
+            let shown = shown_title(title, url, false);
+            assert_eq!(shown, "apps.example.org", "{title}");
+        }
+        assert_eq!(shown_title("Flathub", url, true), "Flathub");
+        assert_eq!(shown_title("GNOME Nightly", url, false), "GNOME Nightly");
+        let odd = "https://flathub/repo";
+        assert_eq!(shown_title("Flathub", odd, false), odd);
+        assert_eq!(shown_title("flathub", "", false), "Unknown source");
     }
 
     #[test]

@@ -51,7 +51,9 @@ brings with the application by itself is not removed there.
 Since Zoi 1.40.2 Sources has a Flatpak tab with the remotes of *flatpak*. It
 adds Flathub, whose key is part of this program, and others from their
 _.flatpakrepo_ file, telling the fingerprint of their key first. A remote that
-does not sign what it offers can only be added in a terminal. Remotes are
+does not sign what it offers can only be added in a terminal. Only Flathub
+itself gets the name _flathub_ and is shown as Flathub; another remote that
+calls itself that is shown by its address. Remotes are
 turned on and off there, and removed once nothing is installed from them.
 Without *flatpak*, the tab says how to install it.
 

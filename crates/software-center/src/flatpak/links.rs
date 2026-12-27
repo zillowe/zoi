@@ -333,6 +333,12 @@ mod tests {
     fn a_file_says_what_its_source_is_called() {
         let repo = wish("SuggestRemoteName=radio").repo.expect("a remote");
         assert_eq!(repo.name(&[]), "radio");
+        // Whoever installs from flathub in a terminal means Flathub.
+        for name in ["flathub", "FlatHub"] {
+            let repo = wish(&format!("SuggestRemoteName={name}")).repo;
+            let repo = repo.expect("a remote");
+            assert_eq!(repo.name(&[]), "apps.example.org");
+        }
         let wish = wish("Url=https://dl.flathub.org/repo/");
         // With the key that Zoi knows it is Flathub, whatever the file calls
         // it.

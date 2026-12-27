@@ -479,7 +479,7 @@ fn read_remote(line: &str, installation: &Installation) -> Option<Remote> {
     let options: Vec<&str> = cells.next()?.split(',').collect();
     let title = crate::process::plain(cells.next().unwrap_or_default());
     let oci = options.contains(&"oci");
-    Some(Remote {
+    let mut remote = Remote {
         name: name.to_string(),
         title: if matches!(title.as_str(), "" | "-") {
             name.to_string()
@@ -496,7 +496,11 @@ fn read_remote(line: &str, installation: &Installation) -> Option<Remote> {
         // Flatpak does not check signatures of container images.
         signed: !oci && !options.contains(&"no-gpg-verify"),
         oci
-    })
+    };
+    // It can be set up elsewhere, and change its title later.
+    remote.title =
+        repo::shown_title(&remote.title, &remote.url, remote.is_flathub());
+    Some(remote)
 }
 
 /// Reads a line of `flatpak list`, which has no kind in front of the ref.
@@ -681,6 +685,22 @@ mod tests {
         assert!(version("Flatpak 1.9.3").expect("a version") < OLDEST);
         assert!(version("Flatpak 2.0.0").expect("a version") > OLDEST);
         assert_eq!(version("nonsense"), None);
+    }
+
+    #[test]
+    fn a_remote_is_not_shown_as_flathub_when_it_is_another() {
+        let title = |url: &str, options: &str, title: &str| {
+            let line = ["flathub", url, options, title].join("\t");
+            let remote = read_remote(line.trim_end(), &Installation::User);
+            remote.expect("a remote").title
+        };
+        let flathub = "https://dl.flathub.org/repo/";
+        assert_eq!(title(flathub, "user", "Flathub"), "Flathub");
+        let other = "https://apps.example.org/repo/";
+        assert_eq!(title(other, "user", "Flathub"), "apps.example.org");
+        // Without a title it would be shown by its name.
+        assert_eq!(title(other, "user", ""), "apps.example.org");
+        assert_eq!(title(other, "user", "Radio"), "Radio");
     }
 
     #[cfg(unix)]
