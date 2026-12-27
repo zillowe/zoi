@@ -51,6 +51,31 @@ pub fn add_file_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
     Ok(())
 }
 
+/// Records that `source` is to be staged as `destination`. With `follow`, the
+/// name of the function that was called, the content of the file a link leads
+/// to is staged in place of the link.
+fn record_copy(
+    lua: &Lua,
+    source: String,
+    destination: String,
+    follow: Option<&str>
+) -> Result<(), mlua::Error> {
+    let ops_table: Table =
+        if let Ok(t) = lua.globals().get("__ZoiBuildOperations") {
+            t
+        } else {
+            let new_t = lua.create_table()?;
+            lua.globals().set("__ZoiBuildOperations", new_t.clone())?;
+            new_t
+        };
+    let op = lua.create_table()?;
+    op.set("op", "zcp")?;
+    op.set("source", source)?;
+    op.set("destination", destination)?;
+    op.set("follow", follow)?;
+    ops_table.push(op)
+}
+
 /// Adds the `zcp` function to the Lua environment for staging files.
 ///
 /// # Errors
@@ -60,20 +85,7 @@ pub fn add_file_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
 pub fn add_zcp(lua: &Lua) -> Result<(), mlua::Error> {
     let zcp_fn =
         lua.create_function(|lua, (source, destination): (String, String)| {
-            let ops_table: Table =
-                if let Ok(t) = lua.globals().get("__ZoiBuildOperations") {
-                    t
-                } else {
-                    let new_t = lua.create_table()?;
-                    lua.globals().set("__ZoiBuildOperations", new_t.clone())?;
-                    new_t
-                };
-            let op = lua.create_table()?;
-            op.set("op", "zcp")?;
-            op.set("source", source)?;
-            op.set("destination", destination)?;
-            ops_table.push(op)?;
-            Ok(())
+            record_copy(lua, source, destination, None)
         })?;
     lua.globals().set("zcp", zcp_fn)?;
     Ok(())
@@ -146,6 +158,7 @@ fn is_system_scope(lua: &Lua) -> Result<bool, mlua::Error> {
 /// `zlicense(source [, name])` installs `source` (relative to the build
 /// directory or `${pkgluadir}`) as `/usr/share/licenses/<dir>/<name>` in
 /// system scope, or `${pkgstore}/<name>` otherwise; see `staging_dir_name`.
+/// Of a link, the content of the file it leads to is installed.
 ///
 /// # Errors
 ///
@@ -164,9 +177,7 @@ pub fn add_zlicense(lua: &Lua) -> Result<(), mlua::Error> {
                 format!("${{pkgstore}}/{filename}")
             };
 
-            let zcp: mlua::Function = lua.globals().get("zcp")?;
-            zcp.call::<()>((source, destination))?;
-            Ok(())
+            record_copy(lua, source, destination, Some("zlicense"))
         }
     )?;
     lua.globals().set("zlicense", zlicense_fn)?;
@@ -178,7 +189,8 @@ pub fn add_zlicense(lua: &Lua) -> Result<(), mlua::Error> {
 ///
 /// `zdoc(source [, name])` installs `source` as
 /// `/usr/share/doc/<dir>/<name>` in system scope, or
-/// `${pkgstore}/doc/<name>` otherwise; see `staging_dir_name`.
+/// `${pkgstore}/doc/<name>` otherwise; see `staging_dir_name`. Of a link, the
+/// content of the file it leads to is installed.
 ///
 /// # Errors
 ///
@@ -197,9 +209,7 @@ pub fn add_zdoc(lua: &Lua) -> Result<(), mlua::Error> {
                 format!("${{pkgstore}}/doc/{filename}")
             };
 
-            let zcp: mlua::Function = lua.globals().get("zcp")?;
-            zcp.call::<()>((source, destination))?;
-            Ok(())
+            record_copy(lua, source, destination, Some("zdoc"))
         }
     )?;
     lua.globals().set("zdoc", zdoc_fn)?;
@@ -256,6 +266,14 @@ fn resolve_zman_source(lua: &Lua, source: &str) -> std::path::PathBuf {
     p.to_path_buf()
 }
 
+/// The page in the same directory that the link `file` is another name for
+/// (`bar.1 -> foo.1`), if it is there.
+fn page_beside(file: &Path) -> Option<std::path::PathBuf> {
+    let target = fs::read_link(file).ok()?;
+    let is_name = target.file_name() == Some(target.as_os_str());
+    (is_name && file.exists()).then(|| file.with_file_name(target))
+}
+
 /// Adds the `zman` function to the Lua environment for staging manual pages.
 ///
 /// `zman(source [, section])` stages a man page, or every man page under a
@@ -263,7 +281,9 @@ fn resolve_zman_source(lua: &Lua, source: &str) -> std::path::PathBuf {
 /// the package directory, or `${pkgluadir}/...`). Each page goes to
 /// `man<N>/`, `N` being `section` when given, else the leading digit of the
 /// page's extension (`foo.1`, `bar.5.gz`, `baz.3pm`). A single file without
-/// one goes to `man1`; files in a directory without one are skipped.
+/// one goes to `man1`; files in a directory without one are skipped. Of a
+/// link, the content of the page it leads to is installed, unless it is
+/// another name for a page that is staged beside it.
 ///
 /// # Errors
 ///
@@ -278,8 +298,8 @@ pub fn add_zman(lua: &Lua) -> Result<(), mlua::Error> {
                 .unwrap_or_else(|_| "user".to_string());
 
             let root = resolve_zman_source(lua, &source);
-            // (zcp source as written, man section)
-            let mut pages: Vec<(String, String)> = Vec::new();
+            // (zcp source as written, man section, whether a link is followed)
+            let mut pages: Vec<(String, String, bool)> = Vec::new();
 
             if root.is_dir() {
                 let prefix = source.trim_end_matches('/');
@@ -290,29 +310,33 @@ pub fn add_zman(lua: &Lua) -> Result<(), mlua::Error> {
                     .map(|e| e.path().to_path_buf())
                     .collect();
                 files.sort();
-                for file in files {
-                    let Some(sec) =
-                        section.clone().or_else(|| man_section_of(&file))
-                    else {
+                let section_of = |file: &Path| {
+                    section.clone().or_else(|| man_section_of(file))
+                };
+                for file in &files {
+                    let Some(sec) = section_of(file) else {
                         continue;
                     };
+                    let is_alias = page_beside(file).is_some_and(|page| {
+                        files.contains(&page)
+                            && section_of(&page).as_ref() == Some(&sec)
+                    });
                     let rel = file.strip_prefix(&root).map_err(|e| {
                         mlua::Error::RuntimeError(e.to_string())
                     })?;
                     let rel =
                         utils::with_forward_slashes(&rel.to_string_lossy());
-                    pages.push((format!("{prefix}/{rel}"), sec));
+                    pages.push((format!("{prefix}/{rel}"), sec, !is_alias));
                 }
             } else {
                 let sec = section
                     .clone()
                     .or_else(|| man_section_of(Path::new(&source)))
                     .unwrap_or_else(|| "1".to_string());
-                pages.push((source.clone(), sec));
+                pages.push((source.clone(), sec, true));
             }
 
-            let zcp: mlua::Function = lua.globals().get("zcp")?;
-            for (page, sec) in pages {
+            for (page, sec, follow) in pages {
                 let filename = Path::new(&page)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -327,7 +351,7 @@ pub fn add_zman(lua: &Lua) -> Result<(), mlua::Error> {
                 } else {
                     format!("${{pkgstore}}/man/man{sec}/{filename}")
                 };
-                zcp.call::<()>((page, destination))?;
+                record_copy(lua, page, destination, follow.then_some("zman"))?;
             }
             Ok(())
         }

@@ -116,6 +116,8 @@ Stages a license file for the package. The destination path is determined by the
 - **source**: Path relative to `BUILD_DIR` (for example inside the extracted tarball, `foo-1.0/COPYING`), or use `${pkgluadir}`.
 - **name** (optional): The file name to install it as. Defaults to the source's file name; use it when two licenses share a name (`zlicense("foo-1.0/lib/LICENSE", "LICENSE.lib")`).
 
+Since Zoi 1.40.2, the content of the file is installed when `source` is a symbolic link; one that leads nowhere, or out of the source directory, is an error. See [Links in the Source](./creating-packages#links-in-the-source).
+
 `<dir>` is the package name, or `<name>-<sub>` while packaging a sub-package other than `main` (for example `systemd-libs`), so sub-packages of one package never install the same file.
 
 A package in a nested repository gets the last part of the repository in front: `anthy` in `main/fcitx5` uses `fcitx5-anthy`, and `anthy` in `main/ibus` uses `ibus-anthy`. A name that already starts with it (`gnome-shell` in `main/gnome`) stays as it is.
@@ -130,7 +132,7 @@ Stages a documentation file for the package. The destination path is determined 
 - **source**: Path relative to `BUILD_DIR`, or use `${pkgluadir}`.
 - **name** (optional): The file name to install it as; defaults to the source's file name.
 
-`<dir>` follows the same rule as `zlicense`.
+`<dir>` follows the same rule as `zlicense`, and so does a `source` that is a symbolic link.
 
 ### `zman(source, [section])`
 
@@ -143,6 +145,8 @@ The destination path is determined by the installation scope:
 
 - **source**: Path to a file or directory relative to `BUILD_DIR` (falling back to the package directory, as `zcp` does), or use `${pkgluadir}`.
 - **section**: (Optional) The manual section (1-9), applied to every page. If omitted, each page's section comes from the leading digit of its extension, also when compressed: `foo.1` goes to `man1`, `bar.5.gz` to `man5`, `baz.3pm` to `man3`. A single file without one goes to `man1`; in a directory, files without one (a `Makefile`, say) are skipped.
+
+A page that is a symbolic link is followed as for `zlicense`, except in a directory where it is another name for a page beside it (`bar.1 -> foo.1`): that stays a link.
 
 ### `zshell(source, shell)`
 

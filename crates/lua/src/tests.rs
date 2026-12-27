@@ -95,6 +95,55 @@ fn staging_locations_are_unavailable_before_package() {
     assert_eq!(store, staging.join("pkgstore").to_string_lossy());
 }
 
+/// A link that is another name for a page beside it stays one; of every other
+/// link, the page it leads to is staged.
+#[cfg(unix)]
+#[test]
+fn zman_keeps_only_links_to_pages_beside_them() {
+    use std::os::unix::fs::symlink;
+
+    let build = tempfile::tempdir().expect("tempdir");
+    let man = build.path().join("man");
+    fs::create_dir_all(&man).expect("mkdir");
+    fs::write(man.join("foo.1"), "a").expect("write");
+    fs::write(build.path().join("shared.1"), "b").expect("write");
+    for (target, link) in [
+        ("foo.1", "alias.1"),
+        ("foo.1", "other.5"),
+        ("../shared.1", "far.1"),
+        ("gone.1", "lost.1"),
+        ("loop.1", "loop.1")
+    ] {
+        symlink(target, man.join(link)).expect("symlink");
+    }
+    let staging = build.path().join("staging");
+    let lua = env(build.path(), Some(&staging));
+    lua.load(r#"zman("man") zman("man/alias.1") zcp("man/alias.1", "x")"#)
+        .exec()
+        .expect("zman");
+
+    let ops: Table = lua.globals().get("__ZoiBuildOperations").expect("ops");
+    let followed: Vec<(String, bool)> = ops
+        .sequence_values::<Table>()
+        .map(|op| {
+            let op = op.expect("op");
+            let by: Option<String> = op.get("follow").expect("follow");
+            (op.get("source").expect("source"), by.is_some())
+        })
+        .collect();
+    let expected = [
+        ("man/alias.1", false),
+        ("man/far.1", true),
+        ("man/foo.1", true),
+        ("man/loop.1", true),
+        ("man/lost.1", true),
+        ("man/other.5", true),
+        ("man/alias.1", true),
+        ("man/alias.1", false)
+    ];
+    assert_eq!(followed, expected.map(|(page, by)| (page.to_string(), by)));
+}
+
 /// `zman` walks a directory recursively, resolved against the build
 /// directory, and files each page by its own section.
 #[test]

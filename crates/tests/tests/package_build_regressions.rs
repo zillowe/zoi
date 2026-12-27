@@ -378,6 +378,172 @@ zchown("${usrroot}/etc/t6.conf", "nobody-such-user", "wheel")
     assert_eq!(owner_of("${usrroot}/etc/other.conf"), (None, None));
 }
 
+/// Stages what `code` records for the system scope, from `build` into
+/// `build/staging`.
+#[cfg(unix)]
+fn stage(build: &Path, code: &str) -> Result<PathBuf, String> {
+    let staging = build.join("staging");
+    let _ = fs::remove_dir_all(&staging);
+    let lua = mlua::Lua::new();
+    zoi::pkg::lua::functions::setup_lua_environment(
+        &lua,
+        "linux-amd64",
+        Some("1.0.0"),
+        None,
+        None,
+        build.to_str(),
+        staging.to_str(),
+        None,
+        Some(zoi::pkg::types::Scope::System),
+        Some("source"),
+        true
+    )
+    .expect("setup");
+    let pkg = lua.create_table().expect("table");
+    pkg.set("name", "demo").expect("name");
+    lua.globals().set("PKG", pkg).expect("PKG");
+    lua.load(code).exec().expect("operations");
+    zoi::pkg::package::build::process_build_operations(
+        &lua,
+        "",
+        build.to_str().expect("utf-8"),
+        build,
+        &staging,
+        true
+    )
+    .map(|_| staging)
+    .map_err(|e| e.to_string())
+}
+
+/// Of a license, document or page that is a link, the content is installed
+/// under the name asked for: the link would lead nowhere in the package.
+#[cfg(unix)]
+#[test]
+fn links_are_staged_as_what_they_lead_to() {
+    use std::os::unix::fs::symlink;
+
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    let src = build.join("src");
+    fs::create_dir_all(src.join("LICENSES")).expect("mkdir");
+    fs::write(src.join("LICENSES/LGPL.txt"), "lgpl").expect("write");
+    symlink("LICENSES/LGPL.txt", src.join("COPYING")).expect("symlink");
+    // A link to a link, and an absolute one.
+    symlink("COPYING", src.join("LICENSE")).expect("symlink");
+    symlink(src.join("COPYING"), src.join("README")).expect("symlink");
+
+    let staging = stage(
+        &build,
+        r#"
+zlicense("src/COPYING")
+zlicense("src/LICENSE", "LICENSE.demo")
+zdoc("src/README")
+zman("src/LICENSE", "7")
+zcp("src/COPYING", "${usrroot}/copy")
+"#
+    )
+    .expect("staged");
+    let root = staging.join("usrroot");
+    for path in [
+        "usr/share/licenses/demo/COPYING",
+        "usr/share/licenses/demo/LICENSE.demo",
+        "usr/share/doc/demo/README",
+        "usr/share/man/man7/LICENSE"
+    ] {
+        let path = root.join(path);
+        assert!(!path.is_symlink(), "{}", path.display());
+        assert_eq!(fs::read_to_string(&path).expect("read"), "lgpl");
+    }
+    // `zcp` copies a link as it is.
+    assert_eq!(
+        fs::read_link(root.join("copy")).expect("a link"),
+        Path::new("LICENSES/LGPL.txt")
+    );
+}
+
+/// A link that leads nowhere, or to a file of the computer the package is
+/// built on, fails the build and says so.
+#[cfg(unix)]
+#[test]
+fn links_out_of_the_source_are_refused() {
+    use std::os::unix::fs::symlink;
+
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    fs::create_dir_all(build.join("src")).expect("mkdir");
+    fs::write(tmp.path().join("secret"), "secret").expect("write");
+    let secret = tmp.path().join("secret");
+    symlink("LICENSES/gone.txt", build.join("src/GONE")).expect("symlink");
+    symlink("LOOP", build.join("src/LOOP")).expect("symlink");
+    symlink("../../secret", build.join("src/UP")).expect("symlink");
+    symlink(&secret, build.join("src/ABSOLUTE")).expect("symlink");
+    symlink("UP", build.join("src/TWICE")).expect("symlink");
+
+    for by in ["zlicense", "zdoc", "zman"] {
+        for (file, why) in [
+            (
+                "GONE",
+                "is a link to 'LICENSES/gone.txt', which does not exist"
+            ),
+            ("LOOP", "which cannot be followed"),
+            ("UP", "which is out of the source directory"),
+            ("ABSOLUTE", "which is out of the source directory"),
+            ("TWICE", "which is out of the source directory")
+        ] {
+            let error = stage(&build, &format!(r#"{by}("src/{file}")"#))
+                .expect_err("refused");
+            assert!(error.starts_with(&format!("{by}: ")), "{error}");
+            assert!(error.contains(why), "{error}");
+        }
+    }
+}
+
+/// In a directory of licenses, links that also work in the package stay
+/// links, and the others are followed.
+#[cfg(unix)]
+#[test]
+fn a_directory_of_licenses_has_no_dangling_links() {
+    use std::os::unix::fs::symlink;
+
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let build = tmp.path().join("build");
+    let dir = build.join("src/LICENSES");
+    fs::create_dir_all(dir.join("old")).expect("mkdir");
+    fs::write(build.join("src/COPYING"), "gpl").expect("write");
+    fs::write(dir.join("MIT.txt"), "mit").expect("write");
+    symlink("../MIT.txt", dir.join("old/MIT")).expect("symlink");
+    symlink("../COPYING", dir.join("GPL.txt")).expect("symlink");
+    // Leaves the directory, by its name, and comes back to it.
+    symlink("../LICENSES/MIT.txt", dir.join("X11.txt")).expect("symlink");
+
+    let staging = stage(&build, r#"zlicense("src/LICENSES")"#).expect("staged");
+    let there = staging.join("usrroot/usr/share/licenses/demo/LICENSES");
+    assert!(there.join("old/MIT").is_symlink());
+    for (file, text) in
+        [("old/MIT", "mit"), ("GPL.txt", "gpl"), ("X11.txt", "mit")]
+    {
+        let text_there = fs::read_to_string(there.join(file)).expect("read");
+        assert_eq!(text_there, text, "{file}");
+    }
+    assert!(!there.join("GPL.txt").is_symlink());
+    assert!(!there.join("X11.txt").is_symlink());
+
+    symlink("missing", dir.join("GONE")).expect("symlink");
+    let error =
+        stage(&build, r#"zlicense("src/LICENSES")"#).expect_err("refused");
+    assert!(error.contains("which does not exist"), "{error}");
+    // Documentation may link to what other packages install.
+    stage(&build, r#"zdoc("src/LICENSES")"#).expect("staged");
+    fs::remove_file(dir.join("GONE")).expect("remove");
+    symlink("..", dir.join("UP")).expect("symlink");
+    let error =
+        stage(&build, r#"zlicense("src/LICENSES")"#).expect_err("refused");
+    assert!(error.contains("is a link to a directory out of"), "{error}");
+}
+
 /// `zcp` cannot stage to `${applications}` (nothing installs from there):
 /// it is refused instead of creating a directory named after it.
 #[test]

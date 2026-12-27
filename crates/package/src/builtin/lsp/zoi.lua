@@ -312,12 +312,14 @@ function zcp(source, destination) end
 --- Stages a license file: /usr/share/licenses/<pkg>/<name> in system scope
 --- (<pkg>-<sub> for a sub-package other than "main", <parent>-<pkg> in a
 --- nested repository <repo>/<parent>), else ${pkgstore}/<name>.
+--- Of a link, the content of the file it leads to is installed.
 ---@param source string Path relative to BUILD_DIR or ${pkgluadir}.
 ---@param name? string File name to install it as (default: the source's).
 function zlicense(source, name) end
 
 --- Stages a documentation file: /usr/share/doc/<pkg>/<name> in system scope
 --- (named as for zlicense), else ${pkgstore}/doc/<name>.
+--- Of a link, the content of the file it leads to is installed.
 ---@param source string Path relative to BUILD_DIR or ${pkgluadir}.
 ---@param name? string File name to install it as (default: the source's).
 function zdoc(source, name) end
@@ -325,6 +327,7 @@ function zdoc(source, name) end
 --- Stages a manual page for the package.
 --- If scope is system, it is copied to /usr/share/man/man{section}/{filename}.
 --- Otherwise, it is copied to ${pkgstore}/man/man{section}/{filename}.
+--- Links are followed, except to a page beside them in a directory.
 ---@param source string Path relative to BUILD_DIR or ${pkgluadir}.
 ---@param section string? Optional manual section (1-9). If omitted, it's inferred from extension.
 function zman(source, section) end

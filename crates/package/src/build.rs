@@ -325,15 +325,105 @@ pub fn resolve_staging_dest(dest: &str) -> Result<String> {
     Ok(resolved)
 }
 
+/// Follows links to the files they lead to, for the functions that install
+/// the content of a file and not a link.
+struct Follow<'a> {
+    /// The function that was called, for messages.
+    by: &'a str,
+    /// The directory a link may not lead out of.
+    root: PathBuf
+}
+
+impl<'a> Follow<'a> {
+    /// For what `by` was given as `source`: links may lead anywhere in the
+    /// one of `roots` that `source` is in, else in its own directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory of `source` cannot be read.
+    fn new(by: &'a str, source: &Path, roots: &[&Path]) -> Result<Self> {
+        let dir = source.parent().unwrap_or(source);
+        let dir = dir.canonicalize().map_err(|e| {
+            anyhow!("{by}: could not read '{}': {e}", dir.display())
+        })?;
+        let root = roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .filter(|root| dir.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .unwrap_or(dir);
+        Ok(Self { by, root })
+    }
+
+    /// What the link `link` leads to in the end.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if that is nothing, or out of [`Self::root`]: a
+    /// source could otherwise get any file of the computer it is built on
+    /// into the package.
+    fn target(&self, link: &Path) -> Result<PathBuf> {
+        let target = fs::read_link(link)?;
+        let what = format!(
+            "{}: '{}' is a link to '{}'",
+            self.by,
+            link.display(),
+            target.display()
+        );
+        let real = link.canonicalize().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow!("{what}, which does not exist")
+            } else {
+                anyhow!("{what}, which cannot be followed: {e}")
+            }
+        })?;
+        if !real.starts_with(&self.root) {
+            return Err(anyhow!(
+                "{what}, which is out of the source directory '{}'",
+                self.root.display()
+            ));
+        }
+        Ok(real)
+    }
+}
+
+/// Whether the link at `link`, a path in the directory `tree`, also leads to
+/// the same when that directory is somewhere else.
+fn stays_in(tree: &Path, link: &Path) -> bool {
+    let (Ok(rel), Ok(target)) = (link.strip_prefix(tree), fs::read_link(link))
+    else {
+        return false;
+    };
+    // How deep in the tree the target is, on every step to it.
+    let mut depth = rel.components().count().saturating_sub(1);
+    for part in target.components() {
+        match part {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return false
+        }
+    }
+    match (tree.canonicalize(), link.canonicalize()) {
+        (Ok(tree), Ok(end)) => end.starts_with(tree),
+        _ => false
+    }
+}
+
 /// Copies the directory `source` into the staging area as `dest`, symlinks
-/// as they are.
+/// as they are. With `follow`, that is only done with those that also work
+/// there; of others, the file they lead to is copied.
 ///
 /// # Errors
 ///
 /// Returns an error if anything in it cannot be read or copied: skipping a
 /// file (a full disk, a missing permission) would package an incomplete
 /// tree as if it were whole.
-fn copy_staged_tree(source: &Path, dest: &Path) -> Result<()> {
+fn copy_staged_tree(
+    source: &Path,
+    dest: &Path,
+    follow: Option<&Follow<'_>>
+) -> Result<()> {
     for entry in WalkDir::new(source) {
         let entry = entry.map_err(|e| anyhow!("zcp: {e}"))?;
         let target = dest.join(entry.path().strip_prefix(source)?);
@@ -344,7 +434,24 @@ fn copy_staged_tree(source: &Path, dest: &Path) -> Result<()> {
                 target.display()
             )
         };
-        let kind = entry.path().symlink_metadata().map_err(failed)?.file_type();
+        let mut kind =
+            entry.path().symlink_metadata().map_err(failed)?.file_type();
+        let mut from = entry.path().to_path_buf();
+        if let Some(follow) = follow
+            && kind.is_symlink()
+            && !stays_in(source, entry.path())
+        {
+            from = follow.target(entry.path())?;
+            kind = from.symlink_metadata().map_err(failed)?.file_type();
+            if kind.is_dir() {
+                return Err(anyhow!(
+                    "{}: '{}' is a link to a directory out of '{}'",
+                    follow.by,
+                    entry.path().display(),
+                    source.display()
+                ));
+            }
+        }
         if kind.is_dir() {
             fs::create_dir_all(&target).map_err(failed)?;
             continue;
@@ -361,7 +468,7 @@ fn copy_staged_tree(source: &Path, dest: &Path) -> Result<()> {
             if target.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
                 fs::remove_file(&target).map_err(failed)?;
             }
-            fs::copy(entry.path(), &target).map_err(failed)?;
+            fs::copy(&from, &target).map_err(failed)?;
         } else {
             eprintln!(
                 "{} zcp: leaving out '{}', which is a socket, pipe or device",
@@ -418,6 +525,8 @@ pub fn process_build_operations(
                     let destination: String = op
                         .get("destination")
                         .map_err(|e| anyhow!(e.to_string()))?;
+                    let follow: Option<String> =
+                        op.get("follow").map_err(|e| anyhow!(e.to_string()))?;
 
                     let mut source_path = if source.contains("${pkgluadir}") {
                         Path::new(
@@ -428,8 +537,11 @@ pub fn process_build_operations(
                         build_dir_path.join(&source)
                     };
 
-                    if !source_path.exists() && !source.contains("${pkgluadir}")
-                    {
+                    // A link that leads nowhere is there, for those who
+                    // are to follow it.
+                    let is_there = source_path.exists()
+                        || (follow.is_some() && source_path.is_symlink());
+                    if !is_there && !source.contains("${pkgluadir}") {
                         let fallback = Path::new(pkg_lua_dir_str).join(&source);
                         if fallback.exists() {
                             source_path = fallback;
@@ -450,7 +562,9 @@ pub fn process_build_operations(
 
                     let dest_path = target_staging_dir.join(&dest_rel);
 
-                    let source_metadata = match source_path.symlink_metadata() {
+                    let mut source_metadata = match source_path
+                        .symlink_metadata()
+                    {
                         Ok(m) => m,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             return Err(anyhow!(
@@ -468,8 +582,33 @@ pub fn process_build_operations(
                         }
                     };
 
+                    let follow = follow
+                        .as_deref()
+                        .map(|by| {
+                            let roots = [
+                                build_dir_path,
+                                Path::new(pkg_lua_dir_str),
+                                target_staging_dir
+                            ];
+                            Follow::new(by, &source_path, &roots)
+                        })
+                        .transpose()?;
+                    if let Some(follow) = &follow
+                        && source_metadata.is_symlink()
+                    {
+                        source_path = follow.target(&source_path)?;
+                        source_metadata = source_path.symlink_metadata()?;
+                    }
+
                     if source_metadata.is_dir() {
-                        copy_staged_tree(&source_path, &dest_path)?;
+                        // A directory of documentation can have links to
+                        // what other packages install.
+                        let follow = follow.filter(|f| f.by == "zlicense");
+                        copy_staged_tree(
+                            &source_path,
+                            &dest_path,
+                            follow.as_ref()
+                        )?;
                     } else if source_metadata.is_symlink() {
                         if let Some(parent) = dest_path.parent() {
                             fs::create_dir_all(parent)?;

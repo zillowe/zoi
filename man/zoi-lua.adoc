@@ -357,17 +357,21 @@ executed atomically by Zoi, except *zsed* and *zpatch*, which act
 immediately.
 
 *zcp*(_source_, _destination_)::
-  Stage a file or directory into the package. A source that does not
-  exist fails the build.
+  Stage a file or directory into the package, symbolic links as they are.
+  A source that does not exist fails the build.
 
 *zlicense*(_source_, [_name_])::
   Stage a license file into the package license directory,
   _/usr/share/licenses/<pkg>_ in system scope (_<pkg>-<sub>_ for a
-  sub-package other than _main_). _name_ renames the file.
+  sub-package other than _main_). _name_ renames the file. If _source_ is
+  a symbolic link, the content of the file it leads to is installed (since
+  Zoi 1.40.2); a link that leads nowhere, or out of the source directory,
+  fails the build. In a directory, links that work inside it are kept.
 
 *zdoc*(_source_, [_name_])::
   Stage a documentation file, into _/usr/share/doc/<pkg>_ (or
-  _<pkg>-<sub>_) in system scope. _name_ renames the file.
+  _<pkg>-<sub>_) in system scope. _name_ renames the file. A _source_
+  that is a link is followed as for *zlicense*.
 
 *zman*(_source_, [_section_])::
   Stage a manual page, or every page under a directory (recursively).
@@ -375,6 +379,8 @@ immediately.
   `${pkgluadir}/...`). Without _section_, each page goes to `man<N>` from
   the leading digit of its extension, also when compressed (`foo.1`,
   `bar.5.gz`, `baz.3pm`); files in a directory without one are skipped.
+  Links are followed as for *zlicense*, but one in a directory that is
+  another name for a page beside it stays a link.
 
 *zshell*(_source_, _shell_)::
   Stage a shell completion file for `bash`, `zsh`, `fish`, or `elvish`.
