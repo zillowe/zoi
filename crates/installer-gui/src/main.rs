@@ -1,5 +1,5 @@
-//! `zoios-installer-gui`: install a `ZoiOS` distribution (Parlex Linux
-//! unless another is configured) from its live system, graphically.
+//! `zoios-installer-gui`: install a `ZoiOS` distribution from its live
+//! system, graphically.
 
 use std::process::ExitCode;
 

@@ -1538,7 +1538,7 @@ mod tests {
 
     #[test]
     fn what_is_not_published_yet_is_left_out() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         config.toggle_app_group("graphics");
@@ -1546,7 +1546,7 @@ mod tests {
         config.toggle_hardening("devices");
         config.toggle_hardening("virus-scan");
         let new = [
-            "@main/parlex/apps:virtualization",
+            "@main/example/apps:virtualization",
             "@main/clamav:desktop-scan"
         ];
         let (fewer, left_out) =
@@ -1592,7 +1592,7 @@ mod tests {
 
     #[test]
     fn only_what_is_optional_is_left_out_without_an_archive() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         config.toggle_app_group("graphics");
@@ -1607,7 +1607,7 @@ mod tests {
         assert!(find(&config, true, &[]).expect("all").is_none());
 
         let missing = [
-            "@main/parlex/apps:virtualization",
+            "@main/example/apps:virtualization",
             "@main/clamav:desktop-scan"
         ];
         let (fewer, left_out) = find(&config, true, &missing)
@@ -1652,7 +1652,7 @@ mod tests {
     /// What failed for a passing reason says nothing about the options.
     #[test]
     fn nothing_is_left_out_when_the_check_itself_fails() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         config.toggle_app_group("graphics");
@@ -1675,7 +1675,7 @@ mod tests {
     /// The older check, of the packages' recipes.
     #[test]
     fn a_default_never_ends_without_access_control() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         let set = tempfile::tempdir().expect("tempdir");
         let dir = set.path().to_string_lossy().into_owned();
@@ -1812,7 +1812,7 @@ esac
 
     #[test]
     fn only_groups_nothing_created_are_missing() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         for (name, groups) in
             [("a", ["video", "devs"]), ("b", ["devs", "audio"])]
@@ -1850,7 +1850,7 @@ esac
         let fido2 = dracut_unlock_conf(Unlock::Fido2).expect("fido2");
         assert!(fido2.contains(" fido2 "), "{fido2}");
         // The installed system gets the libraries systemd dlopens.
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let config = InstallConfig::defaults(&distro);
         let layout = Layout {
             unlock: Unlock::Tpm2,
@@ -1905,7 +1905,7 @@ esac
     /// A dry run of a whole installation changes nothing and needs no root.
     #[test]
     fn a_dry_run_shows_the_whole_installation() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -1978,7 +1978,7 @@ esac
     /// Offline, nothing is synced and the build installs from the set.
     #[test]
     fn a_dry_run_installs_offline_from_a_package_set() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -2002,7 +2002,7 @@ esac
             timeout: None,
             uki: false
         });
-        config.offline_packages = Some("LABEL=PARLEX-PKGS/set".to_string());
+        config.offline_packages = Some("LABEL=ZOIOS-PKGS/set".to_string());
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
             ..Default::default()
@@ -2028,9 +2028,9 @@ esac
             .expect("log");
         for step in [
             "Using the offline package set",
-            "would mount the volume labelled PARLEX-PKGS",
+            "would mount the volume labelled ZOIOS-PKGS",
             "$ zoi --yes --accept-advisory all --archives \
-             /run/zoios-installer/pkgs/PARLEX-PKGS/set system distro build \
+             /run/zoios-installer/pkgs/ZOIOS-PKGS/set system distro build \
              --target"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
@@ -2042,7 +2042,7 @@ esac
     /// logical volume activated early. The TPM2 is enrolled too.
     #[test]
     fn a_dry_run_puts_lvm_in_luks() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -2121,7 +2121,7 @@ esac
     /// first boot.
     #[test]
     fn a_dry_run_signs_then_enrolls_keys_then_seals() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -2199,7 +2199,7 @@ esac
     /// inside and signed, and an EFI boot entry for it; no grub-install.
     #[test]
     fn a_dry_run_builds_a_signed_standalone_grub() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -2256,7 +2256,7 @@ esac
             "grub-mkstandalone --format=x86_64-efi",
             "--disable-shim-lock",
             "efibootmgr --create",
-            r"\\\\EFI\\\\parlex\\\\grubx64.efi"
+            r"\\\\EFI\\\\example\\\\grubx64.efi"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
@@ -2271,7 +2271,7 @@ esac
         bootloader: crate::config::Bootloader,
         uefi: bool
     ) -> String {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         let encrypt = disk.encrypt;
         config.disk = Some(DiskConfig::WholeDisk(disk));
@@ -2482,7 +2482,7 @@ esac
     /// partition for its stage 2, a FAT /boot, and `limine bios-install`.
     #[test]
     fn a_dry_run_installs_limine_on_bios() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -2562,7 +2562,7 @@ esac
 
     #[test]
     fn a_failed_installation_runs_its_commands() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let dir = tempfile::tempdir().expect("temporary directory");
         let told = dir.path().join("told");
         let mut config = InstallConfig::defaults(&distro);

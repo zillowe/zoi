@@ -403,7 +403,7 @@ pub fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
         config.profile = "plasma".to_string();
         config.network = Network::NetworkManager;
     }
-    config.hostname = "parlex".to_string();
+    config.hostname = "example".to_string();
     config.timezone = "Europe/Berlin".to_string();
     config.users.push(User {
         name: "alex".to_string(),

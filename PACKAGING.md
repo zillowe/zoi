@@ -169,9 +169,14 @@ The live system's `/etc/os-release` `VERSION` (such as `1.0 Beta`), or else
 its `IMAGE_VERSION` (such as `2026.12.19`), is shown under the logo; the
 distribution's name and logo come from its definition (`name`, `logo`),
 never from the binary. So do the screenshots shown for each profile
-(`screenshots`): the built-in Parlex definition names
-`/usr/share/zoios-installer/screenshots/{plasma,gnome}-*.webp`, which the
-live image provides; pictures it does not have are left out.
+(`screenshots`), files the live image provides; pictures it does not have are
+left out.
+
+Neither installer has a definition built in (since 1.41.0), and neither starts
+without one. Package yours as `/usr/share/zoios-installer/distro.yaml`, with
+the pictures it names, and have the packages of the installers require it, as
+Zoidberg's `@core/zoi:installer` requires `@core/parlex/installer`. `man
+zoios-installer` describes the file.
 
 From a checkout:
 

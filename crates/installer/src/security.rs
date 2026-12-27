@@ -463,7 +463,7 @@ mod tests {
         .expect("script");
         std::fs::set_permissions(&zoi, PermissionsExt::from_mode(0o755))
             .expect("mode");
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         let mut disk = crate::config::WholeDisk::plain("/dev/vda");
         disk.encrypt = true;
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn without_zoi_nothing_is_known() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let config = InstallConfig::defaults(&distro);
         let found = check(
             &distro,

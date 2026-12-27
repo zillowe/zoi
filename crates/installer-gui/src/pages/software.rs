@@ -76,8 +76,7 @@ impl Installer {
                 self.input(
                     "folder",
                     &typed,
-                    "/run/media/PARLEX-PKGS/parlex-set or \
-                     LABEL=PARLEX-PKGS/parlex-set",
+                    "/run/media/ZOIOS-PKGS/set or LABEL=ZOIOS-PKGS/set",
                     false,
                     window,
                     cx

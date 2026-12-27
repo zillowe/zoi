@@ -32,9 +32,10 @@ use zoios_installer_gui::summary::{self, Page};
 use zoios_installer_gui::worker::{LineKind, Message};
 use zoios_installer_gui::{testing, theme};
 
-/// The built-in distribution (Parlex Linux).
+/// The made-up distribution of the installer's tests.
 fn distro() -> Distro {
-    Distro::builtin().expect("the built-in distribution")
+    Distro::parse(include_str!("../../installer/tests/data/distro.yaml"))
+        .expect("the tests' definition parses")
 }
 
 /// How the installer is started: a real installation, not a dry run.

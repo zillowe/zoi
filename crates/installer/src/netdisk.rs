@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn dracut_is_told_the_network_and_the_disks() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.network_disks = parse(BOTH).expect("disks");
         let conf = dracut_conf(&config, Some("pw"));

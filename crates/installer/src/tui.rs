@@ -4722,7 +4722,7 @@ mod tests {
     /// Going from a whole disk to partitions made by hand, and back.
     #[test]
     fn encryption_is_kept_when_the_disk_is_set_up_another_way() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         let details = crate::beside::DiskDetails {
             table: crate::beside::parse_sfdisk(
@@ -4756,7 +4756,7 @@ mod tests {
 
     #[test]
     fn a_profile_chosen_after_the_disk_sets_its_bootloader() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         for (profile, uefi, encrypt, expected) in [
             ("plasma", true, false, Bootloader::Limine),
             ("plasma", false, false, Bootloader::Limine),
@@ -4781,7 +4781,7 @@ mod tests {
 
     #[test]
     fn a_chosen_bootloader_is_kept() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(whole_disk(false));
         config.bootloader = Some(BootloaderConfig {

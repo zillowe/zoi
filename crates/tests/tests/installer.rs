@@ -1,4 +1,4 @@
-//! zoios-installer with a distribution other than Parlex: its definition
+//! zoios-installer with a small distribution: its definition
 //! decides what the installed system gets.
 
 use zoios_installer::config::{

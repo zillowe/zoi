@@ -2,10 +2,11 @@
 //! defaults.
 //!
 //! zoios-installer installs any ZoiOS distribution. What makes one different
-//! from another (Parlex Linux is the built-in one) lives in a YAML file, read
-//! from `--distro`, `/etc/zoios-installer/distro.yaml`,
-//! `/usr/share/zoios-installer/distro.yaml`, or else the built-in Parlex
-//! definition (`distros/parlex.yaml`).
+//! from another lives in a YAML file, read from `--distro`,
+//! `/etc/zoios-installer/distro.yaml` or
+//! `/usr/share/zoios-installer/distro.yaml`, which a package of the
+//! distribution installs (Parlex Linux's is `@core/parlex/installer`). There
+//! is none in the installers: without a file they do not start.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use zoi_system::config::AccessControl;
 use zoi_system::dns::Dns;
 
-/// The Parlex Linux definition, used when no other is found.
-const BUILTIN: &str = include_str!("../distros/parlex.yaml");
+/// The command that installs Parlex Linux's definition, for who has none.
+const INSTALL_PARLEX: &str =
+    "sudo zoi install --scope system @core/parlex/installer";
 
 /// Where a distribution's definition is looked for, in order.
 pub const SEARCH_PATHS: &[&str] = &[
@@ -308,14 +310,11 @@ fn default_keymap() -> String {
 }
 
 impl Distro {
-    /// The built-in definition (Parlex Linux).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the built-in definition does not parse, which the
-    /// tests rule out.
-    pub fn builtin() -> Result<Self> {
-        Self::parse(BUILTIN).context("the built-in distribution definition")
+    /// The made-up distribution of the tests.
+    #[cfg(test)]
+    pub(crate) fn example() -> Self {
+        Self::parse(include_str!("../tests/data/distro.yaml"))
+            .expect("the tests' definition parses")
     }
 
     /// Parses a definition.
@@ -339,26 +338,73 @@ impl Distro {
         Ok(distro)
     }
 
-    /// Loads `path`, or else the first definition in [`SEARCH_PATHS`], or
-    /// else the built-in one. Returns it with where it came from.
+    /// Loads `path`, or else the first definition in [`SEARCH_PATHS`].
+    /// Returns it with where it came from.
     ///
     /// # Errors
     ///
-    /// Returns an error if the definition found cannot be read or parsed.
-    pub fn load(path: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
-        let found = path.map(Path::to_path_buf).or_else(|| {
-            SEARCH_PATHS.iter().map(PathBuf::from).find(|p| p.is_file())
-        });
-        match found {
-            Some(path) => {
-                let text = std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                let distro = Self::parse(&text)
-                    .with_context(|| format!("parsing {}", path.display()))?;
-                Ok((distro, Some(path)))
-            }
-            None => Ok((Self::builtin()?, None))
+    /// Returns an error if there is no definition, which says how to get one,
+    /// or if the one found cannot be read or parsed.
+    pub fn load(path: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let places: Vec<PathBuf> =
+            SEARCH_PATHS.iter().map(PathBuf::from).collect();
+        Self::load_from(path, &places)
+    }
+
+    /// [`Self::load`], looking in `places`.
+    fn load_from(
+        path: Option<&Path>,
+        places: &[PathBuf]
+    ) -> Result<(Self, PathBuf)> {
+        let path = path
+            .or_else(|| {
+                places.iter().map(PathBuf::as_path).find(|p| p.is_file())
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "There is no definition of a distribution to install on \
+                     this system: install your distribution's (for Parlex \
+                     Linux: {INSTALL_PARLEX}), or name a file with --distro \
+                     FILE."
+                )
+            })?;
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let distro = Self::parse(&text)
+            .with_context(|| format!("parsing {}", path.display()))?;
+        Ok((distro, path.to_path_buf()))
+    }
+
+    /// The definition `name` means: a file, or the installed one when its
+    /// `id` is `name` (`parlex`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no such definition, or it cannot be read
+    /// or parsed.
+    pub fn named(name: &str) -> Result<Self> {
+        let places: Vec<PathBuf> =
+            SEARCH_PATHS.iter().map(PathBuf::from).collect();
+        Self::named_from(name, &places)
+    }
+
+    /// [`Self::named`], looking in `places`.
+    fn named_from(name: &str, places: &[PathBuf]) -> Result<Self> {
+        let path = Path::new(name);
+        // No id has a slash or a dot.
+        if path.is_file() || name.contains(['/', '.']) {
+            return Ok(Self::load_from(Some(path), places)?.0);
         }
+        let (distro, source) = Self::load_from(None, places)?;
+        if !distro.id.eq_ignore_ascii_case(name) {
+            return Err(anyhow!(
+                "{} defines '{}', not '{name}': name the file of '{name}' \
+                 with --distro FILE",
+                source.display(),
+                distro.id
+            ));
+        }
+        Ok(distro)
     }
 
     /// What can confine programs in this distribution, its default first;
@@ -548,14 +594,14 @@ mod tests {
 
     #[test]
     fn the_live_systems_desktop_is_suggested() {
-        let mut distro = Distro::builtin().expect("built-in parses");
+        let mut distro = Distro::example();
         let name = |distro: &Distro, running: Option<&str>| {
             distro.suggested_desktop(running).map(|p| p.name.clone())
         };
         for (running, expected) in [
             (Some("KDE"), "plasma"),
             (Some("GNOME"), "gnome"),
-            (Some("parlex:GNOME"), "gnome"),
+            (Some("example:GNOME"), "gnome"),
             (Some("COSMIC"), "plasma"),
             (Some(""), "plasma"),
             (None, "plasma")
@@ -577,10 +623,10 @@ mod tests {
     }
 
     #[test]
-    fn builtin_definition_parses() {
-        let distro = Distro::builtin().expect("built-in parses");
-        assert_eq!(distro.id, "parlex");
-        assert!(distro.base_packages.contains(&"@core/parlex".to_string()));
+    fn a_definition_is_read() {
+        let distro = Distro::example();
+        assert_eq!(distro.id, "example");
+        assert_eq!(distro.base_packages, ["@core/example"]);
         let default = distro.default_profile.clone().expect("a default");
         assert!(distro.profile(&default).is_some());
         assert_ne!(distro.feature("luks"), [] as [std::string::String; 0]);
@@ -590,8 +636,43 @@ mod tests {
     }
 
     #[test]
+    fn without_a_definition_it_says_how_to_get_one() {
+        let dir = tempfile::tempdir().expect("dir");
+        let places = ["etc.yaml", "usr.yaml"].map(|f| dir.path().join(f));
+        for error in [
+            Distro::load_from(None, &places).expect_err("no definition"),
+            Distro::named_from("parlex", &places).expect_err("no definition")
+        ] {
+            let text = format!("{error:#}");
+            for part in ["no definition", INSTALL_PARLEX, "--distro FILE"] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+
+        // The administrator's wins, a file named wins over both.
+        let [etc, usr] = &places;
+        std::fs::write(usr, "name: Usr\nid: usr\n").expect("write");
+        let id = |path| Distro::load_from(path, &places).expect("loads").0.id;
+        assert_eq!(id(None), "usr");
+        std::fs::write(etc, "name: Etc\nid: etc\n").expect("write");
+        assert_eq!(id(None), "etc");
+        assert_eq!(id(Some(usr)), "usr");
+        let gone = dir.path().join("gone.yaml");
+        let error =
+            Distro::load_from(Some(&gone), &places).expect_err("no such file");
+        assert!(format!("{error:#}").contains("gone.yaml"), "{error:#}");
+
+        let named = |name: &str| Distro::named_from(name, &places);
+        assert_eq!(named("ETC").expect("installed").id, "etc");
+        let file = usr.to_string_lossy();
+        assert_eq!(named(&file).expect("a file").id, "usr");
+        let error = named("usr").expect_err("another is installed");
+        assert!(error.to_string().contains("defines 'etc'"), "{error}");
+    }
+
+    #[test]
     fn drivers_follow_the_kernel() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let hardened = Some("linux-hardened");
         let zfs = "@core/linux:zfs";
         assert_eq!(distro.for_kernel(zfs, None), zfs);
@@ -607,7 +688,7 @@ mod tests {
 
     #[test]
     fn app_groups_name_profiles_that_exist() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         assert_ne!(distro.app_groups, [] as [AppGroup; 0]);
         for group in &distro.app_groups {
             assert!(!group.packages.is_empty(), "{}", group.name);
@@ -630,7 +711,7 @@ mod tests {
 
     #[test]
     fn desktop_profiles_are_networked_with_networkmanager() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         for name in ["plasma", "gnome"] {
             let profile = distro.profile(name).expect("a desktop profile");
             assert_eq!(profile.network, Some(ProfileNetwork::Networkmanager));
@@ -649,95 +730,9 @@ mod tests {
         assert!(Distro::parse(bad).is_err());
     }
 
-    /// The user's decision: these four, in the installers and as ISOs.
-    #[test]
-    fn parlex_has_four_profiles() {
-        let distro = Distro::builtin().expect("distro");
-        let names: Vec<&str> =
-            distro.profiles.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["minimal", "server", "plasma", "gnome"]);
-        // Programming is a group of applications, for all of them.
-        for name in names {
-            assert!(
-                distro.app_groups_for(name).any(|g| g.name == "development"),
-                "{name}"
-            );
-        }
-    }
-
-    /// A server is a minimal system with more: what minimal has comes first
-    /// in the file, in the same order.
-    #[test]
-    fn a_server_has_everything_minimal_has() {
-        let distro = Distro::builtin().expect("distro");
-        let minimal = distro.profile("minimal").expect("minimal");
-        let server = distro.profile("server").expect("server");
-        assert!(server.packages.starts_with(&minimal.packages));
-        assert!(server.services.starts_with(&minimal.services));
-        assert!(server.packages.len() > minimal.packages.len());
-        // Firmware: on what runs on real machines for long.
-        let has_fwupd = |profile: &Profile| {
-            let timer = "fwupd-refresh.timer".to_string();
-            (
-                profile.packages.contains(&"@main/fwupd".to_string()),
-                profile.services.contains(&timer)
-            )
-        };
-        assert_eq!(has_fwupd(server), (true, true));
-        assert_eq!(has_fwupd(minimal), (false, false));
-        assert!(server.services.contains(&"sshd.service".to_string()));
-        // Its owner turns it on.
-        assert!(server.packages.contains(&"@main/tailscale".to_string()));
-        assert!(!server.services.iter().any(|s| s.contains("tailscale")));
-        assert_eq!(server.network, minimal.network);
-        assert_eq!(server.kernel_params, minimal.kernel_params);
-        assert_eq!(server.boot_menu, minimal.boot_menu);
-        assert_eq!(server.bootloader, minimal.bootloader);
-    }
-
-    #[test]
-    fn every_profile_has_a_firewall_and_trims_disks() {
-        let distro = Distro::builtin().expect("distro");
-        for profile in &distro.profiles {
-            let name = &profile.name;
-            for unit in ["firewalld.service", "fstrim.timer"] {
-                assert!(profile.services.iter().any(|s| s == unit), "{name}");
-            }
-            // A desktop's collection brings it (@main/parlex/desktop).
-            let brought = profile
-                .packages
-                .iter()
-                .any(|p| p.starts_with("@main/parlex/desktop:"));
-            assert_eq!(brought, profile.desktop.is_some(), "{name}");
-            assert!(
-                brought || profile.packages.contains(&"@main/firewalld".into()),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_profile_guards_its_memory_and_tells_about_updates() {
-        let distro = Distro::builtin().expect("distro");
-        for profile in &distro.profiles {
-            let has = |unit: &str| profile.services.iter().any(|s| s == unit);
-            let name = &profile.name;
-            assert!(has("systemd-oomd.service"), "{name}");
-            // Discover looks for updates itself.
-            assert_eq!(
-                has("zoi-update-notice.timer"),
-                name != "plasma",
-                "{name}"
-            );
-            assert_eq!(has("auditd.service"), name == "server", "{name}");
-            // It listens on the network.
-            assert!(!has("cups-browsed.service"), "{name}");
-        }
-    }
-
     #[test]
     fn desktop_profiles_have_captioned_screenshots() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         for name in ["plasma", "gnome"] {
             let profile = distro.profile(name).expect("a desktop profile");
             assert!(!profile.screenshots.is_empty(), "{name}");
@@ -761,34 +756,14 @@ mod tests {
     }
 
     #[test]
-    fn desktops_boot_quietly_with_a_hidden_menu() {
-        let distro = Distro::builtin().expect("distro");
-        for name in ["plasma", "gnome"] {
-            let profile = distro.profile(name).expect("a desktop profile");
-            assert_eq!(
-                profile.kernel_params,
-                [
-                    "quiet",
-                    "splash",
-                    "loglevel=3",
-                    "rd.udev.log_level=3",
-                    "systemd.show_status=auto",
-                    "vt.global_cursor_default=0"
-                ]
-            );
-            assert!(profile.hides_boot_menu(), "{name}");
-            assert_eq!(
-                profile.bootloader,
-                Some(crate::config::Bootloader::Limine),
-                "{name}"
-            );
-        }
-        for name in ["minimal", "server"] {
-            let profile = distro.profile(name).expect("profile");
-            assert!(profile.kernel_params.is_empty(), "{name}");
-            assert!(!profile.hides_boot_menu(), "{name}");
-            assert_eq!(profile.bootloader, None, "{name}");
-        }
+    fn a_profile_says_how_its_systems_boot() {
+        let distro = Distro::example();
+        let gnome = distro.profile("gnome").expect("gnome");
+        assert!(gnome.hides_boot_menu());
+        assert_eq!(gnome.bootloader, Some(crate::config::Bootloader::Limine));
+        let minimal = distro.profile("minimal").expect("minimal");
+        assert!(!minimal.hides_boot_menu());
+        assert_eq!(minimal.bootloader, None);
         let mut config = crate::config::InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "gnome");
         config.toggle_hardening("signed-drivers");
@@ -810,10 +785,10 @@ mod tests {
 
     #[test]
     fn an_offline_set_holds_every_choice() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let all = distro.offline_packages(&[]).expect("default profile");
         for wanted in [
-            "@core/parlex",
+            "@core/example",
             "@core/linux",
             "@core/btrfs-progs",
             "@core/cryptsetup",

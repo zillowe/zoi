@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn nvidia_driver_only_for_gpus_the_open_modules_support() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let nvidia = [
             "@core/linux:nvidia-open".to_string(),
             "@extra/nvidia-utils".to_string()
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn firmware_follows_the_devices() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let dir = tempfile::tempdir().expect("tempdir");
         for (dev, vendor) in
             [("0000:00:02.0", "0x8086\n"), ("0000:01:00.0", "0x10DE\n")]

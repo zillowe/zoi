@@ -1,5 +1,5 @@
-//! `zoios-installer`: install a `ZoiOS` distribution (Parlex Linux unless
-//! another is configured) from its live system.
+//! `zoios-installer`: install a `ZoiOS` distribution from its live
+//! system.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -76,8 +76,8 @@ struct Args {
     advanced: bool,
 
     /// The distribution definition to use (default:
-    /// /etc/zoios-installer/distro.yaml, /usr/share/zoios-installer/distro.
-    /// yaml, or the built-in Parlex Linux)
+    /// /etc/zoios-installer/distro.yaml, else
+    /// /usr/share/zoios-installer/distro.yaml)
     #[arg(long, value_name = "FILE")]
     distro: Option<PathBuf>,
 
@@ -430,14 +430,16 @@ fn run(mut args: Args) -> Result<()> {
         .clone()
         .or_else(|| std::env::var("ZOI").ok())
         .unwrap_or_else(|| "zoi".to_string());
-    if !args.dry_run && !args.check {
-        zoios_installer::updates::apply(args.updates.as_deref(), &zoi)?;
-    }
     if args.list_disks {
         for disk in disk::list_disks()? {
             println!("{}", disk.describe());
         }
         return Ok(());
+    }
+    // Before anything else: nothing can be installed without it.
+    let (distro, source) = Distro::load(args.distro.as_deref())?;
+    if !args.dry_run && !args.check {
+        zoios_installer::updates::apply(args.updates.as_deref(), &zoi)?;
     }
     if args.config.is_none()
         && !args.no_answers
@@ -457,7 +459,6 @@ fn run(mut args: Args) -> Result<()> {
         args.silent = found.silent;
     }
     let args = &args;
-    let (distro, source) = Distro::load(args.distro.as_deref())?;
     let mut config = match &args.config {
         Some(source) => read_config(source)?,
         None => InstallConfig::defaults(&distro)
@@ -518,11 +519,10 @@ fn run(mut args: Args) -> Result<()> {
     }
     // Once all disks are there.
     zoios_installer::diskname::find(&mut config);
-    let definition = source.as_deref();
     while attempt(
         args,
         &distro,
-        definition,
+        Some(&source),
         &mut config,
         &mut credentials,
         uefi,
@@ -678,6 +678,12 @@ mod tests {
         (config, credentials)
     }
 
+    /// The made-up distribution of the library's tests.
+    fn example() -> Distro {
+        Distro::parse(include_str!("../tests/data/distro.yaml"))
+            .expect("the tests' definition parses")
+    }
+
     #[test]
     fn the_arguments_are_consistent() {
         use clap::CommandFactory as _;
@@ -696,7 +702,7 @@ mod tests {
 
     #[test]
     fn checking_an_answer_file_tells_what_is_wrong() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = example();
         let (mut config, credentials) = answers(&distro);
         check(&distro, &config, &credentials, true, NO_ZOI)
             .expect("nothing wrong");
@@ -716,7 +722,7 @@ mod tests {
 
     #[test]
     fn a_recovery_key_is_not_shown_to_nobody() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = example();
         let (mut config, credentials) = answers(&distro);
         if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
             d.encrypt = true;

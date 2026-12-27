@@ -19,7 +19,7 @@ use serde::Deserialize;
 use crate::run::Runner;
 
 /// The volume label the installer looks for package sets on.
-pub const LABEL: &str = "PARLEX-PKGS";
+pub const LABEL: &str = "ZOIOS-PKGS";
 
 /// A package set's manifest file.
 pub const MANIFEST_FILE: &str = "zoi-offline.json";
@@ -447,7 +447,7 @@ mod tests {
     fn volumes_are_looked_at_but_the_live_system_and_target() {
         let json = r#"{"blockdevices":[
           {"path":"/dev/sda1","label":"PARLEX","fstype":"iso9660","mountpoints":["/run/initramfs/live"]},
-          {"path":"/dev/sdb1","label":"PARLEX-PKGS","fstype":"exfat","mountpoints":[null]},
+          {"path":"/dev/sdb1","label":"ZOIOS-PKGS","fstype":"exfat","mountpoints":[null]},
           {"path":"/dev/sdc1","label":"DATA","fstype":"ext4","mountpoints":["/run/media/live/DATA"]},
           {"path":"/dev/vda2","label":"root","fstype":"btrfs","mountpoints":["/mnt","/mnt/home"]},
           {"path":"/dev/zram0","label":null,"fstype":"swap","mountpoints":["[SWAP]"]}
@@ -467,15 +467,15 @@ mod tests {
     #[test]
     fn specs_name_a_path_or_a_labelled_volume() {
         assert!(valid_spec("/run/media/live/USB/parlex-set"));
-        assert!(valid_spec("LABEL=PARLEX-PKGS"));
-        assert!(valid_spec("LABEL=PARLEX-PKGS/sets/2026-12"));
+        assert!(valid_spec("LABEL=ZOIOS-PKGS"));
+        assert!(valid_spec("LABEL=ZOIOS-PKGS/sets/2026-12"));
         assert!(!valid_spec("LABEL=bad label"));
         assert!(!valid_spec("relative/path"));
         assert!(!valid_spec("/x/../etc"));
         let mut runner = Runner::new(true, None);
         assert_eq!(
-            resolve(&mut runner, "LABEL=PARLEX-PKGS/set").expect("dry run"),
-            PathBuf::from(MOUNT_ROOT).join("PARLEX-PKGS/set")
+            resolve(&mut runner, "LABEL=ZOIOS-PKGS/set").expect("dry run"),
+            PathBuf::from(MOUNT_ROOT).join("ZOIOS-PKGS/set")
         );
     }
 }

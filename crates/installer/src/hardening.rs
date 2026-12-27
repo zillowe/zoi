@@ -208,8 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn parlex_offers_what_suits_the_profile() {
-        let distro = Distro::builtin().expect("distro");
+    fn what_suits_the_profile_is_offered() {
+        let distro = Distro::example();
         for option in &distro.hardening {
             assert!(!option.description.is_empty(), "{}", option.name);
             assert!(
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn the_virus_scan_is_advised_against_with_little_memory() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let scan = distro
             .hardening
             .iter()
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn an_option_made_useless_is_a_problem_until_it_is_off() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         config.toggle_hardening("firewall");
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn another_profile_keeps_the_options_that_suit_it() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         config.toggle_hardening("network");

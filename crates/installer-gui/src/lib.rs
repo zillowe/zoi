@@ -146,7 +146,7 @@ pub struct Args {
 
     /// The distribution definition to use (default:
     /// /etc/zoios-installer/distro.yaml, /usr/share/zoios-installer/distro.
-    /// yaml, or the built-in Parlex Linux)
+    /// yaml)
     #[arg(long, value_name = "FILE")]
     pub distro: Option<PathBuf>,
 
@@ -226,7 +226,7 @@ pub fn prepare(
     let zoi = zoi_program(args);
     let options = Options {
         distro,
-        distro_source: source,
+        distro_source: Some(source),
         advanced: args.advanced,
         dry_run: args.dry_run,
         target: args.target.clone(),
@@ -258,6 +258,9 @@ fn joined(before: Option<String>, text: String) -> String {
 ///
 /// Returns an error if the distribution or a configuration cannot be read.
 pub fn load(args: &Args, answers: bool) -> Result<Loaded> {
+    // Before the answers are looked for on this machine's volumes: nothing can
+    // be installed without it.
+    Distro::load(args.distro.as_deref())?;
     let mut args = args.clone();
     let mut origin = None;
     if !answers {
@@ -307,8 +310,13 @@ pub fn load(args: &Args, answers: bool) -> Result<Loaded> {
 ///
 /// Returns an error if the window cannot be shown.
 pub fn run(args: &Args) -> Result<()> {
+    // Said in the window too, which has no terminal when started from a menu.
+    let missing = Distro::load(args.distro.as_deref()).err();
+    if let Some(e) = &missing {
+        eprintln!("Error: {e:#}");
+    }
     // Before the window: the new installer replaces this one.
-    let outdated = (!args.dry_run)
+    let outdated = (!args.dry_run && missing.is_none())
         .then(|| {
             zoios_installer::updates::apply(
                 args.updates.as_deref(),

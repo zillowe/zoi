@@ -4,9 +4,8 @@
 //! accounts, network and packages in a menu (or reads them from a saved
 //! configuration), then installs: it partitions and formats, writes the new
 //! system's `system.lua`, runs `zoi system distro build` into the mounted
-//! target and installs the bootloader. Parlex Linux is the built-in
-//! distribution; another `ZoiOS` distribution describes itself in a YAML file
-//! ([`distro`]) and uses the same installer.
+//! target and installs the bootloader. What it installs is no part of it: a
+//! `ZoiOS` distribution describes itself in a YAML file ([`distro`]).
 //!
 //! The modules are usable on their own, to script an installation.
 

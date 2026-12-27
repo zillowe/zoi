@@ -400,7 +400,7 @@ mod tests {
             size: "8G".to_string(),
             mounted: Some(dir.path().to_path_buf())
         };
-        let distro = crate::distro::Distro::builtin().expect("distro");
+        let distro = crate::distro::Distro::example();
         let config = InstallConfig::defaults(&distro);
         let credentials = Credentials::default();
         let place = Place::Drive(drive);

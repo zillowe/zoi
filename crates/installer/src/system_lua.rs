@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn an_xbootldr_partition_reaches_the_bootloader_block() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -616,7 +616,7 @@ mod tests {
     fn the_dns_choice_reaches_system_lua() {
         use zoi_system::dns::DnsSetting;
 
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         let name = |name: &str| Some(DnsSetting::Name(name.to_string()));
         assert_eq!(rendered_dns(&config, &distro), name("quad9"));
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn ufw_replaces_firewalld_in_every_profile() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         for profile in &distro.profiles {
             config.profile.clone_from(&profile.name);
@@ -697,7 +697,7 @@ mod tests {
     /// `SELinux` unless another is chosen, whatever the profile.
     #[test]
     fn every_profile_has_selinux_or_what_is_chosen() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         assert_eq!(
             distro.access_controls(),
             [
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn only_services_nothing_else_brings_are_the_user_s() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "server");
         let added = |config: &InstallConfig| {
@@ -752,7 +752,7 @@ mod tests {
     /// A unit's name may leave out `.service`.
     #[test]
     fn an_ssh_server_brings_its_package_however_it_is_named() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "minimal");
         let has_it = |config: &InstallConfig| {
@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn root_s_ssh_keys_need_no_password() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         assert!(!read_back(&config, &distro).users.contains_key("root"));
         config.root_ssh_keys = vec!["ssh-ed25519 AAAA root@desk".to_string()];
@@ -780,7 +780,7 @@ mod tests {
 
     #[test]
     fn privacy_and_security_options_reach_system_lua() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         config.kernel = Some("linux-hardened".to_string());
@@ -794,7 +794,7 @@ mod tests {
         for wanted in [
             "@core/linux/hardened",
             "@core/linux/hardened:nvidia-open",
-            "@main/parlex/hardening:usbguard",
+            "@main/example/hardening:usbguard",
             // Asked for by name: as it is.
             "@core/linux:headers"
         ] {
@@ -823,7 +823,7 @@ mod tests {
     /// The rendered file is a `system.lua` Zoi reads back as configured.
     #[test]
     fn rendered_system_lua_is_what_zoi_reads() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.hostname = "box".to_string();
         config.profile = "server".to_string();
@@ -890,7 +890,7 @@ mod tests {
         assert!(boot.uki);
         assert!(!boot.menu_hidden(), "a server's menu shows");
         for wanted in [
-            "@core/parlex",
+            "@core/example",
             "@core/linux",
             "@core/btrfs-progs",
             "@core/cryptsetup",
@@ -927,7 +927,7 @@ mod tests {
         );
         assert!(read.services.get("iwd.service").is_some_and(|s| s.enable));
         assert_eq!(read.filesystems.len(), 2);
-        // Parlex has SELinux on, and the keys were enrolled.
+        // The distribution has SELinux on, and the keys were enrolled.
         for wanted in
             ["@core/selinux-policy", "@core/sbctl", "@core/sbsigntools"]
         {

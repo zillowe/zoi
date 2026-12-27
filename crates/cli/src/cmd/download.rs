@@ -277,8 +277,8 @@ pub struct DepsRequest {
     /// Resolve for a fresh system of this distribution (`parlex`, `zoios`)
     /// rather than this machine.
     pub for_distro: Option<String>,
-    /// Add what an installation of this distribution may need: `parlex`
-    /// or a distribution definition file.
+    /// Add what an installation of this distribution may need: a definition
+    /// file, or the `id` of the installed definition (`parlex`).
     pub distro: Option<String>,
     /// The profiles of `distro`.
     pub profiles: Vec<String>,
@@ -307,12 +307,7 @@ fn distro_packages(request: &DepsRequest) -> Result<Vec<String>> {
     let Some(name) = &request.distro else {
         return Ok(Vec::new());
     };
-    let distro = if is_zoios_distro(name) {
-        zoios_installer::distro::Distro::builtin()?
-    } else {
-        zoios_installer::distro::Distro::load(Some(std::path::Path::new(name)))?
-            .0
-    };
+    let distro = zoios_installer::distro::Distro::named(name)?;
     let mut packages = distro.offline_packages(&request.profiles)?;
     packages.retain(|package| {
         let optional = distro

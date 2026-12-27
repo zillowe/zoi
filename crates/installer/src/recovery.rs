@@ -361,7 +361,7 @@ mod tests {
             backup_passphrase: Some("other-secret".into()),
             ..Credentials::default()
         };
-        let distro = crate::distro::Distro::builtin().expect("distro");
+        let distro = crate::distro::Distro::example();
         let config = InstallConfig::defaults(&distro);
         let dir = tempfile::tempdir().expect("dir");
         let mut runner = Runner::new(true, Some(dir.path()));

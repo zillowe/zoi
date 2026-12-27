@@ -323,7 +323,7 @@ gui:
 
 # Run the graphical installer (debug); without args, a dry run that changes nothing
 gui-run *args:
-    @{{ SYSTEM_LIBS }}cargo run -p {{ GUI_NAME }} -- {{ if args == "" { "--dry-run" } else { args } }}
+    @{{ SYSTEM_LIBS }}cargo run -p {{ GUI_NAME }} -- {{ if args == "" { "--dry-run --distro crates/installer/tests/data/distro.yaml" } else { args } }}
 
 # Run lints on the graphical installer
 gui-lint:

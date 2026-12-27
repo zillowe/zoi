@@ -2621,7 +2621,7 @@ mod tests {
 
     #[test]
     fn a_complete_configuration_has_no_problems() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (config, credentials) = complete(&distro);
         assert_eq!(
             config.problems(&credentials, &distro, true),
@@ -2631,7 +2631,7 @@ mod tests {
 
     #[test]
     fn problems_are_reported() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, mut credentials) = complete(&distro);
         credentials.encryption_password = None;
         config.users.clear();
@@ -2664,7 +2664,7 @@ mod tests {
     fn configuration_round_trips_through_json() {
         use std::os::unix::fs::PermissionsExt;
 
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (config, credentials) = complete(&distro);
         let dir = tempfile::tempdir().expect("tempdir");
         let (config_path, creds_path) =
@@ -2686,7 +2686,7 @@ mod tests {
 
     #[test]
     fn sealed_credentials_need_their_password() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (config, credentials) = complete(&distro);
         let dir = tempfile::tempdir().expect("tempdir");
         let (_, creds_path) = config
@@ -2716,7 +2716,7 @@ mod tests {
 
     #[test]
     fn values_reaching_commands_are_checked() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         if let Some(DiskConfig::WholeDisk(disk)) = &mut config.disk {
             disk.device = "/dev/sda; rm -rf /".to_string();
@@ -2760,7 +2760,7 @@ mod tests {
 
     #[test]
     fn hibernation_needs_a_swap_file_that_stays_put() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         config.hibernate = true;
         let problems = |config: &InstallConfig| {
@@ -2783,7 +2783,7 @@ mod tests {
 
     #[test]
     fn secure_boot_and_access_control_are_read_and_checked() {
-        let mut distro = Distro::builtin().expect("distro");
+        let mut distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         assert_eq!(config.secure_boot, None);
         assert_eq!(config.access_control(&distro), AccessControl::Selinux);
@@ -2820,11 +2820,11 @@ mod tests {
         assert!(all.contains("does not package AppArmor"), "{all}");
     }
 
-    /// Parlex had a `development` profile until Zoi 1.40.2: its answer files
+    /// Parlex Linux had a `development` profile once: its answer files
     /// are told so, and nothing else that follows from it.
     #[test]
     fn a_profile_that_is_gone_is_told_with_those_there_are() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (config, credentials) = complete(&distro);
         let mut saved = serde_json::to_value(&config).expect("json");
         for (key, value) in [
@@ -2841,7 +2841,7 @@ mod tests {
         assert_eq!(
             read.problems(&credentials, &distro, true),
             [
-                "Parlex Linux has no profile 'development' (it has: minimal, \
+                "Example Linux has no profile 'development' (it has: minimal, \
                  server, plasma, gnome)"
             ]
         );
@@ -2852,7 +2852,7 @@ mod tests {
         assert_eq!(default_swap_gib(0), 1);
         assert_eq!(default_swap_gib(4 * 1024 * 1024 - 100), 4);
         assert_eq!(default_swap_gib(64 * 1024 * 1024), 8);
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         assert_eq!(config.swap_file_gib(1 << 20), None);
         config.swap = Swap::File;
@@ -2873,9 +2873,9 @@ mod tests {
 
     #[test]
     fn tpm2_unlocking_needs_encryption_and_the_distros_support() {
-        let mut distro = Distro::builtin().expect("distro");
+        let mut distro = Distro::example();
         assert!(distro.features.contains_key("fido2"));
-        let tpm2 = distro.features.remove("tpm2").expect("Parlex has TPM2");
+        let tpm2 = distro.features.remove("tpm2").expect("it has TPM2");
         let (mut config, credentials) = complete(&distro);
         if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
             d.unlock = Unlock::Tpm2;
@@ -2896,7 +2896,7 @@ mod tests {
 
     #[test]
     fn zfs_is_kept_from_what_it_cannot_do() {
-        let mut distro = Distro::builtin().expect("distro");
+        let mut distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
             d.filesystem = Filesystem::Zfs;
@@ -2938,7 +2938,7 @@ mod tests {
 
     #[test]
     fn stratis_goes_on_an_array_but_not_on_lvm() {
-        let mut distro = Distro::builtin().expect("distro");
+        let mut distro = Distro::example();
         assert!(Filesystem::offered(&distro).contains(&Filesystem::Stratis));
         let (mut config, credentials) = complete(&distro);
         if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
@@ -2971,7 +2971,7 @@ mod tests {
 
     #[test]
     fn a_drive_encrypts_itself_only_where_it_can() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, mut credentials) = complete(&distro);
         if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
             d.opal = Some(Opal::WithSoftware);
@@ -3000,7 +3000,7 @@ mod tests {
 
     #[test]
     fn the_first_user_can_be_left_to_the_first_start() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, mut credentials) = complete(&distro);
         config.first_boot_user = true;
         let all = config.problems(&credentials, &distro, true).join("\n");
@@ -3027,7 +3027,7 @@ mod tests {
             zram.generator_conf(),
             "[zram0]\nzram-size = 4096\ncompression-algorithm = lzo-rle\n"
         );
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         config.zram = Some(Zram {
             size_gib: Some(0),
@@ -3039,7 +3039,7 @@ mod tests {
 
     #[test]
     fn root_s_ssh_keys_are_checked_and_can_administer() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         config.users.clear();
         config.root_ssh_keys = vec!["not a key".to_string()];
@@ -3063,7 +3063,7 @@ mod tests {
 
     #[test]
     fn another_firewall_needs_the_distros_support() {
-        let mut distro = Distro::builtin().expect("distro");
+        let mut distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         assert!(
             !serde_json::to_string(&config)
@@ -3082,7 +3082,7 @@ mod tests {
 
     #[test]
     fn a_var_partition_is_formatted_and_not_beside_btrfs() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         let part = |n: u8, mount, filesystem, format| ManualPartition {
             partition: format!("/dev/vda{n}"),
@@ -3115,7 +3115,7 @@ mod tests {
 
     #[test]
     fn joining_a_domain_needs_a_password_and_its_dns() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, mut credentials) = complete(&distro);
         config.hostname = "desk-1".to_string();
         config.domain = Some(crate::domain::Domain {
@@ -3137,7 +3137,7 @@ mod tests {
 
     #[test]
     fn installing_beside_needs_uefi() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         let Some(DiskConfig::WholeDisk(disk)) = config.disk.clone() else {
             panic!("a whole disk");
@@ -3162,7 +3162,7 @@ mod tests {
 
     #[test]
     fn raid_sets_are_checked() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         let problems = |config: &InstallConfig| {
             config.problems(&credentials, &distro, true).join("\n")
@@ -3195,7 +3195,7 @@ mod tests {
 
     #[test]
     fn a_sudo_user_without_a_password_is_no_administrator() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (config, mut credentials) = complete(&distro);
         assert!(config.has_administrator(&credentials, &distro));
         // An empty hash locks the account as none does.
@@ -3257,7 +3257,7 @@ mod tests {
 
     #[test]
     fn settings_that_cannot_be_right_are_problems() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (config, credentials) = complete(&distro);
         let problems = |change: &dyn Fn(&mut InstallConfig)| {
             let mut config = config.clone();
@@ -3285,7 +3285,7 @@ mod tests {
 
     #[test]
     fn a_fixed_address_has_to_be_one() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         let mut problems = |address: &str, gateway: &str| {
             config.network = Network::Static(StaticNetwork {
@@ -3308,7 +3308,7 @@ mod tests {
 
     #[test]
     fn the_same_profile_again_keeps_the_network() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         assert_eq!(config.network, Network::NetworkManager);
@@ -3348,7 +3348,7 @@ mod tests {
 
     #[test]
     fn grub_does_not_start_from_thin_volumes() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);
         config.profile = "minimal".to_string();
         if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
@@ -3373,7 +3373,7 @@ mod tests {
 
     #[test]
     fn people_do_not_get_the_accounts_of_the_system() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, mut credentials) = complete(&distro);
         if let Some(user) = config.users.first_mut() {
             user.name = "mail".to_string();
@@ -3389,7 +3389,7 @@ mod tests {
 
     #[test]
     fn what_to_do_after_installing_is_read() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         let text = serde_json::to_string(&config).expect("json");
         assert!(!text.contains("\"after\""), "{text}");
@@ -3411,7 +3411,7 @@ mod tests {
 
     #[test]
     fn desktops_default_to_limine() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let (mut config, _) = complete(&distro);
         let kind = |config: &InstallConfig, uefi| {
             config.default_bootloader(&distro, uefi).kind

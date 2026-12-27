@@ -449,7 +449,8 @@ enum Commands {
 
         /// Also download what an installation of this distribution may need
         /// (base, kernels, the profile, every installer choice, firmware):
-        /// parlex, or a distribution definition file. Implies --for
+        /// a distribution definition file, or the id of the installed one
+        /// (parlex, from @core/parlex/installer). Implies --for
         #[arg(long, value_name = "DISTRO|FILE", requires = "deps")]
         distro: Option<String>,
 

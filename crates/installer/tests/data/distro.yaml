@@ -1,29 +1,16 @@
-# The distribution zoios-installer installs when no other is given: Parlex
-# Linux. Another ZoiOS distribution ships its own file like this one as
-# /usr/share/zoios-installer/distro.yaml (or passes --distro).
+# A made-up distribution with every choice the installers know, for the tests.
+# It is nobody's: what Parlex Linux installs is Zoidberg's
+# core/parlex/installer/files/distro.yaml, tested there.
 
-name: Parlex Linux
-# Used for the bootloader's EFI directory and boot menu entries.
-id: parlex
-# The logo the graphical installer shows (light text, for its dark themes).
-# Its light theme shows the name: there is no logo with dark text yet
-# (logo_light).
-logo: /usr/share/pixmaps/parlex-logo-text-dark.svg
+name: Example Linux
+id: example
+logo: /usr/share/pixmaps/example-logo-text-dark.svg
 
-# Always installed.
 base_packages:
-  - "@core/parlex"
+  - "@core/example"
 
-# Extra registries the live system adds (zoi sync add) before installing;
-# the installed system gets them too. The official registry is always there.
 registries: []
 
-# Parlex has four profiles, in the installers and as ISOs: these two without
-# a desktop, plasma and gnome. All of them are guarded by firewalld: minimal
-# and server with its public zone, which lets in SSH and DHCPv6 only, the
-# desktops with parlex-desktop. chrony keeps the clock with NTS (authenticated
-# time) in all of them; the `ntp` answer enables it. SELinux confines programs
-# in all of them unless AppArmor or none is chosen (see features).
 profiles:
   - name: minimal
     title: Minimal
@@ -33,26 +20,16 @@ profiles:
       - "@main/chrony"
     services:
       - firewalld.service
-      # Stops what uses up the memory before the machine freezes.
       - systemd-oomd.service
-      # Says at login how many updates there are; it installs nothing.
       - zoi-update-notice.timer
-      # TRIM weekly, for SSDs and thin virtual disks (from util-linux).
       - fstrim.timer
-  # Minimal and more: first everything minimal has, in its order (a test
-  # compares them), then what a server adds.
   - name: server
     title: Server
     description: OpenSSH server running at boot, and console tools
     packages:
-      # As minimal.
       - "@main/firewalld"
       - "@main/chrony"
-      # The server's own.
       - "@core/smartmontools"
-      # Firmware updates (sudo fwupdmgr update). It brings what it needs:
-      # polkit, udisks2, which finds the ESP, and its EFI application, which
-      # is signed for Secure Boot like the boot files.
       - "@main/fwupd"
       - "@core/audit"
       - "@core/audit:rules"
@@ -60,47 +37,21 @@ profiles:
       - "@main/htop"
       - "@core/git"
       - "@core/rsync"
-      # What a process has open, and looking into network problems: dig and
-      # host, captured packets, the way to a host, network cards.
       - "@core/lsof"
       - "@core/bind:tools"
       - "@core/tcpdump"
       - "@core/mtr"
       - "@core/ethtool"
-      # Not enabled: it is of use once its owner logs in (tailscale up).
       - "@main/tailscale"
     services:
-      # As minimal.
       - firewalld.service
       - systemd-oomd.service
       - zoi-update-notice.timer
       - fstrim.timer
-      # The server's own.
       - sshd.service
-      # Warns about disks that are about to fail, and logs what matters for
-      # security (logins, privileges, what SELinux refused).
       - smartd.service
       - auditd.service
-      # Fetches what firmware there is; it installs nothing.
       - fwupd-refresh.timer
-  # The desktops, as Fedora's KDE Plasma and Workstation editions install
-  # them (Wayland only). They boot quietly behind Plymouth's splash, which
-  # only shows with `splash`: Fedora's flicker-free boot (`rhgb quiet`,
-  # with which Fedora's kernel logs errors only, level 3, and systemd shows
-  # its status only when a unit is slow or fails), spelled out because
-  # Parlex's kernel has another quiet level; udev's messages stay off the
-  # splash and the console cursor is hidden until the desktop takes over.
-  # Their boot menu is hidden: a key (Esc, Shift) shows it, and so does a
-  # boot that failed. They are networked with NetworkManager, which the
-  # network choice enables, resolving names through systemd-resolved;
-  # chrony keeps the clock (with NTS), kmscon runs on the virtual consoles,
-  # Avahi resolves .local names, and firewalld guards them with the
-  # parlex-desktop zone (SSH, KDE Connect, .local names and the Samba
-  # client only). Discover and GNOME Software notify about updates. They
-  # boot with Limine, on UEFI and BIOS and with an encrypted disk, with the
-  # Parlex theme. Minimal and server show the boot's text and use
-  # systemd-boot on UEFI and, on BIOS, GRUB, or Limine when the disk is
-  # encrypted (GRUB cannot read /boot inside it).
   - name: plasma
     title: KDE Plasma
     desktop: KDE
@@ -110,8 +61,7 @@ profiles:
     boot_menu: hidden
     bootloader: limine
     packages:
-      - "@main/parlex/desktop:plasma"
-    # Shown by the graphical installer, when the live system has them.
+      - "@main/example/desktop:plasma"
     screenshots:
       - image: /usr/share/zoios-installer/screenshots/plasma-desktop.webp
         caption: The Plasma desktop
@@ -121,8 +71,6 @@ profiles:
         caption: Dolphin, the file manager
     services:
       - plasmalogin.service
-      # Plasma Setup on the first boot: language, keyboard and time zone
-      # (it skips creating an account when there is one).
       - plasma-setup.service
       - chronyd.service
       - cronie.service
@@ -133,14 +81,9 @@ profiles:
       - cups.socket
       - power-profiles-daemon.service
       - kmsconvt@.service
-      # Fedora's maintenance timers: TRIM weekly, firmware metadata
-      # (fwupd's LVFS) daily; thermald on Intel CPUs (it skips other
-      # machines).
       - fstrim.timer
       - fwupd-refresh.timer
       - thermald.service
-      # Warnings about failing disks, and stopping what uses up the memory
-      # before the machine freezes.
       - smartd.service
       - systemd-oomd.service
   - name: gnome
@@ -152,8 +95,7 @@ profiles:
     boot_menu: hidden
     bootloader: limine
     packages:
-      - "@main/parlex/desktop:gnome"
-    # Shown by the graphical installer, when the live system has them.
+      - "@main/example/desktop:gnome"
     screenshots:
       - image: /usr/share/zoios-installer/screenshots/gnome-activities.webp
         caption: The Activities overview
@@ -162,7 +104,6 @@ profiles:
       - image: /usr/share/zoios-installer/screenshots/gnome-maps.webp
         caption: Maps
     services:
-      # GDM runs GNOME's first-boot setup itself on a system without users.
       - gdm.service
       - chronyd.service
       - cronie.service
@@ -173,49 +114,37 @@ profiles:
       - cups.socket
       - power-profiles-daemon.service
       - kmsconvt@.service
-      # Fedora's maintenance timers: TRIM weekly, firmware metadata
-      # (fwupd's LVFS) daily; thermald on Intel CPUs (it skips other
-      # machines).
       - fstrim.timer
       - fwupd-refresh.timer
       - thermald.service
-      # Warnings about failing disks, and stopping what uses up the memory
-      # before the machine freezes.
       - smartd.service
       - systemd-oomd.service
-      # GNOME Software tells about updates but does not look for them while
-      # it may not download them by itself.
       - zoi-update-notice.timer
 default_profile: minimal
 
-# Applications to add, each group a collection which can also be installed
-# later (zoi install @main/parlex/apps:graphics).
 app_groups:
   - name: graphics
     title: Drawing and photos
     description: GIMP, Krita, Inkscape and digiKam
-    packages: ["@main/parlex/apps:graphics"]
+    packages: ["@main/example/apps:graphics"]
     profiles: [plasma, gnome]
   - name: video
     title: Video and streaming
     description: Kdenlive, OBS Studio and VLC
-    packages: ["@main/parlex/apps:video"]
+    packages: ["@main/example/apps:video"]
     profiles: [plasma, gnome]
   - name: development
     title: Programming
     description: The build toolchain, Git, CMake, Meson, GDB, Python, Node.js and Neovim
-    packages: ["@main/parlex/apps:development"]
+    packages: ["@main/example/apps:development"]
   - name: containers
     title: Containers
     description: Podman, Distrobox, Toolbx and Skopeo
-    packages: ["@main/parlex/apps:containers"]
+    packages: ["@main/example/apps:containers"]
   - name: virtualization
     title: Virtual machines
     description: Run other systems in a window, with Virtual Machine Manager
-    packages: ["@main/parlex/apps:virtualization"]
-    # What `zoi service enable libvirt` enables: the services start the
-    # machines and networks set to, then stop again until their sockets,
-    # which come along (Also=), are used. Members of wheel may use them.
+    packages: ["@main/example/apps:virtualization"]
     services:
       - virtqemud.service
       - virtnetworkd.service
@@ -227,10 +156,6 @@ app_groups:
       - virtproxyd.socket
     profiles: [plasma, gnome]
 
-# Privacy and security options, all off unless chosen. The settings that cost
-# nothing are on in every installation (@core/filesystem's sysctl file,
-# private Wi-Fi addresses, the kernel's own protections). Each says what it
-# costs; most can be added later (zoi install @main/parlex/hardening:kernel).
 hardening:
   - name: kernel
     title: Stricter kernel settings
@@ -238,7 +163,7 @@ hardening:
       Hides more of the kernel, clears memory when it is freed, and leaves
       out drivers few computers need. Debuggers cannot attach to running
       programs, and crashes leave no memory dump.
-    packages: ["@main/parlex/hardening:kernel"]
+    packages: ["@main/example/hardening:kernel"]
     kernel_params: [init_on_free=1, debugfs=off]
   - name: devices
     title: Protect memory from devices
@@ -263,9 +188,8 @@ hardening:
     description: >-
       Networks cannot recognise the computer, nor learn its name. Hotels and
       offices may ask to log in again each time.
-    packages: ["@main/parlex/hardening:network"]
+    packages: ["@main/example/hardening:network"]
     needs: [networkmanager]
-    # Not a server, whose address has to stay the same.
     profiles: [minimal, plasma, gnome]
   - name: firewall
     title: Let nothing in
@@ -273,14 +197,14 @@ hardening:
       The firewall refuses every connection from other computers. KDE
       Connect, finding printers and shared folders on the network do not
       work.
-    packages: ["@main/parlex/hardening:firewall"]
+    packages: ["@main/example/hardening:firewall"]
     needs: [firewalld, no-ssh-server]
   - name: usbguard
     title: Block new USB devices
     description: >-
       Only the USB devices plugged in at the first start work. Others have
       to be allowed with the usbguard command, a new keyboard too.
-    packages: ["@main/parlex/hardening:usbguard"]
+    packages: ["@main/example/hardening:usbguard"]
     services: [usbguard.service]
   - name: sandbox
     title: Run programs in a sandbox
@@ -288,8 +212,7 @@ hardening:
       Browsers, media players and many other programs only see the files
       and devices they need (Firejail). Some cannot open files in folders
       they do not expect, or work together with other programs.
-    packages: ["@main/parlex/hardening:sandbox"]
-    # Only its members can use Firejail.
+    packages: ["@main/example/hardening:sandbox"]
     groups: [firejail]
     profiles: [plasma, gnome]
   - name: outgoing
@@ -298,17 +221,16 @@ hardening:
       Only programs started with the proxify command, or set to use the
       proxy at 127.0.0.1:8080, reach other computers. Everything else, the
       browser and downloads too, has to be set up for it first.
-    packages: ["@main/parlex/hardening:outgoing"]
-    services: [parlex-outgoing.service, parlex-proxy.service]
+    packages: ["@main/example/hardening:outgoing"]
+    services: [example-outgoing.service, example-proxy.service]
     profiles: [minimal, plasma, gnome]
   - name: audit
     title: Security log
     description: >-
       Keeps a log of logins, uses of administrator rights, changes to
       accounts and what SELinux or AppArmor refused.
-    packages: ["@main/parlex/hardening:audit"]
+    packages: ["@main/example/hardening:audit"]
     services: [auditd.service]
-    # The server has it.
     profiles: [minimal, plasma, gnome]
   - name: notify
     title: Security notifications
@@ -316,7 +238,7 @@ hardening:
       Shows on the desktop when a program was refused something, a service
       failed or a security check found something. Now and then one that does
       not matter.
-    packages: ["@main/parlex/hardening:notify"]
+    packages: ["@main/example/hardening:notify"]
     profiles: [plasma, gnome]
   - name: checkup
     title: Weekly security check
@@ -324,8 +246,8 @@ hardening:
       Looks for files everyone can change, accounts without a password,
       known vulnerabilities and other mistakes. What it finds is in the
       system's log.
-    packages: ["@main/parlex/hardening:checkup"]
-    services: [parlex-checkup.timer]
+    packages: ["@main/example/hardening:checkup"]
+    services: [example-checkup.timer]
   - name: virus-scan
     title: Scan for viruses every day
     description: >-
@@ -337,45 +259,28 @@ hardening:
     min_memory_gib: 4
     profiles: [plasma, gnome]
 
-# What passwords should be: the installers warn about one that is not, and
-# take it all the same.
 passwords:
   min_length: 8
   min_strength: moderate
 
-# Asked for the time zone, when the user agrees (it sees the machine's
-# network address): KDE's service, which Calamares uses.
-geoip_url: https://geoip.kde.org/v1/calamares
+geoip_url: https://example.org/geoip
 
-# Lets the users of a domain the new system joins log in (from realmd).
-domain_logins: /usr/lib/realmd/parlex-logins enable
+domain_logins: /usr/lib/realmd/example-logins enable
 
-# Graphics drivers, installed for the display controllers they match,
-# whatever the firmware choice. NVIDIA's driver: the open kernel modules
-# (built with the kernel) and the user-space driver. The open modules
-# support Turing (GTX 16, RTX 20) and later, device IDs from 0x1e00; older
-# NVIDIA cards keep nouveau and Mesa.
 drivers:
   - vendor: "0x10de"
     min_device: "0x1e00"
     packages: ["@core/linux:nvidia-open", "@extra/nvidia-utils"]
 
-# The kernels to choose from; the installer asks when there are several.
 kernels:
   - name: linux
     description: The latest stable Linux kernel
     packages: ["@core/linux"]
-  # Drivers built with the kernel (NVIDIA's, ZFS) come from the chosen one:
-  # its sub-packages have the same names.
   - name: linux-hardened
     description: The Linux kernel with more protection against attacks, a little slower
     packages: ["@core/linux/hardened"]
 default_kernel: linux
 
-# The packages a choice in the installer needs. Keys the installer knows:
-# ext4, btrfs, xfs, f2fs, zfs, stratis, vfat, luks, lvm, lvm-thin, mdadm, iscsi, nvme, tpm2, fido2, uki, zram, wifi,
-# networkmanager, grub, grub-efi, systemd-boot, limine, sudo, ssh, secureboot,
-# selinux, apparmor, domain.
 features:
   ext4: ["@core/e2fsprogs"]
   btrfs: ["@core/btrfs-progs"]
@@ -386,11 +291,8 @@ features:
   vfat: ["@core/dosfstools"]
   luks: ["@core/cryptsetup"]
   lvm: ["@core/lvm2"]
-  # Checks and repairs thin pools, in the initramfs too.
   lvm-thin: ["@core/thin-provisioning-tools"]
   mdadm: ["@core/mdadm"]
-  # Unlocking LUKS with a TPM2 or a FIDO2 key: the libraries systemd
-  # dlopens, and for dracut's tpm2-tss module its `tpm2` tool.
   tpm2: ["@core/tpm2-tss", "@core/tpm2-tools"]
   fido2: ["@core/libfido2"]
   zram: ["@core/zram-generator"]
@@ -399,33 +301,21 @@ features:
   grub: ["@core/grub"]
   grub-efi: ["@core/grub", "@core/efibootmgr"]
   systemd-boot: ["@core/systemd", "@core/efibootmgr"]
-  # Unified kernel images, built with ukify.
   uki: ["@core/systemd:ukify"]
   limine: ["@core/limine", "@core/efibootmgr"]
-  # The firewall can be ufw instead of the profiles' firewalld.
   firewalld: ["@main/firewalld"]
   ufw: ["@main/ufw"]
   sudo: ["@core/sudo"]
   ssh: ["@core/openssh"]
-  # Secure Boot with the owner's keys: sbctl makes and enrolls them,
-  # sbsigntools signs the bootloaders (with systemd-sbsign, when systemd has
-  # it). The unified kernel images it boots need the uki feature too.
   secureboot: ["@core/sbctl", "@core/sbsigntools"]
-  # SELinux, the default: the policy, the tools for it, and semanage and
-  # audit2allow to change it.
   selinux: ["@core/selinux-policy", "@core/policycoreutils", "@core/policycoreutils:python"]
-  # AppArmor, the other choice: the parser and apparmor.service, and the profiles.
   apparmor: ["@core/apparmor", "@core/apparmor:profiles"]
-  # Disks on the network, attached in the initramfs too.
   iscsi: ["@core/open-iscsi"]
   nvme: ["@core/nvme-cli"]
-  # Joining an Active Directory domain: realmd brings adcli and SSSD.
   domain: ["@main/realmd"]
 
-# Firmware: everything, or what the machine's devices need.
 firmware:
   all: ["@core/linux/firmware"]
-  # PCI vendor IDs (from /sys/bus/pci/devices/*/vendor).
   pci_vendors:
     "0x8086": ["@core/linux/firmware:intel"]
     "0x1002": ["@core/linux/firmware:amdgpu", "@core/linux/firmware:radeon"]
@@ -442,15 +332,13 @@ firmware:
     "0x1077": ["@core/linux/firmware:qlogic"]
     "0x1013": ["@core/linux/firmware:cirrus"]
     "0x104c": ["@core/linux/firmware:ti"]
-  # CPU vendors (vendor_id in /proc/cpuinfo): microcode.
   cpu_vendors:
     AuthenticAMD: ["@core/linux/firmware:amd_ucode"]
     GenuineIntel: ["@core/intel-ucode"]
 
 defaults:
-  hostname: parlex
+  hostname: example
   timezone: UTC
   locale: en_US.UTF-8
   keymap: us
-  # Quad9 over TLS, instead of the servers the network names.
   dns: quad9

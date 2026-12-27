@@ -53,26 +53,29 @@ fn options(distro: Distro) -> Options {
     }
 }
 
-/// The Parlex definition, with its logo from the repository when the
-/// image is not installed here.
+/// The definition `ZOIOS_DISTRO` names, else the made-up distribution of the
+/// installer's tests, with the logo `ZOIOS_LOGO` names when its own is not
+/// installed here.
 fn distro() -> Distro {
-    let mut distro = Distro::builtin().expect("the built-in distribution");
+    let mut distro = match std::env::var_os("ZOIOS_DISTRO") {
+        Some(file) => {
+            Distro::load(Some(Path::new(&file)))
+                .expect("the definition of ZOIOS_DISTRO")
+                .0
+        }
+        None => Distro::parse(include_str!(
+            "../../installer/tests/data/distro.yaml"
+        ))
+        .expect("the tests' definition parses")
+    };
     let installed = distro
         .logo
         .as_deref()
         .is_some_and(|p| Path::new(p).is_file());
     if !installed {
-        let candidates = [
-            std::env::var("ZOIOS_LOGO").unwrap_or_default(),
-            format!(
-                "{}/../../../zoidberg/core/filesystem/files/\
-                 parlexlinux-logo-text-dark.svg",
-                env!("CARGO_MANIFEST_DIR")
-            )
-        ];
-        distro.logo = candidates
-            .into_iter()
-            .find(|p| !p.is_empty() && Path::new(p).is_file());
+        distro.logo = std::env::var("ZOIOS_LOGO")
+            .ok()
+            .filter(|p| Path::new(p).is_file());
     }
     // The profiles' screenshots, from a folder of files named as installed.
     if let Some(dir) = std::env::var_os("ZOIOS_PROFILE_SCREENSHOTS") {
@@ -405,7 +408,7 @@ fn run(dir: PathBuf) {
                 "Creating filesystems",
                 "Mounting at /mnt",
                 "Writing the system configuration",
-                "Installing Parlex Linux",
+                "Installing Example Linux",
                 "Adding the users to their groups",
                 "Setting up Secure Boot",
                 "Generating the initramfs",

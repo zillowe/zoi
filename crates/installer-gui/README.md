@@ -1,7 +1,6 @@
 # zoios-installer-gui
 
-The graphical installer for ZoiOS distributions (Parlex Linux unless
-another is configured). It asks what `zoios-installer` (the TUI) asks, laid
+The graphical installer for ZoiOS distributions, such as Parlex Linux. It asks what `zoios-installer` (the TUI) asks, laid
 out as Calamares and Anaconda lay it out: a sidebar of stages, a summary of
 every choice as tiles (the ones still needed marked **Required**), a detail
 page per choice with Cancel and Done, a review where the disk's name is
@@ -43,7 +42,7 @@ The options are the TUI's:
 | `--creds-decryption-key PASSWORD` | Its password (default `$ZOIOS_CREDS_DECRYPTION_KEY`) |
 | `--dry-run` | Show every step without changing anything |
 | `--advanced` | Also offer LVM, the removable-media path, extra registries and custom commands |
-| `--distro FILE` | The distribution definition (default `/etc/zoios-installer/distro.yaml`, `/usr/share/zoios-installer/distro.yaml`, else Parlex Linux) |
+| `--distro FILE` | The distribution definition (default `/etc/zoios-installer/distro.yaml`, else `/usr/share/zoios-installer/distro.yaml`; without one it does not start) |
 | `--target DIR` | Where the new system is mounted while installing (`/mnt`) |
 | `--zoi PATH` | The zoi binary to run (default `$ZOI`, else `zoi`) |
 | `--save-dir DIR` | Where **Save configuration** writes by default |
@@ -79,7 +78,8 @@ It is a workspace member but not a default member, so `cargo build` at the
 root leaves it out:
 
 ```sh
-cargo run -p zoios-installer-gui -- --dry-run
+cargo run -p zoios-installer-gui -- --dry-run \
+  --distro crates/installer/tests/data/distro.yaml
 cargo test -p zoios-installer-gui
 ```
 
@@ -96,5 +96,7 @@ as Mesa's lavapipe):
 ZOIOS_SCREENS_DIR=/tmp/screens cargo test -p zoios-installer-gui --test screens
 ```
 
-`ZOIOS_PROFILE_SCREENSHOTS` names a folder of profile screenshots to draw,
-with the file names the Parlex definition gives them.
+They show a made-up distribution (`crates/installer/tests/data/distro.yaml`).
+`ZOIOS_DISTRO` names another definition, `ZOIOS_LOGO` a logo for it, and
+`ZOIOS_PROFILE_SCREENSHOTS` a folder of profile screenshots to draw, with the
+file names the definition gives them.

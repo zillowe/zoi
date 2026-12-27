@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn every_disk_of_a_configuration_is_looked_at() {
-        let distro = crate::distro::Distro::builtin().expect("distro");
+        let distro = crate::distro::Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         assert_eq!(names(&mut config), [] as [&mut std::string::String; 0]);
         let mut disk = WholeDisk::plain("/dev/sda");

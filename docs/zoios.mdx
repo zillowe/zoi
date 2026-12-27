@@ -466,7 +466,7 @@ modules/<release>/   modules (.ko, .ko.xz, .ko.zst) for the kernel `uname -r` na
 
 On a volume labelled `ZOIOS-DRV`, both installers find the folder by themselves and ask before loading it. Otherwise name it under **Firmware**, in the configuration (`"drivers": "LABEL=ZOIOS-DRV/laptop"`, or a path) or in the boot options (`zoios.drivers=`). The drivers are loaded before the disks are listed, and copied into the new system, to the `updates` folders the kernel looks in first. Zoi does not rebuild the modules when the kernel is updated, and with Secure Boot on the kernel only loads modules signed with a key it trusts. Drivers run as part of the kernel: only load those you trust.
 
-To install with a newer installer than the live system's, make an [offline package set](#offline-installation) with it (`zoi download --deps --for parlex --db <set> zoi zoios-installer zoios-installer-gui`) and start either installer with `--updates LABEL=PARLEX-PKGS/parlex-set`, or the live system with `zoios.updates=`. Zoi verifies the packages as it does for any installation, and the installer starts again as the new one. When that does not work, the graphical installer goes on as it is and says so in its window.
+To install with a newer installer than the live system's, make an [offline package set](#offline-installation) with it (`zoi download --deps --for parlex --db <set> zoi zoios-installer zoios-installer-gui`) and start either installer with `--updates LABEL=ZOIOS-PKGS/parlex-set`, or the live system with `zoios.updates=`. Zoi verifies the packages as it does for any installation, and the installer starts again as the new one. When that does not work, the graphical installer goes on as it is and says so in its window.
 
 ### Offline installation
 
@@ -476,25 +476,27 @@ Parlex can be installed without a network, from a package set prepared on any ma
 
 ```sh
 # The registries: snapshots with their signatures, indexes, keys.
-zoi sync --output /run/media/$USER/PARLEX-PKGS/parlex-set
+zoi sync --output /run/media/$USER/ZOIOS-PKGS/parlex-set
 
 # Everything a Parlex installation may need, resolved for a fresh Parlex
 # system (not for Fedora): base, kernel, the profile, every installer choice
 # (filesystems, bootloaders, encryption, LVM, RAID, networking), firmware.
+# Parlex's definition says what that is (since Zoi 1.41.0 a package).
+sudo zoi install --scope system @core/parlex/installer
 zoi download --deps --distro parlex --profile server \
-  --db /run/media/$USER/PARLEX-PKGS/parlex-set
+  --db /run/media/$USER/ZOIOS-PKGS/parlex-set
 
 # Anything else you want in the new system, with its dependencies.
-zoi download --deps --for parlex --db /run/media/$USER/PARLEX-PKGS/parlex-set \
+zoi download --deps --for parlex --db /run/media/$USER/ZOIOS-PKGS/parlex-set \
   @main/htop @core/git
 ```
 
-Label the stick's partition `PARLEX-PKGS` (for example `sudo fatlabel /dev/sdX1 PARLEX-PKGS` or `exfatlabel`), and the installer finds the set by itself. Several sets can share one stick: each is its own folder.
+Label the stick's partition `ZOIOS-PKGS` (for example `sudo fatlabel /dev/sdX1 ZOIOS-PKGS` or `exfatlabel`), and the installer finds the set by itself (before Zoi 1.41.0 the label was `PARLEX-PKGS`). Several sets can share one stick: each is its own folder.
 
-**2. Install** from the live system: in `zoios-installer`, choose **Packages from** and the set it found (or type its folder, or `LABEL=PARLEX-PKGS/parlex-set`). The review says the installation is offline and from where. Nothing is synced and the network is never waited for. The same from a saved configuration:
+**2. Install** from the live system: in `zoios-installer`, choose **Packages from** and the set it found (or type its folder, or `LABEL=ZOIOS-PKGS/parlex-set`). The review says the installation is offline and from where. Nothing is synced and the network is never waited for. The same from a saved configuration:
 
 ```json
-{ "offline_packages": "LABEL=PARLEX-PKGS/parlex-set", ... }
+{ "offline_packages": "LABEL=ZOIOS-PKGS/parlex-set", ... }
 ```
 
 ```sh
@@ -504,9 +506,9 @@ zoios-installer --config zoios-install.json --creds zoios-credentials.json --sil
 Or by hand, on any machine with Zoi:
 
 ```sh
-sudo zoi --archives /run/media/live/PARLEX-PKGS/parlex-set \
+sudo zoi --archives /run/media/live/ZOIOS-PKGS/parlex-set \
   system distro build --target /mnt --config ./system.lua
-zoi install --archives /run/media/live/PARLEX-PKGS/parlex-set htop
+zoi install --archives /run/media/live/ZOIOS-PKGS/parlex-set htop
 ```
 
 **The set's layout:**
@@ -554,7 +556,9 @@ Zoi's own releases do not ship it; distributions package it (see `PACKAGING.md`)
 
 ### Other ZoiOS distributions
 
-What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles (each with its packages, services, network, and optionally, since Zoi 1.40.0, `title`, what the simple installation calls it (`KDE Plasma`), and `desktop`, the desktop it installs as `XDG_CURRENT_DESKTOP` names it (`KDE`), which lists it first and suggests it on a live system running that desktop; `kernel_params`, a list added to the kernel command line, `boot_menu: hidden`, and `bootloader`: `systemd-boot`, `grub` or `limine`, the default unless the user picks one; it yields when it cannot boot the machine, so systemd-boot needs UEFI, an encrypted disk gets systemd-boot or Limine instead of GRUB; and `screenshots`, since Zoi 1.39.0 a list of `{image, caption}` with pictures of what the profile installs, WebP, PNG or JPEG files on the live system, which the graphical installer shows and enlarges on a click, leaving out files that do not exist), groups of applications to add to a profile (`app_groups`: a list of `{name, title, description, packages, services, profiles}`), privacy and security options (`hardening`: a list of `{name, title, description, packages, services, groups, kernel_params, min_memory_gib, profiles, needs}`), the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, what passwords should be (`passwords`), a service that names the time zone (`geoip_url`), and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
+What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles (each with its packages, services, network, and optionally, since Zoi 1.40.0, `title`, what the simple installation calls it (`KDE Plasma`), and `desktop`, the desktop it installs as `XDG_CURRENT_DESKTOP` names it (`KDE`), which lists it first and suggests it on a live system running that desktop; `kernel_params`, a list added to the kernel command line, `boot_menu: hidden`, and `bootloader`: `systemd-boot`, `grub` or `limine`, the default unless the user picks one; it yields when it cannot boot the machine, so systemd-boot needs UEFI, an encrypted disk gets systemd-boot or Limine instead of GRUB; and `screenshots`, since Zoi 1.39.0 a list of `{image, caption}` with pictures of what the profile installs, WebP, PNG or JPEG files on the live system, which the graphical installer shows and enlarges on a click, leaving out files that do not exist), groups of applications to add to a profile (`app_groups`: a list of `{name, title, description, packages, services, profiles}`), privacy and security options (`hardening`: a list of `{name, title, description, packages, services, groups, kernel_params, min_memory_gib, profiles, needs}`), the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, what passwords should be (`passwords`), a service that names the time zone (`geoip_url`), and default answers. Both installers read `--distro`, else `/etc/zoios-installer/distro.yaml`, else `/usr/share/zoios-installer/distro.yaml`, which a package of the distribution installs. Parlex Linux's is `@core/parlex/installer`, and its [`distro.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoidberg/-/blob/main/core/parlex/installer/files/distro.yaml) is an example to start from.
+
+Since Zoi 1.41.0 no definition is built in: without a file, the installers say so and stop. `@core/zoi:installer` brings Parlex Linux's. With an installer from Zoi's releases, install it with `sudo zoi install --scope system @core/parlex/installer`, or name a file with `--distro`.
 
 ## Declarative Configuration
 

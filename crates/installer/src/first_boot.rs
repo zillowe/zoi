@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn only_systems_without_a_desktop_ask_on_the_console() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         for (profile, asks) in
             [("plasma", true), ("gnome", true), ("server", false)]
         {

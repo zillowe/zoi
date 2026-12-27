@@ -1074,7 +1074,7 @@ mod tests {
     #[test]
     fn a_shared_esp_lists_the_other_systems() {
         use crate::disk::{MountedFs, OtherLoader};
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let layout = Layout {
             filesystems: vec![MountedFs {
                 device: "UUID=ABCD-1234".to_string(),

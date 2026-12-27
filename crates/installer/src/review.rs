@@ -1882,7 +1882,7 @@ mod tests {
 
     /// A configuration erasing `/dev/vda` on a UEFI machine.
     fn setup() -> (Distro, InstallConfig, Machine) {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
             device: "/dev/vda".to_string(),
@@ -2469,7 +2469,7 @@ mod tests {
         let text =
             review(&config, &Credentials::default(), &distro, &machine).text();
         assert!(text.contains("Packages: OFFLINE, from"), "{text}");
-        config.offline_packages = Some("LABEL=PARLEX-PKGS".to_string());
+        config.offline_packages = Some("LABEL=ZOIOS-PKGS".to_string());
         assert!(
             preflight(&config, &machine)
                 .iter()
@@ -2503,7 +2503,7 @@ mod tests {
 
     #[test]
     fn the_review_tells_the_known_security_problems() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let config = InstallConfig::defaults(&distro);
         let text = |security: Option<SecurityCheck>| {
             let machine = Machine {

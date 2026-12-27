@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn the_desktops_have_a_display_manager() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         for (profile, expected) in [
             ("plasma", Some(DisplayManager::PlasmaLogin)),
             ("gnome", Some(DisplayManager::Gdm)),
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn the_new_system_gets_the_settings() {
-        let distro = Distro::builtin().expect("distro");
+        let distro = Distro::example();
         let mut config = InstallConfig::defaults(&distro);
         config.profile = "gnome".to_string();
         config.autologin = Some("alex".to_string());

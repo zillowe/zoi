@@ -15,8 +15,8 @@ zoios-installer-gui - install a ZoiOS distribution from its live desktop
 
 == Description
 
-*zoios-installer-gui* is the graphical installer of a ZoiOS live system
-(Parlex Linux unless another distribution is configured). It asks what
+*zoios-installer-gui* is the graphical installer of a ZoiOS live system,
+such as Parlex Linux's. It asks what
 *zoios-installer*(8) asks and installs the same way, with the same library:
 the configuration, its checks, the review and the installation itself are
 the text installer's.
@@ -128,7 +128,8 @@ desktop's sans-serif and monospace fonts are used.
   removable-media fallback path, extra registries and custom commands (before
   the installation, in the new system, and when the installation stops).
 *--distro* _FILE_::
-  The distribution definition (see *zoios-installer*(8)). Its *name* titles
+  The distribution definition (see *zoios-installer*(8)). Without one, the
+  window only says how to get it (since Zoi 1.41.0). Its *name* titles
   the window, its *logo* (*logo_light* in the light theme) is
   shown in the sidebar, and a profile's
   *screenshots* are shown when it is picked.
