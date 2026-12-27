@@ -17,6 +17,7 @@ use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::asks::Asked;
 use zoi_software_center::config::Config;
+use zoi_software_center::flatpak::permissions::Sandbox;
 use zoi_software_center::flatpak::terms::Changed;
 use zoi_software_center::flatpak::updates::{Wanted, runtimes};
 use zoi_software_center::flatpak::{Installation, Order, Ref};
@@ -309,16 +310,17 @@ fn what_both_have_can_come_from_either(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(says(cx), None);
-    for (is_one, words) in [
-        (true, "Runs in a sandbox"),
-        (false, "Can reach far beyond its sandbox")
+    for (sandbox, words) in [
+        (Sandbox::Holds, Some("Runs in a sandbox")),
+        (Sandbox::Open, Some("Can reach far beyond its sandbox")),
+        (Sandbox::Unknown, None)
     ] {
         opened.update(cx, |c, _, _| {
             let id = "app/org.example.inkscape/x86_64/stable";
             let key = ("flathub".to_string(), Ref::parse(id).expect("a ref"));
-            c.sandboxed.insert(key, is_one);
+            c.sandboxes.insert(key, sandbox);
         });
-        assert_eq!(says(cx), Some(words));
+        assert_eq!(says(cx), words);
     }
 
     // Zoi's is the one that the button is about.

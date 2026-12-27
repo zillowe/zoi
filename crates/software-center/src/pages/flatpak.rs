@@ -15,6 +15,7 @@ use napled::prelude::Button;
 use zoi_core::types::Scope;
 
 use crate::app::{Dialog, SoftwareCenter};
+use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::{Change, Newer, Offer, OnDisk};
 use crate::model::{Action, Software};
 use crate::pages::setup::setting;
@@ -304,14 +305,14 @@ impl SoftwareCenter {
                     download.map(|bytes| format!("about {}", size(bytes)))
                 ),
                 says: self
-                    .sandboxed
+                    .sandboxes
                     .get(&(offer.remote.clone(), offer.reference.clone()))
-                    .map(|is_one| {
-                        if *is_one {
-                            "Runs in a sandbox"
-                        } else {
-                            "Can reach far beyond its sandbox"
+                    .and_then(|sandbox| match sandbox {
+                        Sandbox::Holds => Some("Runs in a sandbox"),
+                        Sandbox::Open => {
+                            Some("Can reach far beyond its sandbox")
                         }
+                        Sandbox::Unknown => None
                     }),
                 dialog: Dialog::Flatpak {
                     source: software.source.clone(),

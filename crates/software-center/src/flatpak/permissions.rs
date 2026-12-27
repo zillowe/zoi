@@ -26,7 +26,36 @@ pub struct Allowed {
     pub text: String,
     /// Whether it reaches the user's files, secrets or other programs, so
     /// that the sandbox holds little back.
-    pub grave: bool
+    pub grave: bool,
+    /// Whether it is known what it means. Otherwise the text is what Flatpak
+    /// calls it.
+    pub known: bool
+}
+
+/// What the sandbox of an application is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sandbox {
+    /// It holds the application back.
+    Holds,
+    /// The application can reach far beyond it.
+    Open,
+    /// The application has permissions nobody here knows.
+    Unknown
+}
+
+/// How far a place reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Not beyond what is in it.
+    Plain,
+    /// It holds keys or passwords.
+    Secrets,
+    /// Programs outside the sandbox start or trust what is in it.
+    Trusted,
+    /// It holds much, or what controls other programs.
+    Far,
+    /// Nobody here knows.
+    Unknown
 }
 
 /// The keys of the metadata's `Context` that are no permissions.
@@ -125,23 +154,88 @@ const FOLDERS: [(&str, &str); 8] = [
     ("xdg-templates", "Templates")
 ];
 
-/// Places that hold the settings, programs or keys of others.
-const GRAVE_PLACES: [&str; 11] = [
-    "/home",
-    "/var/home",
-    "/run",
+/// The folders for settings and the like, and where they are.
+const HIDDEN: [(&str, &str); 4] = [
+    ("xdg-config", "~/.config"),
+    ("xdg-data", "~/.local/share"),
+    ("xdg-cache", "~/.cache"),
+    ("xdg-state", "~/.local/state")
+];
+
+/// Places with keys and passwords, which are grave to read too.
+const SECRETS: [&str; 14] = [
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.pki",
+    "~/.netrc",
+    "~/.aws",
+    "~/.kube",
+    "~/.docker",
+    "~/.password-store",
+    "~/.mozilla",
+    "~/.thunderbird",
+    "~/.local/share/keyrings",
+    "~/.local/share/kwalletd",
+    "~/.config/google-chrome",
+    "~/.config/chromium"
+];
+
+/// Whole places that hold the settings, programs or sockets of others:
+/// grave to read too.
+const WIDE: [&str; 8] = [
     "/var",
-    "xdg-config",
-    "xdg-data",
+    "/tmp",
     "~/.config",
     "~/.local",
     "~/.local/share",
-    "~/.ssh",
-    "~/.gnupg"
+    "~/.var",
+    "~/.var/app",
+    "xdg-run"
+];
+
+/// Places below `xdg-run` that give no more than what they are for.
+const HARMLESS: [&str; 6] = [
+    "pipewire-0",
+    "app",
+    "gvfs",
+    "gvfsd",
+    "dconf",
+    "speech-dispatcher"
+];
+
+/// Places below `xdg-run` that control other programs or hold keys.
+const CONTROL: [&str; 11] = [
+    "bus",
+    "systemd",
+    "keyring",
+    "gnupg",
+    "gcr",
+    "ssh-agent",
+    "podman",
+    "docker.sock",
+    "dbus-1",
+    "flatpak",
+    "doc"
+];
+
+/// The names for the system's own programs and settings.
+const SYSTEM: [&str; 2] = ["host-os", "host-etc"];
+
+/// The socket for sound and cameras.
+const PIPEWIRE: &str = "xdg-run/pipewire-0";
+
+/// The lists of who may be talked to, and what those are.
+const BUSES: [(&str, &str); 3] = [
+    ("Session Bus Policy", "these programs"),
+    ("System Bus Policy", "these services of the system"),
+    (
+        "Accessibility Bus Policy",
+        "these programs for accessibility"
+    )
 ];
 
 /// The services that are more than a program to talk to.
-const SERVICES: [(&str, bool, &str); 4] = [
+const SERVICES: [(&str, bool, &str); 7] = [
     (
         "org.freedesktop.Flatpak",
         true,
@@ -151,6 +245,21 @@ const SERVICES: [(&str, bool, &str); 4] = [
         "org.freedesktop.secrets",
         true,
         "Read and save passwords in your keyring"
+    ),
+    (
+        "org.kde.kwalletd5",
+        true,
+        "Read and save passwords in KDE's wallet"
+    ),
+    (
+        "org.kde.kwalletd6",
+        true,
+        "Read and save passwords in KDE's wallet"
+    ),
+    (
+        "org.freedesktop.impl.portal.PermissionStore",
+        true,
+        "Change what applications are allowed to do"
     ),
     ("org.freedesktop.systemd1", true, "Start and stop services"),
     (
@@ -195,7 +304,10 @@ fn item(kind: &str, item: &str) -> Option<(String, String)> {
     {
         // Reading and changing is what it is without a word.
         let how = if how == "ro" { how } else { "" };
-        return Some((path.to_string(), how.to_string()));
+        return Some((tidy(path), how.to_string()));
+    }
+    if kind == "filesystems" {
+        return Some((tidy(&item), String::new()));
     }
     Some((item, String::new()))
 }
@@ -208,13 +320,107 @@ fn covers(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// `path` as Flatpak takes it: `home/.ssh/` is `~/.ssh`.
+fn tidy(path: &str) -> String {
+    let path = path.replace('\\', "");
+    let mut parts: Vec<&str> = path
+        .split('/')
+        .enumerate()
+        .filter(|(at, part)| *at == 0 || !matches!(*part, "" | "."))
+        .map(|(_, part)| part)
+        .collect();
+    if parts.len() == 1 {
+        return match parts.first().copied() {
+            Some("~") => "home".to_string(),
+            // Only slashes: everything.
+            Some("") => "/".to_string(),
+            one => one.unwrap_or_default().to_string()
+        };
+    }
+    if let Some(first) = parts.first_mut()
+        && *first == "home"
+    {
+        *first = "~";
+    }
+    parts.join("/")
+}
+
+/// Whether `path` is `place` or in it.
+fn is_in(path: &str, place: &str) -> bool {
+    path.strip_prefix(place)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `path` with the folders for settings where they usually are.
+fn real(path: &str) -> String {
+    HIDDEN
+        .iter()
+        .find(|(name, _)| is_in(path, name))
+        .map_or_else(
+            || path.to_string(),
+            |(name, at)| path.replacen(name, at, 1)
+        )
+}
+
+/// How far the place `path` reaches, which can be changed if `writes`.
+fn reach_of(path: &str, writes: bool) -> Reach {
+    let path = real(path);
+    let path = path.as_str();
+    if SECRETS.iter().any(|place| is_in(path, place)) {
+        return Reach::Secrets;
+    }
+    if WIDE.contains(&path) || path.contains("flatpak") {
+        return Reach::Far;
+    }
+    if let Some(socket) = path.strip_prefix("xdg-run/") {
+        let is = |names: &[&str]| names.iter().any(|name| is_in(socket, name));
+        return if is(&CONTROL) {
+            Reach::Far
+        } else if is(&HARMLESS) || socket.starts_with("discord-ipc-") {
+            Reach::Plain
+        } else {
+            Reach::Unknown
+        };
+    }
+    if let Some(below) = path.strip_prefix("~/") {
+        return if writes && (below.starts_with('.') || is_in(below, "bin")) {
+            Reach::Trusted
+        } else {
+            Reach::Plain
+        };
+    }
+    if path.starts_with('/') {
+        let is = |places: &[&str]| places.iter().any(|one| is_in(path, one));
+        return if is(&["/mnt", "/media", "/run/media", "/srv"]) {
+            Reach::Plain
+        } else if is(&["/home", "/var/home", "/root", "/run", "/var/run"])
+            || is(&["/dev", "/proc", "/sys"])
+            || path.starts_with("/tmp/.")
+        {
+            // Everybody's files, or what controls the system. A socket can
+            // be talked to where it can only be read.
+            Reach::Far
+        } else if is(&["/tmp"]) || !writes {
+            Reach::Plain
+        } else {
+            Reach::Trusted
+        };
+    }
+    let first = path.split('/').next().unwrap_or(path);
+    if FOLDERS.iter().any(|(name, _)| *name == first) {
+        Reach::Plain
+    } else {
+        Reach::Unknown
+    }
+}
+
 /// The folder or file `path` as people know it.
 fn place(path: &str) -> String {
     let (first, rest) = path.split_once('/').unwrap_or((path, ""));
     match FOLDERS.iter().find(|(name, _)| *name == first) {
         Some((_, folder)) if rest.is_empty() => format!("your {folder} folder"),
         Some((_, folder)) => format!("{rest} in your {folder} folder"),
-        None => path.to_string()
+        None => real(path)
     }
 }
 
@@ -223,6 +429,15 @@ impl Permissions {
     /// and `flatpak info -m` print it.
     #[must_use]
     pub fn read(metadata: &str) -> Self {
+        // What it may do with its own folder is no permission.
+        let own = metadata
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("name="))
+            .map(|id| format!("~/.var/app/{}", id.trim()));
+        let is_own = |kind: &str, name: &str| {
+            kind == "filesystems"
+                && own.as_ref().is_some_and(|own| is_in(name, own))
+        };
         let mut section = "";
         let mut granted = BTreeSet::new();
         let mut grant = |kind: &str, name: String, how: String| {
@@ -247,7 +462,9 @@ impl Permissions {
                 for (name, how) in
                     value.split(';').filter_map(|one| item(key, one))
                 {
-                    grant(key, name, how);
+                    if !is_own(key, &name) {
+                        grant(key, name, how);
+                    }
                 }
             } else if section.ends_with(" Bus Policy") && value != "none" {
                 grant(section, plain(key), plain(value));
@@ -281,15 +498,13 @@ impl Permissions {
             return false;
         }
         let in_home = |name: &str| {
-            matches!(name, "home" | "~" | "~/")
+            name == "home"
                 || name.starts_with("~/")
                 || name.starts_with("xdg-") && !name.starts_with("xdg-run")
         };
         held.name == one.name
             || match (held.kind.as_str(), held.name.as_str()) {
-                ("filesystems", "host" | "home" | "~" | "~/") => {
-                    in_home(&one.name)
-                }
+                ("filesystems", "host" | "home") => in_home(&one.name),
                 ("sockets", "x11") => one.name == "fallback-x11",
                 ("devices", "all") => one.name != "shm",
                 (kind, pattern) => {
@@ -316,11 +531,18 @@ impl Permissions {
         self.in_words().is_empty()
     }
 
-    /// Whether the sandbox holds the application back: none of them reaches
-    /// the user's files, secrets or other programs.
+    /// What the sandbox is worth with them: it holds only if each is known,
+    /// and none reaches the user's files, secrets or other programs.
     #[must_use]
-    pub fn is_sandboxed(&self) -> bool {
-        !self.in_words().iter().any(|one| one.grave)
+    pub fn sandbox(&self) -> Sandbox {
+        let all = self.in_words();
+        if all.iter().any(|one| one.grave) {
+            Sandbox::Open
+        } else if all.iter().all(|one| one.known) {
+            Sandbox::Holds
+        } else {
+            Sandbox::Unknown
+        }
     }
 
     /// They in plain words, the grave ones first. What has no words here is
@@ -328,16 +550,52 @@ impl Permissions {
     #[must_use]
     pub fn in_words(&self) -> Vec<Allowed> {
         let mut told = Vec::new();
-        let mut tell = |grave: bool, text: String| {
-            let one = Allowed { text, grave };
+        let mut add = |one: Allowed| {
             if !told.contains(&one) {
                 told.push(one);
             }
         };
+        self.tell(&mut |grave, text| {
+            add(Allowed {
+                text,
+                grave,
+                known: true
+            });
+        });
+        for text in self.unknown() {
+            add(Allowed {
+                text,
+                grave: false,
+                known: false
+            });
+        }
+        told.sort_by_key(|one| !one.grave);
+        told
+    }
+
+    /// Tells of those that are known.
+    fn tell(&self, tell: &mut dyn FnMut(bool, String)) {
         let is_usual = |one: &Grant| {
             USUAL.contains(&(one.kind.as_str(), one.name.as_str()))
         };
         for one in self.0.iter().filter(|one| !is_usual(one)) {
+            if one.kind == "filesystems" && one.name == PIPEWIRE {
+                tell(
+                    false,
+                    "Play sound, and use the microphone and perhaps cameras, \
+                     without asking"
+                        .to_string()
+                );
+                continue;
+            }
+            // Those can only be read with this word.
+            if one.kind == "filesystems"
+                && SYSTEM.contains(&one.name.as_str())
+                && one.how != "ro"
+            {
+                tell(true, Self::far(one).unwrap_or_default());
+                continue;
+            }
             let known = WORDS.iter().find(|(kind, name, ..)| {
                 *kind == one.kind && *name == one.name
             });
@@ -348,8 +606,8 @@ impl Permissions {
             match one.kind.as_str() {
                 "usb" => tell(false, "Use some USB devices".to_string()),
                 "filesystems" => {
-                    if let Some((grave, words)) = Self::whole(one) {
-                        tell(grave, words);
+                    if let Some(words) = Self::far(one) {
+                        tell(true, words);
                     }
                 }
                 kind if kind.ends_with(" Bus Policy") => {
@@ -359,38 +617,72 @@ impl Permissions {
                         }
                     }
                 }
-                kind if one.how.is_empty() => {
-                    tell(false, format!("{kind}: {}", one.name));
-                }
-                kind => {
-                    tell(false, format!("{kind}: {}={}", one.name, one.how));
-                }
+                _ => {}
             }
         }
-        self.tell_places(&mut tell);
-        self.tell_services(&mut tell);
-        told.sort_by_key(|one| !one.grave);
-        told
+        self.tell_places(tell);
+        self.tell_services(tell);
     }
 
-    /// The words for a place that holds much, and whether it is grave.
-    fn whole(one: &Grant) -> Option<(bool, String)> {
-        let does = if one.how == "ro" {
-            "Read"
-        } else {
-            "Read and change"
-        };
+    /// What has no words here, as Flatpak calls it.
+    fn unknown(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|one| {
+                let (kind, name) = (one.kind.as_str(), one.name.as_str());
+                match kind {
+                    "usb" => false,
+                    "filesystems" => {
+                        Self::far(one).is_none()
+                            && !SYSTEM.contains(&name)
+                            && reach_of(name, one.how != "ro") == Reach::Unknown
+                    }
+                    kind if kind.ends_with(" Bus Policy") => {
+                        !BUSES.iter().any(|(bus, _)| *bus == kind)
+                    }
+                    kind => {
+                        !USUAL.contains(&(kind, name))
+                            && !WORDS.iter().any(|(other, named, ..)| {
+                                *other == kind && *named == name
+                            })
+                    }
+                }
+            })
+            .map(|one| {
+                if one.how.is_empty() {
+                    format!("{}: {}", one.kind, one.name)
+                } else {
+                    format!("{}: {}={}", one.kind, one.name, one.how)
+                }
+            })
+            .collect()
+    }
+
+    /// The words for a place that is grave.
+    fn far(one: &Grant) -> Option<String> {
+        let writes = one.how != "ro";
+        let does = if writes { "Read and change" } else { "Read" };
         let what = match one.name.as_str() {
-            "host" | "host-root" | "/" => "all your files and those of others",
-            "home" | "~" | "~/" => "everything in your home folder",
-            name if GRAVE_PLACES.contains(&name.trim_end_matches('/'))
-                || name.contains("flatpak") =>
-            {
-                return Some((true, format!("{does} {name}")));
+            "host" | "host-root" | "/" => {
+                "all your files and those of others".to_string()
             }
-            _ => return None
+            "home" => "everything in your home folder".to_string(),
+            "host-os" if writes => "the programs of the system".to_string(),
+            "host-etc" if writes => "the settings of the system".to_string(),
+            "host-os" | "host-etc" => return None,
+            name => match reach_of(name, writes) {
+                Reach::Plain | Reach::Unknown => return None,
+                Reach::Far => real(name),
+                Reach::Secrets => {
+                    format!("{}, which can hold keys or passwords", real(name))
+                }
+                Reach::Trusted => format!(
+                    "{}, which programs outside the sandbox start or trust",
+                    real(name)
+                )
+            }
         };
-        Some((true, format!("{does} {what}")))
+        Some(format!("{does} {what}"))
     }
 
     /// Tells of the other places, those that can be changed first.
@@ -401,8 +693,10 @@ impl Permissions {
                 .iter()
                 .filter(|one| one.kind == "filesystems" && one.how == how)
                 .filter(|one| {
-                    Self::whole(one).is_none()
-                        && !matches!(one.name.as_str(), "host-os" | "host-etc")
+                    !SYSTEM.contains(&one.name.as_str())
+                        && one.name != PIPEWIRE
+                        && Self::far(one).is_none()
+                        && reach_of(&one.name, one.how != "ro") == Reach::Plain
                 })
                 .map(|one| place(&one.name))
                 .collect();
@@ -414,14 +708,7 @@ impl Permissions {
 
     /// Tells of the other programs and services it talks to.
     fn tell_services(&self, tell: &mut dyn FnMut(bool, String)) {
-        for (kind, what) in [
-            ("Session Bus Policy", "these programs"),
-            ("System Bus Policy", "these services of the system"),
-            (
-                "Accessibility Bus Policy",
-                "these programs for accessibility"
-            )
-        ] {
+        for (kind, what) in BUSES {
             let of = |sees: bool| -> Vec<String> {
                 self.0
                     .iter()
@@ -550,7 +837,7 @@ mod tests {
             );
         }
         let said = said(&["[Context]", "filesystems=xdg-data/flatpak:ro"]);
-        assert_eq!(said, [(true, "Read xdg-data/flatpak".into())]);
+        assert_eq!(said, [(true, "Read ~/.local/share/flatpak".into())]);
     }
 
     #[test]
@@ -616,24 +903,144 @@ mod tests {
         assert!(!beyond("org.a.B=talk", "org.a.*=talk"));
     }
 
+    /// What the sandbox is worth with this in the `Context`.
+    fn sandbox(line: &str) -> Sandbox {
+        Permissions::read(&format!(
+            "[Application]\nname=org.a.App\n[Context]\n{line}"
+        ))
+        .sandbox()
+    }
+
     #[test]
-    fn a_sandbox_with_wide_holes_is_none() {
-        for (line, is_one) in [
-            ("shared=network;ipc;", true),
-            ("sockets=wayland;fallback-x11;pulseaudio;", true),
-            ("filesystems=xdg-music;", true),
-            ("filesystems=home;", false),
-            ("filesystems=home:ro;", false),
-            ("filesystems=host;", false),
-            ("filesystems=xdg-config;", false),
-            ("sockets=session-bus;", false),
-            ("devices=all;", false)
+    fn a_sandbox_that_holds_is_one() {
+        for line in [
+            "shared=network;ipc;",
+            "sockets=wayland;fallback-x11;pulseaudio;",
+            "filesystems=xdg-music;xdg-download/a;~/Games;/mnt;/run/media;",
+            "filesystems=xdg-config/kdeglobals:ro;xdg-config/gtk-3.0:ro;",
+            "filesystems=~/.config/fontconfig:ro;xdg-data/themes:ro;",
+            "filesystems=~/.var/app/org.a.App;home/.var/app/org.a.App/x;",
+            "filesystems=host-os:ro;host-etc:ro;/etc/fonts:ro;/usr/share:ro;",
+            "filesystems=xdg-run/pipewire-0;xdg-run/discord-ipc-0;"
         ] {
-            let permissions = Permissions::read(&format!("[Context]\n{line}"));
-            assert_eq!(permissions.is_sandboxed(), is_one, "{line}");
+            assert_eq!(sandbox(line), Sandbox::Holds, "{line}");
         }
-        let escape = "[Session Bus Policy]\norg.freedesktop.Flatpak=talk";
-        assert!(!Permissions::read(escape).is_sandboxed());
+    }
+
+    #[test]
+    fn a_sandbox_with_a_way_out_is_none() {
+        for places in [
+            "home",
+            "home:ro",
+            "~",
+            "home/",
+            "host",
+            "host:ro",
+            // What the desktop starts or reads.
+            "xdg-config",
+            "xdg-config:ro",
+            "xdg-config/autostart",
+            "xdg-config/systemd/user:create",
+            "xdg-config/kdeglobals",
+            "~/.config/environment.d",
+            "home/.config/autostart",
+            "~//.config/./autostart/",
+            "xdg-data/applications",
+            "xdg-data/dbus-1/services",
+            "~/.local/share/applications",
+            "~/.local/bin",
+            "~/bin",
+            "~/.bashrc",
+            "~/.profile",
+            "~/.mozilla",
+            "~/.var/app",
+            "~/.var/app/org.a.Other",
+            "~/.var/app/org.a.App2",
+            "xdg-cache/thumbnails",
+            // Keys, also to read.
+            "~/.ssh:ro",
+            "~/.ssh/id_ed25519:ro",
+            "~/.gnupg/x:ro",
+            "xdg-data/keyrings:ro",
+            "~/.mozilla/firefox:ro",
+            // The system, and what controls it.
+            "/etc",
+            "/etc/profile.d",
+            "/usr",
+            "/usr/local/bin",
+            "/opt/x",
+            "host-os",
+            "host-etc",
+            "/run/docker.sock:ro",
+            "/home/me/Music",
+            "/tmp",
+            "/tmp/.X11-unix:ro",
+            "xdg-run",
+            "xdg-run/bus",
+            "xdg-run/systemd/private",
+            "xdg-data/flatpak:ro"
+        ] {
+            let line = format!("filesystems={places};");
+            assert_eq!(sandbox(&line), Sandbox::Open, "{line}");
+        }
+        for line in ["sockets=session-bus;", "devices=all;", "devices=input;"] {
+            assert_eq!(sandbox(line), Sandbox::Open, "{line}");
+        }
+        for name in ["org.freedesktop.Flatpak", "org.kde.kwalletd6"] {
+            let line = format!("[Session Bus Policy]\n{name}=talk");
+            let sandbox = Permissions::read(&line).sandbox();
+            assert_eq!(sandbox, Sandbox::Open, "{line}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_claimed_of_what_is_not_known() {
+        for line in [
+            "sockets=telepathy;",
+            "devices=teleporter;",
+            "features=wings;",
+            "shared=dreams;",
+            "new-things=one;",
+            "filesystems=xdg-run/something;",
+            "filesystems=xdg-new;"
+        ] {
+            assert_eq!(sandbox(line), Sandbox::Unknown, "{line}");
+            assert_eq!(
+                sandbox(&format!("{line}\ndevices=all;")),
+                Sandbox::Open
+            );
+        }
+        let policy = Permissions::read("[Policy portal]\ncamera=always");
+        assert_eq!(policy.sandbox(), Sandbox::Unknown);
+        let bus = Permissions::read("[New Bus Policy]\norg.a.B=talk");
+        assert_eq!(bus.sandbox(), Sandbox::Unknown);
+    }
+
+    #[test]
+    fn a_place_says_why_it_is_grave() {
+        assert_eq!(
+            said(&[
+                "[Context]",
+                "filesystems=xdg-config/autostart;~/.ssh:ro;xdg-run/\
+                 pipewire-0;xdg-config/kdeglobals:ro;"
+            ]),
+            [
+                (
+                    true,
+                    "Read and change ~/.config/autostart, which programs \
+                     outside the sandbox start or trust"
+                        .into()
+                ),
+                (true, "Read ~/.ssh, which can hold keys or passwords".into()),
+                (
+                    false,
+                    "Play sound, and use the microphone and perhaps cameras, \
+                     without asking"
+                        .into()
+                ),
+                (false, "Read ~/.config/kdeglobals".into())
+            ]
+        );
     }
 
     #[test]

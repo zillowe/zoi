@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 
 use crate::app::Options;
-use crate::flatpak::{Known, same};
+use crate::flatpak::{Known, same, updates};
 use crate::model::{Action, Choices, Update, scope_name};
 use crate::process::Stopper;
 use crate::{APP_ID, timer, zoi};
@@ -121,9 +121,14 @@ fn names(updates: &[&Update]) -> String {
 }
 
 /// The title and text that tell of `updates`, security fixes first, or
-/// `None` when each was `told` before.
+/// `None` when each was `told` before. Flatpak's runtimes are counted, but
+/// are no reason to tell: they have new builds all the time.
 fn message(updates: &[Update], told: &[String]) -> Option<(String, String)> {
-    if updates.iter().all(|u| told.contains(&key(u))) {
+    let runtimes = updates::runtimes(Scope::System);
+    if updates
+        .iter()
+        .all(|u| u.source == runtimes || told.contains(&key(u)))
+    {
         return None;
     }
     let (fixes, others): (Vec<&Update>, Vec<&Update>) =
@@ -306,6 +311,23 @@ mod tests {
             first.to = "3".to_string();
         }
         assert!(message(&updates, &told).is_some());
+    }
+
+    #[test]
+    fn runtimes_alone_are_not_told_of() {
+        let mut runtimes = update("Flatpak runtimes", false);
+        runtimes.source = updates::runtimes(Scope::System);
+        let mut all = vec![runtimes];
+        assert_eq!(message(&all, &[]), None);
+        all.push(update("a", false));
+        let (title, _) = message(&all, &[]).expect("a message");
+        assert_eq!(title, "2 updates are available");
+        // Newer runtimes do not tell of the rest again.
+        let told: Vec<String> = all.iter().map(key).collect();
+        if let Some(first) = all.first_mut() {
+            first.to = "3".to_string();
+        }
+        assert_eq!(message(&all, &told), None);
     }
 
     #[test]

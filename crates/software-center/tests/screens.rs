@@ -661,7 +661,9 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         c.personal.managed = true;
         let id = "app/org.example.inkscape/x86_64/stable";
         if let Some(reference) = flatpak::Ref::parse(id) {
-            c.sandboxed.insert(("flathub".to_string(), reference), true);
+            let key = ("flathub".to_string(), reference);
+            c.sandboxes
+                .insert(key, flatpak::permissions::Sandbox::Holds);
         }
         c.go(View::Details(inkscape()), cx);
     };

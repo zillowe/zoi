@@ -31,7 +31,8 @@ once a day. Without Flatpak, nothing of this is shown.
 Where an application can come from several sources, a menu beside Install has
 them, with the version and size of each; Zoi comes first. It says that an
 application runs in a sandbox once its remote has said what it may do, and only
-if that does not reach your files or other programs. Before *flatpak*
+if all of that is known and none of it is a way out, such as keys, or places
+that programs outside the sandbox start or trust. Before *flatpak*
 installs one, the remote is asked what it comes to: how much is downloaded,
 whether the runtime it needs comes too, and what it may do outside its sandbox.
 That is asked once more directly before it is installed, and nothing is
@@ -151,7 +152,8 @@ installing it for the user only, or having *zoi doctor* look for the cause.
 
 On Linux, *zoi-software-center-notify.timer* (*systemctl --user*) looks for
 updates once a day and tells of new ones in a notification, security fixes
-first. Those of *flatpak* are among them, with its runtimes as one, unless its
+first. Those of *flatpak* are among them, with its runtimes as one, which are no
+reason to tell by themselves, unless its
 remotes take too long to answer. The distribution decides whether it is on at first; the settings turn
 it on and off with *systemctl*(1). They do not show it where it is not
 installed, where the administrator masked it, or while

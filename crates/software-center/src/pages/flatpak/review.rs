@@ -96,6 +96,38 @@ fn about_runtime(runtime: &Ref, need: &Need, mine: bool) -> Vec<String> {
     }
 }
 
+/// What is said of updates that have to be agreed to: what `wants` of the
+/// applications `names`, and what was not done. `others` is whether more
+/// were to be updated with them.
+fn about_wants(names: &[String], wants: &[Want], others: bool) -> String {
+    let more = wants.iter().filter(|want| !want.more.is_empty()).count();
+    let renamed = wants.iter().filter(|w| w.terms.becomes.is_some()).count();
+    let mut says = Vec::new();
+    match more {
+        0 => {}
+        1 => says.push("The new version wants to do more than yours may now."),
+        _ => says.push("The new versions want to do more than yours may now.")
+    }
+    match renamed {
+        0 => {}
+        1 => says.push("An application goes on under a new name."),
+        _ => says.push("Some applications go on under new names.")
+    }
+    // Zoi's updates, and those for others, can be done by now.
+    let not_yet = match (names, others) {
+        ([one], true) => format!(
+            "{one} and the Flatpaks updated with it were not updated yet."
+        ),
+        ([one], false) => format!("{one} was not updated yet."),
+        (_, true) => "These and the Flatpaks updated with them were not \
+                      updated yet."
+            .to_string(),
+        (_, false) => "These were not updated yet.".to_string()
+    };
+    says.push(&not_yet);
+    says.join(" ")
+}
+
 /// A line about something it may do that reaches far.
 fn grave(content: String) -> Div {
     row()
@@ -367,9 +399,13 @@ impl SoftwareCenter {
                 .map_or_else(|| reference.id.clone(), |s| s.title.clone())
         };
         let title = match wants {
-            [one] => format!("Update {} still?", name(&one.reference)),
-            all => format!("Update these {} still?", all.len())
+            [one] => format!("Update {} anyway?", name(&one.reference)),
+            all => format!("Update these {} anyway?", all.len())
         };
+        let others = order.change.references().len() > wants.len();
+        let names: Vec<String> =
+            wants.iter().map(|want| name(&want.reference)).collect();
+        let about = about_wants(&names, wants, others);
         let mut parts = Vec::new();
         for want in wants {
             let name = name(&want.reference);
@@ -377,8 +413,9 @@ impl SoftwareCenter {
             if let Some(other) = &want.terms.becomes {
                 parts.push(
                     grave(format!(
-                        "It goes by another name now: {} takes the place of {}",
-                        other.id, want.reference.id
+                        "It has a new name: {} is {} now, which takes its \
+                         place",
+                        want.reference.id, other.id
                     ))
                     .into_any_element()
                 );
@@ -393,26 +430,12 @@ impl SoftwareCenter {
                 .into_any_element()
             }));
         }
-        let others = order.change.references().len() > wants.len();
         sheet(510.)
             .id("wanted")
             .role(Role::AlertDialog)
             .aria_label(SharedString::from(title.clone()))
             .child(heading(title, 19.))
-            .child(
-                text(
-                    if others {
-                        "The new versions want to do more than what you have \
-                         now. Nothing was updated yet, the others neither."
-                    } else {
-                        "The new version wants to do more than what you have \
-                         now. Nothing was updated yet."
-                    },
-                    14.5,
-                    theme::muted_foreground()
-                )
-                .mt(px(8.))
-            )
+            .child(text(about, 14.5, theme::muted_foreground()).mt(px(8.)))
             .child(
                 column()
                     .flex_shrink_0()
@@ -723,6 +746,31 @@ mod tests {
                 "That includes the runtime it needs, org.gnome.Platform 51 \
                  (402 MB to download), from Flathub"
             ]
+        );
+    }
+
+    #[test]
+    fn updates_that_ask_say_what_was_not_done() {
+        let (wants, _) = crate::testing::wanted();
+        let gimp = ["GIMP".to_string()];
+        assert_eq!(
+            about_wants(&gimp, &wants, true),
+            "The new version wants to do more than yours may now. GIMP and \
+             the Flatpaks updated with it were not updated yet."
+        );
+        // Another name alone is not more permissions.
+        let renamed: Vec<Want> = wants
+            .into_iter()
+            .map(|mut want| {
+                want.more.clear();
+                want.terms.becomes = Some(want.reference.clone());
+                want
+            })
+            .collect();
+        assert_eq!(
+            about_wants(&gimp, &renamed, false),
+            "An application goes on under a new name. GIMP was not updated \
+             yet."
         );
     }
 

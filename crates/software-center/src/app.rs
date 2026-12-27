@@ -21,6 +21,7 @@ use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
+use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::updates::{Want, Wanted};
 use crate::flatpak::{self, Coming, Known, Newer, Order, Outdated, Ref, same};
 use crate::form::{self, Drafts, Field, Takes, Target};
@@ -469,9 +470,9 @@ pub struct SoftwareCenter {
     pub review: Option<Reviewed>,
     /// What the remote says of the Flatpak the dialog is about to install.
     pub coming: Option<Load<Coming>>,
-    /// Whether the sandbox holds back what a remote offers, by the remote's
-    /// name, where that is known.
-    pub sandboxed: HashMap<(String, Ref), bool>,
+    /// What the sandbox of what a remote offers is worth, by the remote's
+    /// name, where the remote said what it may do.
+    pub sandboxes: HashMap<(String, Ref), Sandbox>,
     /// What was asked about that.
     asked_about: HashSet<(String, Ref)>,
     /// How often one of the two was asked for: only the last counts.
@@ -600,7 +601,7 @@ impl SoftwareCenter {
             dialog: None,
             review: None,
             coming: None,
-            sandboxed: HashMap::new(),
+            sandboxes: HashMap::new(),
             asked_about: HashSet::new(),
             planned: 0,
             later: VecDeque::new(),
@@ -1340,8 +1341,8 @@ impl SoftwareCenter {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Ok(coming) = &coming {
-                    let is_one = coming.terms.permissions.is_sandboxed();
-                    this.sandboxed.insert(key, is_one);
+                    let sandbox = coming.terms.permissions.sandbox();
+                    this.sandboxes.insert(key, sandbox);
                 }
                 if this.planned == planned {
                     this.coming = Some(match coming {
@@ -1400,7 +1401,7 @@ impl SoftwareCenter {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    this.sandboxed.insert(key, permissions.is_sandboxed());
+                    this.sandboxes.insert(key, permissions.sandbox());
                     cx.notify();
                 });
             })
