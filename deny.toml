@@ -10,7 +10,19 @@ feature-depth = 1
 
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
-ignore = []
+# Also in .cargo/audit.toml. Zoi's own zbus has the fix: see `deny` in [bans].
+[[advisories.ignore]]
+id = "RUSTSEC-2026-0724"
+reason = """
+zbus 5.19.0 has no fixed 5.x, and the windows (Software Center, media writer) \
+get it from gpui-kit, through accesskit_unix and ashpd. A message can close a \
+D-Bus connection of a window; nothing is read or run. On the user's session \
+and accessibility buses only programs of the same user can send one: until \
+the window is opened again, a screen reader cannot read it, file dialogs and \
+web links do not open, and it does not follow a change between light and \
+dark. On the system bus any local user can: the window then misses sleep, \
+wake and power mode changes, which Zoi does not use. Remove this once \
+accesskit_unix and ashpd in Cargo.lock both use zbus 6.9 or later."""
 
 [licenses]
 allow = [
@@ -46,7 +58,11 @@ workspace-default-features = "allow"
 external-default-features = "allow"
 allow = []
 allow-workspace = false
-deny = []
+deny = [
+    # The exception for RUSTSEC-2026-0724 is for zbus 5 only: zoid is on the
+    # system bus, where any local user could stop it from answering.
+    { crate = "zbus:>=6,<6.9.0", reason = "RUSTSEC-2026-0724" }
+]
 skip = []
 skip-tree = []
 
