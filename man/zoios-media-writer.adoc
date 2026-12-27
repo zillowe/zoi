@@ -91,7 +91,8 @@ _FILE_::
 == Files
 
 ~/.config/zoios-media-writer/settings.json::
-  The settings: `desktop`, `light` or `dark` as `appearance`.
+  The settings: `desktop`, `light`, `dark` or (since Zoi 1.41.0) `night`
+  (pure black) as `appearance`.
 
 ~/.local/state/zoios-media-writer/seen.json::
   The newest releases that were offered, to notice when one is gone.

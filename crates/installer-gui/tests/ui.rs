@@ -281,6 +281,13 @@ fn the_welcome_screen_changes_the_theme(cx: &mut TestAppContext) {
     assert!(theme::strong().l < 0.2);
     opened.click(cx, "theme-dark");
     assert_eq!(theme::mode(), ThemeMode::Dark);
+    assert!(!theme::is_as_desktop());
+    // The desktop of the tests is light.
+    opened.click(cx, "theme-desktop");
+    assert!(theme::is_as_desktop());
+    assert_eq!(theme::mode(), ThemeMode::Light);
+    opened.click(cx, "theme-night");
+    assert!(!theme::is_as_desktop());
 }
 
 #[gpui_kit::test]

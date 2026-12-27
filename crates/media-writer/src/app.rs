@@ -1126,6 +1126,7 @@ impl MediaWriter {
         let mode = match self.settings.appearance {
             Appearance::Light => ThemeMode::Light,
             Appearance::Dark => ThemeMode::Dark,
+            Appearance::Night => ThemeMode::Night,
             Appearance::Desktop => window.appearance().into()
         };
         theme::set_mode(mode, cx);

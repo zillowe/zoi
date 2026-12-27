@@ -6,12 +6,34 @@
 
 use std::cell::Cell;
 
-use gpui_kit::{App, FontWeight, Hsla, Pixels, px};
+use gpui_kit::{App, FontWeight, Hsla, Pixels, Window, px};
 use napled::{Napled, Palette, ThemeMode};
 
 thread_local! {
     /// Which theme is on.
     static MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Dark) };
+    /// Whether it is the desktop's.
+    static AS_DESKTOP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the theme is the desktop's, light or dark.
+pub fn is_as_desktop() -> bool {
+    AS_DESKTOP.get()
+}
+
+/// Turns the theme `mode` on, or without one the desktop's, which is then
+/// followed.
+pub fn choose(mode: Option<ThemeMode>, window: &Window, cx: &mut App) {
+    AS_DESKTOP.set(mode.is_none());
+    set_mode(mode.unwrap_or_else(|| window.appearance().into()), cx);
+    cx.refresh_windows();
+}
+
+/// Turns the desktop's theme on after it changed, if it is followed.
+pub fn follow(window: &Window, cx: &mut App) {
+    if is_as_desktop() {
+        choose(None, window, cx);
+    }
 }
 
 /// Which theme is on.

@@ -22,7 +22,8 @@ impl MediaWriter {
         let themes = [
             ("theme-desktop", "Like the desktop", Appearance::Desktop),
             ("theme-light", "Light", Appearance::Light),
-            ("theme-dark", "Dark", Appearance::Dark)
+            ("theme-dark", "Dark", Appearance::Dark),
+            ("theme-night", "Night", Appearance::Night)
         ]
         .into_iter()
         .fold(ToggleGroup::new(), |group, (id, label, value)| {

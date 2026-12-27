@@ -1,4 +1,5 @@
-//! The look: Napled's, which is Zillowe's, light and dark.
+//! The look: Napled's, which is Zillowe's: light, dark, and Night,
+//! which is dark on pure black.
 //!
 //! The colours of the theme that is on are kept here as well, for what is
 //! drawn by functions that have no `cx`.

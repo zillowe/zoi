@@ -18,23 +18,22 @@ use crate::widgets::{
 };
 use crate::{lang, theme};
 
-/// The choice between the light theme, the dark one and Night, for OLED
-/// screens.
+/// The choice between the desktop's theme, the light one, the dark one and
+/// Night, for OLED screens.
 fn theme_choice() -> ToggleGroup {
-    let choice = |id: &'static str, label: &'static str, mode: ThemeMode| {
+    let chosen = (!theme::is_as_desktop()).then(theme::mode);
+    let choice = |id: &'static str, label: &'static str, mode| {
         Toggle::new(id)
             .outline()
             .label(label)
-            .pressed(theme::mode() == mode)
-            .on_change(move |_, _, cx| {
-                theme::set_mode(mode, cx);
-                cx.refresh_windows();
-            })
+            .pressed(chosen == mode)
+            .on_change(move |_, window, cx| theme::choose(mode, window, cx))
     };
     ToggleGroup::new()
-        .toggle(choice("theme-light", "Light", ThemeMode::Light))
-        .toggle(choice("theme-dark", "Dark", ThemeMode::Dark))
-        .toggle(choice("theme-night", "Night", ThemeMode::Night))
+        .toggle(choice("theme-desktop", "Like the desktop", None))
+        .toggle(choice("theme-light", "Light", Some(ThemeMode::Light)))
+        .toggle(choice("theme-dark", "Dark", Some(ThemeMode::Dark)))
+        .toggle(choice("theme-night", "Night", Some(ThemeMode::Night)))
         .joined()
 }
 

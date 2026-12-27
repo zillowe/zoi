@@ -857,6 +857,11 @@ fn the_settings_are_kept(cx: &mut TestAppContext) {
     let kept = Settings::load(stage.options().settings.as_deref());
     assert_eq!(kept.appearance, Appearance::Light);
     assert!(!theme::is_dark());
+    opened.click(cx, "theme-night");
+    let kept = Settings::load(stage.options().settings.as_deref());
+    assert_eq!(kept.appearance, Appearance::Night);
+    assert!(theme::is_dark());
+    assert_eq!(theme::palette().background, gpui_kit::black());
     // Back is where one came from.
     opened.click(cx, "back");
     assert_eq!(opened.screen(cx), Screen::Drive);

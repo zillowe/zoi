@@ -17,7 +17,9 @@ pub enum Appearance {
     /// Always light.
     Light,
     /// Always dark.
-    Dark
+    Dark,
+    /// Always Night: dark, on pure black.
+    Night
 }
 
 /// The settings.

@@ -487,6 +487,11 @@ impl Installer {
                 this.move_focus(window, cx);
             });
         installer.subscriptions.push(subscription);
+        let subscription =
+            cx.observe_window_appearance(window, |_, window, cx| {
+                theme::follow(window, cx);
+            });
+        installer.subscriptions.push(subscription);
         // The window asks before it closes.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {

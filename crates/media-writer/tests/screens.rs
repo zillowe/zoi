@@ -57,7 +57,7 @@ struct Shots {
 
 impl Shots {
     /// Opens a window on `stage`, takes it through `steps` with `file` as
-    /// the user's own, and saves what it shows in both themes.
+    /// the user's own, and saves what it shows in every theme.
     fn shot(
         &mut self,
         name: &str,
@@ -65,9 +65,11 @@ impl Shots {
         file: Option<&PathBuf>,
         steps: &[Go]
     ) {
-        for (theme, appearance) in
-            [("light", Appearance::Light), ("dark", Appearance::Dark)]
-        {
+        for (theme, appearance) in [
+            ("light", Appearance::Light),
+            ("dark", Appearance::Dark),
+            ("night", Appearance::Night)
+        ] {
             let mut options = stage.options();
             // Each window is the first.
             options.settings = None;
