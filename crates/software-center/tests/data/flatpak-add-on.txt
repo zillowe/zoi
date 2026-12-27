@@ -1,0 +1,6 @@
+[Runtime]
+name=org.example.Paint.Brushes
+
+[ExtensionOf]
+ref=app/org.example.Paint/x86_64/stable
+runtime=org.gnome.Platform/x86_64/51

@@ -25,13 +25,13 @@ use crate::widgets::{
 };
 
 /// The size of an amount that is only known roughly.
-fn about(bytes: Option<u64>) -> Option<String> {
+pub(super) fn about(bytes: Option<u64>) -> Option<String> {
     bytes.filter(|bytes| *bytes > 0).map(size)
 }
 
 /// How much `coming` is with what it `need`s: Flatpak also brings
 /// translations and drivers, which it does not tell of before.
-fn how_much(coming: &Coming, need: &Need) -> String {
+pub(super) fn how_much(coming: &Coming, need: &Need) -> String {
     let (download, disk) = match need {
         Need::Missing { download, size, .. } => (*download, *size),
         Need::Update(download) => (*download, None),
@@ -52,7 +52,11 @@ fn how_much(coming: &Coming, need: &Need) -> String {
 
 /// What is to be said of the `runtime` an application needs. `mine` is
 /// whether the application can be installed for the user only.
-fn about_runtime(runtime: &Ref, need: &Need, mine: bool) -> Vec<String> {
+pub(super) fn about_runtime(
+    runtime: &Ref,
+    need: &Need,
+    mine: bool
+) -> Vec<String> {
     let name = format!("{} {}", runtime.id, runtime.branch);
     match need {
         Need::Nothing | Need::Everyones => {
@@ -335,7 +339,7 @@ impl SoftwareCenter {
     }
 
     /// That the remote `title` is asked, or why it did not answer.
-    fn render_not_coming(
+    pub(super) fn render_not_coming(
         title: &str,
         coming: &Load<Coming>,
         cx: &mut Context<Self>
@@ -486,6 +490,9 @@ impl SoftwareCenter {
         change: &Change,
         cx: &mut Context<Self>
     ) -> Option<AnyElement> {
+        if change.references().iter().any(|one| !one.app) {
+            return self.render_add_on(software, change, cx);
+        }
         match change {
             Change::Install {
                 reference, remote, ..

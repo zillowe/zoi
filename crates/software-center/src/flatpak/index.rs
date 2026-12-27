@@ -23,7 +23,7 @@ use crate::appstream::{self, Component};
 
 /// The version of what is kept. It goes up whenever [`Component`] or how it
 /// is read changes, so that what was kept is made again.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// How old a catalogue may be before Flatpak is asked for a newer one.
 const FRESH: Duration = Duration::from_hours(24);
@@ -46,8 +46,8 @@ pub struct Offering {
     pub remote: String,
     /// The installation it is set up for.
     pub installation: Installation,
-    /// The applications, by what they say of themselves. Two installations
-    /// with the same remote share them.
+    /// The applications and add-ons, by what they say of themselves. Two
+    /// installations with the same remote share them.
     pub apps: Arc<Vec<Component>>,
     /// Whether this is not from the remote, but from a file that somebody
     /// opened.

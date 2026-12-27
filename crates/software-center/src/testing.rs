@@ -322,6 +322,7 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         let about = app(id, title, "Installed from a file", Category::System);
         let reference = about.flatpak.as_deref().and_then(Ref::parse)?;
         Some(OnDisk {
+            points: Vec::new(),
             launch: Some(Launch::Flatpak {
                 program: PathBuf::from("/usr/bin/flatpak"),
                 installation: Installation::User,
@@ -507,6 +508,87 @@ pub fn outdated_flatpaks(pictures: Option<&Path>) -> Known {
     known.state.installed.push(tunes.installed.clone());
     known.on_disk.push(tunes);
     known
+}
+
+/// [`flatpaks`] with add-ons for Mail: one that is installed, one that no
+/// remote has any more, others on offer, and one for an older version.
+///
+/// # Panics
+///
+/// Panics if the made-up names are none.
+#[must_use]
+pub fn flatpaks_with_add_ons(pictures: Option<&Path>) -> Known {
+    let mut known = flatpaks(pictures);
+    let name = |id: &str, branch: &str| {
+        format!("runtime/org.example.Mail.{id}/x86_64/{branch}")
+    };
+    let add_on =
+        |id: &str, branch: &str, title: &str, summary: &str| Component {
+            id: format!("org.example.Mail.{id}"),
+            title: title.to_string(),
+            summary: summary.to_string(),
+            extends: vec!["org.example.Mail.desktop".to_string()],
+            flatpak: Some(name(id, branch)),
+            ..Component::default()
+        };
+    let mut more = vec![
+        add_on("Plugin.Calendar", "2", "Calendar", "Appointments and tasks"),
+        add_on("Plugin.Encryption", "2", "Encryption", "Sign and lock mail"),
+        add_on("Plugin.Old", "1", "Old", "For an older version"),
+    ];
+    more.extend((1..=8).map(|n| {
+        let id = format!("Dictionary.D{n}");
+        let title = format!("Dictionary {n}");
+        add_on(&id, "stable", &title, "Checks your spelling")
+    }));
+    for all in known.details.values_mut() {
+        for one in &more {
+            let reference = one.flatpak.as_deref().and_then(Ref::parse);
+            all.insert(
+                reference.expect("a ref"),
+                Details {
+                    commit: "77aa88bb99cc".to_string(),
+                    download: Some(2_400_000),
+                    size: Some(7_100_000),
+                    runtime: None,
+                    end_of_life: None
+                }
+            );
+        }
+    }
+    for offering in &mut known.offerings {
+        let all = offering.apps.iter().chain(&more).cloned().collect();
+        offering.apps = std::sync::Arc::new(all);
+    }
+    for id in ["Plugin.Encryption", "Plugin.Stamps"] {
+        known.state.installed.push(crate::flatpak::Installed {
+            reference: Ref::parse(&name(id, "2")).expect("a ref"),
+            installation: Installation::User,
+            origin: "flathub".to_string(),
+            commit: "77aa88bb99cc".to_string(),
+            size: 7_100_000,
+            runtime: None,
+            end_of_life: None
+        });
+    }
+    let metadata = include_str!("../tests/data/flatpak-mail-metadata.txt");
+    for copy in &mut known.on_disk {
+        if copy.about.title == "Mail" {
+            copy.points = crate::flatpak::addons::points(metadata, "stable");
+        }
+    }
+    known
+}
+
+/// What a remote says of an add-on.
+#[must_use]
+pub fn coming_add_on() -> Coming {
+    Coming {
+        terms: Terms::default(),
+        download: Some(2_400_000),
+        size: Some(7_100_000),
+        renamed: false
+    }
 }
 
 /// The updates of GIMP and Mail, the first of which wants more than before.

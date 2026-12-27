@@ -42,6 +42,12 @@ a runtime that was finished by then stays. Removing an application keeps its
 settings and files in *~/.var/app* unless they are ticked to go too. History
 does not list what *flatpak* did, and cannot undo it.
 
+Since Zoi 1.40.2 the page of an application that *flatpak* installed lists the
+add-ons that the remote it is from has for it, such as plugins, but only those
+that fit the installed version. They go where the application is, for the user
+or for everyone, and may do what the application may do. One that *flatpak*
+brings with the application by itself is not removed there.
+
 Since Zoi 1.40.2 Sources has a Flatpak tab with the remotes of *flatpak*. It
 adds Flathub, whose key is part of this program, and others from their
 _.flatpakrepo_ file, telling the fingerprint of their key first. A remote that

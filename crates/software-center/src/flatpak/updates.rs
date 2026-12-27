@@ -357,8 +357,10 @@ impl Known {
             })
             .flat_map(|offering| offering.apps.iter())
             .find(|app| {
-                app.flatpak.as_deref().and_then(Ref::parse).as_ref()
-                    == Some(reference)
+                // Add-ons have no version here to compare it with.
+                reference.app
+                    && app.flatpak.as_deref().and_then(Ref::parse).as_ref()
+                        == Some(reference)
             });
         let from = copy.and_then(|copy| copy.version.clone());
         let to = offered.and_then(|app| app.version.clone());

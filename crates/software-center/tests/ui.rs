@@ -387,6 +387,73 @@ fn a_flatpak_is_removed_with_its_files_only_when_asked(
     assert_eq!(opened.actions(cx), [remove(true)]);
 }
 
+#[gpui_kit::test]
+fn add_ons_are_installed_and_removed(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let mail = "flatpak:org.example.Mail".to_string();
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpaks_with_add_ons(None).into());
+        c.go(View::Details(mail.clone()), cx);
+    });
+    let last = "add-on-org.example.Mail.Dictionary.D8/stable";
+    assert!(!shows(&opened, cx, last.into()));
+    opened.click(cx, "add-ons-all");
+    assert!(shows(&opened, cx, last.into()));
+    // Not the one for an older version.
+    let old = "add-on-org.example.Mail.Plugin.Old/1";
+    assert!(!shows(&opened, cx, old.into()));
+
+    let of = |id: &str| {
+        let name = format!("runtime/org.example.Mail.Plugin.{id}/x86_64/2");
+        Ref::parse(&name).expect("a ref")
+    };
+    let calendar = "add-on-org.example.Mail.Plugin.Calendar/2";
+    opened.click(cx, calendar);
+    assert!(shows(&opened, cx, "install-sheet".into()));
+    // The remote has not said yet what it is.
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    let coming = testing::coming_add_on();
+    opened.update(cx, |c, _, cx| {
+        c.coming = Some(Load::Ready(testing::coming_add_on()));
+        cx.notify();
+    });
+    opened.click(cx, "confirm");
+    let change = flatpak::Change::Install {
+        reference: of("Calendar"),
+        remote: "flathub".to_string(),
+        to: Installation::User
+    };
+    let order = Order {
+        change: change.clone(),
+        terms: vec![(of("Calendar"), coming.terms)]
+    };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(order)]);
+    let title =
+        opened.read(cx, |c| c.jobs.front().map(|job| job.title.clone()));
+    assert_eq!(title.as_deref(), Some("Installing Calendar"));
+
+    // It is asked about again when it is another one now.
+    opened.update(cx, |c, _, cx| c.finish(Err(Changed.into()), cx));
+    opened.click(cx, "step-review");
+    let asked = Dialog::Flatpak {
+        source: mail,
+        change
+    };
+    assert_eq!(opened.read(cx, |c| c.dialog.clone()), Some(asked));
+    opened.click(cx, "cancel");
+
+    opened.click(cx, "add-on-org.example.Mail.Plugin.Encryption/2");
+    assert!(shows(&opened, cx, "question".into()));
+    opened.click(cx, "confirm");
+    let remove = flatpak::Change::Remove {
+        reference: of("Encryption"),
+        from: Installation::User,
+        data: false
+    };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(remove.into())]);
+}
+
 #[cfg(target_os = "linux")]
 #[gpui_kit::test]
 fn what_flatpak_finished_before_it_was_cancelled_is_told(

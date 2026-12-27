@@ -594,6 +594,7 @@ impl SoftwareCenter {
                     .child(facts)
             )
             .children(self.render_flatpaks(&software, cx))
+            .children(self.render_add_ons(&software, cx))
             .children(self.render_installed(&software, cx))
             .into_any_element()
     }

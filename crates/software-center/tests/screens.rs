@@ -478,6 +478,35 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             c.go(View::Details(source.to_string()), cx);
         });
     }
+    for (name, asks) in
+        [("02l-details-add-ons", false), ("02m-add-on-install", true)]
+    {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, window, cx| {
+            let known = testing::flatpaks_with_add_ons(pictures.as_deref());
+            let mail = "flatpak:org.example.Mail".to_string();
+            let calendar = known
+                .on_disk
+                .iter()
+                .flat_map(|copy| known.add_ons(std::slice::from_ref(copy)))
+                .find(|one| one.title == "Calendar");
+            c.learn_flatpak(known.into());
+            c.go(View::Details(mail.clone()), cx);
+            if let Some(one) = calendar.filter(|_| asks) {
+                let change = flatpak::Change::Install {
+                    reference: one.reference,
+                    remote: "flathub".to_string(),
+                    to: one.to
+                };
+                let dialog = Dialog::Flatpak {
+                    source: mail,
+                    change
+                };
+                c.open_dialog(dialog, window, cx);
+                c.coming = Some(Load::Ready(testing::coming_add_on()));
+            }
+        });
+    }
     let pictures = shots.pictures.clone();
     shots.shot("05b-search-flatpak", wide, move |c, window, cx| {
         testing::add_flatpak(c, pictures.as_deref());

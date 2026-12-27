@@ -1,0 +1,17 @@
+[Application]
+name=org.example.Paint
+
+[Extension org.example.Paint.Locale]
+directory=share/locale
+
+[Extension org.example.Paint.Plugin]
+version=1
+versions=2-40;3;
+subdirectories=true
+no-autodownload=true
+
+[Extension org.example.Paint.Manual@two]
+no-autodownload=true
+
+[Context]
+version=9

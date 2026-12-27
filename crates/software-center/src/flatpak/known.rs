@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
+use super::addons::{Point, points};
 use super::index::{Details, Offering};
 use super::{
     Change, Flatpak, Found, Installation, Installed, Ref, Remote, State
@@ -65,7 +66,9 @@ pub struct OnDisk {
     /// What its own files say of it, for one that no remote offers.
     pub about: Component,
     /// What starts it, when it is in the menu.
-    pub launch: Option<Launch>
+    pub launch: Option<Launch>,
+    /// Where add-ons go to in it.
+    pub points: Vec<Point>
 }
 
 /// An application, wherever it is from.
@@ -175,7 +178,11 @@ impl Flatpak {
         });
         let mut about = None;
         let mut entry = None;
+        let mut places = Vec::new();
         if let Some(files) = files {
+            places = fs::read_to_string(files.join("metadata"))
+                .map(|text| points(&text, &reference.branch))
+                .unwrap_or_default();
             let info = files.join("files/share/app-info");
             about = appstream::read_installed(
                 &info.join(format!("xmls/{id}.xml.gz")),
@@ -209,6 +216,7 @@ impl Flatpak {
             from,
             version: about.version.clone(),
             about,
+            points: places,
             launch: entry.filter(|text| !is_hidden(text)).map(|_| {
                 Launch::Flatpak {
                     program: self.program().to_path_buf(),
@@ -431,6 +439,11 @@ mod tests {
         let icon =
             shared.join("icons/hicolor/128x128/apps/org.gnome.Builder.png");
         fs::write(&icon, "").expect("an icon");
+        fs::write(
+            builder(&fake).join("metadata"),
+            "[Extension org.gnome.Builder.Plugin]\nsubdirectories=true\n"
+        )
+        .expect("metadata");
         let known = fake.flatpak().known(&fake.path().join("cache"));
         let apps = known.apps();
         let ids: Vec<&str> = apps.iter().map(|app| app.id).collect();
@@ -445,6 +458,8 @@ mod tests {
         let copy = builder.copies.first().expect("a copy");
         assert_eq!(copy.from.as_deref(), Some("Flathub"));
         assert!(matches!(copy.launch, Some(Launch::Flatpak { .. })));
+        let plugin = "runtime/org.gnome.Builder.Plugin.Vim/x86_64/stable";
+        assert!(copy.takes(&Ref::parse(plugin).expect("a ref")));
         // Nothing at all is known of this one.
         let local = apps.first().expect("local");
         assert_eq!(local.about.title, "Local");

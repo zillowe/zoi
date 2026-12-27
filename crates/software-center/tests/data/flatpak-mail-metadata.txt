@@ -1,0 +1,11 @@
+[Application]
+name=org.example.Mail
+
+[Extension org.example.Mail.Plugin]
+version=2
+subdirectories=true
+no-autodownload=true
+
+[Extension org.example.Mail.Dictionary]
+subdirectories=true
+no-autodownload=true

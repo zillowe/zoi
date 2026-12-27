@@ -7,6 +7,7 @@
 //! nothing here runs as root. Where there is no Flatpak, there is nothing of
 //! this in the window.
 
+pub mod addons;
 pub mod change;
 pub mod index;
 pub mod known;

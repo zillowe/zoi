@@ -31,6 +31,8 @@ pub struct Component {
     pub id: String,
     /// The other IDs it goes by.
     pub provides: Vec<String>,
+    /// The IDs of what it is an add-on for.
+    pub extends: Vec<String>,
     /// The package that installs it (`name`, or `name:sub`), if one does.
     pub package: String,
     /// The name people see.
@@ -306,9 +308,11 @@ fn component(
     media: Option<&str>
 ) -> Option<Component> {
     let kind = node.attribute("type").unwrap_or("generic");
+    let is_add_on = kind == "addon";
     if !matches!(
         kind,
-        "desktop-application"
+        "addon"
+            | "desktop-application"
             | "desktop"
             | "console-application"
             | "web-application"
@@ -351,6 +355,20 @@ fn component(
             n.has_tag_name("bundle") && n.attribute("type") == Some("flatpak")
         })
         .map(all_text);
+    // Zoi's add-ons are packages like others, and one that is an application
+    // for Flatpak is not listed with what it is for.
+    if is_add_on
+        && !flatpak
+            .as_deref()
+            .is_some_and(|name| name.starts_with("runtime/"))
+    {
+        return None;
+    }
+    let extends = node
+        .children()
+        .filter(|n| n.has_tag_name("extends"))
+        .map(all_text)
+        .collect();
     let keywords = untranslated(node, "keywords")
         .flat_map(|n| {
             n.children()
@@ -368,6 +386,7 @@ fn component(
     Some(Component {
         id: text_of(node, "id").unwrap_or_default(),
         provides,
+        extends,
         package: text_of(node, "pkgname").unwrap_or_default(),
         title: text_of(node, "name")?,
         summary: text_of(node, "summary").unwrap_or_default(),
@@ -663,6 +682,7 @@ mod tests {
   <component type="desktop-application"><id>org.example.Broken</id><name>&nothing;</name>
     <bundle type="flatpak">app/org.example.Broken/x86_64/stable</bundle></component>
   <component type="addon"><id>org.example.Paint.Brushes</id><name>Brushes</name>
+    <extends>org.example.Paint</extends>
     <bundle type="flatpak">runtime/org.example.Paint.Brushes/x86_64/stable</bundle></component>
   <component type="console-application"><id>org.example.tool</id><name>tool</name>
     <bundle type="flatpak">app/org.example.tool/x86_64/stable</bundle></component>
@@ -684,7 +704,11 @@ mod tests {
     #[test]
     fn a_catalogue_of_flatpaks_is_read_piece_by_piece() {
         for step in [1, 7, 64, 1 << 20] {
-            assert_eq!(titles(FLATPAKS, step), ["Paint", "tool"], "{step}");
+            assert_eq!(
+                titles(FLATPAKS, step),
+                ["Paint", "Brushes", "tool"],
+                "{step}"
+            );
         }
         let none = Path::new("/nonexistent");
         assert!(flatpaks(&b"<html>Sign in</html>"[..], none).is_err());
@@ -705,7 +729,10 @@ mod tests {
                  type=\"flatpak\">app/org.example.Large/x86_64/stable</\
                  bundle></component>{rest}"
             );
-            assert_eq!(titles(&catalogue, 1 << 16), ["Paint", "tool"]);
+            assert_eq!(
+                titles(&catalogue, 1 << 16),
+                ["Paint", "Brushes", "tool"]
+            );
         }
     }
 
@@ -727,7 +754,9 @@ mod tests {
             Some("https://example.org/paint.git")
         );
         assert!(paint.verified);
-        assert!(!found.get(1).expect("tool").verified);
+        let brushes = found.get(1).expect("brushes");
+        assert_eq!(brushes.extends, ["org.example.Paint"]);
+        assert!(!found.get(2).expect("tool").verified);
         assert_eq!(paint.keywords, ["draw"]);
         assert_eq!(paint.translated, ["Farbe & Pinsel", "dessin", "malen"]);
         assert_eq!(paint.description, "For \\<everyone>.");

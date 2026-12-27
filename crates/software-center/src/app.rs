@@ -469,6 +469,8 @@ pub struct SoftwareCenter {
     pub asking: bool,
     /// The scopes whose outdated runtimes are listed one by one.
     pub runtimes_open: Vec<Scope>,
+    /// The software all of whose add-ons are listed.
+    pub add_ons_open: Option<String>,
     /// How often Flatpak was looked at.
     flatpak_round: usize,
     /// What was changed.
@@ -619,6 +621,7 @@ impl SoftwareCenter {
             asking: false,
             fetching: false,
             runtimes_open: Vec::new(),
+            add_ons_open: None,
             flatpak_round: 0,
             history: Load::Loading,
             pictures,
@@ -1521,6 +1524,19 @@ impl SoftwareCenter {
             .find(|software| software.is_ref(reference))
     }
 
+    /// The installed software that `reference` is an add-on of.
+    fn with_add_on(&self, reference: &Ref) -> Option<&Software> {
+        let takes = |software: &&Software| {
+            software.copies.iter().any(|copy| copy.takes(reference))
+        };
+        // Some are for several: the one whose page is open comes first.
+        let open = match &self.view {
+            View::Details(source) => self.software(source).filter(takes),
+            _ => None
+        };
+        open.or_else(|| self.catalogue.ready()?.all().iter().find(takes))
+    }
+
     /// Picks something in the plan that is shown, and has it made again.
     pub fn change_plan(
         &mut self,
@@ -2018,7 +2034,9 @@ impl SoftwareCenter {
             [one] => {
                 let title = self
                     .of_ref(one)
-                    .map_or_else(|| one.id.clone(), |s| s.title.clone());
+                    .map(|software| software.title.clone())
+                    .or_else(|| self.flatpak.add_on_title(one))
+                    .unwrap_or_else(|| one.id.clone());
                 format!("{does} {title}")
             }
             all => format!("{does} {} Flatpaks", all.len())
@@ -2382,7 +2400,9 @@ impl SoftwareCenter {
                     && let Some(source) = change
                         .references()
                         .first()
-                        .and_then(|one| self.of_ref(one))
+                        .and_then(|one| {
+                            self.of_ref(one).or_else(|| self.with_add_on(one))
+                        })
                         .map(|software| software.source.clone())
                 {
                     let dialog = Dialog::Flatpak { source, change };

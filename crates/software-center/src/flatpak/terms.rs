@@ -4,11 +4,12 @@
 //! is found out and shown before. It is found out once more directly before
 //! it is run: what is on offer can have changed since.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use zoi_core::progress::Code;
 
 use super::leftovers::data_dir;
 use super::permissions::Permissions;
+use super::repo::group;
 use super::updates::{Wanted, is_same_build};
 use super::{Change, Flatpak, Installation, Known, Ref, THERE, bytes};
 use crate::process::{Cancelled, Said, Stopper, plain};
@@ -116,6 +117,17 @@ fn runtime_in(metadata: &str) -> Option<Ref> {
         .and_then(|(_, value)| Ref::parse(&format!("runtime/{}", value.trim())))
 }
 
+/// The runtime that comes with an add-on: only one that fetches a part from
+/// elsewhere needs it, to put that in place.
+fn runtime_of_add_on(metadata: &str) -> Option<Ref> {
+    let extra = group(metadata, "[Extra Data]")?;
+    if extra.get("NoRuntime").copied() == Some("true") {
+        return None;
+    }
+    let of = group(metadata, "[ExtensionOf]")?;
+    Ref::parse(&format!("runtime/{}", of.get("runtime")?))
+}
+
 /// The kind of problem that Flatpak's `error` tells of.
 fn code_of(error: &str) -> Option<Code> {
     /// What the texts have in them, for each kind.
@@ -218,8 +230,17 @@ impl Flatpak {
             .ask_within(&["remote-info", &option, remote, &name], THERE)
             .map_err(marked)?;
         let metadata = self.metadata(reference, remote, installation)?;
-        let runtime = runtime_in(&metadata)
-            .context("The source does not say what this may do.")?;
+        let runtime = if reference.app {
+            let runtime = runtime_in(&metadata)
+                .context("The source does not say what this may do.")?;
+            Some(runtime)
+        } else {
+            ensure!(
+                group(&metadata, "[Runtime]").is_some(),
+                "The source does not say what this is."
+            );
+            runtime_of_add_on(&metadata)
+        };
         // Flatpak before 1.14 has shorter names for the sizes.
         let sized = |labels: [&str; 2]| {
             labels
@@ -229,7 +250,7 @@ impl Flatpak {
         Ok(Coming {
             terms: Terms {
                 permissions: Permissions::read(&metadata),
-                runtime: Some(runtime),
+                runtime,
                 becomes: None
             },
             download: sized(["Download Size", "Download"]),
@@ -467,6 +488,26 @@ mod tests {
             assert_eq!(coming.terms.runtime, Some(platform()));
             assert!(!coming.renamed);
             assert!(!coming.terms.permissions.is_usual());
+        }
+
+        #[test]
+        fn an_add_on_tells_what_it_brings() {
+            let fake = Fake::new();
+            let brushes = "runtime/org.example.Paint.Brushes/x86_64/stable";
+            let brushes = Ref::parse(brushes).expect("a ref");
+            let runtime = |metadata: &str| {
+                fake.answer("remote-info --show-metadata", metadata, 0);
+                fake.flatpak()
+                    .coming(&brushes, "flathub", &Installation::User)
+                    .map(|coming| coming.terms.runtime)
+            };
+            let own = include_str!("../../tests/data/flatpak-add-on.txt");
+            assert_eq!(runtime(own).expect("an answer"), None);
+            let extra = format!("{own}[Extra Data]\nname=brushes\n");
+            assert_eq!(runtime(&extra).expect("an answer"), Some(platform()));
+            let without = format!("{extra}NoRuntime=true\n");
+            assert_eq!(runtime(&without).expect("an answer"), None);
+            runtime("").expect_err("it says nothing");
         }
 
         #[test]
