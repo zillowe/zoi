@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, TestSupportExt as _, div, px
 };
 use napled::prelude::Checkbox;
@@ -11,13 +11,15 @@ use zoi_core::pin::LockKind;
 use zoi_core::types::Scope;
 
 use crate::app::{Load, SoftwareCenter};
+use crate::flatpak::{Change, Newer, updates};
 use crate::model::{Action, Purpose, Task, Update, scope_name};
 use crate::pages::chores::Press;
 use crate::pages::setup::setting;
 use crate::pages::{empty, loading, page_title};
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, icon, list, notice, row, size, text, well
+    Look, button, column, heading, icon, link, list, notice, row, size, text,
+    well
 };
 use crate::zoi::whole_package;
 
@@ -54,93 +56,121 @@ fn plainly(reason: &str) -> String {
     words.join(" ")
 }
 
+/// What a row of the list shows.
+struct Line {
+    /// What tells it from the others in its scope.
+    key: String,
+    /// Whom it is for.
+    scope: Scope,
+    /// The name people see.
+    title: String,
+    /// Its icon.
+    mark: AnyElement,
+    /// A word beside the name, in its colour.
+    tag: Option<(&'static str, Hsla)>,
+    /// A line below the name.
+    note: Option<String>,
+    /// The installed version and the new one, where that tells anything.
+    versions: (Option<String>, Option<String>),
+    /// How many bytes are downloaded, if that is known.
+    bytes: Option<u64>,
+    /// Whether it is being updated.
+    busy: bool,
+    /// What its button does.
+    does: Vec<Action>
+}
+
+/// What there is to say of `newer` besides its version.
+fn note_of(newer: &Newer) -> Option<String> {
+    if let Some(other) = &newer.becomes {
+        return Some(format!("Goes by another name now: {}", other.id));
+    }
+    let (runtime, _) = newer.brings.as_ref()?;
+    Some(format!(
+        "Brings a runtime: {} {}",
+        runtime.id, runtime.branch
+    ))
+}
+
 impl SoftwareCenter {
     /// A row: what it is, from which version to which, and how large.
-    fn update_row(
-        &self,
-        update: &Update,
-        cx: &mut Context<Self>
-    ) -> AnyElement {
-        let busy = self.is_busy(&update.source);
-        let action = Action::update(update.source.clone(), update.scope);
-        let exact = self.software(&update.source);
-        // The catalogue may have come after the updates were looked for.
-        let title = exact.map_or(&update.title, |s| &s.title).clone();
-        let mark = match exact
-            .or_else(|| self.software(whole_package(&update.source)))
-        {
-            Some(software) => self.icon_of(software, 32., cx),
-            None => well(IconName::Package, 32., theme::primary())
-                .into_any_element()
+    fn update_line(&self, line: Line, cx: &mut Context<Self>) -> AnyElement {
+        let Line {
+            key,
+            scope,
+            title,
+            mark,
+            tag,
+            note,
+            versions,
+            bytes,
+            busy,
+            does
+        } = line;
+        let versions = match versions {
+            (Some(from), Some(to)) => row()
+                .gap(px(7.))
+                .child(text(from, 14., theme::muted_foreground()))
+                .child(icon(
+                    IconName::ChevronRight,
+                    13.,
+                    theme::muted_foreground()
+                ))
+                .child(text(to, 14., theme::foreground()).min_w_0().truncate()),
+            (_, Some(to)) => {
+                row().child(text(to, 14., theme::foreground()).truncate())
+            }
+            // The same version, built again.
+            _ => row().child(text("New build", 14., theme::muted_foreground()))
         };
         row()
-            .id(SharedString::from(format!("update-{}", update.source)))
+            .id(SharedString::from(format!("update-{key}")))
             .gap(px(14.))
             .px(px(16.))
             .py(px(9.))
             .when(self.picked.is_some(), |r| {
-                let source = update.source.clone();
-                let scope = update.scope;
+                let key = key.clone();
                 r.child(
-                    Checkbox::new(SharedString::from(format!(
-                        "pick-{}",
-                        update.source
-                    )))
-                    .aria_label(format!("Update {title}"))
-                    .checked(self.is_picked(&source, scope))
-                    .on_change(cx.listener(
-                        move |this, on: &bool, _, cx| {
-                            this.pick(&source, scope, *on, cx);
-                        }
-                    ))
+                    Checkbox::new(SharedString::from(format!("pick-{key}")))
+                        .aria_label(format!("Update {title}"))
+                        .checked(self.is_picked(&key, scope))
+                        .on_change(cx.listener(
+                            move |this, on: &bool, _, cx| {
+                                this.pick(&key, scope, *on, cx);
+                            }
+                        ))
                 )
             })
             .child(mark)
             .child(
-                row()
+                column()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(10.))
                     .child(
-                        text(title.clone(), 15., theme::strong())
-                            .font_weight(theme::medium())
-                            .min_w_0()
-                            .truncate()
+                        row()
+                            .gap(px(10.))
+                            .child(
+                                text(title.clone(), 15., theme::strong())
+                                    .font_weight(theme::medium())
+                                    .min_w_0()
+                                    .truncate()
+                            )
+                            .children(tag.map(|(name, color)| {
+                                text(name, 12.5, color)
+                                    .flex_shrink_0()
+                                    .px(px(8.))
+                                    .rounded_full()
+                                    .bg(color.opacity(0.12))
+                            }))
                     )
-                    .when(update.security, |r| {
-                        r.child(
-                            text("Security fix", 12.5, theme::warning_text())
-                                .flex_shrink_0()
-                                .px(px(8.))
-                                .rounded_full()
-                                .bg(theme::palette().warning.opacity(0.12))
-                        )
-                    })
+                    .children(note.map(|note| {
+                        text(note, 13., theme::muted_foreground())
+                    }))
             )
-            .child(
-                row()
-                    .gap(px(7.))
-                    .w(px(190.))
-                    .flex_shrink_0()
-                    .child(text(
-                        update.from.clone(),
-                        14.,
-                        theme::muted_foreground()
-                    ))
-                    .child(icon(
-                        IconName::ChevronRight,
-                        13.,
-                        theme::muted_foreground()
-                    ))
-                    .child(
-                        text(update.to.clone(), 14., theme::foreground())
-                            .min_w_0()
-                            .truncate()
-                    )
-            )
+            .child(versions.w(px(190.)).flex_shrink_0())
             .child(
                 text(
-                    size(update.download_size),
+                    bytes.map(size).unwrap_or_default(),
                     14.,
                     theme::muted_foreground()
                 )
@@ -151,7 +181,7 @@ impl SoftwareCenter {
             .when(self.picked.is_none(), |r| {
                 r.child(
                     button(
-                        SharedString::from(format!("only-{}", update.source)),
+                        SharedString::from(format!("only-{key}")),
                         if busy { "Working…" } else { "Update" },
                         Look::Open
                     )
@@ -159,13 +189,157 @@ impl SoftwareCenter {
                     .disabled(busy)
                     .on_click(cx.listener(
                         move |this, _, _, cx| {
-                            this.start(action.clone(), cx);
+                            for action in &does {
+                                this.start(action.clone(), cx);
+                            }
                         }
                     ))
                 )
             })
             .test_support()
             .into_any_element()
+    }
+
+    /// The row of an update of Zoi's.
+    fn update_row(
+        &self,
+        update: &Update,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let exact = self.software(&update.source);
+        let mark = match exact
+            .or_else(|| self.software(whole_package(&update.source)))
+        {
+            Some(software) => self.icon_of(software, 32., cx),
+            None => well(IconName::Package, 32., theme::primary())
+                .into_any_element()
+        };
+        let line = Line {
+            key: update.source.clone(),
+            scope: update.scope,
+            // The catalogue may have come after the updates were looked for.
+            title: exact.map_or(&update.title, |s| &s.title).clone(),
+            mark,
+            tag: update
+                .security
+                .then(|| ("Security fix", theme::warning_text())),
+            note: None,
+            versions: (Some(update.from.clone()), Some(update.to.clone())),
+            bytes: Some(update.download_size),
+            busy: self.is_busy(&update.source),
+            does: vec![Action::update(update.source.clone(), update.scope)]
+        };
+        self.update_line(line, cx)
+    }
+
+    /// The row of an application of Flatpak's.
+    fn flatpak_row(&self, newer: &Newer, cx: &mut Context<Self>) -> AnyElement {
+        let software = self.of_ref(&newer.reference);
+        let mark = match software {
+            Some(software) => self.icon_of(software, 32., cx),
+            None => well(IconName::Package, 32., theme::primary())
+                .into_any_element()
+        };
+        let line = Line {
+            key: newer.row(),
+            scope: newer.scope(),
+            title: newer.title.clone(),
+            mark,
+            tag: Some(("Flatpak", theme::muted_foreground())),
+            note: note_of(newer),
+            versions: (newer.from.clone(), newer.to.clone()),
+            bytes: Some(newer.bytes()).filter(|bytes| *bytes > 0),
+            busy: self.is_updating(newer),
+            does: vec![Action::Flatpak(
+                Change::Update {
+                    references: vec![newer.reference.clone()],
+                    at: newer.installation.clone()
+                }
+                .into()
+            )]
+        };
+        self.update_line(line, cx)
+    }
+
+    /// The row of all of Flatpak's runtimes in `scope`, and below it one for
+    /// each when it is open.
+    fn runtime_rows(
+        &self,
+        scope: Scope,
+        cx: &mut Context<Self>
+    ) -> Vec<AnyElement> {
+        let runtimes: Vec<&Newer> = self.outdated.runtimes_in(scope).collect();
+        if runtimes.is_empty() {
+            return Vec::new();
+        }
+        let open = self.runtimes_open.contains(&scope);
+        let bytes: u64 = runtimes.iter().map(|one| one.bytes()).sum();
+        let does = self
+            .outdated
+            .changes(|one| !one.reference.app && one.scope() == scope)
+            .into_iter()
+            .map(|change| Action::Flatpak(change.into()))
+            .collect();
+        let line = Line {
+            key: updates::runtimes(scope),
+            scope,
+            title: "Flatpak runtimes".to_string(),
+            mark: well(IconName::Blocks, 32., theme::primary())
+                .into_any_element(),
+            tag: None,
+            note: Some("What applications from Flatpak run on".to_string()),
+            versions: (
+                None,
+                Some(match runtimes.len() {
+                    1 => "1 new build".to_string(),
+                    n => format!("{n} new builds")
+                })
+            ),
+            bytes: Some(bytes).filter(|bytes| *bytes > 0),
+            busy: runtimes.iter().any(|one| self.is_updating(one)),
+            does
+        };
+        let label = if open {
+            "Hide what is in there"
+        } else {
+            "Show what is in there"
+        };
+        let toggle = row().px(px(62.)).py(px(7.)).child(
+            link(
+                SharedString::from(format!("runtimes-{}", scope_name(scope))),
+                label
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.runtimes_open.contains(&scope) {
+                    this.runtimes_open.retain(|one| *one != scope);
+                } else {
+                    this.runtimes_open.push(scope);
+                }
+                cx.notify();
+            }))
+        );
+        let mut rows =
+            vec![self.update_line(line, cx), toggle.into_any_element()];
+        if open {
+            rows.extend(runtimes.into_iter().map(|one| {
+                row()
+                    .gap(px(14.))
+                    .pl(px(62.))
+                    .pr(px(16.))
+                    .py(px(7.))
+                    .child(
+                        text(one.title.clone(), 14., theme::foreground())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                    )
+                    .children(one.download.map(|bytes| {
+                        text(size(bytes), 14., theme::muted_foreground())
+                    }))
+                    .into_any_element()
+            }));
+        }
+        rows
     }
 
     /// The updates of one scope, under a heading.
@@ -179,17 +353,27 @@ impl SoftwareCenter {
             updates.iter().filter(|u| u.scope == scope).collect();
         // What matters most comes first.
         updates.sort_by_key(|u| !u.security);
-        let rows: Vec<_> = updates
+        let has_own = !updates.is_empty();
+        let mut rows: Vec<_> = updates
             .into_iter()
             .map(|u| self.update_row(u, cx))
             .collect();
+        for newer in self.outdated.apps.iter().filter(|o| o.scope() == scope) {
+            rows.push(self.flatpak_row(newer, cx));
+        }
+        rows.extend(self.runtime_rows(scope, cx));
         if rows.is_empty() {
             return None;
         }
-        let (name, title, note) = if scope == Scope::System {
-            (IconName::Users, "System", "Asks for your password")
-        } else {
-            (IconName::User, "Yours", "No password needed")
+        let (name, title, note) = match scope {
+            Scope::System if has_own => {
+                (IconName::Users, "System", "Asks for your password")
+            }
+            // Flatpak lets whoever sits at the computer update these.
+            Scope::System => {
+                (IconName::Users, "System", "Usually needs no password")
+            }
+            _ => (IconName::User, "Yours", "No password needed")
         };
         Some(
             column()
@@ -214,17 +398,27 @@ impl SoftwareCenter {
     fn render_unchecked(&self) -> Option<AnyElement> {
         /// The most of them named.
         const NAMED: usize = 5;
-        if self.unchecked.is_empty() {
+        // Zoi's own first, when it could not look at all.
+        let failed = match &self.updates {
+            Load::Failed(error) => Some(format!("Zoi's updates: {error}")),
+            Load::Loading | Load::Ready(_) => None
+        };
+        let unasked = &self.flatpak.unasked;
+        let unchecked: Vec<&String> = failed
+            .iter()
+            .chain(&self.unchecked)
+            .chain(unasked)
+            .collect();
+        if unchecked.is_empty() {
             return None;
         }
-        let named = self
-            .unchecked
+        let named = unchecked
             .iter()
             .take(NAMED)
-            .map(String::as_str)
+            .map(|line| line.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let line = match self.unchecked.len().saturating_sub(NAMED) {
+        let line = match unchecked.len().saturating_sub(NAMED) {
             0 => named,
             more => format!("{named}\nand {more} more")
         };
@@ -299,10 +493,18 @@ impl SoftwareCenter {
         let done = self.is_downloaded();
         rows.push(setting(
             "Download now, install later",
-            if done {
-                "They are downloaded. Installing them needs no connection."
-            } else {
-                "Nothing is changed until you install them."
+            match (done, self.outdated.is_empty()) {
+                (true, true) => {
+                    "They are downloaded. Installing them needs no connection."
+                }
+                (true, false) => {
+                    "They are downloaded, but not those from Flatpak."
+                }
+                (false, true) => "Nothing is changed until you install them.",
+                (false, false) => {
+                    "Nothing is changed until you install them. Not for those \
+                     from Flatpak."
+                }
             },
             button(
                 "download-updates",
@@ -443,16 +645,7 @@ impl SoftwareCenter {
                 )
                 .disabled(count == 0)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let picked = this.picked.clone().unwrap_or_default();
-                    this.update_some(
-                        |update| {
-                            picked.iter().any(|(source, scope)| {
-                                *source == update.source
-                                    && *scope == update.scope
-                            })
-                        },
-                        cx
-                    );
+                    this.update_picked(cx);
                 }))
                 .into_any_element(),
             ];
@@ -496,7 +689,10 @@ impl SoftwareCenter {
             };
             button("check", label, Look::Plain).disabled(checking)
         };
+        let count = self.count_updates();
         let updates = match &self.updates {
+            // Flatpak's do not wait for Zoi's, nor go with them.
+            Load::Loading | Load::Failed(_) if count > 0 => Vec::new(),
             Load::Loading => return loading("Looking for new versions…"),
             Load::Failed(error) => {
                 let error = error.clone();
@@ -512,11 +708,11 @@ impl SoftwareCenter {
             Load::Ready(updates) => updates.clone()
         };
         // Not that there are none before that is known.
-        if updates.is_empty() && checking {
+        if count == 0 && checking {
             return loading("Looking for new versions…");
         }
         let unchecked = self.render_unchecked();
-        if updates.is_empty() {
+        if count == 0 {
             let again = again()
                 .on_click(cx.listener(|this, _, _, cx| this.check_again(cx)));
             let page = if unchecked.is_some() {
@@ -524,6 +720,13 @@ impl SoftwareCenter {
                     IconName::RefreshCw,
                     "No updates found",
                     "There may be some for what could not be checked.",
+                    Some(again)
+                )
+            } else if self.asking {
+                empty(
+                    IconName::RefreshCw,
+                    "Asking Flatpak's sources",
+                    "Zoi has no updates. What Flatpak has shows up here.",
                     Some(again)
                 )
             } else {
@@ -543,21 +746,35 @@ impl SoftwareCenter {
                 .children(self.render_held(cx))
                 .into_any_element();
         }
-        let bytes = updates.iter().map(|u| u.download_size).sum();
-        let title = match updates.len() {
+        let own: u64 = updates.iter().map(|u| u.download_size).sum();
+        let bytes = size(own.saturating_add(self.outdated.bytes()));
+        let title = match count {
             1 => "1 update".to_string(),
             n => format!("{n} updates")
         };
-        let line = if checking {
+        let line = if self.updates == Load::Loading {
+            "Still looking for Zoi's new versions.".to_string()
+        } else if checking {
             "Looking for new versions. This list is from before.".to_string()
+        } else if self.asking {
+            "Still asking Flatpak's sources for new versions.".to_string()
+        } else if self.outdated.is_empty() {
+            format!("{bytes} to download")
         } else {
-            format!("{} to download", size(bytes))
+            // Flatpak often gets by with less, and may bring translations.
+            format!("About {bytes} to download")
         };
         let system = updates.iter().any(|u| u.scope == Scope::System);
-        let updating = self
-            .jobs
-            .iter()
-            .any(|j| matches!(&j.action, Action::Update { sources, download: false, .. } if sources.is_empty()));
+        let updating = self.jobs.iter().any(|job| {
+            job.updates_all()
+                && !matches!(job.action, Action::Update { download: true, .. })
+        });
+        let snapshot = if self.outdated.is_empty() {
+            "If something breaks, go back from History or from the boot menu."
+        } else {
+            "If something breaks, go back from History or from the boot menu. \
+             That does not bring back what Flatpak updates."
+        };
         column()
             .gap(px(18.))
             .child(
@@ -575,8 +792,7 @@ impl SoftwareCenter {
                     "snapshot-first",
                     IconName::Camera,
                     "A snapshot is taken first",
-                    "If something breaks, go back from History or from the \
-                     boot menu.",
+                    snapshot,
                     false
                 ))
             })
@@ -591,7 +807,9 @@ impl SoftwareCenter {
                     true
                 ))
             })
-            .child(self.render_ways(&updates, cx))
+            .when(!updates.is_empty(), |page| {
+                page.child(self.render_ways(&updates, cx))
+            })
             .children(self.render_held_back())
             .children(self.render_held(cx))
             .child(div())
@@ -602,6 +820,7 @@ impl SoftwareCenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flatpak::{Installation, Ref};
 
     #[test]
     fn a_reason_names_packages_as_people_do() {
@@ -612,6 +831,33 @@ mod tests {
         assert_eq!(
             plainly("@main/a needs the update of @core/b, which is held back"),
             "a needs the update of b, which is held back"
+        );
+    }
+
+    #[test]
+    fn what_an_update_brings_is_said() {
+        let of = |text: &str| Ref::parse(text).expect("a ref");
+        let mut newer = Newer {
+            reference: of("app/org.a.B/x86_64/stable"),
+            installation: Installation::User,
+            title: "B".to_string(),
+            from: None,
+            to: None,
+            commit: String::new(),
+            download: None,
+            brings: None,
+            becomes: None
+        };
+        assert_eq!(note_of(&newer), None);
+        newer.brings = Some((of("runtime/org.a.Platform/x86_64/5"), 0));
+        assert_eq!(
+            note_of(&newer).as_deref(),
+            Some("Brings a runtime: org.a.Platform 5")
+        );
+        newer.becomes = Some(of("app/org.a.C/x86_64/stable"));
+        assert_eq!(
+            note_of(&newer).as_deref(),
+            Some("Goes by another name now: org.a.C")
         );
     }
 

@@ -211,22 +211,38 @@ impl Flatpak {
     }
 
     /// What `remote` says of everything it offers, from what Flatpak has of
-    /// it.
+    /// it. What it does not have yet it fetches.
     ///
     /// # Errors
     ///
     /// Returns why Flatpak could not tell.
     pub fn details(&self, remote: &Remote) -> Result<HashMap<Ref, Details>> {
+        self.list(remote, &["--cached"])
+    }
+
+    /// [`Self::details`] as they are at this moment.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the remote could not be asked.
+    pub fn newest(&self, remote: &Remote) -> Result<HashMap<Ref, Details>> {
+        self.list(remote, &[])
+    }
+
+    /// What `remote` offers, asked with the further options `more`.
+    fn list(
+        &self,
+        remote: &Remote,
+        more: &[&str]
+    ) -> Result<HashMap<Ref, Details>> {
         let option = remote.installation.option();
-        let args = [
-            "remote-ls",
-            &option,
-            "--cached",
+        let mut args = vec!["remote-ls", &option];
+        args.extend(more);
+        args.extend([
             "--all",
             "--columns=ref,commit,download-size,installed-size,runtime,options",
             &remote.name
-        ];
-        // What it does not have yet it fetches.
+        ]);
         let printed = self.ask_within(&args, super::THERE)?;
         Ok(printed.lines().filter_map(read_details).collect())
     }

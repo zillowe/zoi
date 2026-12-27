@@ -18,6 +18,7 @@ use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::asks::Asked;
 use zoi_software_center::config::Config;
 use zoi_software_center::flatpak::terms::Changed;
+use zoi_software_center::flatpak::updates::{Wanted, runtimes};
 use zoi_software_center::flatpak::{Installation, Order, Ref};
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
@@ -414,6 +415,180 @@ fn what_flatpak_finished_before_it_was_cancelled_is_told(
         opened
             .read(cx, |c| { matches!(c.dialog, Some(Dialog::Output { .. })) })
     );
+}
+
+/// Opens Updates with some of Flatpak's among them.
+fn open_updates(cx: &mut TestAppContext) -> Opened {
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| {
+        c.learn_flatpak(testing::outdated_flatpaks(None).into());
+    });
+    opened.click(cx, "place-updates");
+    opened
+}
+
+/// What each of the Flatpak updates in `actions` names, by its place.
+fn flatpak_updates(actions: &[Action]) -> Vec<(Installation, Vec<String>)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Flatpak(Order {
+                change: flatpak::Change::Update { references, at },
+                ..
+            }) => Some((
+                at.clone(),
+                references.iter().map(|r| r.id.clone()).collect()
+            )),
+            _ => None
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn everything_is_updated_and_cancelled_together(cx: &mut TestAppContext) {
+    let opened = open_updates(cx);
+    let own = opened.read(cx, |c| c.updates.ready().map_or(0, Vec::len));
+    // Three applications, and the runtimes as one.
+    assert_eq!(opened.read(cx, SoftwareCenter::count_updates), own + 4);
+    opened.click(cx, "update-all");
+    let actions = opened.actions(cx);
+    let zois = actions
+        .iter()
+        .take_while(|action| matches!(action, Action::Update { .. }))
+        .count();
+    assert_eq!(actions.len(), zois + 2, "Zoi's come first");
+    assert_eq!(
+        flatpak_updates(&actions),
+        [
+            (
+                Installation::System,
+                [
+                    "org.example.Tunes",
+                    "org.gnome.Platform",
+                    "org.gnome.Platform.Locale"
+                ]
+                .map(String::from)
+                .to_vec()
+            ),
+            (
+                Installation::User,
+                ["org.example.gimp", "org.example.Mail"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        ]
+    );
+    // One that was asked for by itself stays.
+    opened.update(cx, |c, _, cx| {
+        c.start(Action::update("#z@main/x".to_string(), Scope::User), cx);
+    });
+    say(&opened, cx, DOWNLOAD);
+    opened.click(cx, "job-cancel");
+    let left = opened.actions(cx);
+    assert_eq!(left.len(), 2);
+    assert_eq!(flatpak_updates(&left), []);
+}
+
+#[gpui_kit::test]
+fn some_of_flatpaks_updates_are_chosen(cx: &mut TestAppContext) {
+    let opened = open_updates(cx);
+    let gimp = opened.read(cx, |c| {
+        let apps = &c.outdated.apps;
+        let gimp = apps.iter().find(|one| one.title == "GIMP");
+        gimp.expect("gimp").row()
+    });
+    let id = |what: &str, key: &str| {
+        ElementId::from(SharedString::from(format!("{what}-{key}")))
+    };
+    opened.click(cx, "choose");
+    opened.click(cx, id("pick", &gimp));
+    opened.click(cx, id("pick", &runtimes(Scope::System)));
+    opened.click(cx, "update-picked");
+    let updates = flatpak_updates(&opened.actions(cx));
+    assert_eq!(updates.len(), 2);
+    assert_eq!(
+        updates.last(),
+        Some(&(Installation::User, vec!["org.example.gimp".to_string()]))
+    );
+    assert_eq!(opened.actions(cx).len(), 2, "nothing of Zoi's");
+    assert_eq!(opened.read(cx, |c| c.picked.clone()), None);
+}
+
+#[gpui_kit::test]
+fn flatpaks_updates_do_not_need_zois(cx: &mut TestAppContext) {
+    let opened = open_updates(cx);
+    for updates in [Load::Loading, Load::Failed("Locked".to_string())] {
+        let failed = matches!(updates, Load::Failed(_));
+        opened.update(cx, |c, _, cx| {
+            c.updates = updates;
+            cx.notify();
+        });
+        assert!(shows(&opened, cx, "update-all".into()));
+        assert_eq!(shows(&opened, cx, "unchecked".into()), failed);
+        assert!(!shows(&opened, cx, "download-updates".into()));
+    }
+    // Nor do Zoi's need Flatpak's.
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| {
+        let mut known = testing::flatpaks(None);
+        known.unasked = vec!["Flathub: Timed out".to_string()];
+        c.learn_flatpak(known.into());
+    });
+    opened.click(cx, "place-updates");
+    assert!(shows(&opened, cx, "unchecked".into()));
+    assert!(shows(&opened, cx, "download-updates".into()));
+}
+
+#[gpui_kit::test]
+fn a_flatpak_is_updated_from_its_page(cx: &mut TestAppContext) {
+    let opened = open_updates(cx);
+    opened.update(cx, |c, _, cx| {
+        c.go(View::Details("flatpak:org.example.Mail".to_string()), cx);
+    });
+    opened.click(cx, "update");
+    assert_eq!(
+        flatpak_updates(&opened.actions(cx)),
+        [(Installation::User, vec!["org.example.Mail".to_string()])]
+    );
+}
+
+#[gpui_kit::test]
+fn an_update_that_wants_more_asks(cx: &mut TestAppContext) {
+    let opened = open_updates(cx);
+    let (wants, order) = testing::wanted();
+    let ask = |cx: &mut TestAppContext| {
+        opened.update(cx, |c, _, cx| {
+            c.jobs.clear();
+            c.start(Action::Flatpak(order.clone()), cx);
+            c.finish(Err(Wanted(wants.clone()).into()), cx);
+        });
+        assert!(shows(&opened, cx, "wanted".into()));
+        assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    };
+    ask(cx);
+    opened.click(cx, "cancel");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+
+    ask(cx);
+    opened.click(cx, "only-others");
+    let actions = opened.actions(cx);
+    assert_eq!(
+        flatpak_updates(&actions),
+        [(Installation::User, vec!["org.example.Mail".to_string()])]
+    );
+
+    ask(cx);
+    opened.click(cx, "confirm");
+    let agreed = wants
+        .iter()
+        .map(|want| (want.reference.clone(), want.terms.clone()))
+        .collect();
+    let order = Order {
+        terms: agreed,
+        ..order.clone()
+    };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(order)]);
 }
 
 /// The limit is generous: it is there for work that is done again for each

@@ -8,16 +8,19 @@ use anyhow::{Context as _, Result, bail};
 use zoi_core::progress::Code;
 
 use super::permissions::Permissions;
+use super::updates::{Wanted, is_same_build};
 use super::{Change, Flatpak, Installation, Known, Ref, THERE, bytes};
 use crate::process::{Cancelled, Said, Stopper, plain};
 
-/// What somebody agrees to when they install something.
+/// What somebody agrees to when they install or update something.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Terms {
     /// What it may do.
     pub permissions: Permissions,
     /// The runtime it brings, unless that is there.
-    pub runtime: Option<Ref>
+    pub runtime: Option<Ref>,
+    /// What an update puts in its place, as it goes by another name now.
+    pub becomes: Option<Ref>
 }
 
 /// What a remote has of an application at this moment.
@@ -225,7 +228,8 @@ impl Flatpak {
         Ok(Coming {
             terms: Terms {
                 permissions: Permissions::read(&metadata),
-                runtime: Some(runtime)
+                runtime: Some(runtime),
+                becomes: None
             },
             download: sized(["Download Size", "Download"]),
             size: sized(["Installed Size", "Installed"]),
@@ -238,7 +242,8 @@ impl Flatpak {
     ///
     /// # Errors
     ///
-    /// Returns [`Changed`] then, and what [`Self::run`] returns.
+    /// Returns [`Changed`] then, [`Wanted`] for updates that want more, and
+    /// what [`Self::run`] returns.
     pub fn carry_out(
         &self,
         order: &Order,
@@ -258,6 +263,17 @@ impl Flatpak {
             let coming = self.coming(reference, remote, to)?;
             if coming.renamed || coming.terms != *agreed {
                 return Err(Changed.into());
+            }
+            if stopper.is_asked() {
+                return Err(Cancelled.into());
+            }
+        }
+        if let Change::Update { references, at } = &order.change {
+            say(Said::Line("Looking at what the updates may do".to_string()));
+            let wants =
+                self.wants(references, at, &order.terms).map_err(marked)?;
+            if !wants.is_empty() {
+                return Err(Wanted(wants).into());
             }
             if stopper.is_asked() {
                 return Err(Cancelled.into());
@@ -300,8 +316,7 @@ impl Known {
                 .remotes_with(runtime, to)
                 .find(|(remote, _)| remote.name == copy.origin)
                 .filter(|(_, details)| {
-                    !details.commit.starts_with(&copy.commit)
-                        && !copy.commit.starts_with(&details.commit)
+                    !is_same_build(&details.commit, &copy.commit)
                 });
             return match newer {
                 Some((_, details)) => Need::Update(details.download),
@@ -502,7 +517,7 @@ mod tests {
             let fake = Fake::new();
             let cache = tempfile::tempdir().expect("a directory");
             let known = fake.flatpak().known(cache.path());
-            let known = known.asked(cache.path());
+            let known = known.newest();
             let need = |id: &str, to| {
                 let runtime = Ref::parse(id).expect("a ref");
                 known.need(&runtime, "flathub", &to)
@@ -529,7 +544,7 @@ mod tests {
             fake.answer("list --system --runtime", "", 0);
             let cache = tempfile::tempdir().expect("a directory");
             let known = fake.flatpak().known(cache.path());
-            let known = known.asked(cache.path());
+            let known = known.newest();
             let need = |to| known.need(&platform(), "flathub", &to);
             assert_eq!(need(Installation::User), Need::Nothing);
             assert_eq!(

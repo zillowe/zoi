@@ -93,6 +93,8 @@ impl Fake {
             ("list --system --runtime", RUNTIMES),
             ("remote-ls", OFFERED),
             ("remote-info", ABOUT),
+            ("info --show-metadata", METADATA),
+            ("mask", ""),
             ("remote-info --show-metadata", METADATA),
             ("install", INSTALLING),
             ("update", INSTALLING),

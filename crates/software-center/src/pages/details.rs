@@ -83,7 +83,7 @@ impl SoftwareCenter {
             return if software.copies.is_empty() {
                 self.render_get(software, cx)
             } else {
-                Self::flatpak_actions(software, cx)
+                self.flatpak_actions(software, cx)
             };
         };
         let scope = copy.scope;

@@ -4,18 +4,24 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 
 use crate::app::Options;
+use crate::flatpak::{Known, same};
 use crate::model::{Action, Choices, Update, scope_name};
 use crate::process::Stopper;
 use crate::{APP_ID, timer, zoi};
 
 /// The most updates named in a notification.
 const NAMED: usize = 3;
+
+/// How long Flatpak may still take once Zoi has answered.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What the user was told last.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -54,6 +60,48 @@ fn key(update: &Update) -> String {
         update.source,
         update.to
     )
+}
+
+/// Whether `key` names an update of Flatpak's.
+fn is_flatpaks(key: &str) -> bool {
+    key.split_once(' ')
+        .is_some_and(|(_, source)| source.starts_with(same::PREFIX))
+}
+
+/// What to remember of having told of `updates`. What was `told` before of
+/// Zoi's or of Flatpak's stays where that could not be looked at now: it is
+/// not told again tomorrow.
+fn remembered(
+    updates: &[Update],
+    told: &[String],
+    has_zois: bool,
+    has_flatpaks: bool
+) -> Vec<String> {
+    let mut keys: Vec<String> = updates.iter().map(key).collect();
+    for old in told {
+        let was_looked_at = if is_flatpaks(old) {
+            has_flatpaks
+        } else {
+            has_zois
+        };
+        if !was_looked_at && !keys.contains(old) {
+            keys.push(old.clone());
+        }
+    }
+    keys
+}
+
+/// Has Flatpak look for updates, beside everything else: its remotes can
+/// take minutes on a bad network.
+fn ask_flatpak(options: &Options) -> Receiver<Vec<Update>> {
+    let cache = options.cache.join("flatpak");
+    let (tell, told) = channel();
+    std::thread::spawn(move || {
+        let updates = Known::read(&cache).newest().outdated().to_tell();
+        // Nobody waits any more, perhaps.
+        let _ = tell.send(updates);
+    });
+    told
 }
 
 /// The first of `updates` by name, and how many more there are.
@@ -145,7 +193,8 @@ fn call(method: &str, arguments: &[&str]) -> Result<()> {
 }
 
 /// Looks for updates and tells the user of them, unless the system tells
-/// already or they were told today.
+/// already or they were told today. What Flatpak does not answer in time is
+/// left out, and neither it nor Zoi hides the updates of the other.
 ///
 /// # Errors
 ///
@@ -159,14 +208,22 @@ pub fn run(options: &Options) -> Result<()> {
     }
     // Nothing is fetched when nobody can be told.
     call("GetServerInformation", &[])?;
+    let flatpak = ask_flatpak(options);
     let refresh = Action::Refresh { scope: Scope::User };
     // One registry that is gone must not hide the updates of the others.
     let synced =
         zoi::run(&refresh, &Choices::default(), &Stopper::default(), &|_| {});
-    let knowledge = zoi::read(&options.cache)?;
-    let updates = zoi::updates(&knowledge.software)?.updates;
+    let own = zoi::read(&options.cache)
+        .and_then(|knowledge| zoi::updates(&knowledge.software));
+    let (mut updates, failed) = match own {
+        Ok(found) => (found.updates, None),
+        Err(e) => (Vec::new(), Some(e))
+    };
+    let flatpaks = flatpak.recv_timeout(PATIENCE).ok();
+    let has_flatpaks = flatpaks.is_some();
+    updates.extend(flatpaks.into_iter().flatten());
     let Some((title, text)) = message(&updates, &told.updates) else {
-        return synced.map(|_| ());
+        return failed.map_or_else(|| synced.map(|_| ()), Err);
     };
     call(
         "Notify",
@@ -191,11 +248,14 @@ pub fn run(options: &Options) -> Result<()> {
             "-1"
         ]
     )?;
+    let has_zois = failed.is_none();
     Told {
-        day: options.day,
-        updates: updates.iter().map(key).collect()
+        // Zoi's are looked for again today when that did not work.
+        day: if has_zois { options.day } else { told.day },
+        updates: remembered(&updates, &told.updates, has_zois, has_flatpaks)
     }
-    .save(&path)
+    .save(&path)?;
+    failed.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -246,6 +306,23 @@ mod tests {
             first.to = "3".to_string();
         }
         assert!(message(&updates, &told).is_some());
+    }
+
+    #[test]
+    fn what_could_not_be_looked_at_is_not_told_again() {
+        let mut blanket = update("blanket", false);
+        blanket.source = "flatpak:org.example.Blanket/stable--user".into();
+        let (zois, flatpaks) = (key(&update("a", false)), key(&blanket));
+        assert!(is_flatpaks(&flatpaks) && !is_flatpaks(&zois));
+        let told = [zois.clone(), flatpaks.clone()];
+        let after = |has_zois, has_flatpaks| {
+            remembered(&[], &told, has_zois, has_flatpaks)
+        };
+        assert_eq!(after(true, true), [] as [String; 0]);
+        assert_eq!(after(true, false), [flatpaks]);
+        assert_eq!(after(false, true), [zois]);
+        let new = [update("a", false), update("b", false)];
+        assert_eq!(remembered(&new, &told, false, true).len(), 2);
     }
 
     #[test]

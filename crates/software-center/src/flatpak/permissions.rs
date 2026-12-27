@@ -267,6 +267,49 @@ impl Permissions {
         Self(granted)
     }
 
+    /// Whether `held` allows `one` already, or more than that.
+    fn has(held: &Grant, one: &Grant) -> bool {
+        /// How far the word `how` goes.
+        fn reach(how: &str) -> u8 {
+            match how {
+                "ro" | "see" => 0,
+                "own" => 2,
+                _ => 1
+            }
+        }
+        if held.kind != one.kind || reach(&held.how) < reach(&one.how) {
+            return false;
+        }
+        let in_home = |name: &str| {
+            matches!(name, "home" | "~" | "~/")
+                || name.starts_with("~/")
+                || name.starts_with("xdg-") && !name.starts_with("xdg-run")
+        };
+        held.name == one.name
+            || match (held.kind.as_str(), held.name.as_str()) {
+                ("filesystems", "host" | "home" | "~" | "~/") => {
+                    in_home(&one.name)
+                }
+                ("sockets", "x11") => one.name == "fallback-x11",
+                ("devices", "all") => one.name != "shm",
+                (kind, pattern) => {
+                    kind.ends_with(" Bus Policy") && covers(pattern, &one.name)
+                }
+            }
+    }
+
+    /// Those that `before` does not allow.
+    #[must_use]
+    pub fn beyond(&self, before: &Self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|one| !before.0.iter().any(|held| Self::has(held, one)))
+                .cloned()
+                .collect()
+        )
+    }
+
     /// Whether there are none worth telling.
     #[must_use]
     pub fn is_usual(&self) -> bool {
@@ -542,6 +585,35 @@ mod tests {
             said(&["[Policy portal]", "camera=always"]),
             [(false, "Policy portal: camera=always".into())]
         );
+    }
+
+    #[test]
+    fn only_what_goes_further_is_more() {
+        let of = |line: &str| Permissions::read(&format!("[Context]\n{line}"));
+        for (before, then, more) in [
+            ("shared=ipc;", "shared=ipc;network;", true),
+            ("filesystems=home:ro;", "filesystems=home;", true),
+            ("filesystems=home;", "filesystems=home:ro;", false),
+            ("filesystems=host;", "filesystems=xdg-music;", false),
+            ("filesystems=xdg-music;", "filesystems=home;", true),
+            ("filesystems=home;", "filesystems=xdg-run/a;", true),
+            ("filesystems=home;", "filesystems=host;", true),
+            ("sockets=x11;", "sockets=fallback-x11;wayland;", false),
+            ("devices=all;", "devices=input;", false),
+            ("devices=dri;", "devices=all;", true)
+        ] {
+            let beyond = of(then).beyond(&of(before));
+            assert_eq!(!beyond.is_usual(), more, "{before} {then}");
+        }
+        let bus = |line: &str| {
+            Permissions::read(&format!("[Session Bus Policy]\n{line}"))
+        };
+        let beyond = |then: &str, before: &str| {
+            !bus(then).beyond(&bus(before)).is_usual()
+        };
+        assert!(beyond("org.a.B=talk", "org.a.B=see"));
+        assert!(beyond("org.a.B=own", "org.a.B=talk"));
+        assert!(!beyond("org.a.B=talk", "org.a.*=talk"));
     }
 
     #[test]

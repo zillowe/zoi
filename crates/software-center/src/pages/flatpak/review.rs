@@ -14,13 +14,14 @@ use napled::prelude::{Checkbox, RadioGroup, RadioItem, Spinner};
 use super::{ended, is_proprietary};
 use crate::app::{Dialog, Load, SoftwareCenter};
 use crate::flatpak::terms::{Coming, Need};
-use crate::flatpak::{Change, Installation, Offer, Ref};
+use crate::flatpak::updates::Want;
+use crate::flatpak::{Change, Installation, Offer, Order, Ref};
 use crate::model::Software;
-use crate::pages::dialogs::{line, sheet};
+use crate::pages::dialogs::{buttons, line, sheet};
 use crate::pages::review::{asks, boxed, warning};
 use crate::theme;
 use crate::widgets::{
-    Look, column, heading, icon, link, pill, pills, row, size, text
+    Look, button, column, heading, icon, link, pill, pills, row, size, text
 };
 
 /// The size of an amount that is only known roughly.
@@ -351,6 +352,103 @@ impl SoftwareCenter {
             ),
             Load::Ready(_) => None
         }
+    }
+
+    /// The question whether updates may do more than before, or go by
+    /// another name.
+    pub(in crate::pages) fn render_wanted(
+        &self,
+        wants: &[Want],
+        order: &Order,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let name = |reference: &Ref| {
+            self.of_ref(reference)
+                .map_or_else(|| reference.id.clone(), |s| s.title.clone())
+        };
+        let title = match wants {
+            [one] => format!("Update {} still?", name(&one.reference)),
+            all => format!("Update these {} still?", all.len())
+        };
+        let mut parts = Vec::new();
+        for want in wants {
+            let name = name(&want.reference);
+            parts.push(asks(name).into_any_element());
+            if let Some(other) = &want.terms.becomes {
+                parts.push(
+                    grave(format!(
+                        "It goes by another name now: {} takes the place of {}",
+                        other.id, want.reference.id
+                    ))
+                    .into_any_element()
+                );
+            }
+            parts.extend(want.more.iter().map(|one| {
+                let says = format!("New: {}", one.text);
+                if one.grave {
+                    grave(says)
+                } else {
+                    told(IconName::Plus, false, says)
+                }
+                .into_any_element()
+            }));
+        }
+        let others = order.change.references().len() > wants.len();
+        sheet(510.)
+            .id("wanted")
+            .role(Role::AlertDialog)
+            .aria_label(SharedString::from(title.clone()))
+            .child(heading(title, 19.))
+            .child(
+                text(
+                    if others {
+                        "The new versions want to do more than what you have \
+                         now. Nothing was updated yet, the others neither."
+                    } else {
+                        "The new version wants to do more than what you have \
+                         now. Nothing was updated yet."
+                    },
+                    14.5,
+                    theme::muted_foreground()
+                )
+                .mt(px(8.))
+            )
+            .child(
+                column()
+                    .flex_shrink_0()
+                    .max_h(px(300.))
+                    .overflow_y_scrollbar()
+                    .id("wants")
+                    .children(parts)
+            )
+            .child(
+                buttons()
+                    .mt(px(20.))
+                    .child(button("cancel", "Cancel", Look::Plain).on_click(
+                        cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                    ))
+                    .when(others, |r| {
+                        r.child(
+                            button(
+                                "only-others",
+                                "Only the others",
+                                Look::Plain
+                            )
+                            .on_click(cx.listener(
+                                |this, _, _, cx| this.go_on_wanted(true, cx)
+                            ))
+                        )
+                    })
+                    .child(
+                        button("confirm", "Update", Look::Primary).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.go_on_wanted(false, cx);
+                            })
+                        )
+                    )
+            )
+            .test_support()
+            .into_any_element()
     }
 
     /// The question whether Flatpak is to do `change` with `software`.

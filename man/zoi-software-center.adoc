@@ -50,6 +50,13 @@ fixes, and can download them to be installed later. It lists the updates that
 wait for other software, with the reason, and the versions that are held,
 which it lets go. Where Zoi is no package itself, a newer Zoi is there too.
 
+Since Zoi 1.40.2 Updates also lists what *flatpak* can update, with all of its
+runtimes and add-ons in one row for each of the user and everyone. What is held
+with *flatpak mask* is left out. An application whose new version may do more
+than the installed one, or that goes by another name now, is asked about before
+anything is updated. Updates of *flatpak* cannot be downloaded to be installed
+later, and it does not say which of them fix security problems.
+
 Installed also lists what none of the sources in use offers any more. There,
 and in the lists of software, several packages can be selected and removed or
 installed at once.
@@ -144,7 +151,8 @@ installing it for the user only, or having *zoi doctor* look for the cause.
 
 On Linux, *zoi-software-center-notify.timer* (*systemctl --user*) looks for
 updates once a day and tells of new ones in a notification, security fixes
-first. The distribution decides whether it is on at first; the settings turn
+first. Those of *flatpak* are among them, with its runtimes as one, unless its
+remotes take too long to answer. The distribution decides whether it is on at first; the settings turn
 it on and off with *systemctl*(1). They do not show it where it is not
 installed, where the administrator masked it, or while
 *zoi-update-notice.timer* is enabled, which shows the updates at login: it

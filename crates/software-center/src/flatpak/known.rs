@@ -96,6 +96,8 @@ pub struct Known {
     pub on_disk: Vec<OnDisk>,
     /// What could not be read, with the reason.
     pub unread: Vec<String>,
+    /// The remotes that could not be asked for what is new, with the reason.
+    pub unasked: Vec<String>,
     /// When something had last been changed as it was read.
     pub changed: Vec<Option<SystemTime>>
 }
@@ -141,6 +143,7 @@ impl Flatpak {
             details: HashMap::new(),
             on_disk,
             unread,
+            unasked: Vec::new(),
             changed
         }
     }
@@ -244,10 +247,54 @@ impl Known {
             .is_some_and(|flatpak| flatpak.last_changes() != self.changed)
     }
 
-    /// It, with newer catalogues and what only the remotes know. That can
+    /// It, with what only the remotes know. Those that something is from are
+    /// asked for what is new. That can take minutes on a bad network.
+    #[must_use]
+    pub fn newest(mut self) -> Self {
+        let Found::Ready(flatpak) = &self.found else {
+            return self;
+        };
+        let mut unasked = Vec::new();
+        let remotes = &self.state.remotes;
+        for remote in remotes.iter().filter(|r| r.enabled) {
+            let is_used = self.state.installed.iter().any(|one| {
+                one.origin == remote.name
+                    && one.installation == remote.installation
+            });
+            // A hidden one is there for what was installed from it.
+            if remote.hidden && !is_used || remote.url.is_empty() {
+                continue;
+            }
+            let newest = is_used.then(|| flatpak.newest(remote));
+            let details = match newest {
+                Some(Ok(details)) => Ok(details),
+                Some(Err(e)) => {
+                    unasked.push(format!("{}: {e:#}", remote.title));
+                    // What it said before is better than nothing.
+                    flatpak.details(remote)
+                }
+                None => flatpak.details(remote)
+            };
+            match details {
+                Ok(details) => {
+                    let key =
+                        (remote.installation.clone(), remote.name.clone());
+                    self.details.insert(key, details);
+                }
+                Err(e) if !is_used => {
+                    unasked.push(format!("{}: {e:#}", remote.title));
+                }
+                Err(_) => {}
+            }
+        }
+        self.unasked = unasked;
+        self
+    }
+
+    /// It, with newer catalogues where those are older than a day. That can
     /// take minutes on a bad network.
     #[must_use]
-    pub fn asked(mut self, cache: &Path) -> Self {
+    pub fn refreshed(mut self, cache: &Path) -> Self {
         let Found::Ready(flatpak) = &self.found else {
             return self;
         };
@@ -256,16 +303,6 @@ impl Known {
         let (offerings, mut unread) = flatpak.offerings(remotes, cache);
         unread.extend(self.state.unread.iter().cloned());
         unread.extend(failed);
-        for remote in remotes.iter().filter(|r| r.enabled && !r.hidden) {
-            match flatpak.details(remote) {
-                Ok(details) => {
-                    let key =
-                        (remote.installation.clone(), remote.name.clone());
-                    self.details.insert(key, details);
-                }
-                Err(e) => unread.push(format!("{}: {e:#}", remote.title))
-            }
-        }
         self.offerings = offerings;
         self.unread = unread;
         self
@@ -427,7 +464,8 @@ mod tests {
         let known = fake
             .flatpak()
             .known(&fake.path().join("cache"))
-            .asked(&fake.path().join("cache"));
+            .newest()
+            .refreshed(&fake.path().join("cache"));
         let apps = known.apps();
         let gimp = apps
             .iter()

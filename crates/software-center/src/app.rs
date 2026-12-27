@@ -21,7 +21,8 @@ use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
-use crate::flatpak::{self, Coming, Known, Order, Ref, same};
+use crate::flatpak::updates::{Want, Wanted};
+use crate::flatpak::{self, Coming, Known, Newer, Order, Outdated, Ref, same};
 use crate::form::{self, Drafts, Field, Takes, Target};
 use crate::inside::{self, Inside};
 use crate::look::{Holders, Manual};
@@ -176,6 +177,13 @@ pub enum Dialog {
         /// What is done when the person wants to go on.
         tried: Tried
     },
+    /// Flatpak's updates want more than before. Nothing was changed.
+    Wanted {
+        /// What each wants.
+        wants: Vec<Want>,
+        /// What is done when the person agrees to it.
+        order: Order
+    },
     /// What a command printed.
     Output {
         /// What it was for.
@@ -282,7 +290,10 @@ pub struct Job {
     /// What Zoi printed.
     pub log: Vec<String>,
     /// How far it is.
-    pub progress: Progress
+    pub progress: Progress,
+    /// Whether one button started it together with others: cancelled, those
+    /// after it are not done either.
+    pub together: bool
 }
 
 impl Job {
@@ -327,10 +338,11 @@ impl Job {
         progress.percent = line.percent.or(progress.percent);
     }
 
-    /// Whether it updates everything there is in a scope.
-    fn updates_all(&self) -> bool {
-        matches!(&self.action, Action::Update { sources, .. }
-            if sources.is_empty())
+    /// Whether it is a part of updating everything there is.
+    pub fn updates_all(&self) -> bool {
+        self.together
+            || matches!(&self.action, Action::Update { sources, .. }
+                if sources.is_empty())
     }
 }
 
@@ -423,6 +435,12 @@ pub struct SoftwareCenter {
     pub checking: bool,
     /// How often everything was read, to tell the last time apart.
     round: usize,
+    /// What of Flatpak's is outdated.
+    pub outdated: Outdated,
+    /// Whether Flatpak's remotes are being asked for new versions.
+    pub asking: bool,
+    /// The scopes whose outdated runtimes are listed one by one.
+    pub runtimes_open: Vec<Scope>,
     /// How often Flatpak was looked at.
     flatpak_round: usize,
     /// What was changed.
@@ -565,6 +583,9 @@ impl SoftwareCenter {
             zoi_checked: false,
             checking: false,
             round: 0,
+            outdated: Outdated::default(),
+            asking: false,
+            runtimes_open: Vec::new(),
             flatpak_round: 0,
             history: Load::Loading,
             pictures,
@@ -871,6 +892,7 @@ impl SoftwareCenter {
                 let details = this.flatpak.details.clone();
                 let known = Arc::new(Known { details, ..known });
                 this.learn_flatpak(Arc::clone(&known));
+                this.asking = known.found.ready().is_some();
                 cx.notify();
                 Some(known)
             });
@@ -881,11 +903,30 @@ impl SoftwareCenter {
                 return;
             }
             let known = Known::clone(&first);
+            let known =
+                cx.background_spawn(async move { known.newest() }).await;
+            let newest = this.update(cx, |this, cx| {
+                if this.flatpak_round != round {
+                    return None;
+                }
+                this.asking = false;
+                cx.notify();
+                let known = Arc::new(known);
+                if known != first {
+                    this.learn_flatpak(Arc::clone(&known));
+                }
+                Some(known)
+            });
+            let Ok(Some(newest)) = newest else {
+                return;
+            };
+            // Last, as nothing that is installed waits for it.
+            let known = Known::clone(&newest);
             let known = cx
-                .background_spawn(async move { known.asked(&cache) })
+                .background_spawn(async move { known.refreshed(&cache) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.flatpak_round == round && known != *first {
+                if this.flatpak_round == round && known != *newest {
                     this.learn_flatpak(Arc::new(known));
                     cx.notify();
                 }
@@ -904,6 +945,7 @@ impl SoftwareCenter {
 
     /// Takes in what Flatpak has.
     pub fn learn_flatpak(&mut self, known: Arc<Known>) {
+        self.outdated = known.outdated();
         self.flatpak = known;
         self.flatpak_read = true;
         // What Zoi has is not known yet otherwise.
@@ -951,6 +993,21 @@ impl SoftwareCenter {
         all.iter()
             .find(|u| u.source == source)
             .or_else(|| all.iter().find(|u| self.belongs_to(&u.source, source)))
+    }
+
+    /// The newer build there is of a copy of `software` that Flatpak has.
+    pub fn newer_of(&self, software: &Software) -> Option<&Newer> {
+        self.outdated.apps.iter().find(|newer| {
+            software.copies.iter().any(|copy| {
+                copy.installed.reference == newer.reference
+                    && copy.installed.installation == newer.installation
+            })
+        })
+    }
+
+    /// How many updates there are, Zoi's and Flatpak's.
+    pub fn count_updates(&self) -> usize {
+        self.updates.ready().map_or(0, Vec::len) + self.outdated.count()
     }
 
     /// The application featured today.
@@ -1388,7 +1445,7 @@ impl SoftwareCenter {
     }
 
     /// The software that `reference` is.
-    fn of_ref(&self, reference: &Ref) -> Option<&Software> {
+    pub fn of_ref(&self, reference: &Ref) -> Option<&Software> {
         self.catalogue
             .ready()?
             .all()
@@ -1746,6 +1803,15 @@ impl SoftwareCenter {
         })
     }
 
+    /// Whether `newer` is being updated, or waits for that.
+    pub fn is_updating(&self, newer: &Newer) -> bool {
+        self.jobs.iter().any(|job| {
+            matches!(&job.action, Action::Flatpak(order)
+                if *order.change.installation() == newer.installation
+                    && order.change.references().contains(&newer.reference))
+        })
+    }
+
     /// `action` in words, as it is being done.
     fn describe(&self, action: &Action) -> String {
         let title = |source: &str| {
@@ -1834,6 +1900,7 @@ impl SoftwareCenter {
             Some(
                 Dialog::Failure(_)
                     | Dialog::Asked { .. }
+                    | Dialog::Wanted { .. }
                     | Dialog::Output { .. }
             )
         ) {
@@ -1850,7 +1917,8 @@ impl SoftwareCenter {
             choices,
             title,
             log: Vec::new(),
-            progress: Progress::default()
+            progress: Progress::default(),
+            together: false
         });
         self.work(cx);
         if fetch {
@@ -1947,7 +2015,8 @@ impl SoftwareCenter {
         let everything = job.updates_all();
         self.stopper.stop();
         if everything {
-            // One button updates the system and the user's packages.
+            // One button updates the system, the user's packages and
+            // Flatpak's.
             let mut first = true;
             self.jobs
                 .retain(|job| std::mem::take(&mut first) || !job.updates_all());
@@ -1989,27 +2058,70 @@ impl SoftwareCenter {
             match outcome {
                 Ok(printed) => self.done(job, printed),
                 Err(error) => {
-                    let tried = Tried {
-                        action: job.action,
-                        choices: job.choices
-                    };
-                    self.over(match error.downcast::<Asked>() {
-                        Ok(asked) => Dialog::Asked {
-                            title: job.title,
-                            asked,
-                            tried
-                        },
-                        Err(error) => Dialog::Failure(Failure::of(
-                            format!("{} did not work", job.title),
-                            &error,
-                            job.log,
-                            tried
-                        ))
-                    });
+                    let dialog = Self::about_error(job, error);
+                    self.over(dialog);
                 }
             }
         }
         self.go_on(changed, cx);
+    }
+
+    /// What to show of the `error` that `job` ended with.
+    fn about_error(job: Job, error: anyhow::Error) -> Dialog {
+        let error = match (error.downcast::<Wanted>(), &job.action) {
+            (Ok(Wanted(wants)), Action::Flatpak(order)) => {
+                return Dialog::Wanted {
+                    wants,
+                    order: order.clone()
+                };
+            }
+            (Ok(wanted), _) => wanted.into(),
+            (Err(error), _) => error
+        };
+        let tried = Tried {
+            action: job.action,
+            choices: job.choices
+        };
+        match error.downcast::<Asked>() {
+            Ok(asked) => Dialog::Asked {
+                title: job.title,
+                asked,
+                tried
+            },
+            Err(error) => Dialog::Failure(Failure::of(
+                format!("{} did not work", job.title),
+                &error,
+                job.log,
+                tried
+            ))
+        }
+    }
+
+    /// Updates what the dialog that is open asks about, on the terms it
+    /// shows, or only the `others`, which want nothing new.
+    pub fn go_on_wanted(&mut self, others: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::Wanted { wants, mut order }) = self.dialog.clone()
+        else {
+            return;
+        };
+        self.close_dialog(cx);
+        let asked = |one: &Ref| wants.iter().any(|want| want.reference == *one);
+        if others {
+            if let flatpak::Change::Update { references, .. } =
+                &mut order.change
+            {
+                references.retain(|one| !asked(one));
+            }
+        } else {
+            // It may have been asked about before, on other terms.
+            order.terms.retain(|(one, _)| !asked(one));
+            order.terms.extend(
+                wants
+                    .iter()
+                    .map(|want| (want.reference.clone(), want.terms.clone()))
+            );
+        }
+        self.start(Action::Flatpak(order), cx);
     }
 
     /// Does what Zoi asked about, now that its warning was read.
@@ -2531,6 +2643,35 @@ impl SoftwareCenter {
         for scope in self.outdated_scopes() {
             self.start(Action::update_all(scope), cx);
         }
+        let changes = self.outdated.changes(|_| true);
+        for change in changes {
+            let action = Action::Flatpak(change.into());
+            self.start(action.clone(), cx);
+            for job in &mut self.jobs {
+                job.together |= job.action == action;
+            }
+        }
+    }
+
+    /// Updates those of Flatpak's that `wanted` picks.
+    pub fn update_flatpaks(
+        &mut self,
+        wanted: impl Fn(&Newer) -> bool,
+        cx: &mut Context<Self>
+    ) {
+        for change in self.outdated.changes(wanted) {
+            self.start(Action::Flatpak(change.into()), cx);
+        }
+    }
+
+    /// Installs the updates that are ticked.
+    pub fn update_picked(&mut self, cx: &mut Context<Self>) {
+        let picked = self.picked.clone().unwrap_or_default();
+        let is_it = |key: &str, scope: Scope| {
+            picked.iter().any(|(one, at)| one == key && *at == scope)
+        };
+        self.update_some(|update| is_it(&update.source, update.scope), cx);
+        self.update_flatpaks(|newer| is_it(&newer.row(), newer.scope()), cx);
     }
 
     /// Downloads every update, to be installed later.

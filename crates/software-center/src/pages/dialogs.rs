@@ -689,6 +689,9 @@ impl SoftwareCenter {
             Dialog::Asked { title, asked, .. } => {
                 Self::render_asked(&title, asked, cx)
             }
+            Dialog::Wanted { wants, order } => {
+                self.render_wanted(&wants, &order, cx)
+            }
             Dialog::Output { title, log } => {
                 Self::render_output(title, &log, cx)
             }

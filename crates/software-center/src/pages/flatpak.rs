@@ -11,11 +11,12 @@ use gpui_kit::{
 };
 use napled::Size;
 use napled::menu::{DropdownMenu as _, PopupMenuItem};
+use napled::prelude::Button;
 use zoi_core::types::Scope;
 
 use crate::app::{Dialog, SoftwareCenter};
-use crate::flatpak::{Change, Offer, OnDisk};
-use crate::model::Software;
+use crate::flatpak::{Change, Newer, Offer, OnDisk};
+use crate::model::{Action, Software};
 use crate::pages::setup::setting;
 use crate::theme;
 use crate::widgets::{
@@ -351,7 +352,7 @@ impl SoftwareCenter {
         let id: ElementId =
             (ElementId::from("install"), SharedString::from("menu")).into();
         let menu = several.then(|| {
-            napled::prelude::Button::new(id)
+            Button::new(id)
                 .icon(IconName::ChevronDown)
                 .aria_label("Choose where to install it from")
                 .size(Size::Lg)
@@ -398,8 +399,28 @@ impl SoftwareCenter {
         self.open_dialog(Dialog::Flatpak { source, change }, window, cx);
     }
 
+    /// The button that updates the copy `newer` is about.
+    pub(super) fn update_flatpak(
+        &self,
+        id: impl Into<ElementId>,
+        newer: &Newer,
+        look: Look,
+        cx: &mut Context<Self>
+    ) -> Button {
+        let change = Change::Update {
+            references: vec![newer.reference.clone()],
+            at: newer.installation.clone()
+        };
+        button(id, "Update", look)
+            .disabled(self.is_updating(newer))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.start(Action::Flatpak(change.clone().into()), cx);
+            }))
+    }
+
     /// The buttons beside the name of what only Flatpak has installed.
     pub(super) fn flatpak_actions(
+        &self,
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
@@ -424,8 +445,16 @@ impl SoftwareCenter {
             }
             _ => None
         };
+        let update = self.newer_of(software).map(|newer| {
+            self.update_flatpak("update", newer, Look::Primary, cx)
+        });
+        let look = if update.is_some() {
+            Look::Plain
+        } else {
+            Look::Primary
+        };
         let open = software.starts().cloned().map(|launch| {
-            button("open", "Open", Look::Primary).on_click(cx.listener(
+            button("open", "Open", look).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.launch(&launch, window, cx);
                 }
@@ -434,7 +463,13 @@ impl SoftwareCenter {
         column()
             .items_end()
             .gap(px(7.))
-            .child(row().gap(px(9.)).children(open).children(remove))
+            .child(
+                row()
+                    .gap(px(9.))
+                    .children(update)
+                    .children(open)
+                    .children(remove)
+            )
             .child(text(note, 13., theme::muted_foreground()))
             .into_any_element()
     }
@@ -477,11 +512,21 @@ impl SoftwareCenter {
                 let source = source.clone();
                 this.ask_to_remove_flatpak(source, &removed, window, cx);
             }));
+            let newer = self.outdated.apps.iter().find(|newer| {
+                newer.reference == copy.installed.reference
+                    && newer.installation == copy.installed.installation
+            });
+            let update = newer.map(|newer| {
+                let id = SharedString::from(format!("flatpak-update-{index}"));
+                self.update_flatpak(id, newer, Look::Update, cx)
+                    .aria_label(format!("Update the one from {from}"))
+            });
             rows.push(setting(
                 from,
                 &installed(copy),
                 row()
                     .gap(px(8.))
+                    .children(update)
                     .children(open)
                     .child(remove)
                     .into_any_element()

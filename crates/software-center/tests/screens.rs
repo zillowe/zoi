@@ -520,6 +520,29 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             c.pick(&source, scope, true, cx);
         }
     });
+    for (name, only) in [
+        ("07e-updates-flatpak", false),
+        ("07f-updates-flatpak-only", true)
+    ] {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, window, cx| {
+            let known = testing::outdated_flatpaks(pictures.as_deref());
+            c.learn_flatpak(known.into());
+            if only {
+                c.updates = Load::Ready(Vec::new());
+                c.runtimes_open = vec![Scope::System];
+            }
+            c.go_top(View::Updates, window, cx);
+        });
+    }
+    let pictures = shots.pictures.clone();
+    shots.shot("07g-updates-want-more", wide, move |c, window, cx| {
+        let known = testing::outdated_flatpaks(pictures.as_deref());
+        c.learn_flatpak(known.into());
+        c.go_top(View::Updates, window, cx);
+        let (wants, order) = testing::wanted();
+        c.open_dialog(Dialog::Wanted { wants, order }, window, cx);
+    });
     shots.shot_after(
         "07c-updates-end",
         wide,
@@ -734,7 +757,8 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                     percent: Some(42),
                     can_cancel: true,
                     ..Progress::default()
-                }
+                },
+                together: false
             });
         }
     });

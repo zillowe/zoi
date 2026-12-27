@@ -191,7 +191,7 @@ impl SoftwareCenter {
 
     /// The sidebar.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let updates = self.updates.ready().map_or(0, Vec::len);
+        let updates = self.count_updates();
         column()
             .w(px(SIDEBAR))
             .h_full()
@@ -577,6 +577,12 @@ impl SoftwareCenter {
                         cx
                     );
                 }))
+                .into_any_element();
+        }
+        if let Some(newer) = self.newer_of(software) {
+            return self
+                .update_flatpak(id, newer, Look::Update, cx)
+                .aria_label(format!("Update {}", software.title))
                 .into_any_element();
         }
         if software.is_here() {

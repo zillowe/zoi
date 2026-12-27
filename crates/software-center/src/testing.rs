@@ -25,9 +25,10 @@ use crate::catalogue::Catalogue;
 use crate::config::Config;
 use crate::flatpak::index::{Details, Offering};
 use crate::flatpak::permissions::Permissions;
+use crate::flatpak::updates::Want;
 use crate::flatpak::{
-    Coming, EndOfLife, Installation, Known, OnDisk, Ref, Remote, State as Has,
-    Terms, same
+    Coming, EndOfLife, Installation, Known, OnDisk, Order, Ref, Remote,
+    State as Has, Terms, same
 };
 use crate::inside::{Copy, Inside, Linked, Older};
 use crate::look::{Holder, Holders, Manual};
@@ -329,7 +330,7 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
                 reference,
                 installation: Installation::User,
                 origin: from.unwrap_or("local-origin").to_string(),
-                commit: "7d0c1f0a2b3c".to_string(),
+                commit: "01eacaf5a764".to_string(),
                 size: 131_000_000,
                 runtime: runtime.clone(),
                 end_of_life: None
@@ -352,6 +353,7 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         state: Has {
             remotes: both.iter().cloned().map(remote).collect(),
             installed: on_disk.iter().map(|o| o.installed.clone()).collect(),
+            masked: Vec::new(),
             unread: Vec::new()
         },
         offerings: both
@@ -397,12 +399,104 @@ pub fn coming(asks_much: bool) -> Coming {
     Coming {
         terms: Terms {
             permissions: Permissions::read(&metadata),
-            runtime: Some(runtime.expect("a runtime"))
+            runtime: Some(runtime.expect("a runtime")),
+            becomes: None
         },
         download: Some(48_300_000),
         size: Some(131_000_000),
         renamed: false
     }
+}
+
+/// [`flatpaks`] with newer builds: a new version of GIMP, a build of Mail
+/// that brings a new runtime, one of Tunes, which is for everyone, and the
+/// runtimes.
+///
+/// # Panics
+///
+/// Panics if the made-up names are none.
+#[must_use]
+pub fn outdated_flatpaks(pictures: Option<&Path>) -> Known {
+    let mut known = flatpaks(pictures);
+    let runtime = |id: &str, branch: &str| {
+        Ref::parse(&format!("runtime/{id}/x86_64/{branch}")).expect("a ref")
+    };
+    let next = runtime("org.gnome.Platform", "52");
+    for all in known.details.values_mut() {
+        for (reference, details) in all.iter_mut() {
+            details.commit = "22fb0db6b875".to_string();
+            if reference.id == "org.example.Mail" {
+                details.runtime = Some(next.clone());
+            }
+        }
+        for (reference, download) in [
+            (next.clone(), 380_000_000),
+            (runtime("org.gnome.Platform", "51"), 402_000_000),
+            (runtime("org.gnome.Platform.Locale", "51"), 18_000)
+        ] {
+            all.insert(
+                reference,
+                Details {
+                    commit: "cd34ef56ab12".to_string(),
+                    download: Some(download),
+                    size: None,
+                    runtime: None,
+                    end_of_life: None
+                }
+            );
+        }
+    }
+    let mut tunes = known.on_disk.first().expect("gimp").clone();
+    let about = known
+        .offerings
+        .iter()
+        .flat_map(|offering| offering.apps.iter())
+        .find(|app| app.title == "Tunes");
+    tunes.about = about.expect("tunes").clone();
+    tunes.installed.reference.id = "org.example.Tunes".to_string();
+    tunes.installed.installation = Installation::System;
+    tunes.version = Some("2.3".to_string());
+    tunes.launch = None;
+    if let Some(gimp) = known.on_disk.first_mut() {
+        gimp.version = Some("3.2.4".to_string());
+    }
+    for id in ["org.gnome.Platform", "org.gnome.Platform.Locale"] {
+        known.state.installed.push(crate::flatpak::Installed {
+            reference: runtime(id, "51"),
+            runtime: None,
+            ..tunes.installed.clone()
+        });
+    }
+    known.state.installed.push(tunes.installed.clone());
+    known.on_disk.push(tunes);
+    known
+}
+
+/// The updates of GIMP and Mail, the first of which wants more than before.
+///
+/// # Panics
+///
+/// Panics if the made-up names are none.
+#[must_use]
+pub fn wanted() -> (Vec<Want>, Order) {
+    let [gimp, mail] = ["gimp", "Mail"].map(|id| {
+        Ref::parse(&format!("app/org.example.{id}/x86_64/stable"))
+            .expect("a ref")
+    });
+    let coming = coming(true);
+    let want = Want {
+        reference: gimp.clone(),
+        more: coming.terms.permissions.in_words(),
+        terms: Terms {
+            runtime: None,
+            ..coming.terms
+        }
+    };
+    let order = Order::from(crate::flatpak::Change::Update {
+        references: vec![gimp, mail],
+        at: Installation::User
+    });
+    (vec![want], order)
 }
 
 /// A Flatpak with as many applications on offer as `count`, each with as

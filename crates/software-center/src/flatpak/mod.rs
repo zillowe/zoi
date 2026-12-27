@@ -13,6 +13,7 @@ pub mod known;
 pub mod permissions;
 pub mod same;
 pub mod terms;
+pub mod updates;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,6 +26,7 @@ pub use self::change::Change;
 pub use self::index::Offering;
 pub use self::known::{Known, Offer, OnDisk};
 pub use self::terms::{Coming, Order, Terms};
+pub use self::updates::{Newer, Outdated};
 use crate::process::{flatpak_error, in_english, output_within};
 
 /// The oldest Flatpak that can be used.
@@ -203,6 +205,8 @@ pub struct State {
     pub remotes: Vec<Remote>,
     /// What is installed.
     pub installed: Vec<Installed>,
+    /// The patterns of what the user holds with `flatpak mask`.
+    pub masked: Vec<(Installation, String)>,
     /// What could not be read, with the reason.
     pub unread: Vec<String>
 }
@@ -400,6 +404,15 @@ impl Flatpak {
                     Ok(installed) => state.installed.extend(installed),
                     Err(e) => state.unread.push(format!("{e:#}"))
                 }
+            }
+            match self.ask(&["mask", &installation.option()]) {
+                Ok(printed) => state.masked.extend(
+                    printed
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("  "))
+                        .map(|mask| (installation.clone(), mask.to_string()))
+                ),
+                Err(e) => state.unread.push(format!("{e:#}"))
             }
         }
         state
