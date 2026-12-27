@@ -34,6 +34,7 @@ mod guard;
 pub mod index;
 pub mod offline_set;
 mod retry;
+mod sparing;
 pub mod zrepo;
 
 pub use copy::copy_registries;
@@ -1609,6 +1610,9 @@ fn try_sync_at_path(
         repo.remote_set_url("origin", db_url)?;
     }
 
+    if db_path.exists() && sparing::update(db_path, check, verbose, pb)? {
+        return Ok(());
+    }
     if verbose {
         run_verbose_at_path(db_url, db_path, check)
     } else if db_url.starts_with("file://") {
