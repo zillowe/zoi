@@ -42,6 +42,13 @@ a runtime that was finished by then stays. Removing an application keeps its
 settings and files in *~/.var/app* unless they are ticked to go too. History
 does not list what *flatpak* did, and cannot undo it.
 
+Since Zoi 1.40.2 Sources has a Flatpak tab with the remotes of *flatpak*. It
+adds Flathub, whose key is part of this program, and others from their
+_.flatpakrepo_ file, telling the fingerprint of their key first. A remote that
+does not sign what it offers can only be added in a terminal. Remotes are
+turned on and off there, and removed once nothing is installed from them.
+Without *flatpak*, the tab says how to install it.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

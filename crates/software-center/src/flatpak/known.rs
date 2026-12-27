@@ -16,7 +16,7 @@ use crate::model::{Launch, Picture};
 
 /// Where the real Flathub is. What it says of who makes an application counts
 /// only from there: anyone can call a remote `flathub`.
-const FLATHUB: &str = "https://dl.flathub.org/repo";
+pub(super) const FLATHUB: &str = "https://dl.flathub.org/repo";
 
 /// An application as a remote offers it.
 #[derive(Debug, Clone, PartialEq, Eq)]

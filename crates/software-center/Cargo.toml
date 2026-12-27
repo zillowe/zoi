@@ -79,6 +79,7 @@ zoi-sync.workspace = true
 zoi-system.workspace = true
 zoi-telemetry.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 dirs.workspace = true
 flate2.workspace = true

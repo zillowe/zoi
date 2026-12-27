@@ -689,6 +689,9 @@ impl SoftwareCenter {
             Dialog::Asked { title, asked, .. } => {
                 Self::render_asked(&title, asked, cx)
             }
+            Dialog::Remote { repo, name, to } => {
+                self.render_remote(&repo, &name, &to, cx)
+            }
             Dialog::Wanted { wants, order } => {
                 self.render_wanted(&wants, &order, cx)
             }

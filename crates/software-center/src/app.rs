@@ -22,6 +22,7 @@ use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
 use crate::flatpak::permissions::Sandbox;
+use crate::flatpak::repo::Repo;
 use crate::flatpak::updates::{Want, Wanted};
 use crate::flatpak::{self, Coming, Known, Newer, Order, Outdated, Ref, same};
 use crate::form::{self, Drafts, Field, Takes, Target};
@@ -38,7 +39,7 @@ use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
 use crate::plan::Planned;
 use crate::process::{Cancelled, Said, Stopper};
-use crate::questions::Question;
+use crate::questions::{self, Question};
 use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
 use crate::upkeep::{self, Place, Upkeep};
@@ -177,6 +178,15 @@ pub enum Dialog {
         asked: Asked,
         /// What is done when the person wants to go on.
         tried: Tried
+    },
+    /// Using another remote with Flatpak.
+    Remote {
+        /// What its file says.
+        repo: Box<Repo>,
+        /// Its name here.
+        name: String,
+        /// Whom it is for.
+        to: flatpak::Installation
     },
     /// Flatpak's updates want more than before. Nothing was changed.
     Wanted {
@@ -436,6 +446,8 @@ pub struct SoftwareCenter {
     pub checking: bool,
     /// How often everything was read, to tell the last time apart.
     round: usize,
+    /// Whether the file of a remote is being fetched.
+    pub fetching: bool,
     /// What of Flatpak's is outdated.
     pub outdated: Outdated,
     /// Whether Flatpak's remotes are being asked for new versions.
@@ -586,6 +598,7 @@ impl SoftwareCenter {
             round: 0,
             outdated: Outdated::default(),
             asking: false,
+            fetching: false,
             runtimes_open: Vec::new(),
             flatpak_round: 0,
             history: Load::Loading,
@@ -942,6 +955,11 @@ impl SoftwareCenter {
         self.extensions = knowledge.extensions;
         self.own = Arc::new(knowledge.software);
         self.list_all();
+    }
+
+    /// Whether Flatpak has been looked at.
+    pub fn knows_flatpak(&self) -> bool {
+        self.flatpak_read
     }
 
     /// Takes in what Flatpak has.
@@ -1601,6 +1619,16 @@ impl SoftwareCenter {
                     self.set(target, &path, Some(value)).map(|()| None)
                 })
             }
+            Some(Dialog::Ask(Question::Remote)) => {
+                match questions::address(only) {
+                    Ok(address) => {
+                        self.close_dialog(cx);
+                        self.look_at_remote(move || Repo::fetch(&address), cx);
+                        return;
+                    }
+                    Err(e) => Err(e)
+                }
+            }
             Some(Dialog::Ask(question)) => question.task(only).map(Some),
             _ => return
         };
@@ -1640,6 +1668,71 @@ impl SoftwareCenter {
                 Ok(Ok(None)) | Err(_) => return
             };
             let _ = this.update(cx, |this, cx| this.show_over(dialog, cx));
+        })
+        .detach();
+    }
+
+    /// Reads the file of a remote with `read`, and asks whether to use it.
+    fn look_at_remote(
+        &mut self,
+        read: impl FnOnce() -> Result<Repo> + Send + 'static,
+        cx: &mut Context<Self>
+    ) {
+        if !self.options.live {
+            return;
+        }
+        self.fetching = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let repo = cx.background_spawn(async move { read() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.fetching = false;
+                match repo {
+                    Ok(repo) => this.ask_about_remote(repo, cx),
+                    Err(e) => this.show_over(
+                        Dialog::Failure(Failure::new(
+                            "This source cannot be added",
+                            format!("{e:#}")
+                        )),
+                        cx
+                    )
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Lets the file of a remote be chosen, and asks whether to use it.
+    pub fn choose_remote(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Look at it".into())
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match chosen.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.show_over(
+                            Dialog::Failure(Failure::new(
+                                "No file could be chosen",
+                                format!("{error:#}")
+                            )),
+                            cx
+                        );
+                    });
+                    None
+                }
+                Ok(Ok(None)) | Err(_) => None
+            };
+            let Some(path) = chosen else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.look_at_remote(move || Repo::open(&path), cx);
+            });
         })
         .detach();
     }
@@ -1869,9 +1962,23 @@ impl SoftwareCenter {
     fn describe_flatpak(&self, change: &flatpak::Change) -> String {
         let does = match change {
             flatpak::Change::Install { .. } => "Installing",
-            flatpak::Change::Remove { .. } => "Removing",
-            flatpak::Change::Update { .. } => "Updating"
+            flatpak::Change::Remove { .. }
+            | flatpak::Change::RemoveRemote { .. } => "Removing",
+            flatpak::Change::Update { .. } => "Updating",
+            flatpak::Change::AddRemote { repo, .. } => {
+                return format!("Adding {}", repo.title);
+            }
+            flatpak::Change::TurnRemote { on: true, .. } => "Turning on",
+            flatpak::Change::TurnRemote { on: false, .. } => "Turning off"
         };
+        if let Some(name) = change.remote() {
+            let remotes = &self.flatpak.state.remotes;
+            let title = remotes
+                .iter()
+                .find(|remote| remote.name == name)
+                .map_or(name, |remote| &remote.title);
+            return format!("{does} {title}");
+        }
         match change.references() {
             [one] => {
                 let title = self

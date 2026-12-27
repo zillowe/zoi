@@ -11,6 +11,7 @@ pub mod change;
 pub mod index;
 pub mod known;
 pub mod permissions;
+pub mod repo;
 pub mod same;
 pub mod terms;
 pub mod updates;
@@ -343,6 +344,18 @@ impl Flatpak {
         flatpak.installations.push((Installation::System, system));
         flatpak.installations.extend(named);
         Found::Ready(flatpak)
+    }
+
+    /// One for the tests of the window, which never runs `program`.
+    #[must_use]
+    pub(crate) fn made_up(program: PathBuf) -> Self {
+        Self {
+            program,
+            installations: vec![
+                (Installation::User, PathBuf::new()),
+                (Installation::System, PathBuf::new()),
+            ]
+        }
     }
 
     /// The program.

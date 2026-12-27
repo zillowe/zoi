@@ -1,5 +1,5 @@
 //! Where software comes from, and what is trusted: a tab for the registries,
-//! one for the keys, and one for Zoi's extensions.
+//! one for the keys, one for Zoi's extensions, and one for Flatpak.
 
 use std::path::Path;
 
@@ -37,15 +37,18 @@ pub enum Tab {
     /// The keys packages are signed with.
     Keys,
     /// Extensions of Zoi.
-    Extensions
+    Extensions,
+    /// Where Flatpak gets applications from.
+    Flatpak
 }
 
 impl Tab {
     /// Every tab with its name, in the order they are shown.
-    pub const ALL: [(Self, &'static str); 3] = [
+    pub const ALL: [(Self, &'static str); 4] = [
         (Self::Registries, "Registries"),
         (Self::Keys, "Keys"),
-        (Self::Extensions, "Extensions")
+        (Self::Extensions, "Extensions"),
+        (Self::Flatpak, "Flatpak")
     ];
 }
 
@@ -648,6 +651,11 @@ impl SoftwareCenter {
         };
         match tab {
             Tab::Registries => {}
+            Tab::Flatpak => {
+                return title
+                    .children(self.remote_buttons(cx))
+                    .into_any_element();
+            }
             Tab::Keys => {
                 return title
                     .child(
@@ -692,11 +700,16 @@ impl SoftwareCenter {
         tab: Tab,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        let all = Tab::ALL.to_vec();
+        let mut all = Tab::ALL.to_vec();
+        // Only Linux has it.
+        if !cfg!(target_os = "linux") {
+            all.retain(|(tab, _)| *tab != Tab::Flatpak);
+        }
         let content = match tab {
             Tab::Registries => self.render_registries(cx),
             Tab::Keys => self.render_keys(cx),
-            Tab::Extensions => self.render_extensions(cx)
+            Tab::Extensions => self.render_extensions(cx),
+            Tab::Flatpak => self.render_remotes(cx)
         };
         column()
             .child(self.sources_title(tab, cx))

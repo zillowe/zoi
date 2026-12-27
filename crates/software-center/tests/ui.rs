@@ -2224,6 +2224,65 @@ fn open_sources(cx: &mut TestAppContext, at: &'static str) -> Opened {
     opened
 }
 
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn flathub_is_added_with_its_key(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "3");
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(flatpak::Known::default().into());
+        cx.notify();
+    });
+    // Without Flatpak there is nothing to add to.
+    assert!(!shows(&opened, cx, "remote".into()));
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| false).into());
+        cx.notify();
+    });
+    opened.click(cx, "use-flathub");
+    opened.click(cx, tab("scope", "1"));
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    let [Action::Flatpak(order)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(
+        order.change.command_line(),
+        "flatpak remote-add --system --from flathub \
+         https://dl.flathub.org/repo/flathub.flatpakrepo"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_remote_in_use_is_only_turned_off(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "3");
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        cx.notify();
+    });
+    assert!(!shows(&opened, cx, "use-flathub".into()));
+    // The user has applications from it, and nobody else has.
+    assert!(!shows(&opened, cx, "remote-remove-flathub--user".into()));
+    opened.click(cx, "remote-turn-flathub--user");
+    opened.click(cx, "remote-remove-flathub--system");
+    opened.click(cx, "confirm");
+    let lines: Vec<String> = opened
+        .actions(cx)
+        .iter()
+        .map(|action| match action {
+            Action::Flatpak(order) => order.change.command_line(),
+            other => panic!("{other:?}")
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "flatpak remote-modify --user --disable flathub",
+            "flatpak remote-delete --system flathub"
+        ]
+    );
+}
+
 #[gpui_kit::test]
 fn repositories_are_ticked(cx: &mut TestAppContext) {
     let opened = open_sources(cx, "0");

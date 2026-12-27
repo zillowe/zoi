@@ -612,6 +612,23 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     shots.shot("09c-sources-extensions", wide, |c, window, cx| {
         c.go_top(View::Sources(sources::Tab::Extensions), window, cx);
     });
+    shots.shot("09d-sources-flatpak", wide, |c, window, cx| {
+        let known = testing::flatpak_with(|_| true);
+        c.learn_flatpak(known.into());
+        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
+    });
+    shots.shot("09e-sources-no-flatpak", wide, |c, window, cx| {
+        c.learn_flatpak(flatpak::Known::default().into());
+        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
+    });
+    shots.shot("09f-use-flathub", wide, |c, window, cx| {
+        let known = testing::flatpak_with(|_| false);
+        c.learn_flatpak(known.into());
+        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
+        if let Ok(repo) = flatpak::repo::Repo::flathub() {
+            c.ask_about_remote(repo, cx);
+        }
+    });
     shots.shot("10-settings", wide, |c, window, cx| {
         c.go_top(View::Settings, window, cx);
     });

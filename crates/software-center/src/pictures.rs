@@ -204,8 +204,8 @@ fn file_name(url: &str) -> String {
     format!("{digest}.{extension}")
 }
 
-/// The connection pictures are fetched over.
-fn client() -> Result<&'static reqwest::blocking::Client> {
+/// The connection pictures, and other files, are fetched over.
+pub(crate) fn client() -> Result<&'static reqwest::blocking::Client> {
     static CLIENT: OnceLock<Option<reqwest::blocking::Client>> =
         OnceLock::new();
     CLIENT

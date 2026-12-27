@@ -869,6 +869,21 @@ pub fn shown_keys() -> Result<Vec<ShownKey>> {
         .collect())
 }
 
+/// The fingerprints of the keys in `bytes`, one or more after another.
+///
+/// # Errors
+///
+/// Returns an error if there is none, or something else among them.
+pub fn fingerprints(bytes: &[u8]) -> Result<Vec<String>> {
+    let found = sequoia_openpgp::cert::CertParser::from_bytes(bytes)?
+        .map(|cert| Ok(cert?.fingerprint().to_hex()))
+        .collect::<Result<Vec<String>>>()?;
+    if found.is_empty() {
+        return Err(anyhow!("There is no key in it"));
+    }
+    Ok(found)
+}
+
 /// Returns the certificates among `certs` that hold a key which issued one
 /// of the signatures in `signature` (a detached signature, armored or
 /// binary), going by the issuer recorded in each signature.

@@ -13,6 +13,8 @@ pub enum Question {
     Registry,
     /// Where the main registry is.
     Address,
+    /// The file of a remote for Flatpak.
+    Remote,
     /// A key to trust.
     Key,
     /// An extension of Zoi to add.
@@ -31,6 +33,22 @@ pub enum Question {
     Secret
 }
 
+/// The address in `answer`.
+///
+/// # Errors
+///
+/// Returns what is wrong with it.
+pub fn address(answer: &str) -> Result<String, String> {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Err("Fill in the line.".to_string());
+    }
+    if !answer.starts_with("https://") {
+        return Err("The address starts with https://.".to_string());
+    }
+    Ok(answer.to_string())
+}
+
 impl Question {
     /// The dialog's heading.
     #[must_use]
@@ -39,6 +57,7 @@ impl Question {
             Self::Repository => "Use another repository",
             Self::Registry => "Use another registry",
             Self::Address => "Change the main registry",
+            Self::Remote => "Use another source for Flatpak",
             Self::Key => "Trust a key",
             Self::AddExtension => "Add an extension",
             Self::Owner => "Which package has a file?",
@@ -66,6 +85,10 @@ impl Question {
                 "Such as a mirror nearer to you. Its packages can do anything \
                  on this computer once they are installed. Only use an address \
                  you trust."
+            }
+            Self::Remote => {
+                "The address of its .flatpakrepo file, which has its key. You \
+                 see what it says first."
             }
             Self::Key => {
                 "Packages signed with it are accepted. Zoi fetches a \
@@ -103,7 +126,7 @@ impl Question {
     pub fn label(self) -> &'static str {
         match self {
             Self::Repository => "Repository",
-            Self::Registry | Self::Address => "Address",
+            Self::Registry | Self::Address | Self::Remote => "Address",
             Self::Key => "Fingerprint or address",
             Self::AddExtension => "Extension",
             Self::Owner => "File",
@@ -122,6 +145,7 @@ impl Question {
             Self::Registry | Self::Address => {
                 "https://gitlab.com/someone/registry.git"
             }
+            Self::Remote => "https://example.org/apps.flatpakrepo",
             Self::Key => "40 letters and digits, or https://",
             Self::AddExtension => "@main/extension",
             Self::Owner => "/usr/bin/git",
@@ -138,7 +162,7 @@ impl Question {
         match self {
             Self::Repository | Self::Registry | Self::Address => "Use it",
             Self::Key => "Trust it",
-            Self::AddExtension => "Look at it",
+            Self::AddExtension | Self::Remote => "Look at it",
             Self::Owner | Self::Provider => "Look",
             Self::Snapshot => "Take it",
             Self::Files(_) => "Replace them",
@@ -205,6 +229,8 @@ impl Question {
             {
                 Err("The address starts with https://.".to_string())
             }
+            // Its file is looked at before there is anything to do.
+            Self::Remote => Err("Look at its file first.".to_string()),
             Self::Address => user(
                 "Changing the main registry".to_string(),
                 &["sync", "set", answer],

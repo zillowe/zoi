@@ -1,6 +1,7 @@
 //! What Flatpak has of an application, on its page: who offers it, whether
 //! that is who makes it, and the copies that are installed.
 
+mod remotes;
 mod review;
 
 use gpui_kit::assets::IconName;

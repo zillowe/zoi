@@ -1,9 +1,12 @@
 //! What can be changed with Flatpak, and doing it.
 
+use std::io::Write as _;
+
 use anyhow::Result;
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
+use super::repo::Repo;
 use super::{Flatpak, Installation, Ref, is_name};
 use crate::process::{Said, Stopper, Way, run_command};
 
@@ -34,6 +37,31 @@ pub enum Change {
         references: Vec<Ref>,
         /// Where.
         at: Installation
+    },
+    /// Use another remote.
+    AddRemote {
+        /// Its name from now on.
+        name: String,
+        /// What its file says.
+        repo: Box<Repo>,
+        /// Where to.
+        to: Installation
+    },
+    /// Stop using a remote that nothing is installed from.
+    RemoveRemote {
+        /// Its name.
+        name: String,
+        /// Where from.
+        from: Installation
+    },
+    /// Use a remote again, or not for now.
+    TurnRemote {
+        /// Its name.
+        name: String,
+        /// Where.
+        at: Installation,
+        /// Whether it is used from then on.
+        on: bool
     }
 }
 
@@ -42,9 +70,9 @@ impl Change {
     #[must_use]
     pub fn installation(&self) -> &Installation {
         match self {
-            Self::Install { to, .. } => to,
-            Self::Remove { from, .. } => from,
-            Self::Update { at, .. } => at
+            Self::Install { to, .. } | Self::AddRemote { to, .. } => to,
+            Self::Remove { from, .. } | Self::RemoveRemote { from, .. } => from,
+            Self::Update { at, .. } | Self::TurnRemote { at, .. } => at
         }
     }
 
@@ -60,7 +88,23 @@ impl Change {
         match self {
             Self::Install { reference, .. }
             | Self::Remove { reference, .. } => std::slice::from_ref(reference),
-            Self::Update { references, .. } => references
+            Self::Update { references, .. } => references,
+            Self::AddRemote { .. }
+            | Self::RemoveRemote { .. }
+            | Self::TurnRemote { .. } => &[]
+        }
+    }
+
+    /// The remote it changes, when it is about one.
+    #[must_use]
+    pub fn remote(&self) -> Option<&str> {
+        match self {
+            Self::AddRemote { name, .. }
+            | Self::RemoveRemote { name, .. }
+            | Self::TurnRemote { name, .. } => Some(name),
+            Self::Install { .. }
+            | Self::Remove { .. }
+            | Self::Update { .. } => None
         }
     }
 
@@ -69,24 +113,47 @@ impl Change {
     ///
     /// That is `-y`, not `--noninteractive`: with the latter nobody is asked
     /// for a password either, and what needs one fails.
+    ///
+    /// Those for remotes ask nothing: one that something is installed from is
+    /// not removed.
     #[must_use]
     pub fn arguments(&self, yes: bool) -> Vec<String> {
+        let place = self.installation().option();
+        match self {
+            Self::AddRemote { name, repo, .. } => {
+                return ["remote-add", &place, "--from", name, &repo.source]
+                    .map(ToString::to_string)
+                    .to_vec();
+            }
+            Self::RemoveRemote { name, .. } => {
+                return ["remote-delete", &place, name]
+                    .map(ToString::to_string)
+                    .to_vec();
+            }
+            Self::TurnRemote { name, on, .. } => {
+                let how = if *on { "--enable" } else { "--disable" };
+                return ["remote-modify", &place, how, name]
+                    .map(ToString::to_string)
+                    .to_vec();
+            }
+            _ => {}
+        }
         let command = match self {
             Self::Install { .. } => "install",
             Self::Remove { .. } => "uninstall",
-            Self::Update { .. } => "update"
+            _ => "update"
         };
         let mut args = vec![command.to_string()];
         if yes {
             args.push("-y".to_string());
         }
-        args.push(self.installation().option());
+        args.push(place);
         match self {
             Self::Install { remote, .. } => args.push(remote.clone()),
             Self::Remove { data: true, .. } => {
                 args.push("--delete-data".to_string());
             }
-            Self::Remove { .. } | Self::Update { .. } => {}
+            _ => {}
         }
         args.extend(self.references().iter().map(ToString::to_string));
         args
@@ -107,7 +174,7 @@ impl Change {
     fn is_valid(&self) -> bool {
         let remote = match self {
             Self::Install { remote, .. } => is_name(remote),
-            Self::Remove { .. } | Self::Update { .. } => true
+            _ => self.remote().is_none_or(is_name)
         };
         let place = match self.installation() {
             Installation::Named(name) => is_name(name),
@@ -116,7 +183,7 @@ impl Change {
         // Without a name an update is one of everything.
         remote
             && place
-            && !self.references().is_empty()
+            && (self.remote().is_some() || !self.references().is_empty())
             && self
                 .references()
                 .iter()
@@ -145,6 +212,19 @@ impl Flatpak {
         );
         let mut argv = vec![self.program().to_string_lossy().into_owned()];
         argv.extend(change.arguments(true));
+        // The file that was shown, whatever is at its address by now.
+        let _file = if let Change::AddRemote { repo, .. } = change {
+            let mut file =
+                tempfile::Builder::new().suffix(".flatpakrepo").tempfile()?;
+            file.write_all(repo.text().as_bytes())?;
+            file.flush()?;
+            if let Some(last) = argv.last_mut() {
+                *last = file.path().to_string_lossy().into_owned();
+            }
+            Some(file)
+        } else {
+            None
+        };
         run_command(&argv, None, Way::Percent, stopper, say)
     }
 }
@@ -213,6 +293,46 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_is_named_in_its_place() {
+        let name = "flathub".to_string();
+        let add = Change::AddRemote {
+            name: name.clone(),
+            repo: Box::new(Repo::flathub().expect("flathub")),
+            to: Installation::User
+        };
+        assert_eq!(
+            add.command_line(),
+            "flatpak remote-add --user --from flathub \
+             https://dl.flathub.org/repo/flathub.flatpakrepo"
+        );
+        let off = Change::TurnRemote {
+            name: name.clone(),
+            at: Installation::System,
+            on: false
+        };
+        assert_eq!(
+            off.arguments(true).join(" "),
+            "remote-modify --system --disable flathub"
+        );
+        let remove = Change::RemoveRemote {
+            name,
+            from: Installation::System
+        };
+        assert_eq!(
+            remove.arguments(true).join(" "),
+            "remote-delete --system flathub"
+        );
+        for change in [add, off, remove] {
+            assert!(change.is_valid());
+        }
+        let wrong = Change::RemoveRemote {
+            name: "--force".to_string(),
+            from: Installation::User
+        };
+        assert!(!wrong.is_valid());
+    }
+
+    #[test]
     fn a_password_can_always_be_asked_for() {
         let args = install(Installation::System).arguments(true);
         assert!(!args.contains(&"--noninteractive".to_string()));
@@ -251,6 +371,24 @@ mod tests {
         use super::*;
         use crate::process::Cancelled;
         use crate::testing::fake::Fake;
+
+        #[test]
+        fn flatpak_gets_the_file_that_was_shown() {
+            let fake = Fake::new();
+            fake.answer("remote-add", "", 0);
+            let add = Change::AddRemote {
+                name: "flathub".to_string(),
+                repo: Box::new(Repo::flathub().expect("flathub")),
+                to: Installation::User
+            };
+            fake.flatpak()
+                .run(&add, &Stopper::default(), &|_| {})
+                .expect("it works");
+            let asked = fake.asked().pop().unwrap_or_default();
+            let start = "remote-add --user --from flathub /";
+            assert!(asked.starts_with(start), "{asked}");
+            assert!(asked.ends_with(".flatpakrepo"), "{asked}");
+        }
 
         #[test]
         fn the_progress_is_told() {

@@ -129,7 +129,7 @@ fn about_wants(names: &[String], wants: &[Want], others: bool) -> String {
 }
 
 /// A line about something it may do that reaches far.
-fn grave(content: String) -> Div {
+pub(super) fn grave(content: String) -> Div {
     row()
         .items_start()
         .gap(px(11.))
@@ -142,8 +142,28 @@ fn grave(content: String) -> Div {
         .child(text(content, 14., theme::foreground()).flex_1().min_w_0())
 }
 
+/// The choice of `place` to put something.
+pub(super) fn place_item(place: &Installation) -> RadioItem {
+    match place {
+        Installation::User => RadioItem::new("Only for me")
+            .icon(IconName::User)
+            .description("Goes in your home folder. No password needed."),
+        Installation::System => RadioItem::new("For everyone on this PC")
+            .icon(IconName::Users)
+            .description("May ask for your password."),
+        Installation::Named(name) => {
+            RadioItem::new(format!("For everyone, in {name}"))
+                .icon(IconName::HardDrive)
+                .description(
+                    "A place your administrator set up. May ask for your \
+                     password."
+                )
+        }
+    }
+}
+
 /// A line that can take several.
-fn told(name: IconName, good: bool, content: String) -> Div {
+pub(super) fn told(name: IconName, good: bool, content: String) -> Div {
     let color = if good {
         theme::success()
     } else {
@@ -201,22 +221,7 @@ impl SoftwareCenter {
         change: &Change,
         cx: &mut Context<Self>
     ) -> RadioGroup {
-        let choice = |offer: &&Offer| match &offer.installation {
-            Installation::User => RadioItem::new("Only for me")
-                .icon(IconName::User)
-                .description("Goes in your home folder. No password needed."),
-            Installation::System => RadioItem::new("For everyone on this PC")
-                .icon(IconName::Users)
-                .description("May ask for your password."),
-            Installation::Named(name) => {
-                RadioItem::new(format!("For everyone, in {name}"))
-                    .icon(IconName::HardDrive)
-                    .description(
-                        "A place your administrator set up. May ask for your \
-                         password."
-                    )
-            }
-        };
+        let choice = |offer: &&Offer| place_item(&offer.installation);
         let changes: Vec<Change> =
             offers.iter().map(|offer| offer.install()).collect();
         offers
@@ -496,7 +501,7 @@ impl SoftwareCenter {
             Change::Remove { .. } => {
                 Self::render_flatpak_remove(software, change, cx)
             }
-            Change::Update { .. } => None
+            _ => None
         }
     }
 

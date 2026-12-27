@@ -165,6 +165,8 @@ impl Flatpak {
                 apps
             });
         }
+        // One that is added again has no catalogue, whenever it was looked for.
+        in_use.extend(remotes.iter().map(looked_file));
         tidy(cache, &in_use);
         (found, unread)
     }
@@ -182,7 +184,7 @@ impl Flatpak {
     ) -> Vec<String> {
         let mut failed = Vec::new();
         for remote in remotes.iter().filter(|r| r.enabled && !r.hidden) {
-            let looked = cache.join(format!("{}.looked", kept_file(remote)));
+            let looked = cache.join(looked_file(remote));
             let theirs =
                 self.catalogue_dir(remote).map(|dir| dir.join(".timestamp"));
             // One in the future is of a clock that was wrong.
@@ -277,6 +279,11 @@ fn kept_file(remote: &Remote) -> String {
     format!("{place}+{}.json", remote.name)
 }
 
+/// The name of the file whose age tells when `remote` was looked for.
+fn looked_file(remote: &Remote) -> String {
+    format!("{}.looked", kept_file(remote))
+}
+
 /// The applications of the catalogue in `place`: those kept in `file`, if
 /// they are of the same one.
 fn read(place: &Place, file: &Path) -> Result<Vec<Component>> {
@@ -318,13 +325,15 @@ fn keep(kept: &Keeping<'_>, file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes from `cache` what is kept of catalogues that are not `in_use`.
+/// Removes from `cache` what is kept of catalogues, and noted of remotes,
+/// that is not `in_use`.
 fn tidy(cache: &Path, in_use: &HashSet<String>) {
     for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // When a remote was looked for is noted next to them.
         let is_kept = name.contains('+')
-            && Path::new(&name).extension() == Some("json".as_ref());
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|end| end == "json" || end == "looked");
         if is_kept && !in_use.contains(&name) {
             // It is only there to save time.
             let _ = fs::remove_file(entry.path());
@@ -466,6 +475,29 @@ mod tests {
             ["Fedora Flatpaks: Offline", "Flathub: Offline"]
         );
         assert_eq!(refreshed().len(), 5);
+    }
+
+    #[test]
+    fn a_remote_that_is_added_again_is_looked_for_again() {
+        let fake = Fake::new();
+        let cache = fake.path().join("cache");
+        let flatpak = fake.flatpak();
+        let remotes = flatpak.read().remotes;
+        let refresh = || {
+            let failed = flatpak.refresh(&remotes, &cache, SystemTime::now());
+            assert_eq!(failed, [] as [String; 0]);
+            fake.asked()
+                .iter()
+                .filter(|line| line.starts_with("update"))
+                .count()
+        };
+        let all = refresh();
+        assert!(all > 0);
+        let _ = flatpak.offerings(&remotes, &cache);
+        assert_eq!(refresh(), all);
+        // They are gone, and come back.
+        let _ = flatpak.offerings(&[], &cache);
+        assert_eq!(refresh(), all * 2);
     }
 
     #[test]

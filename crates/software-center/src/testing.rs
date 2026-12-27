@@ -27,8 +27,8 @@ use crate::flatpak::index::{Details, Offering};
 use crate::flatpak::permissions::Permissions;
 use crate::flatpak::updates::Want;
 use crate::flatpak::{
-    Coming, EndOfLife, Installation, Known, OnDisk, Order, Ref, Remote,
-    State as Has, Terms, same
+    Coming, EndOfLife, Flatpak, Found as Looked, Installation, Known, OnDisk,
+    Order, Ref, Remote, State as Has, Terms, same
 };
 use crate::inside::{Copy, Inside, Linked, Older};
 use crate::look::{Holder, Holders, Manual};
@@ -406,6 +406,17 @@ pub fn coming(asks_much: bool) -> Coming {
         size: Some(131_000_000),
         renamed: false
     }
+}
+
+/// [`flatpaks`] with the command there, which is never run, and without
+/// the remotes that `keep` does not want.
+#[must_use]
+pub fn flatpak_with(keep: impl Fn(&Remote) -> bool) -> Known {
+    let mut known = flatpaks(None);
+    known.found =
+        Looked::Ready(Flatpak::made_up(PathBuf::from("/usr/bin/flatpak")));
+    known.state.remotes.retain(keep);
+    known
 }
 
 /// [`flatpaks`] with newer builds: a new version of GIMP, a build of Mail

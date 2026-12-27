@@ -1,0 +1,492 @@
+//! Flatpak's sources: the remotes, adding one, and what to do without
+//! Flatpak.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _, px
+};
+use napled::prelude::RadioGroup;
+use zoi_core::types::Scope;
+
+use super::review::{grave, place_item, told};
+use crate::app::{Dialog, SoftwareCenter, View};
+use crate::flatpak::repo::Repo;
+use crate::flatpak::{Change, Found, Installation, Remote};
+use crate::model::Action;
+use crate::pages::dialogs::{buttons, sheet};
+use crate::pages::setup::setting;
+use crate::pages::{empty, loading};
+use crate::theme;
+use crate::widgets::{
+    Look, button, column, heading, list, notice, row, terminal_note, text
+};
+
+/// The command that installs Flatpak on a distribution of `family`.
+fn install_command(family: &str) -> Option<&'static str> {
+    Some(match family {
+        "debian" => "sudo apt install flatpak",
+        "fedora" => "sudo dnf install flatpak",
+        "arch" => "sudo pacman -S flatpak",
+        "suse" => "sudo zypper install flatpak",
+        "alpine" => "doas apk add flatpak",
+        "void" => "sudo xbps-install flatpak",
+        "gentoo" => "sudo emerge sys-apps/flatpak",
+        "solus" => "sudo eopkg install flatpak",
+        _ => return None
+    })
+}
+
+/// A fingerprint in groups of four, as people compare it.
+fn grouped(fingerprint: &str) -> String {
+    let letters: Vec<char> = fingerprint.chars().collect();
+    let groups: Vec<String> = letters
+        .chunks(4)
+        .map(|four| four.iter().collect())
+        .collect();
+    groups.join(" ")
+}
+
+/// What there is to say of `remote`, which `installed` applications are
+/// from.
+fn about(remote: &Remote, installed: usize) -> String {
+    let whose = match &remote.installation {
+        Installation::User => "For you".to_string(),
+        Installation::System => "For everyone on this PC".to_string(),
+        Installation::Named(name) => format!("For everyone, in {name}")
+    };
+    let mut says = vec![match installed {
+        0 => format!("{whose}."),
+        1 => format!("{whose}, 1 thing is installed from it."),
+        n => format!("{whose}, {n} things are installed from it.")
+    }];
+    if !remote.enabled {
+        says.push("Turned off: nothing from it is on offer or updated.".into());
+    }
+    if !remote.signed {
+        says.push(
+            "Not signed: nobody can tell whether somebody else changed what \
+             it offers."
+                .into()
+        );
+    }
+    says.join(" ")
+}
+
+impl SoftwareCenter {
+    /// Asks whether the remote `repo` tells of is to be used, or says why it
+    /// cannot be.
+    pub fn ask_about_remote(&mut self, repo: Repo, cx: &mut Context<Self>) {
+        let places = self.places_for(&repo);
+        let preferred = places
+            .iter()
+            .find(|place| place.scope() == self.settings.scope)
+            .or_else(|| places.first());
+        let dialog = match preferred.cloned() {
+            Some(to) => {
+                let names: Vec<&str> = self
+                    .flatpak
+                    .state
+                    .remotes
+                    .iter()
+                    .filter(|remote| !repo.is_at(&remote.url))
+                    .map(|remote| remote.name.as_str())
+                    .collect();
+                Dialog::Remote {
+                    name: repo.name(&names),
+                    repo: Box::new(repo),
+                    to
+                }
+            }
+            None => Dialog::Failure(crate::failure::Failure::new(
+                format!("{} is here already", repo.title),
+                "It is in the list. If it is turned off, turn it on there."
+            ))
+        };
+        self.show_over(dialog, cx);
+    }
+
+    /// Where the remote that `repo` tells of is not set up yet.
+    fn places_for(&self, repo: &Repo) -> Vec<Installation> {
+        let Some(flatpak) = self.flatpak.found.ready() else {
+            return Vec::new();
+        };
+        flatpak
+            .installations()
+            .filter(|place| {
+                !self.flatpak.state.remotes.iter().any(|remote| {
+                    remote.installation == **place && repo.is_at(&remote.url)
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Asks whether to use Flathub.
+    fn ask_about_flathub(&mut self, cx: &mut Context<Self>) {
+        match Repo::flathub() {
+            Ok(repo) => self.ask_about_remote(repo, cx),
+            Err(e) => self.show_over(
+                Dialog::Failure(crate::failure::Failure::new(
+                    "Flathub cannot be added",
+                    format!("{e:#}")
+                )),
+                cx
+            )
+        }
+    }
+
+    /// The question whether to use the remote `repo` tells of as `name`.
+    pub(in crate::pages) fn render_remote(
+        &self,
+        repo: &Repo,
+        name: &str,
+        to: &Installation,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let title = format!("Use {}?", repo.title);
+        let places = self.places_for(repo);
+        let choices = places.clone();
+        let radios = places
+            .iter()
+            .map(place_item)
+            .fold(RadioGroup::new("scope"), RadioGroup::item)
+            .aria_label("Whom to add it for")
+            .cards()
+            .selected(places.iter().position(|place| place == to))
+            .on_change(cx.listener(move |this, at: &usize, _, cx| {
+                if let (Some(place), Some(Dialog::Remote { to, .. })) =
+                    (choices.get(*at), &mut this.dialog)
+                {
+                    *to = place.clone();
+                    cx.notify();
+                }
+            }))
+            .mb(px(12.));
+        let who = if repo.is_flathub() {
+            told(
+                IconName::ShieldCheck,
+                true,
+                "This is Flathub, with the key Zoi knows it by".to_string()
+            )
+        } else {
+            grave(
+                "Zoi does not know this source. Only use it if you trust who \
+                 runs it"
+                    .to_string()
+            )
+        };
+        let change = Change::AddRemote {
+            name: name.to_string(),
+            repo: Box::new(repo.clone()),
+            to: to.clone()
+        };
+        let command = change.command_line();
+        let keys = repo.keys.iter().map(|key| {
+            told(
+                IconName::KeyRound,
+                false,
+                format!("Signed with {}", grouped(key))
+            )
+        });
+        sheet(510.)
+            .id("remote-sheet")
+            .role(Role::Dialog)
+            .aria_label(SharedString::from(title.clone()))
+            .child(heading(title, 19.))
+            .child(
+                text(repo.about.clone(), 14.5, theme::muted_foreground())
+                    .mt(px(8.))
+                    .mb(px(12.))
+                    .line_clamp(3)
+            )
+            .child(radios)
+            .child(
+                column()
+                    .id("remote-facts")
+                    .flex_shrink_0()
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .child(who)
+                    .child(told(IconName::Globe, false, repo.url.clone()))
+                    .children(keys)
+                    .child(told(
+                        IconName::Info,
+                        false,
+                        "Each application says what it may do before you \
+                         install it"
+                            .to_string()
+                    ))
+            )
+            .child(Self::render_command(command, cx))
+            .child(
+                buttons()
+                    .child(button("cancel", "Cancel", Look::Plain).on_click(
+                        cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                    ))
+                    .child(
+                        button("confirm", "Use it", Look::Primary).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.start(
+                                    Action::Flatpak(change.clone().into()),
+                                    cx
+                                );
+                            })
+                        )
+                    )
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The row of `remote`.
+    fn remote_row(
+        &self,
+        remote: &Remote,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let installed = self
+            .flatpak
+            .state
+            .installed
+            .iter()
+            .filter(|one| {
+                one.origin == remote.name
+                    && one.installation == remote.installation
+            })
+            .count();
+        let key = format!("{}{}", remote.name, remote.installation.option());
+        let turn = Action::Flatpak(
+            Change::TurnRemote {
+                name: remote.name.clone(),
+                at: remote.installation.clone(),
+                on: !remote.enabled
+            }
+            .into()
+        );
+        let is_turning = self.jobs.iter().any(|job| job.action == turn);
+        let turn = button(
+            SharedString::from(format!("remote-turn-{key}")),
+            if remote.enabled {
+                "Turn off"
+            } else {
+                "Turn on"
+            },
+            Look::Open
+        )
+        .aria_label(format!(
+            "Turn {} {}",
+            remote.title,
+            if remote.enabled { "off" } else { "on" }
+        ))
+        .disabled(is_turning)
+        .on_click(
+            cx.listener(move |this, _, _, cx| this.start(turn.clone(), cx))
+        );
+        // Flatpak would take away what is from it too.
+        let take_away = (installed == 0).then(|| {
+            let dialog = Dialog::Confirm {
+                title: format!("Stop using {}?", remote.title),
+                text: "Nothing is installed from it. You can add it again."
+                    .to_string(),
+                yes: "Remove".to_string(),
+                action: Action::Flatpak(
+                    Change::RemoveRemote {
+                        name: remote.name.clone(),
+                        from: remote.installation.clone()
+                    }
+                    .into()
+                )
+            };
+            button(
+                SharedString::from(format!("remote-remove-{key}")),
+                "Remove",
+                Look::Open
+            )
+            .aria_label(format!("Remove {}", remote.title))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_dialog(dialog.clone(), window, cx);
+            }))
+        });
+        setting(
+            &remote.title,
+            &format!("{}\n{}", about(remote, installed), remote.url),
+            row()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(turn)
+                .children(take_away)
+                .into_any_element()
+        )
+    }
+
+    /// What there is to do where Flatpak is missing.
+    fn render_no_flatpak(&self, cx: &mut Context<Self>) -> AnyElement {
+        /// What it is good for.
+        const WHY: &str = "With Flatpak you can also install applications \
+                           from Flathub and others, most of them in a sandbox.";
+        // It needs files of the system that Zoi only looks after there.
+        let own = self
+            .catalogue
+            .ready()
+            .filter(|_| self.personal.managed)
+            .and_then(|all| all.named("flatpak"))
+            .map(|software| software.source.clone());
+        if let Some(source) = own {
+            return empty(
+                IconName::Blocks,
+                "Flatpak is not installed",
+                WHY,
+                Some(
+                    button("get-flatpak", "Show Flatpak", Look::Primary)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.go(View::Details(source.clone()), cx);
+                        }))
+                )
+            );
+        }
+        let family = zoi_core::utils::get_linux_distro_family();
+        let command = family.as_deref().and_then(install_command);
+        column()
+            .child(empty(
+                IconName::Blocks,
+                "Flatpak is not installed",
+                &format!(
+                    "{WHY} Install it with the package manager of your \
+                     distribution, then start the computer again."
+                ),
+                None
+            ))
+            .children(command.map(|command| {
+                terminal_note(
+                    "get-flatpak",
+                    "Install it in a terminal:",
+                    command.to_string()
+                )
+            }))
+            .into_any_element()
+    }
+
+    /// The remotes, or why there are none.
+    pub(in crate::pages) fn render_remotes(
+        &self,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        if !self.knows_flatpak() {
+            return loading("Looking for Flatpak…");
+        }
+        match &self.flatpak.found {
+            Found::Absent => return self.render_no_flatpak(cx),
+            Found::TooOld(version) => {
+                return empty(
+                    IconName::Blocks,
+                    "Flatpak is too old",
+                    &format!(
+                        "It is version {version}. The Software Center needs \
+                         1.12 or newer."
+                    ),
+                    None
+                );
+            }
+            Found::Ready(_) => {}
+        }
+        let remotes = &self.flatpak.state.remotes;
+        let has_flathub = remotes.iter().any(Remote::is_flathub);
+        let flathub = (!has_flathub).then(|| {
+            list(vec![setting(
+                "Flathub",
+                "Where most applications for Flatpak are.",
+                button("use-flathub", "Use Flathub", Look::Primary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ask_about_flathub(cx);
+                    }))
+                    .into_any_element()
+            )])
+        });
+        let unread = &self.flatpak.unread;
+        let unread = (!unread.is_empty()).then(|| {
+            notice(
+                "flatpak-unread",
+                IconName::TriangleAlert,
+                "Not everything could be read",
+                unread.join("\n"),
+                true
+            )
+        });
+        let mut shown: Vec<&Remote> =
+            remotes.iter().filter(|remote| !remote.hidden).collect();
+        shown.sort_by_key(|remote| {
+            (remote.installation.scope() != Scope::User, !remote.enabled)
+        });
+        let rows: Vec<AnyElement> = shown
+            .into_iter()
+            .map(|remote| self.remote_row(remote, cx))
+            .collect();
+        column()
+            .gap(px(14.))
+            .children(flathub)
+            .children(unread)
+            .when(!rows.is_empty(), |c| c.child(list(rows)))
+            .child(text(
+                "What you installed from a source you turn off stays, but \
+                 gets no more updates. A source can be removed once nothing \
+                 is installed from it.",
+                13.5,
+                theme::muted_foreground()
+            ))
+            .into_any_element()
+    }
+
+    /// The buttons over the remotes.
+    pub(in crate::pages) fn remote_buttons(
+        &self,
+        cx: &mut Context<Self>
+    ) -> Vec<AnyElement> {
+        if self.flatpak.found.ready().is_none() {
+            return Vec::new();
+        }
+        let label = if self.fetching {
+            "Looking at it…"
+        } else {
+            "Add a source"
+        };
+        vec![
+            button("remote-file", "Add from a file", Look::Plain)
+                .on_click(cx.listener(|this, _, _, cx| this.choose_remote(cx)))
+                .into_any_element(),
+            button("remote", label, Look::Plain)
+                .disabled(self.fetching)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let question = crate::questions::Question::Remote;
+                    this.open_dialog(Dialog::Ask(question), window, cx);
+                }))
+                .into_any_element(),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_can_be_compared() {
+        assert_eq!(grouped("6E5C05D979C7"), "6E5C 05D9 79C7");
+    }
+
+    #[test]
+    fn a_remote_says_what_is_odd_about_it() {
+        let known = crate::testing::flatpaks(None);
+        let mut remote = known.state.remotes.first().expect("one").clone();
+        assert_eq!(
+            about(&remote, 2),
+            "For you, 2 things are installed from it."
+        );
+        remote.enabled = false;
+        remote.signed = false;
+        let says = about(&remote, 0);
+        assert!(says.starts_with("For you. Turned off: "), "{says}");
+        assert!(says.contains(" Not signed: "), "{says}");
+    }
+}
