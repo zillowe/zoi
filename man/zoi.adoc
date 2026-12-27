@@ -847,7 +847,9 @@ when the previous build is in the archive cache.
 
 *lint* _ARCHIVES_... [_OPTIONS_]::
   Check built `.zpa` archives for packaging faults (hardening, RPATH,
-  permissions, licenses, ...). Exits with status 1 when there are errors.
+  permissions, licenses, ...). Exits with status 1 when there are errors,
+  such as an RPATH into the build tree (`elf-rpath-build`). A license that
+  is a link leading nowhere is a warning (`license-missing`).
 +
 *--recipe*=_FILE_:: The package's recipe, whose `lint_ignore` waives
 checks, and whose versions and sources are checked too. *--ignore*=_CHECKS_:: Checks to leave out, comma-separated.

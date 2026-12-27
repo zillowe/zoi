@@ -22,7 +22,9 @@ use goblin::elf::dynamic::{
 use goblin::elf::header::{ET_EXEC, ET_REL};
 use goblin::elf::program_header::{PF_X, PT_GNU_RELRO, PT_GNU_STACK};
 use serde::Serialize;
-use zoi_core::types::{PooledZpaManifest, Scope, ScopeMapping, StripMode};
+use zoi_core::types::{
+    MappedSymlink, PooledZpaManifest, Scope, ScopeMapping, StripMode
+};
 
 /// How serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -115,7 +117,8 @@ pub const CHECKS: &[Check] = &[
     Check {
         keyword: "license-missing",
         level: Level::Warning,
-        description: "a sub-package installs no license file"
+        description: "a sub-package installs no license file, or a link that \
+                      leads to none"
     },
     Check {
         keyword: "empty-package",
@@ -374,6 +377,73 @@ fn is_license(dest: &str) -> bool {
         || name.starts_with("COPYING")
 }
 
+/// Where a link at `link` (a mapped path) to `target` leads, as a mapped path:
+/// `${usrroot}/usr/share/b` for `../b` in `${usrroot}/usr/share/a`.
+fn link_destination(link: &str, target: &str) -> String {
+    let (root, rest) = link.split_once('/').unwrap_or((link, ""));
+    let (root, mut parts): (&str, Vec<&str>) = if target.starts_with('/') {
+        ("${usrroot}", Vec::new())
+    } else {
+        let mut parts: Vec<&str> = rest.split('/').collect();
+        parts.pop();
+        (root, parts)
+    };
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part)
+        }
+    }
+    let mut path = root.to_string();
+    for part in parts {
+        path.push('/');
+        path.push_str(part);
+    }
+    path
+}
+
+/// `path` without `dir` in front: empty for the same, and `None` for a path
+/// that is not in it.
+fn path_in<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    path.strip_prefix(dir)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether `mapping` installs `path`, a file or a directory.
+fn installs(mapping: &ScopeMapping, path: &str) -> bool {
+    let files = mapping.files.iter().map(|file| file.dest.as_str());
+    let dirs = mapping.dirs.iter().map(|dir| dir.path.as_str());
+    files.chain(dirs).any(|one| path_in(one, path).is_some())
+}
+
+/// The path that `mapping` would have to install for `link` to lead to
+/// something, or `None` when it does.
+fn missing_target(
+    mapping: &ScopeMapping,
+    link: &MappedSymlink
+) -> Option<String> {
+    let mut path = link_destination(&link.link, &link.target);
+    // As many links in a row as Linux follows.
+    for _ in 0..40 {
+        if installs(mapping, &path) {
+            return None;
+        }
+        let next = mapping.symlinks.iter().find_map(|other| {
+            let rest = path_in(&path, &other.link)?;
+            let to = link_destination(&other.link, &other.target);
+            Some(format!("{to}{rest}"))
+        });
+        let Some(next) = next else {
+            break;
+        };
+        path = next;
+    }
+    Some(path)
+}
+
 /// Checks the archive contents `manifest` and `pool` (pool hash to bytes),
 /// leaving out the checks in `ignore`. Findings come errors first.
 #[must_use]
@@ -418,7 +488,36 @@ pub fn lint_with<S: BuildHasher>(
             }
             continue;
         }
-        if !debug && !mapping.files.iter().any(|file| is_license(&file.dest)) {
+        let mut licensed =
+            debug || mapping.files.iter().any(|file| is_license(&file.dest));
+        let links = mapping.symlinks.iter().filter(|l| is_license(&l.link));
+        for link in links.filter(|_| !debug) {
+            // Said here, or there is a license.
+            licensed = true;
+            let Some(missing) = missing_target(mapping, link) else {
+                continue;
+            };
+            let other = manifest.mappings.iter().find(|(name, other)| {
+                *name != sub
+                    && !name.is_empty()
+                    && mapping_of(&other.scopes)
+                        .is_some_and(|other| installs(other, &missing))
+            });
+            let why = match other {
+                Some((name, _)) => format!("only :{name} installs"),
+                None => "the package does not install".to_string()
+            };
+            add(
+                "license-missing",
+                Some(&link.link),
+                format!(
+                    "this license is a link to {}, which {why}: install the \
+                     file itself (zlicense)",
+                    link.target
+                )
+            );
+        }
+        if !licensed {
             add(
                 "license-missing",
                 None,
