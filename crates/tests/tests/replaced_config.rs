@@ -1377,7 +1377,7 @@ fn an_interrupted_undo_clears_the_parts_away() {
         &node, &prepared, None, true, true, true, false
     )
     .expect("installs");
-    assert_eq!(installed(), ["acl", "app"]);
+    assert_eq!(installed(), ["acl", "acl:libs", "acl:main", "app"]);
     assert_eq!(read(ADDED).as_deref(), Some("2"), "it is cleared later");
 
     cmd::transaction::undo(None, false, true).expect("undone");
@@ -2727,13 +2727,13 @@ fn a_system_package_is_renamed_by_a_user() {
     let app = [("", "${usrroot}/usr/bin/app", "1")];
     let rest = needs(&["@core/old"]);
     fixture.publish("app", "1.0.0", scopes, &rest, &app);
-    fixture.protect_system();
     install_in("@core/app", InstallScope::System);
     assert_eq!(installed(), ["app", "old"]);
     assert!(!is_direct("old"));
     fixture.retire("old");
     let fields = format!("{scopes} {REPLACES}");
     fixture.publish("new", "2.0.0", &fields, "", &[("", bin, "2")]);
+    fixture.protect_system();
 
     update_all();
 
