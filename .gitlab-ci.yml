@@ -275,6 +275,8 @@ tests:windows-amd64:
     - source scripts/mingw-static.sh
     - cargo nextest archive $NOT_LINUX --exclude zoi-software-center --tests --all-features --target x86_64-pc-windows-gnu --archive-file windows-tests.tar.zst --zstd-level 9
     - no_mingw_dlls $(find target/x86_64-pc-windows-gnu/debug -name 'zoi*.exe')
+    # The stack that crates/zoi-rs/build.rs asks for, 8 MB.
+    - x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/zoi.exe | grep -E 'SizeOfStackReserve\s+0*800000$'
     - ls -l windows-tests.tar.zst
   artifacts:
     paths:
@@ -293,6 +295,8 @@ test:windows-amd64:
   variables:
     NEXTEST_VERSION: *nextest_version
     NEXTEST_SHA256: "5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83"
+    # As much stack for each test as the program has.
+    RUST_MIN_STACK: "8388608"
   before_script:
     - git config --global core.longpaths true
     - Invoke-WebRequest -UseBasicParsing "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$env:NEXTEST_VERSION/cargo-nextest-$env:NEXTEST_VERSION-x86_64-pc-windows-msvc.zip" -OutFile $env:TEMP\nextest.zip
