@@ -590,6 +590,34 @@ fn files_are_written_with_their_values() {
     assert!(!home.path(".config/git").exists());
 }
 
+/// One file can be replaced without the others the user changed.
+#[test]
+fn a_single_file_is_replaced() {
+    let home = Home::new();
+    home.declare("dotfiles({ a = { text = 'a' }, b = { text = 'b' } })");
+    zoi_home(&["apply"]).expect("apply");
+    let changed = || {
+        let store = zoi_system::home::record::Store::open().expect("store");
+        let record = store.load(false).expect("record").record;
+        let file =
+            zoi_system::home::real_path(&home.path(".config/zoi/home.lua"));
+        zoi_system::home::files::changed(&home.dir, &record, &file)
+    };
+    assert_eq!(changed(), [] as [&str; 0]);
+    home.write("a", "mine");
+    home.write("b", "mine");
+    assert_eq!(changed(), ["a", "b"]);
+    let whole = format!("--replace={}", home.path("a").display());
+    zoi_home(&["apply", &whole]).expect_err("the other one stays");
+    assert_eq!(
+        (home.read("a"), home.read("b")),
+        ("a".into(), "mine".into())
+    );
+    assert_eq!(home.read("a.zoi-bak"), "mine");
+    zoi_home(&["apply", "--replace"]).expect("all");
+    assert_eq!(home.read("b"), "b");
+}
+
 /// Going back brings back what was there, and can be taken back.
 #[test]
 fn a_rollback_goes_back_and_forward() {
@@ -620,6 +648,7 @@ fn a_rollback_goes_back_and_forward() {
     fs::remove_file(home.path("dots/a")).expect("rm");
 
     zoi_home(&["rollback", "1", "--dry-run"]).expect("preview");
+    zoi_home(&["rollback", "1", "--dry-run", "--json"]).expect("JSON");
     assert_eq!(home.read("a"), "two");
     zoi_home(&["rollback", "1"]).expect("back");
     assert_eq!(home.read("a"), "one hunter2");

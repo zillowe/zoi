@@ -227,7 +227,7 @@ struct Step {
 }
 
 /// Which files the user changed are replaced.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Replace {
     /// None.
     #[default]
@@ -480,6 +480,26 @@ fn missing_dirs(home: &Path, path: &Path) -> impl Iterator<Item = String> {
         .filter(|key| !key.is_empty())
         .collect::<Vec<_>>()
         .into_iter()
+}
+
+/// The files and links of `file` in `record` that are another than Zoi left,
+/// which it does not replace by itself.
+#[must_use]
+pub fn changed(home: &Path, record: &Record, file: &Path) -> Vec<String> {
+    record
+        .files
+        .iter()
+        .filter(|(key, entry)| {
+            let path = place(home, key);
+            entry.by == file
+                && !entry.never_came()
+                && look(&path).is_ok_and(|found| {
+                    found != Found::Nothing
+                        && entry.left(&found, &path).is_none()
+                })
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 
 /// Decides what has to be done for `request`. Nothing is changed.

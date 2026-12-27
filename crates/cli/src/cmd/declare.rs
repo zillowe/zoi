@@ -15,6 +15,7 @@ use colored::Colorize;
 use serde_json::Value;
 use zoi_core::progress::Code;
 use zoi_system::edit::{self, Change, File, same_package};
+use zoi_system::home::files::Replace;
 use zoi_system::home::{home_lua_path, parse_home_lua};
 
 use crate::cmd::home_apply::{self, Edit, Job};
@@ -409,7 +410,7 @@ pub fn run_home(command: DeclareSubcommands, yes: bool) -> Result<()> {
             changes: &changes
         }),
         back_to: None,
-        replace: false,
+        replace: Replace::None,
         yes
     };
     if dry_run {

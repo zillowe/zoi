@@ -39,7 +39,7 @@ pub struct Job<'a> {
     /// The generation this goes back to, and `config` is of.
     pub back_to: Option<u32>,
     /// Whether files the user changed are replaced.
-    pub replace: bool,
+    pub replace: Replace,
     /// Whether nothing is asked.
     pub yes: bool
 }
@@ -380,11 +380,7 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         Touched::Only(_) if services.has_file(key) => true,
         Touched::Only(_) => own_files.contains(key)
     };
-    let mut replace = if job.replace {
-        Replace::All
-    } else {
-        Replace::None
-    };
+    let mut replace = job.replace.clone();
     let plan_files = |replace: &Replace| {
         files::plan(&Request {
             home: &home,
@@ -397,7 +393,7 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
     };
     let mut files = plan_files(&replace);
     if !files.changed.is_empty() && !dry_run && !job.yes {
-        let chosen: BTreeSet<String> = files
+        let mut chosen: BTreeSet<String> = files
             .changed
             .iter()
             .filter(|key| {
@@ -412,6 +408,9 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
             .cloned()
             .collect();
         if !chosen.is_empty() {
+            if let Replace::These(named) = &replace {
+                chosen.extend(named.iter().cloned());
+            }
             replace = Replace::These(chosen);
             files = plan_files(&replace);
         }
@@ -782,7 +781,8 @@ pub fn list_generations(json: bool) -> Result<()> {
 }
 
 /// Goes back to generation `id`, or to the one before. That is an apply of
-/// what it declared, and a generation of its own.
+/// what it declared, and a generation of its own. With `show` that is only
+/// shown, as JSON if it is `true`.
 ///
 /// # Errors
 ///
@@ -790,8 +790,8 @@ pub fn list_generations(json: bool) -> Result<()> {
 /// not be carried out.
 pub fn rollback(
     id: Option<u32>,
-    replace: bool,
-    dry_run: bool,
+    replace: Replace,
+    show: Option<bool>,
     yes: bool
 ) -> Result<()> {
     let generations = Generations::of(&Store::open()?);
@@ -800,10 +800,12 @@ pub fn rollback(
     let home = zoi_core::utils::get_user_home()
         .ok_or_else(|| anyhow!("Could not find home directory"))?;
     let config = generations.config_to_apply(id, &home)?;
-    println!(
-        "Going back to generation {id} of {}...",
-        generation.file.display().to_string().cyan()
-    );
+    if show != Some(true) {
+        println!(
+            "Going back to generation {id} of {}...",
+            generation.file.display().to_string().cyan()
+        );
+    }
     let job = Job {
         file: &generation.file,
         config: &config,
@@ -812,9 +814,9 @@ pub fn rollback(
         replace,
         yes
     };
-    let prepared = prepare(&job, dry_run)?;
-    if dry_run {
-        return prepared.preview(false);
+    let prepared = prepare(&job, show.is_some())?;
+    if let Some(json) = show {
+        return prepared.preview(json);
     }
     let problems = prepared.carry_out()?;
     println!(

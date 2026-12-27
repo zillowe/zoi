@@ -278,7 +278,7 @@ Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/
 - **Flatpak applications**, if Zoi installed them for this file. Their data stays.
 - **Packages of other managers**, such as `cargo:ripgrep`, stay, as something else may need them. Zoi names the command that removes them.
 
-If you changed a link or file Zoi had put there, it stays yours. While `home.lua` still has it, Zoi asks whether to replace it. Without a terminal, or with `-y`, it stays and is reported. `zoi home apply --replace` replaces all such files; yours are kept as `.zoi-bak`.
+If you changed a link or file Zoi had put there, it stays yours. While `home.lua` still has it, Zoi asks whether to replace it. Without a terminal, or with `-y`, it stays and is reported. `zoi home apply --replace` replaces all such files, and `--replace=.zshrc` only that one; yours are kept as `.zoi-bak`.
 
 The first apply with Zoi 1.41.0 removes nothing: there is no record of what earlier versions did. Links that already lead where the file says are taken into it.
 

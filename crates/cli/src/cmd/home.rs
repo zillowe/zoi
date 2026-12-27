@@ -3,11 +3,12 @@
 //! This module provides commands for managing user-specific declarative
 //! configuration, including dotfiles and user-level package installations.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
+use zoi_system::home::files::{Replace, normal_key};
 use zoi_system::home::{home_lua_path, load_home_lua};
 
 use crate::cmd::declare::{self, DeclareSubcommands};
@@ -29,9 +30,16 @@ pub enum HomeSubcommands {
         /// Path to the home configuration file
         #[arg(short, long)]
         file: Option<String>,
-        /// Also replace files you changed since; yours are kept as .zoi-bak
-        #[arg(long)]
-        replace: bool,
+        /// Also replace files you changed since, or only this one; yours
+        /// are kept as .zoi-bak
+        #[arg(
+            long,
+            value_name = "FILE",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = ""
+        )]
+        replace: Vec<String>,
         /// Only show what would change, and change nothing
         #[arg(long)]
         dry_run: bool,
@@ -58,12 +66,22 @@ pub enum HomeSubcommands {
     Rollback {
         /// Its number, as `generations` lists it; else the one before
         generation: Option<u32>,
-        /// Also replace files you changed since; yours are kept as .zoi-bak
-        #[arg(long)]
-        replace: bool,
+        /// Also replace files you changed since, or only this one; yours
+        /// are kept as .zoi-bak
+        #[arg(
+            long,
+            value_name = "FILE",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = ""
+        )]
+        replace: Vec<String>,
         /// Only show what would change, and change nothing
         #[arg(long)]
-        dry_run: bool
+        dry_run: bool,
+        /// Print what would change as JSON
+        #[arg(long, requires = "dry_run")]
+        json: bool
     },
     /// Show or change ~/.config/zoi/home.lua
     #[command(flatten)]
@@ -89,6 +107,33 @@ impl HomeCommand {
 /// The file that is meant: `file`, or else the user's own.
 fn path_of(file: Option<String>) -> Result<PathBuf> {
     file.map_or_else(home_lua_path, |file| Ok(file.into()))
+}
+
+/// The files that `--replace` names; without a name it is all of them.
+///
+/// # Errors
+///
+/// Returns an error if one is not in the home directory.
+fn replaced(files: &[String]) -> Result<Replace> {
+    if files.is_empty() {
+        return Ok(Replace::None);
+    }
+    if files.iter().any(String::is_empty) {
+        return Ok(Replace::All);
+    }
+    let home = zoi_core::utils::get_user_home();
+    files
+        .iter()
+        .map(|file| {
+            // A shell makes `~/` a whole path.
+            let file = file.strip_prefix("~/").unwrap_or(file);
+            let inside = home
+                .as_ref()
+                .and_then(|home| Path::new(file).strip_prefix(home).ok());
+            normal_key(&inside.unwrap_or(Path::new(file)).to_string_lossy())
+        })
+        .collect::<Result<_>>()
+        .map(Replace::These)
 }
 
 /// Refuses `sudo zoi home`: the home directory is the invoking user's then,
@@ -128,8 +173,16 @@ pub fn run(args: HomeCommand, yes: bool) -> Result<()> {
         HomeSubcommands::Rollback {
             generation,
             replace,
-            dry_run
-        } => home_apply::rollback(generation, replace, dry_run, yes)?,
+            dry_run,
+            json
+        } => {
+            let replace = replaced(&replace)?;
+            let show = match (dry_run, json) {
+                (false, _) => None,
+                (true, json) => Some(json)
+            };
+            home_apply::rollback(generation, replace, show, yes)?;
+        }
         HomeSubcommands::Diff { generation, file } => {
             let path = path_of(file)?;
             home_apply::diff(&path, &load_home_lua(&path)?, generation)?;
@@ -154,7 +207,7 @@ pub fn run(args: HomeCommand, yes: bool) -> Result<()> {
                 config: &config,
                 edit: None,
                 back_to: None,
-                replace,
+                replace: replaced(&replace)?,
                 yes
             };
             let prepared = home_apply::prepare(&job, dry_run)?;
