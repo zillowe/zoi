@@ -9,6 +9,7 @@
 //! this in the window.
 
 pub mod addons;
+pub mod answers;
 pub mod asking;
 pub mod bundle;
 pub mod change;
@@ -16,6 +17,7 @@ pub mod index;
 pub mod known;
 pub mod leftovers;
 pub mod links;
+pub mod overrides;
 pub mod permissions;
 pub mod protocol;
 pub mod repo;

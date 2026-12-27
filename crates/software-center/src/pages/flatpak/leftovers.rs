@@ -96,14 +96,23 @@ fn reset(title: &str, id: &str) -> Dialog {
 }
 
 /// `rows` under a heading and a line.
-fn group(title: &str, about: &str, rows: Vec<AnyElement>) -> AnyElement {
+pub(super) fn group(
+    title: &str,
+    about: &str,
+    rows: Vec<AnyElement>
+) -> AnyElement {
     column()
         .gap(px(10.))
-        .child(column().child(heading(title.to_string(), 18.)).child(text(
-            about.to_string(),
-            13.5,
-            theme::muted_foreground()
-        )))
+        .child(column().child(heading(title.to_string(), 18.)).when(
+            !about.is_empty(),
+            |c| {
+                c.child(text(
+                    about.to_string(),
+                    13.5,
+                    theme::muted_foreground()
+                ))
+            }
+        ))
         .when(!rows.is_empty(), |c| c.child(list(rows)))
         .into_any_element()
 }

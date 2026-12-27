@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use libflatpak::glib;
 use zoi_software_center::flatpak::bundle::{Bundle, Room};
 use zoi_software_center::flatpak::links::{File, Link};
+use zoi_software_center::flatpak::overrides::{
+    Drafts, Hold, Kind, Overview, Rights, Whose
+};
 use zoi_software_center::flatpak::protocol::{
     Message, Place, Reply, Request, receive, send
 };
@@ -690,6 +694,229 @@ fn live_with_a_neighbour(flatpak: &Flatpak, dir: &Path, address: &str) {
         .expect("no source");
 }
 
+/// Something allowed, as far as `how`.
+fn yes(how: &str) -> Hold {
+    Hold::Yes(how.to_string())
+}
+
+/// Many things an application may do or not.
+fn many_rights() -> Vec<(Kind, &'static str, Hold)> {
+    vec![
+        (Kind::Shared, "ipc", Hold::No),
+        (Kind::Socket, "pulseaudio", yes("")),
+        (Kind::Socket, "session-bus", Hold::No),
+        (Kind::Device, "dri", yes("")),
+        (Kind::Device, "all", Hold::No),
+        (Kind::Files, "home", Hold::No),
+        (Kind::Files, "~/Two words", yes("ro")),
+        (Kind::Files, "/srv/a;b", yes("create")),
+        (Kind::Kept, ".paint", yes("")),
+        (Kind::Session, "org.example.Player", yes("talk")),
+        (Kind::Session, "org.freedesktop.Flatpak", Hold::No),
+        (Kind::System, "org.example.Service.*", yes("own")),
+        (Kind::Variable, "COLOUR", yes(" light; blue\\")),
+        (Kind::Variable, "LANGUAGE", Hold::No),
+    ]
+}
+
+/// [`many_rights`], not written yet.
+fn drafts() -> Drafts {
+    many_rights()
+        .into_iter()
+        .map(|(kind, name, hold)| ((kind, name.to_string()), Some(hold)))
+        .collect()
+}
+
+/// What `flatpak override` is told for the same.
+const SAME: [&str; 14] = [
+    "--unshare=ipc",
+    "--socket=pulseaudio",
+    "--nosocket=session-bus",
+    "--device=dri",
+    "--nodevice=all",
+    "--nofilesystem=home",
+    "--filesystem=~/Two words:ro",
+    "--filesystem=/srv/a;b:create",
+    "--persist=.paint",
+    "--talk-name=org.example.Player",
+    "--no-talk-name=org.freedesktop.Flatpak",
+    "--system-own-name=org.example.Service.*",
+    "--env=COLOUR= light; blue\\",
+    "--unset-env=LANGUAGE"
+];
+
+/// Changes what Paint may do, and what all may.
+fn change_rights(flatpak: &Flatpak) {
+    let id = "org.example.Paint";
+    let paint = name("app", "Paint", "stable");
+    let (user, system) = (Installation::User, Installation::System);
+    carry_out(flatpak, &order(flatpak, &paint, &user));
+    let ask = |args: &[&str]| flatpak.ask(args).expect("it does");
+    let shown =
+        |place: &str| Rights::read(&ask(&["override", place, "--show", id]));
+    // It prints each backslash twice.
+    let holds = || {
+        let args = ["info", "--user", "--show-permissions", id];
+        Rights::read(&ask(&args).replace("\\\\", "\\"))
+    };
+    let copy = |at: &Installation| {
+        let mut all = flatpak.read().installed.into_iter();
+        all.find(|one| one.reference == paint && one.installation == *at)
+            .expect("Paint")
+    };
+    let mine = copy(&user);
+    let look = || flatpak.overview(Some(&mine), false).expect("it is read");
+    let save = |drafts: &Drafts| {
+        let before = look();
+        let after = before.with(drafts);
+        flatpak.save_rights(&before, &after).expect("it is changed");
+        assert_eq!(look(), after);
+    };
+
+    // The same comes of it as when Flatpak itself is told, also for it.
+    let mut args = vec!["override", "--user", id];
+    args.extend(SAME);
+    ask(&args);
+    let (its, its_holds) = (shown("--user"), holds());
+    ask(&["override", "--user", "--reset", id]);
+    save(&drafts());
+    assert_eq!(shown("--user"), its);
+    assert_eq!(holds(), its_holds);
+    for (kind, name, hold) in many_rights() {
+        assert_eq!(its.get(kind, name), Some(&hold), "{name}");
+    }
+    let overview = look();
+    let home = overview.get(Kind::Files, "home");
+    assert_eq!(home, (Some(&Hold::No), true));
+    assert_eq!(overview.usual.get(Kind::Files, "home"), Some(&yes("rw")));
+
+    // What Flatpak itself changed is understood, and taken back alone. What
+    // it does not tell the window of stays.
+    ask(&["override", "--user", "--unshare=network", id]);
+    assert_eq!(look().own.len(), many_rights().len() + 1);
+    let one = |kind, name: &str, hold| {
+        Drafts::from([((kind, name.to_string()), hold)])
+    };
+    save(&one(Kind::Shared, "network", None));
+    let says = shown("--user");
+    assert_eq!(says.get(Kind::Shared, "network"), None);
+    assert_eq!(says.get(Kind::Shared, "ipc"), Some(&Hold::No));
+    let policy = "--add-policy=org.example.sub.key=value";
+    ask(&["override", "--user", policy, id]);
+    let others = look().others();
+    assert_eq!(others.len(), 1, "{others:?}");
+    save(&look().own.told().map(|one| (one.clone(), None)).collect());
+    assert!(shown("--user").is_empty());
+    assert_eq!(look().others(), others);
+    ask(&["override", "--user", "--reset", id]);
+
+    // What holds for all does for it.
+    let before = flatpak.overview(None, false).expect("it is read");
+    let after = before.with(&one(Kind::Shared, "ipc", Some(Hold::No)));
+    flatpak.save_rights(&before, &after).expect("it is changed");
+    let ipc = (Some(Hold::No), false);
+    let overview = look();
+    let (hold, is_own) = overview.get(Kind::Shared, "ipc");
+    assert_eq!((hold.cloned(), is_own), ipc);
+    let is_yes = |hold: Option<&Hold>| matches!(hold, Some(Hold::Yes(_)));
+    assert!(!is_yes(holds().get(Kind::Shared, "ipc")));
+    flatpak.save_rights(&after, &before).expect("it is changed");
+    remove(flatpak, &paint, &user);
+
+    // What the administrator changed is found, and counts for less.
+    carry_out(flatpak, &order(flatpak, &paint, &system));
+    let everyones = copy(&system);
+    ask(&["override", "--system", "--nodevice=dri", id]);
+    let overview = |everyone| {
+        let overview = flatpak.overview(Some(&everyones), everyone);
+        overview.expect("it is read")
+    };
+    let dri = |everyone| {
+        let overview = overview(everyone);
+        let (hold, is_own) = overview.get(Kind::Device, "dri");
+        (hold.cloned(), is_own)
+    };
+    assert_eq!(dri(true), (Some(Hold::No), true));
+    assert_eq!(dri(false), (Some(Hold::No), false));
+    // It is not where root changes it.
+    assert!(!flatpak.can_change_everyones());
+    let before = overview(true);
+    let after = before.with(&one(Kind::Device, "dri", None));
+    assert!(flatpak.save_rights(&before, &after).is_err());
+    ask(&["override", "--system", "--reset", id]);
+    remove(flatpak, &paint, &system);
+}
+
+/// All that `GLib` reads in `text`, which Flatpak and Flatseal read it with.
+fn read_by_glib(text: &str) -> Vec<(String, String, String)> {
+    let file = glib::KeyFile::new();
+    file.load_from_data(text, glib::KeyFileFlags::NONE)
+        .expect("it can be read");
+    let mut all = Vec::new();
+    for group in &file.groups() {
+        for key in &file.keys(group).expect("its keys") {
+            let value = file.value(group, key).expect("its value");
+            all.push((group.to_string(), key.to_string(), value.to_string()));
+        }
+    }
+    all.sort();
+    all
+}
+
+#[test]
+fn a_file_of_flatseal_is_read_and_left_as_it_wrote_it() {
+    // As it saves it: through GLib, with what it does not know passed on.
+    let file = glib::KeyFile::new();
+    file.set_string("Context", "shared", "!network;");
+    file.set_string("Context", "filesystems", "!home;xdg-music:ro;");
+    file.set_string("Session Bus Policy", "org.example.A", "none");
+    file.set_string("Environment", "NAME", " a; b\\");
+    file.set_string("Later", "unknown", "x;y");
+    let text = file.to_data().to_string();
+    let now = Overview::new(
+        Whose::App("org.example.Paint".to_string()),
+        false,
+        Rights::default(),
+        Some(text.clone())
+    );
+    for (kind, name, hold) in [
+        (Kind::Shared, "network", Hold::No),
+        (Kind::Files, "home", Hold::No),
+        (Kind::Files, "xdg-music", yes("ro")),
+        (Kind::Session, "org.example.A", Hold::No),
+        (Kind::Variable, "NAME", yes(" a; b\\"))
+    ] {
+        assert_eq!(now.own.get(kind, name), Some(&hold), "{name}");
+    }
+    let after = now.with(&drafts());
+    let told = read_by_glib(after.text().expect("a file"));
+    let own = |group: &str, key: &str| {
+        let is_it =
+            |one: &&(String, String, String)| one.0 == group && one.1 == key;
+        told.iter().find(is_it).map(|one| one.2.as_str())
+    };
+    assert_eq!(own("Context", "shared"), Some("!network;!ipc;"));
+    assert_eq!(own("Later", "unknown"), Some("x;y"));
+    assert_eq!(own("Session Bus Policy", "org.example.A"), Some("none"));
+    let read = glib::KeyFile::new();
+    read.load_from_data(
+        after.text().expect("a file"),
+        glib::KeyFileFlags::NONE
+    )
+    .expect("it can be read");
+    let colour = read.string("Environment", "COLOUR").expect("a value");
+    assert_eq!(colour.as_str(), " light; blue\\");
+    let paths = read.string_list("Context", "filesystems").expect("a list");
+    assert!(paths.iter().any(|path| path.as_str() == "/srv/a;b:create"));
+
+    // Without the changes it is the same file again.
+    let back = drafts().into_keys().filter(|(_, name)| name != "home");
+    let back = after.with(&back.map(|one| (one, None)).collect());
+    let home = Some(Hold::No);
+    assert_eq!(back.own.get(Kind::Files, "home"), home.as_ref());
+    assert_eq!(read_by_glib(back.text().expect("a file")).len(), 5);
+}
+
 #[test]
 fn a_real_flatpak_does_what_the_window_asks_for() {
     if std::env::var_os("ZOI_REAL_FLATPAK").is_none() {
@@ -723,6 +950,7 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     leave(&flatpak, dir);
     live_with_a_file(&flatpak, dir, &address);
     live_with_a_neighbour(&flatpak, dir, &address);
+    change_rights(&flatpak);
     hold(&flatpak, dir);
     rename(&flatpak, dir);
 }

@@ -21,7 +21,7 @@ use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::permissions::Sandbox;
 use zoi_software_center::flatpak::terms::Changed;
 use zoi_software_center::flatpak::updates::{Wanted, runtimes};
-use zoi_software_center::flatpak::{Installation, Order, Ref};
+use zoi_software_center::flatpak::{Installation, Order, Ref, overrides};
 use zoi_software_center::form::Target;
 #[cfg(target_os = "linux")]
 use zoi_software_center::handover::Request;
@@ -399,6 +399,11 @@ fn add_ons_are_installed_and_removed(cx: &mut TestAppContext) {
     });
     let last = "add-on-org.example.Mail.Dictionary.D8/stable";
     assert!(!shows(&opened, cx, last.into()));
+    // They are further down than the window reaches.
+    opened.update(cx, |c, _, cx| {
+        c.scroll.set_offset(point(px(0.), px(-500.)));
+        cx.notify();
+    });
     opened.click(cx, "add-ons-all");
     assert!(shows(&opened, cx, last.into()));
     // Not the one for an older version.
@@ -2613,6 +2618,161 @@ fn the_source_of_a_runtime_is_asked_about_by_itself(cx: &mut TestAppContext) {
     opened.click(cx, "without");
     assert!(matches!(dialog(&opened, cx), Some(Dialog::Flatpak { .. })));
     assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
+/// What was changed of `name` on the open page, and what of that is not saved
+/// yet.
+fn own_right(
+    opened: &Opened,
+    cx: &mut TestAppContext,
+    kind: overrides::Kind,
+    name: &str
+) -> (Option<overrides::Hold>, Vec<Option<overrides::Hold>>) {
+    opened.read(cx, |c| {
+        let shown = c.rights.ready().expect("what it may do");
+        let draft = c
+            .right_drafts()
+            .and_then(|all| all.get(&(kind, name.to_string())).cloned())
+            .into_iter()
+            .collect();
+        (shown.overview.own.get(kind, name).cloned(), draft)
+    })
+}
+
+/// Opens what the made-up GIMP may do, as one for everyone.
+fn open_rights(opened: &Opened, cx: &mut TestAppContext) {
+    opened.update(cx, |c, _, cx| {
+        let known = testing::flatpak_with(|_| true);
+        let mut copy = known.on_disk.first().expect("one").installed.clone();
+        copy.installation = Installation::System;
+        c.learn_flatpak(known.into());
+        c.go(View::Rights(Some(Box::new(copy))), cx);
+        c.rights = Load::Ready(testing::rights());
+    });
+}
+
+#[gpui_kit::test]
+fn what_an_application_may_do_is_shown_before_it_is_saved(
+    cx: &mut TestAppContext
+) {
+    use overrides::{Hold, Kind};
+
+    let opened = open(cx);
+    open_rights(&opened, cx);
+    let (network, home) = ("network", "home");
+    let own = |cx: &mut TestAppContext, kind, name: &str| {
+        own_right(&opened, cx, kind, name)
+    };
+    assert!(!shows(&opened, cx, "rights-review".into()));
+    assert_eq!(own(cx, Kind::Shared, network), (Some(Hold::No), vec![]));
+    // As it was made, so nothing is to be said of it any more.
+    opened.click(cx, "right-shared-network");
+    let draft = (Some(Hold::No), vec![None]);
+    assert_eq!(own(cx, Kind::Shared, network), draft);
+    // As it is saved.
+    opened.click(cx, "right-shared-network");
+    assert_eq!(own(cx, Kind::Shared, network), (Some(Hold::No), vec![]));
+    assert!(!shows(&opened, cx, "rights-review".into()));
+    opened.click(cx, "right-reset-shared-network");
+    assert_eq!(own(cx, Kind::Shared, network), draft);
+
+    // What leads out of the sandbox is told on the page and before, and what
+    // can only be read is not said to do so.
+    let allow = |cx: &mut TestAppContext, kind, name: &str, how: &str| {
+        let hold = Some(Hold::Yes(how.to_string()));
+        opened.update(cx, |c, _, cx| {
+            c.draft_right(kind, name.to_string(), hold, cx);
+        });
+    };
+    let told = |cx: &mut TestAppContext| {
+        ["rights-open", "rights-out", "rights-reads"]
+            .map(|id| shows(&opened, cx, id.into()))
+    };
+    assert_eq!(told(cx), [false; 3]);
+    allow(cx, Kind::Files, "host", "ro");
+    assert_eq!(told(cx), [false, false, true]);
+    allow(cx, Kind::Files, "host", "rw");
+    assert_eq!(told(cx), [false, true, false]);
+    allow(cx, Kind::Device, "all", "");
+    assert_eq!(told(cx), [true, true, false]);
+    opened.click(cx, "rights-review");
+    assert!(shows(&opened, cx, "rights-question".into()));
+    assert!(shows(&opened, cx, "rights-review-open".into()));
+    assert!(shows(&opened, cx, "rights-review-out".into()));
+    let Some(Dialog::Rights(review)) = dialog(&opened, cx) else {
+        panic!("it is shown");
+    };
+    // Nothing is changed by looking.
+    opened.click(cx, "cancel");
+    assert_eq!(own(cx, Kind::Shared, network), draft);
+    opened.click(cx, "rights-review");
+    opened.click(cx, "confirm");
+    assert_eq!(own(cx, Kind::Shared, network), (None, vec![]));
+    opened.read(cx, |c| {
+        let shown = c.rights.ready().expect("what it may do");
+        assert_eq!(shown.overview, review.after);
+        assert_eq!(c.right_drafts(), None);
+    });
+
+    // All of it goes, but not what is not known here.
+    opened.click(cx, "rights-reset");
+    opened.click(cx, "rights-discard");
+    assert_eq!(own(cx, Kind::Files, home), (None, vec![]));
+    assert!(own(cx, Kind::Files, "host").0.is_some());
+    opened.click(cx, "rights-reset");
+    opened.click(cx, "rights-review");
+    opened.click(cx, "confirm");
+    opened.read(cx, |c| {
+        let shown = c.rights.ready().expect("what it may do");
+        let left = "[USB Devices]\nhidden-devices=all\n";
+        assert_eq!(shown.overview.text(), Some(left));
+    });
+}
+
+#[gpui_kit::test]
+fn what_holds_for_everyone_is_another_page(cx: &mut TestAppContext) {
+    use overrides::{Hold, Kind};
+
+    let opened = open(cx);
+    open_rights(&opened, cx);
+    opened.click(cx, "right-shared-network");
+    opened.click(cx, "rights-everyone");
+    let network = |cx: &mut TestAppContext| {
+        own_right(&opened, cx, Kind::Shared, "network")
+    };
+    // Each has its own changes, which wait for it.
+    assert_eq!(network(cx), (Some(Hold::No), vec![]));
+    opened.click(cx, "rights-mine");
+    assert_eq!(network(cx), (Some(Hold::No), vec![None]));
+
+    // What is only the user's has nothing for everyone.
+    opened.update(cx, |c, _, cx| {
+        let View::Rights(Some(copy)) = c.view.clone() else {
+            panic!("the page is open");
+        };
+        let mut copy = *copy;
+        copy.installation = Installation::User;
+        c.go(View::Rights(Some(Box::new(copy))), cx);
+        c.rights = Load::Ready(testing::rights());
+    });
+    assert!(!shows(&opened, cx, "rights-everyone".into()));
+
+    opened.update(cx, |c, window, cx| {
+        c.open_dialog(Dialog::AddRight(Kind::Files), window, cx);
+        // Nothing was typed.
+        c.submit(window, cx);
+        assert!(c.entry_error.is_some());
+        c.close_dialog(cx);
+        c.answer("org.gimp.GIMP", "devices", "camera", None, cx);
+    });
+    let actions = opened.actions(cx);
+    let [Action::Flatpak(order)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(
+        order.change.command_line(),
+        "flatpak permission-remove devices camera org.gimp.GIMP"
+    );
 }
 
 /// A file with Radio in it, and the source of its runtime if `with_source`.

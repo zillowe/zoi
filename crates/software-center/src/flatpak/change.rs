@@ -7,6 +7,7 @@ use zoi_core::progress::{self, Cancel, Event, Phase};
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
+use super::answers::is_key;
 use super::asking::can_stop;
 use super::bundle::Bundle;
 use super::protocol::{Message, Reply, Request};
@@ -95,6 +96,17 @@ pub enum Change {
         /// Its ID.
         id: String
     },
+    /// Have the desktop keep an answer to an application, or ask again.
+    Answer {
+        /// The ID of the application.
+        id: String,
+        /// The table it is in.
+        table: String,
+        /// What it is about.
+        object: String,
+        /// The answer; none has it ask again.
+        says: Option<String>
+    },
     /// Forget what the user allowed an application when it asked.
     ResetPermissions {
         /// Its ID.
@@ -114,9 +126,9 @@ impl Change {
             | Self::RemoveRemote { from, .. }
             | Self::RemoveUnused { from, .. } => from,
             // Both are the user's own.
-            Self::DeleteData { .. } | Self::ResetPermissions { .. } => {
-                &Installation::User
-            }
+            Self::DeleteData { .. }
+            | Self::ResetPermissions { .. }
+            | Self::Answer { .. } => &Installation::User,
             Self::Update { at, .. } | Self::TurnRemote { at, .. } => at
         }
     }
@@ -142,6 +154,7 @@ impl Change {
             | Self::RemoveRemote { .. }
             | Self::TurnRemote { .. }
             | Self::DeleteData { .. }
+            | Self::Answer { .. }
             | Self::ResetPermissions { .. } => &[]
         }
     }
@@ -161,7 +174,9 @@ impl Change {
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         match self {
-            Self::DeleteData { id } | Self::ResetPermissions { id } => Some(id),
+            Self::DeleteData { id }
+            | Self::ResetPermissions { id }
+            | Self::Answer { id, .. } => Some(id),
             _ => None
         }
     }
@@ -197,6 +212,23 @@ impl Change {
                 return ["remote-modify", &place, how, name]
                     .map(ToString::to_string)
                     .to_vec();
+            }
+            Self::Answer {
+                id,
+                table,
+                object,
+                says
+            } => {
+                let does = if says.is_some() {
+                    "permission-set"
+                } else {
+                    "permission-remove"
+                };
+                return [does, table, object, id]
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .chain(says.clone())
+                    .collect();
             }
             Self::DeleteData { id } | Self::ResetPermissions { id } => {
                 return vec!["permission-reset".to_string(), id.clone()];
@@ -289,7 +321,9 @@ impl Change {
                 remote: name.clone(),
                 on: *on
             },
-            Self::DeleteData { .. } | Self::ResetPermissions { .. } => {
+            Self::DeleteData { .. }
+            | Self::ResetPermissions { .. }
+            | Self::Answer { .. } => {
                 return None;
             }
         })
@@ -307,8 +341,21 @@ impl Change {
             Installation::Named(name) => is_name(name),
             Installation::User | Installation::System => true
         };
+        let answer = match self {
+            Self::Answer {
+                table,
+                object,
+                says,
+                ..
+            } => [Some(table), Some(object), says.as_ref()]
+                .into_iter()
+                .flatten()
+                .all(|one| is_key(one)),
+            _ => true
+        };
         // Without a name an update is one of everything.
         remote
+            && answer
             && place
             && id
             && (self.remote().is_some()
@@ -529,6 +576,26 @@ mod tests {
             from: Installation::User
         };
         assert!(!wrong.is_valid());
+    }
+
+    #[test]
+    fn an_answer_is_set_or_forgotten() {
+        let answer = |object: &str, says: Option<&str>| Change::Answer {
+            id: "org.a.App".to_string(),
+            table: "devices".to_string(),
+            object: object.to_string(),
+            says: says.map(ToString::to_string)
+        };
+        assert_eq!(
+            answer("camera", Some("no")).command_line(),
+            "flatpak permission-set devices camera org.a.App no"
+        );
+        assert_eq!(
+            answer("camera", None).command_line(),
+            "flatpak permission-remove devices camera org.a.App"
+        );
+        assert!(answer("camera", None).is_valid());
+        assert!(!answer("--data=x", Some("no")).is_valid());
     }
 
     #[test]

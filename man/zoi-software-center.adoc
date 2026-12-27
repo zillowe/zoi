@@ -74,6 +74,30 @@ are only removed when asked. The page of an application forgets what it was
 allowed when it asked, such as the camera. The settings choose whether Zoi or
 *flatpak* comes first for what both have.
 
+Since Zoi 1.42.0 *What it may do* on the page of an application from *flatpak*
+changes what that reaches: the network, windows and sound, files and folders,
+devices, other programs and services by their D-Bus names, and variables of its
+environment. It marks what was changed, and resets one change or all. The same
+is in the settings for all applications at once; what is set for one of them
+counts for more. Nothing is written until *Review and save...* has shown what
+changes, in words and as lines of the file. The page and that review say what
+leaves nothing of the sandbox: the whole session bus,
+*org.freedesktop.Flatpak*, or all devices. They also say which files lead out of
+it when they can be changed, since other programs start from them: *host*, the
+home folder, *xdg-config*, *xdg-data* and places in them such as
+*~/.local/share/flatpak*, where an application could allow itself more. With
+*:ro* it can read everything there.
+
+The changes are for the user, or for everyone where the application is
+installed for everyone. Only those for everyone ask for the password. They
+count from the next start of the application. They are in
+*~/.local/share/flatpak/overrides* and */var/lib/flatpak/overrides*, where
+*flatpak override* and Flatseal keep them too. All else in these files stays as
+it is, also with *Reset all*. When a file was changed by something else after
+it was shown, it is not written, and the changes are kept to be reviewed again.
+The page also lists what the application was
+allowed or refused when it asked, such as the camera, to be changed one by one.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

@@ -33,6 +33,7 @@ pub mod plan;
 pub mod process;
 pub mod questions;
 pub mod reads;
+pub mod rights;
 pub mod settings;
 pub mod testing;
 pub mod theme;

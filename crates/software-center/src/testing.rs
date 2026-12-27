@@ -700,6 +700,39 @@ pub fn radio_remote() -> Remote {
     }
 }
 
+/// What the made-up GIMP may do: the user took the network away, and it may
+/// use the camera.
+#[must_use]
+pub fn rights() -> crate::rights::Shown {
+    use crate::flatpak::answers::Answer;
+    use crate::flatpak::overrides::{Overview, Rights, Whose};
+
+    let usual = concat!(
+        "[Context]\nshared=network;ipc;\n",
+        "sockets=wayland;fallback-x11;pulseaudio;\ndevices=dri;\n",
+        "filesystems=xdg-pictures;xdg-config/gtk-3.0:ro;/srv;\n",
+        "[Session Bus Policy]\norg.gtk.vfs.*=talk\n",
+        "[Environment]\nGIMP_SPLASH=no\n"
+    );
+    let own = concat!(
+        "[Context]\nshared=!network;\nfilesystems=~/Work:ro;\n\n",
+        "[USB Devices]\nhidden-devices=all\n"
+    );
+    crate::rights::Shown {
+        overview: Overview::new(
+            Whose::App("org.gimp.GIMP".to_string()),
+            false,
+            Rights::read(usual),
+            Some(own.to_string())
+        ),
+        answers: vec![Answer {
+            table: "devices".to_string(),
+            object: "camera".to_string(),
+            says: "yes".to_string()
+        }]
+    }
+}
+
 /// A made-up file with Radio in it, whose updates come from `origin`, and
 /// whether that is `signed`.
 ///

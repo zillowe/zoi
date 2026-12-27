@@ -27,6 +27,7 @@ use zoi_software_center::asks::Asked;
 use zoi_software_center::catalogue::{Catalogue, Filter, Origin};
 use zoi_software_center::config::{Config, Section};
 use zoi_software_center::failure::{Failure, Tried};
+use zoi_software_center::flatpak::overrides::{self, Hold, Rights, Whose};
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Change, Choices, Kind, Moved, Update
@@ -692,6 +693,37 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         }
         c.coming = Some(Load::Ready(testing::coming(true)));
     });
+    for (name, all, review) in [
+        ("02n-rights", false, false),
+        ("02o-rights-review", false, true),
+        ("10e-rights-all", true, false)
+    ] {
+        shots.shot(name, wide, move |c, _, cx| {
+            let known = testing::flatpak_with(|_| true);
+            let copy = known.on_disk.first().map(|one| one.installed.clone());
+            c.learn_flatpak(known.into());
+            c.go(View::Rights(copy.filter(|_| !all).map(Box::new)), cx);
+            let mut shown = testing::rights();
+            if all {
+                shown.answers.clear();
+                shown.overview.whose = Whose::All;
+                shown.overview.usual = Rights::default();
+            }
+            c.rights = Load::Ready(shown);
+            let host = "host".to_string();
+            let yes = Hold::Yes("rw".to_string());
+            c.draft_right(overrides::Kind::Files, host, Some(yes), cx);
+            c.draft_right(
+                overrides::Kind::Shared,
+                "network".to_string(),
+                None,
+                cx
+            );
+            if review {
+                c.review_rights(cx);
+            }
+        });
+    }
     shots.shot("09j-bundle", wide, |c, window, cx| {
         c.learn_flatpak(testing::flatpak_with(|_| true).into());
         c.go_top(View::Installed, window, cx);

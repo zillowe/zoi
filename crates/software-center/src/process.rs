@@ -375,7 +375,9 @@ pub(crate) fn run_command(
         _ => None
     };
     let refused = |why: &'static str| Code::Permission.mark(anyhow!(why));
-    Err(match (program.as_str(), status.code()) {
+    // It can be named with its place.
+    let name = program.rsplit('/').next().unwrap_or(program);
+    Err(match (name, status.code()) {
         // Dismissed, or not allowed.
         ("pkexec", Some(126)) => refused("The password was not given."),
         ("pkexec", Some(127)) => {

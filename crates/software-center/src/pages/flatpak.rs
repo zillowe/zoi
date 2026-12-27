@@ -6,6 +6,7 @@ mod bundle;
 mod leftovers;
 mod remotes;
 mod review;
+pub mod rights;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -18,9 +19,9 @@ use napled::menu::{DropdownMenu as _, PopupMenuItem};
 use napled::prelude::Button;
 use zoi_core::types::Scope;
 
-use crate::app::{Dialog, SoftwareCenter};
+use crate::app::{Dialog, SoftwareCenter, View};
 use crate::flatpak::permissions::Sandbox;
-use crate::flatpak::{Change, Newer, Offer, OnDisk};
+use crate::flatpak::{Change, Installation, Newer, Offer, OnDisk};
 use crate::model::{Action, Software};
 use crate::pages::setup::setting;
 use crate::settings::Prefers;
@@ -563,6 +564,31 @@ impl SoftwareCenter {
         if let Some(copy) = software.copies.first() {
             let id = &copy.installed.reference.id;
             rows.push(self.render_reset(&software.title, id, cx));
+        }
+        for (at, copy) in software.copies.iter().enumerate() {
+            let of = Box::new(copy.installed.clone());
+            let is_mine = copy.installed.installation == Installation::User;
+            let whose = if software.copies.len() == 1 {
+                "Files, devices, the network and more."
+            } else if is_mine {
+                "The one only for you."
+            } else {
+                "The one for everyone."
+            };
+            rows.push(setting(
+                "What it may do",
+                whose,
+                button(
+                    SharedString::from(format!("flatpak-rights-{at}")),
+                    "Change",
+                    Look::Open
+                )
+                .aria_label("Change what it may do")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.go(View::Rights(Some(of.clone())), cx);
+                }))
+                .into_any_element()
+            ));
         }
         let ways = self.ways(software);
         let busy = self.is_busy(&software.source);

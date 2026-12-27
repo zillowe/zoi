@@ -82,6 +82,7 @@ impl SoftwareCenter {
                 View::Search
                     | View::Details(_)
                     | View::Manual(_)
+                    | View::Rights(_)
                     | View::Category(_)
                     | View::Terminal
             )
@@ -502,6 +503,7 @@ impl SoftwareCenter {
             | View::Installed => self.render_browse(window, cx),
             View::Details(source) => self.render_details(&source, window, cx),
             View::Manual(_) => self.render_manual(cx),
+            View::Rights(_) => self.render_rights(cx),
             View::Updates => self.render_updates(cx),
             View::History => self.render_history(cx),
             View::Sources(tab) => self.render_sources(tab, cx),
@@ -843,6 +845,7 @@ impl Render for SoftwareCenter {
                     .children(self.page_tint(cx))
                     .child(self.render_header(cx))
                     .child(body(page, self).test_support())
+                    .children(self.render_right_drafts(cx))
                     .children(self.render_drafts(cx))
             )
             .children(dialog)

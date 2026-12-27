@@ -1,6 +1,6 @@
 //! The window: where it is, what it knows, and what it is doing.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -25,7 +25,9 @@ use crate::flatpak::links::{Link, Wish};
 use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::repo::Repo;
 use crate::flatpak::updates::{Want, Wanted};
-use crate::flatpak::{self, Coming, Known, Newer, Order, Outdated, Ref, same};
+use crate::flatpak::{
+    self, Coming, Known, Newer, Order, Outdated, Ref, overrides, same
+};
 use crate::form::{self, Drafts, Field, Takes, Target};
 use crate::inside::{self, Inside};
 use crate::look::{Holders, Manual};
@@ -35,6 +37,7 @@ use crate::model::{
     Software, Task, Update
 };
 use crate::opening::{self, APPSTREAM, Opening};
+use crate::pages::flatpak::rights::addition;
 use crate::pages::review::listed;
 use crate::pages::settings::set_up_terminal;
 use crate::pages::{maintenance, sources};
@@ -46,7 +49,7 @@ use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
 use crate::upkeep::{self, Place, Upkeep};
 use crate::zoi::{self, Knowledge, Offered, Source};
-use crate::{theme, timer};
+use crate::{rights, theme, timer};
 
 /// How much of a long list is shown at first, and added at a time.
 pub const PAGE: usize = 60;
@@ -89,6 +92,8 @@ pub enum View {
     Details(String),
     /// A package's manual, by its source.
     Manual(String),
+    /// What an application of Flatpak may do, or all of them.
+    Rights(Option<Box<flatpak::Installed>>),
     /// What is installed.
     Installed,
     /// What is outdated.
@@ -147,6 +152,11 @@ pub enum Dialog {
         /// What is done then.
         change: flatpak::Change
     },
+    /// Showing what changes of what applications may do come to, before they
+    /// are saved.
+    Rights(Box<rights::Review>),
+    /// Allowing something of this kind that is typed.
+    AddRight(overrides::Kind),
     /// Installing what a file has in it.
     Bundle {
         /// What it says.
@@ -482,6 +492,14 @@ pub struct SoftwareCenter {
     pub listing: bool,
     /// Whether those are fetched next time however new they are.
     pub fetch_lists: bool,
+    /// What the open page tells an application may do.
+    pub rights: Load<rights::Shown>,
+    /// Whether that is what holds for everyone.
+    pub rights_everyone: bool,
+    /// What of such pages is changed and not saved yet.
+    pub right_drafts: BTreeMap<rights::Of, overrides::Drafts>,
+    /// Whether some of it is being saved.
+    pub saves_rights: bool,
     /// How often Flatpak was looked at.
     flatpak_round: usize,
     /// What was changed.
@@ -635,6 +653,10 @@ impl SoftwareCenter {
             add_ons_open: None,
             listing: false,
             fetch_lists: false,
+            rights: Load::Loading,
+            rights_everyone: false,
+            right_drafts: BTreeMap::new(),
+            saves_rights: false,
             flatpak_round: 0,
             history: Load::Loading,
             pictures,
@@ -1162,6 +1184,11 @@ impl SoftwareCenter {
         if self.view == View::Settings {
             self.look_at_timer(cx);
         }
+        if matches!(self.view, View::Rights(_)) {
+            self.rights = Load::Loading;
+            self.rights_everyone = false;
+            self.look_at_rights(cx);
+        }
         self.look_inside(cx);
         self.look_after(cx);
         cx.notify();
@@ -1655,6 +1682,18 @@ impl SoftwareCenter {
                     )
                 })
                 .collect(),
+            Dialog::AddRight(kind) => addition(*kind)
+                .2
+                .iter()
+                .map(|(label, example)| {
+                    (
+                        (*label).to_string(),
+                        (*example).to_string(),
+                        String::new(),
+                        false
+                    )
+                })
+                .collect(),
             Dialog::Ask(question) => vec![(
                 question.label().to_string(),
                 question.example().to_string(),
@@ -1714,6 +1753,26 @@ impl SoftwareCenter {
                     }
                     self.set(target, &path, Some(value)).map(|()| None)
                 })
+            }
+            Some(Dialog::AddRight(kind)) => {
+                match overrides::name_of(kind, only) {
+                    Ok(name) => {
+                        let how = match kind {
+                            overrides::Kind::Files => "ro",
+                            overrides::Kind::Session
+                            | overrides::Kind::System => "talk",
+                            overrides::Kind::Variable => {
+                                answers.get(1).map_or("", String::as_str)
+                            }
+                            _ => ""
+                        };
+                        let hold = Some(overrides::Hold::Yes(how.to_string()));
+                        self.close_dialog(cx);
+                        self.draft_right(kind, name, hold, cx);
+                        return;
+                    }
+                    Err(e) => Err(e)
+                }
             }
             Some(Dialog::Ask(Question::Remote)) => {
                 match questions::address(only) {
@@ -2049,6 +2108,14 @@ impl SoftwareCenter {
             }
             flatpak::Change::DeleteData { id } => {
                 return format!("Deleting the data of {id}");
+            }
+            flatpak::Change::Answer { id, says, .. } => {
+                let does = if says.is_some() {
+                    "Keeping your answer to"
+                } else {
+                    "Forgetting an answer to"
+                };
+                return format!("{does} {id}");
             }
             flatpak::Change::ResetPermissions { id } => {
                 return format!("Forgetting what you allowed {id}");
@@ -2494,6 +2561,9 @@ impl SoftwareCenter {
         self.work(cx);
         if self.options.live && changed && self.jobs.is_empty() {
             self.reload(cx);
+        }
+        if changed {
+            self.look_at_rights(cx);
         }
         self.leave_if_done(cx);
         cx.notify();

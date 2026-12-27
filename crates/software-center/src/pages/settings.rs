@@ -7,7 +7,7 @@ use serde_json::Value;
 use zoi_core::shell_profile::Found;
 use zoi_core::types::Scope;
 
-use crate::app::{Dialog, SoftwareCenter};
+use crate::app::{Dialog, SoftwareCenter, View};
 use crate::form::Target;
 use crate::model::{Action, Purpose, Task};
 use crate::pages::chores::{Chore, Does, Press};
@@ -140,6 +140,19 @@ impl SoftwareCenter {
                 "Chosen first when both Zoi and Flatpak have it. The arrow \
                  beside Install has the other.",
                 pills(prefers).into_any_element()
+            ));
+        }
+        if self.flatpak.found.ready().is_some() {
+            own.push(setting(
+                "What all Flatpaks may do",
+                "Files, devices, the network and more, for all at once. Each \
+                 application has its own on its page.",
+                button("flatpak-rights-all", "Change", Look::Open)
+                    .aria_label("Change what all Flatpaks may do")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(View::Rights(None), cx);
+                    }))
+                    .into_any_element()
             ));
         }
         // Only where it can be changed.

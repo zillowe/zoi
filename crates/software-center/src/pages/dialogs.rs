@@ -17,6 +17,7 @@ use crate::asks::Asked;
 use crate::failure::{Failure, Step};
 use crate::form::{Field, Takes, Target};
 use crate::model::{Action, Software};
+use crate::pages::flatpak::rights::addition;
 use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, icon, icon_button, radio, row,
@@ -652,6 +653,17 @@ impl SoftwareCenter {
             Dialog::Flatpak { source, change } => {
                 let software = self.software(&source)?.clone();
                 self.render_flatpak(&software, &change, cx)?
+            }
+            Dialog::Rights(review) => self.render_right_review(&review, cx),
+            Dialog::AddRight(kind) => {
+                let (title, about, _) = addition(kind);
+                self.render_lines(
+                    title.to_string(),
+                    about.to_string(),
+                    "Add",
+                    Look::Primary,
+                    cx
+                )
             }
             Dialog::Bundle { bundle, to } => {
                 self.render_bundle(&bundle, &to, cx)

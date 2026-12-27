@@ -321,7 +321,7 @@ fn covers(pattern: &str, name: &str) -> bool {
 }
 
 /// `path` as Flatpak takes it: `home/.ssh/` is `~/.ssh`.
-fn tidy(path: &str) -> String {
+pub(super) fn tidy(path: &str) -> String {
     let path = path.replace('\\', "");
     let mut parts: Vec<&str> = path
         .split('/')
@@ -411,6 +411,118 @@ fn reach_of(path: &str, writes: bool) -> Reach {
         Reach::Plain
     } else {
         Reach::Unknown
+    }
+}
+
+/// Folders of the user's that hold what runs outside the sandbox, or that say
+/// what an application may do. Reading all of them is much too.
+const LEAD_OUT: [&str; 5] = [
+    "~",
+    "~/.config",
+    "~/.local",
+    "~/.local/share",
+    "~/.local/share/flatpak"
+];
+
+/// Single places in them that are started, or say what is. What is in them
+/// is as well.
+const STARTED: [&str; 20] = [
+    "~/.local/share/flatpak",
+    "~/.local/share/applications",
+    "~/.local/share/dbus-1",
+    "~/.local/share/systemd",
+    "~/.local/bin",
+    "~/bin",
+    "~/.config/autostart",
+    "~/.config/systemd",
+    "~/.config/environment.d",
+    "~/.config/plasma-workspace",
+    "~/.config/fish",
+    "~/.bashrc",
+    "~/.bash_profile",
+    "~/.bash_login",
+    "~/.profile",
+    "~/.xprofile",
+    "~/.zshrc",
+    "~/.zshenv",
+    "~/.zprofile",
+    "~/.zlogin"
+];
+
+/// What an application reaches in files and folders that lead out of its
+/// sandbox when it can change them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    /// Which, in words.
+    what: String,
+    /// Whether it can change them, not only read them.
+    pub writes: bool,
+    /// Whether what Flatpak allows it is there too.
+    has_overrides: bool
+}
+
+impl Access {
+    /// That of `path`, which can be changed unless `how` is `ro`. `None` when
+    /// it does not lead out.
+    #[must_use]
+    pub fn of(path: &str, how: &str) -> Option<Self> {
+        let writes = how != "ro";
+        if matches!(path, "host" | "host-root" | "/home" | "/var/home") {
+            return Some(Self {
+                what: "all your files".to_string(),
+                writes,
+                has_overrides: false
+            });
+        }
+        let shown = real(path);
+        // A home folder by its whole path.
+        let below = ["/home/", "/var/home/"]
+            .iter()
+            .find_map(|place| path.strip_prefix(place))
+            .map(|rest| match rest.split_once('/') {
+                Some((_, rest)) => format!("~/{rest}"),
+                None => "~".to_string()
+            });
+        let place = match (path, below) {
+            ("home", _) => "~".to_string(),
+            (_, Some(below)) => below,
+            _ => shown.clone()
+        };
+        let is_wide = LEAD_OUT.contains(&place.as_str());
+        let is_started = STARTED.iter().any(|one| is_in(&place, one));
+        let leads_out = is_wide || (writes && is_started);
+        if !leads_out {
+            return None;
+        }
+        Some(Self {
+            what: if path == "home" {
+                "everything in your home folder".to_string()
+            } else if is_wide {
+                format!("everything in {shown}")
+            } else {
+                shown
+            },
+            writes,
+            has_overrides: is_in(&place, "~/.local/share/flatpak")
+        })
+    }
+
+    /// What it lets an application do.
+    #[must_use]
+    pub fn in_words(&self) -> String {
+        let what = &self.what;
+        if !self.writes {
+            return format!("Read {what}");
+        }
+        let more = if self.has_overrides {
+            "allow itself more and "
+        } else {
+            ""
+        };
+        format!(
+            "Read and change {what}, and through that {more}run programs \
+             outside the sandbox"
+        )
     }
 }
 
@@ -761,6 +873,56 @@ mod tests {
             .into_iter()
             .map(|one| (one.grave, one.text))
             .collect()
+    }
+
+    #[test]
+    fn what_can_be_changed_leads_out_and_what_is_read_does_not() {
+        let says = |path: &str, how: &str| {
+            Access::of(&tidy(path), how).map(|access| access.in_words())
+        };
+        for (path, what) in [
+            ("~", "everything in your home folder"),
+            ("home", "everything in your home folder"),
+            ("host", "all your files"),
+            ("host-root", "all your files"),
+            ("/home", "all your files"),
+            ("/home/me", "everything in /home/me"),
+            ("/var/home/me/.config", "everything in /var/home/me/.config"),
+            ("xdg-config", "everything in ~/.config"),
+            ("~/.config/", "everything in ~/.config"),
+            ("xdg-data", "everything in ~/.local/share"),
+            ("~/.local", "everything in ~/.local")
+        ] {
+            for how in ["rw", "create"] {
+                let out = format!(
+                    "Read and change {what}, and through that run programs \
+                     outside the sandbox"
+                );
+                assert_eq!(says(path, how), Some(out), "{path}:{how}");
+            }
+            // It cannot get out by reading, so that is not said.
+            assert_eq!(says(path, "ro"), Some(format!("Read {what}")));
+        }
+        // There it can change what it is allowed itself.
+        for path in ["~/.local/share/flatpak", "xdg-data/flatpak"] {
+            let out = says(path, "rw").expect("it leads out");
+            assert!(out.contains("allow itself more"), "{out}");
+            let read = "Read everything in ~/.local/share/flatpak";
+            assert_eq!(says(path, "ro").as_deref(), Some(read));
+        }
+        for path in [
+            "~/.local/share/flatpak/overrides",
+            "~/.bashrc",
+            "xdg-config/autostart",
+            "/home/me/.profile"
+        ] {
+            let out = says(path, "rw").expect("it leads out");
+            assert!(out.contains("outside the sandbox"), "{out}");
+            assert_eq!(says(path, "ro"), None, "{path}");
+        }
+        for path in ["~/Games", "xdg-music", "xdg-config/gtk-3.0", "/srv"] {
+            assert_eq!(says(path, "rw"), None, "{path}");
+        }
     }
 
     #[test]
