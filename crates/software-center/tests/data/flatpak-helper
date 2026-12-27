@@ -1,0 +1,69 @@
+#!/bin/sh
+# Stands in for the helper with Flatpak's library in the tests
+# (src/testing/fake.rs), which link to it from a directory of their own. It
+# keeps to src/flatpak/protocol.rs: it says what the first fitting answer there
+# has, waits where that asks something, and notes what it was asked.
+dir=${0%/*}
+say() { printf '%s\n' "$1"; }
+fail() { say "{\"failed\":{\"cancelled\":$1,\"why\":\"Aborted\"}}"; exit 1; }
+
+if [ -e "$dir/no-library" ]; then
+  echo "$0: error while loading shared libraries: libflatpak.so.0: cannot" \
+    "open shared object file: No such file or directory" >&2
+  exit 127
+fi
+if [ -e "$dir/says" ]; then
+  cat "$dir/says"
+  exit 0
+fi
+if [ -e "$dir/endless" ]; then
+  # Longer than any line may be, and then nothing.
+  head -c 9000000 /dev/zero | tr '\0' x
+  exec sleep 60
+fi
+say '{"hello":{"protocol":1}}'
+read -r request || exit 2
+if [ -e "$dir/crash" ]; then
+  echo "assertion failed: !ptr.is_null()" >&2
+  kill -9 $$
+fi
+say "$request" >> "$dir/asked"
+exec 3<&0
+for args in "$dir"/answers/*.args; do
+  read -r start < "$args"
+  case $request in
+    "$start"*) ;;
+    *) continue ;;
+  esac
+  answer=${args%.args}
+  read -r status < "$answer.status"
+  # Does not answer.
+  [ "$status" = 255 ] && exec sleep 60
+  far=0
+  while read -r line; do
+    say "$line"
+    case $line in
+      '{"renamed"'*)
+        read -r reply <&3 || exit 1
+        [ "$reply" = '"cancel"' ] && fail true
+        ;;
+      '{"ready"'*)
+        read -r reply <&3 || exit 1
+        [ "$reply" = '"cancel"' ] && fail true
+        [ "$reply" = '"go"' ] || fail false
+        echo yes > "$dir/done"
+        ;;
+      '{"progress"'*)
+        far=$((far + 1))
+        # In the middle of the first download, until it is cancelled.
+        if [ -e "$dir/slow" ] && [ "$far" = 2 ]; then
+          read -r reply <&3
+          fail true
+        fi
+        ;;
+    esac
+  done < "$answer.text"
+  exit 0
+done
+say '{"failed":{"cancelled":false,"why":"The made-up helper has no answer"}}'
+exit 1

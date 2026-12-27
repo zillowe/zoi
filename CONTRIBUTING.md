@@ -209,6 +209,13 @@ screen to PNG files:
 ZOI_SCREENS_DIR=/tmp/screens cargo test -p zoi-software-center --test screens
 ```
 
+On Linux it is two programs: `zoi-software-center-flatpak` does what needs
+Flatpak's library, so building needs its development files (`libflatpak-dev`,
+`flatpak-devel`), also for `just lint`. The two talk in lines of JSON
+(`src/flatpak/protocol.rs`); raise the version there with every change. The
+tests use a made-up helper; with `ZOI_REAL_FLATPAK=1`, as in CI, `--test flatpak`
+uses the real one on a remote of its own, in a directory of its own.
+
 Building GPUI takes a lot of memory: avoid running another large cargo build
 at the same time.
 

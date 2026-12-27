@@ -406,7 +406,8 @@ pub fn coming(asks_much: bool) -> Coming {
         terms: Terms {
             permissions: Permissions::read(&metadata),
             runtime: Some(runtime.expect("a runtime")),
-            becomes: None
+            becomes: None,
+            commit: "11aa22bb33cc".to_string()
         },
         download: Some(48_300_000),
         size: Some(131_000_000),

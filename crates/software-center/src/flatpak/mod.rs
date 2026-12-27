@@ -1,19 +1,22 @@
 //! Applications from Flatpak's remotes, such as Flathub, next to Zoi's
 //! packages.
 //!
-//! Everything goes through the `flatpak` command, as Zoi's part does through
-//! `zoi`: what it prints for programs is read, and what the user chose is
-//! done with it. Flatpak asks for a password itself where it needs one, so
+//! A helper with Flatpak's library reads and changes everything (see
+//! [`asking`]). The `flatpak` command does what the library cannot: it tells
+//! what the user holds, forgets what an application was allowed, and starts
+//! applications. Flatpak asks for a password itself where it needs one, so
 //! nothing here runs as root. Where there is no Flatpak, there is nothing of
 //! this in the window.
 
 pub mod addons;
+pub mod asking;
 pub mod change;
 pub mod index;
 pub mod known;
 pub mod leftovers;
 pub mod links;
 pub mod permissions;
+pub mod protocol;
 pub mod repo;
 pub mod same;
 pub mod terms;
@@ -29,6 +32,7 @@ use zoi_core::types::Scope;
 pub use self::change::Change;
 pub use self::index::Offering;
 pub use self::known::{Known, Offer, OnDisk};
+use self::protocol::{Message, Request, Thing};
 pub use self::terms::{Coming, Order, Terms};
 pub use self::updates::{Newer, Outdated};
 use crate::process::{flatpak_error, in_english, output_within};
@@ -41,9 +45,6 @@ const HERE: Duration = Duration::from_secs(30);
 
 /// How long it may take to ask a remote something.
 const THERE: Duration = Duration::from_mins(2);
-
-/// Where Flatpak's further installations for everyone are set up.
-const INSTALLATIONS: &str = "/etc/flatpak/installations.d";
 
 /// A place Flatpak installs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -192,9 +193,9 @@ pub struct Installed {
     /// The remote it came from. One it was installed from as a file is there
     /// too, but has no address, and one can be gone.
     pub origin: String,
-    /// The start of its build's checksum.
+    /// Its build's checksum.
     pub commit: String,
-    /// About how many bytes it takes.
+    /// How many bytes it takes.
     pub size: u64,
     /// The runtime an application needs.
     pub runtime: Option<Ref>,
@@ -222,10 +223,12 @@ pub enum Found {
     #[default]
     Absent,
     /// It is there, but failed or took too long when it was asked for its
-    /// version; this is why.
+    /// version or where it installs to; this is why.
     Failing(String),
     /// It is older than [`OLDEST`]; this is its version.
     TooOld(String),
+    /// It is there, but its library is not.
+    NoLibrary,
     /// It is there.
     Ready(Flatpak)
 }
@@ -236,20 +239,27 @@ impl Found {
     pub fn ready(&self) -> Option<&Flatpak> {
         match self {
             Self::Ready(flatpak) => Some(flatpak),
-            Self::Absent | Self::Failing(_) | Self::TooOld(_) => None
+            Self::Absent
+            | Self::Failing(_)
+            | Self::TooOld(_)
+            | Self::NoLibrary => None
         }
     }
 }
 
-/// The `flatpak` command.
+/// The `flatpak` command, and the helper with its library.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flatpak {
-    /// The program.
+    /// The command.
     program: PathBuf,
+    /// The helper.
+    helper: PathBuf,
     /// The installations and where each is, the user's first.
     installations: Vec<(Installation, PathBuf)>,
     /// How long it may take to read what is on this computer.
-    limit: Duration
+    limit: Duration,
+    /// How long the helper may say nothing at all.
+    silence: Duration
 }
 
 /// The program `flatpak` on `PATH`.
@@ -268,11 +278,7 @@ pub fn find() -> Found {
     let Some(program) = program() else {
         return Found::Absent;
     };
-    let own = std::env::var_os("FLATPAK_USER_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|dir| dir.join("flatpak")));
-    Flatpak::look(program, own, Path::new(INSTALLATIONS))
+    Flatpak::look(program, asking::helper())
 }
 
 /// Whether `error` is that there is no such program to start.
@@ -288,69 +294,25 @@ fn version(printed: &str) -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// The installations that the file `text` sets up, with where each is.
-fn set_up_in(text: &str) -> Vec<(Installation, PathBuf)> {
-    let mut found = Vec::new();
-    let mut name = None;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            name = line
-                .strip_prefix("[Installation \"")
-                .and_then(|rest| rest.strip_suffix("\"]"))
-                .filter(|name| is_name(name));
-        } else if let Some((key, path)) = line.split_once('=')
-            && key.trim() == "Path"
-            && let Some(name) = name
-        {
-            found.push((
-                Installation::Named(name.to_string()),
-                PathBuf::from(path.trim())
-            ));
-        }
-    }
-    found
-}
-
-/// The installations set up by the files in `dir`.
-fn further(dir: &Path) -> Vec<(Installation, PathBuf)> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "conf"))
-        .collect();
-    files.sort();
-    files
-        .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .flat_map(|text| set_up_in(&text))
-        .collect()
-}
-
 impl Flatpak {
-    /// The Flatpak that `program` is, if it can be used. `own` is where the
-    /// user's applications are, and the files in `more` set up further
-    /// installations.
+    /// The Flatpak that `program` is, if it can be used with `helper`.
     #[must_use]
-    pub fn look(program: PathBuf, own: Option<PathBuf>, more: &Path) -> Found {
-        Self::look_within(program, own, more, HERE)
+    pub fn look(program: PathBuf, helper: PathBuf) -> Found {
+        Self::look_within(program, helper, HERE)
     }
 
     /// [`Self::look`], where each answer may take `limit`.
     fn look_within(
         program: PathBuf,
-        own: Option<PathBuf>,
-        more: &Path,
+        helper: PathBuf,
         limit: Duration
     ) -> Found {
         let mut flatpak = Self {
             program,
-            installations: own
-                .into_iter()
-                .map(|dir| (Installation::User, dir))
-                .collect(),
-            limit
+            helper,
+            installations: Vec::new(),
+            limit,
+            silence: asking::SILENCE
         };
         let printed = match flatpak.ask(&["--version"]) {
             Ok(printed) => printed,
@@ -364,36 +326,41 @@ impl Flatpak {
             let words = printed.split_whitespace().last();
             return Found::TooOld(words.unwrap_or_default().to_string());
         }
-        // The paths of those for everyone, without their names.
-        let paths = flatpak.ask(&["--installations"]).unwrap_or_default();
-        let named = further(more);
-        let system = paths
-            .lines()
-            .map(PathBuf::from)
-            .find(|path| !named.iter().any(|(_, dir)| dir == path))
-            .unwrap_or_else(|| PathBuf::from("/var/lib/flatpak"));
-        flatpak.installations.push((Installation::System, system));
-        flatpak.installations.extend(named);
-        Found::Ready(flatpak)
+        match flatpak.told(&Request::Installations, limit) {
+            Ok(told) => {
+                flatpak.installations =
+                    told.into_iter().filter_map(read_installation).collect();
+                Found::Ready(flatpak)
+            }
+            Err(e) if e.is::<asking::NoLibrary>() => Found::NoLibrary,
+            Err(e) => Found::Failing(format!("{e:#}"))
+        }
     }
 
     /// One for the tests of the window, which never runs `program`.
     #[must_use]
     pub(crate) fn made_up(program: PathBuf) -> Self {
         Self {
+            helper: PathBuf::new(),
             program,
             installations: vec![
                 (Installation::User, PathBuf::new()),
                 (Installation::System, PathBuf::new()),
             ],
-            limit: HERE
+            limit: HERE,
+            silence: asking::SILENCE
         }
     }
 
-    /// The program.
+    /// The command.
     #[must_use]
     pub fn program(&self) -> &Path {
         &self.program
+    }
+
+    /// The helper.
+    fn helper(&self) -> &Path {
+        &self.helper
     }
 
     /// The installations, the user's first.
@@ -410,22 +377,16 @@ impl Flatpak {
             .map(|(_, dir)| dir.as_path())
     }
 
-    /// What Flatpak prints for `args`, a command that only reads what is on
-    /// this computer.
+    /// What the command prints for `args`, which only read what is on this
+    /// computer.
     ///
     /// # Errors
     ///
     /// Returns why it could not be told, in Flatpak's words when it has any.
     pub fn ask(&self, args: &[&str]) -> Result<String> {
-        self.ask_within(args, self.limit)
-    }
-
-    /// [`Self::ask`] for a command that may need the network, which can take
-    /// `limit`.
-    fn ask_within(&self, args: &[&str], limit: Duration) -> Result<String> {
         let output = output_within(
             in_english(&mut Command::new(&self.program)).args(args),
-            limit
+            self.limit
         )
         .context("Flatpak could not be asked")?;
         if !output.status.success() {
@@ -444,18 +405,13 @@ impl Flatpak {
                 Ok(remotes) => state.remotes.extend(remotes),
                 Err(e) => state.unread.push(format!("{e:#}"))
             }
-            for app in [true, false] {
-                match self.installed(installation, app) {
-                    Ok(installed) => state.installed.extend(installed),
-                    Err(e) => state.unread.push(format!("{e:#}"))
-                }
+            match self.installed(installation) {
+                Ok(installed) => state.installed.extend(installed),
+                Err(e) => state.unread.push(format!("{e:#}"))
             }
-            match self.ask(&["mask", &installation.option()]) {
-                Ok(printed) => state.masked.extend(
-                    printed
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("  "))
-                        .map(|mask| (installation.clone(), mask.to_string()))
+            match self.masks(installation) {
+                Ok(masks) => state.masked.extend(
+                    masks.into_iter().map(|mask| (installation.clone(), mask))
                 ),
                 Err(e) => state.unread.push(format!("{e:#}"))
             }
@@ -465,65 +421,90 @@ impl Flatpak {
 
     /// The remotes of `installation`.
     fn remotes(&self, installation: &Installation) -> Result<Vec<Remote>> {
-        let printed = self.ask(&[
-            "remotes",
-            &installation.option(),
-            "--show-disabled",
-            // The title is last: only there can anything be in it.
-            "--columns=name,url,options,title"
-        ])?;
-        Ok(printed
-            .lines()
-            .filter_map(|line| read_remote(line, installation))
+        let request = Request::Remotes {
+            at: installation.into()
+        };
+        let told = self.told(&request, self.limit)?;
+        Ok(told
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Remote(remote) => read_remote(remote, installation),
+                _ => None
+            })
             .collect())
     }
 
-    /// The applications in `installation`, or the runtimes and add-ons.
-    fn installed(
-        &self,
-        installation: &Installation,
-        app: bool
-    ) -> Result<Vec<Installed>> {
-        let printed = self.ask(&[
-            "list",
-            &installation.option(),
-            if app { "--app" } else { "--runtime" },
-            "--all",
-            // Not the names and versions: the applications choose those, and
-            // one with a line break would look like another row.
-            "--columns=ref,origin,active,size,runtime,options"
-        ])?;
+    /// What is in `installation`: first the applications, then the runtimes
+    /// and add-ons.
+    fn installed(&self, installation: &Installation) -> Result<Vec<Installed>> {
+        let request = Request::Installed {
+            at: installation.into()
+        };
+        let mut all: Vec<Installed> = self
+            .told(&request, self.limit)?
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Thing(thing) => read_installed(*thing, installation),
+                _ => None
+            })
+            .collect();
+        all.sort_by_cached_key(|one| {
+            (!one.reference.app, one.reference.clone())
+        });
+        Ok(all)
+    }
+
+    /// The patterns of what the user holds in `installation`. The library
+    /// does not tell them.
+    fn masks(&self, installation: &Installation) -> Result<Vec<String>> {
+        let printed = self.ask(&["mask", &installation.option()])?;
         Ok(printed
             .lines()
-            .filter_map(|line| read_installed(line, installation, app))
+            .filter_map(|line| line.strip_prefix("  "))
+            .map(ToString::to_string)
             .collect())
     }
 }
 
-/// Reads a line of `flatpak remotes`. An empty title is left out.
-fn read_remote(line: &str, installation: &Installation) -> Option<Remote> {
-    let mut cells = line.splitn(4, '\t');
-    let name = cells.next().filter(|name| is_name(name))?;
-    let url = cells.next()?;
-    let options: Vec<&str> = cells.next()?.split(',').collect();
-    let title = crate::process::plain(cells.next().unwrap_or_default());
-    let oci = options.contains(&"oci");
+/// An installation the helper told of.
+fn read_installation(message: Message) -> Option<(Installation, PathBuf)> {
+    let Message::Installation { at, path } = message else {
+        return None;
+    };
+    let installation = match at {
+        protocol::Place::User => Installation::User,
+        protocol::Place::System => Installation::System,
+        protocol::Place::Named(name) if is_name(&name) => {
+            Installation::Named(name)
+        }
+        protocol::Place::Named(_) => return None
+    };
+    Some((installation, PathBuf::from(path)))
+}
+
+/// A remote the helper told of, in `installation`.
+fn read_remote(
+    told: protocol::Remote,
+    installation: &Installation
+) -> Option<Remote> {
+    let name = Some(told.name).filter(|name| is_name(name))?;
+    let url = told.url.unwrap_or_default();
+    let title = crate::process::plain(&told.title.unwrap_or_default());
+    // How Flatpak itself tells them.
+    let oci = url.starts_with("oci+");
     let mut remote = Remote {
-        name: name.to_string(),
-        title: if matches!(title.as_str(), "" | "-") {
-            name.to_string()
+        title: if title.trim().is_empty() {
+            name.clone()
         } else {
             title
         },
-        url: Some(url)
-            .filter(|u| *u != "-")
-            .unwrap_or_default()
-            .to_string(),
+        name,
+        url,
         installation: installation.clone(),
-        enabled: !options.contains(&"disabled"),
-        hidden: options.contains(&"no-enumerate"),
+        enabled: told.enabled,
+        hidden: told.hidden,
         // Flatpak does not check signatures of container images.
-        signed: !oci && !options.contains(&"no-gpg-verify"),
+        signed: !oci && told.signed,
         oci
     };
     // It can be set up elsewhere, and change its title later.
@@ -532,72 +513,29 @@ fn read_remote(line: &str, installation: &Installation) -> Option<Remote> {
     Some(remote)
 }
 
-/// Reads a line of `flatpak list`, which has no kind in front of the ref.
-/// Flatpak leaves out empty cells at the end of a line.
+/// Something the helper told of that is installed in `installation`.
 fn read_installed(
-    line: &str,
-    installation: &Installation,
-    app: bool
+    thing: Thing,
+    installation: &Installation
 ) -> Option<Installed> {
-    let mut cells = line.splitn(6, '\t');
-    let kind = if app { "app" } else { "runtime" };
-    let reference = Ref::parse(&format!("{kind}/{}", cells.next()?))?;
-    let origin = cells.next()?.to_string();
-    let commit = cells.next()?.to_string();
-    let size = bytes(cells.next()?).unwrap_or_default();
-    let runtime = cells.next().unwrap_or_default();
-    let runtime = Ref::parse(&format!("runtime/{runtime}"));
     Some(Installed {
-        reference,
+        reference: Ref::parse(&thing.reference)?,
         installation: installation.clone(),
-        origin,
-        commit,
-        size,
-        runtime,
-        end_of_life: end_of_life(cells.next().unwrap_or_default())
+        end_of_life: end_of_life(&thing),
+        origin: thing.origin.unwrap_or_default(),
+        commit: thing.commit,
+        size: thing.size,
+        runtime: thing.runtime.as_deref().and_then(Ref::parse)
     })
 }
 
-/// What the options of a row say about its end of life, if anything:
-/// `current,eol=No longer maintained,eol-rebase=app/...`.
-#[must_use]
-pub fn end_of_life(options: &str) -> Option<EndOfLife> {
-    let (options, successor) = match options.rsplit_once("eol-rebase=") {
-        Some((before, successor)) => (before, Ref::parse(successor.trim())),
-        None => (options, None)
-    };
-    let reason = options
-        .strip_prefix("eol=")
-        .or_else(|| options.split_once(",eol=").map(|(_, reason)| reason))
-        .map(|reason| crate::process::plain(reason.trim_end_matches(',')));
-    (reason.is_some() || successor.is_some()).then(|| EndOfLife {
-        reason: reason.unwrap_or_default(),
+/// What `thing` says about its end of life, if anything.
+fn end_of_life(thing: &Thing) -> Option<EndOfLife> {
+    let successor = thing.successor.as_deref().and_then(Ref::parse);
+    (thing.ended.is_some() || successor.is_some()).then(|| EndOfLife {
+        reason: crate::process::plain(thing.ended.as_deref().unwrap_or("")),
         successor
     })
-}
-
-/// The bytes in a size for people (`102.6 MB`), which is rounded.
-#[must_use]
-pub fn bytes(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let end = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
-    let (number, unit) = text.split_at_checked(end)?;
-    let unit: u64 = match unit.trim() {
-        "byte" | "bytes" => 1,
-        "kB" => 1_000,
-        "MB" => 1_000_000,
-        "GB" => 1_000_000_000,
-        "TB" => 1_000_000_000_000,
-        _ => return None
-    };
-    let (whole, part) = number.split_once('.').unwrap_or((number, ""));
-    let whole = whole.parse::<u64>().ok()?.checked_mul(unit)?;
-    if part.is_empty() {
-        return Some(whole);
-    }
-    let digits = u32::try_from(part.len()).ok()?;
-    let part = part.parse::<u64>().ok()?.checked_mul(unit)?;
-    whole.checked_add(part / 10_u64.checked_pow(digits)?)
 }
 
 #[cfg(test)]
@@ -647,65 +585,47 @@ mod tests {
     }
 
     #[test]
-    fn sizes_are_read_as_flatpak_rounds_them() {
-        for (text, size) in [
-            ("102.6\u{a0}MB", Some(102_600_000)),
-            ("1.1 GB", Some(1_100_000_000)),
-            ("12\u{a0}bytes", Some(12)),
-            ("0 bytes", Some(0)),
-            ("8.2 kB", Some(8_200)),
-            ("large", None),
-            ("", None),
-            ("5", None),
-            ("99999999999999999999 TB", None)
-        ] {
-            assert_eq!(bytes(text), size, "{text}");
-        }
-    }
-
-    #[test]
     fn the_end_of_life_is_told_with_its_reason() {
-        let renamed = end_of_life(
-            "current,eol=It was renamed, for \
-             good.,eol-rebase=app/org.gnome.Manuals/x86_64/stable"
-        )
-        .expect("it ended");
-        assert_eq!(renamed.reason, "It was renamed, for good.");
+        let of = |ended: Option<&str>, successor: Option<&str>| {
+            end_of_life(&Thing {
+                reference: "app/org.a.Old/x86_64/stable".to_string(),
+                commit: "ab".to_string(),
+                origin: None,
+                download: None,
+                size: 0,
+                runtime: None,
+                ended: ended.map(ToString::to_string),
+                successor: successor.map(ToString::to_string),
+                metadata: None
+            })
+        };
+        let new = Some("app/org.gnome.Manuals/x86_64/stable");
+        let renamed = of(Some("It was renamed.\u{1b}[1m"), new);
+        let renamed = renamed.expect("it ended");
+        assert_eq!(renamed.reason, "It was renamed.");
         assert_eq!(
             renamed.successor.map(|s| s.id).as_deref(),
             Some("org.gnome.Manuals")
         );
-        let ended = end_of_life("eol=Archived").expect("it ended");
-        assert_eq!(ended.reason, "Archived");
+        let ended = of(Some("Archived"), Some("nonsense")).expect("it ended");
         assert_eq!(ended.successor, None);
-        assert_eq!(end_of_life("current,partial (/de)"), None);
-        assert_eq!(end_of_life(""), None);
+        assert_eq!(of(None, None), None);
     }
 
     #[test]
-    fn further_installations_are_known_by_their_files() {
-        let dir = tempfile::tempdir().expect("a directory");
-        std::fs::write(
-            dir.path().join("games.conf"),
-            "[Installation \
-             \"games\"]\nPath=/srv/games\nDisplayName=Games\n\n[Installation \
-             \"--bad\"]\nPath=/srv/bad\n"
-        )
-        .expect("a file");
-        std::fs::write(dir.path().join("notes.txt"), "Path=/x")
-            .expect("a file");
-        let found = further(dir.path());
-        assert_eq!(
-            found,
-            [(
-                Installation::Named("games".to_string()),
-                PathBuf::from("/srv/games")
-            )]
-        );
-        let (games, _) = found.first().expect("games");
+    fn only_valid_installations_are_taken() {
+        let read = |at| {
+            read_installation(Message::Installation {
+                at,
+                path: "/srv/games".to_string()
+            })
+        };
+        let named = |name: &str| protocol::Place::Named(name.to_string());
+        let (games, path) = read(named("games")).expect("games");
         assert_eq!(games.option(), "--installation=games");
         assert_eq!(games.scope(), Scope::System);
-        assert_eq!(further(&dir.path().join("none")), []);
+        assert_eq!(path, PathBuf::from("/srv/games"));
+        assert_eq!(read(named("--bad")), None);
     }
 
     #[test]
@@ -718,18 +638,25 @@ mod tests {
 
     #[test]
     fn a_remote_is_not_shown_as_flathub_when_it_is_another() {
-        let title = |url: &str, options: &str, title: &str| {
-            let line = ["flathub", url, options, title].join("\t");
-            let remote = read_remote(line.trim_end(), &Installation::User);
+        let title = |url: &str, title: &str| {
+            let told = protocol::Remote {
+                name: "flathub".to_string(),
+                title: Some(title.to_string()),
+                url: Some(url.to_string()),
+                enabled: true,
+                hidden: false,
+                signed: true
+            };
+            let remote = read_remote(told, &Installation::User);
             remote.expect("a remote").title
         };
         let flathub = "https://dl.flathub.org/repo/";
-        assert_eq!(title(flathub, "user", "Flathub"), "Flathub");
+        assert_eq!(title(flathub, "Flathub"), "Flathub");
         let other = "https://apps.example.org/repo/";
-        assert_eq!(title(other, "user", "Flathub"), "apps.example.org");
+        assert_eq!(title(other, "Flathub"), "apps.example.org");
         // Without a title it would be shown by its name.
-        assert_eq!(title(other, "user", ""), "apps.example.org");
-        assert_eq!(title(other, "user", "Radio"), "Radio");
+        assert_eq!(title(other, ""), "apps.example.org");
+        assert_eq!(title(other, "Radio"), "Radio");
     }
 
     #[cfg(unix)]
@@ -765,7 +692,7 @@ mod tests {
         );
         let gimp = apps.get(1).expect("gimp");
         assert_eq!(gimp.size, 268_800_000);
-        assert_eq!(gimp.commit, "01eacaf5a764");
+        assert!(gimp.commit.starts_with("01eacaf5a764"));
         assert_eq!(
             gimp.runtime.as_ref().map(ToString::to_string).as_deref(),
             Some("runtime/org.gnome.Platform/x86_64/51")
@@ -782,12 +709,9 @@ mod tests {
     #[test]
     fn what_cannot_be_read_does_not_hide_the_rest() {
         let fake = crate::testing::fake::Fake::new();
-        fake.answer("list --user", "error: The repository is broken", 1);
+        fake.fail(r#"{"installed":{"at":"user""#, "The repository is broken");
         let state = fake.flatpak().read();
-        assert_eq!(
-            state.unread,
-            ["The repository is broken", "The repository is broken"]
-        );
+        assert_eq!(state.unread, ["The repository is broken"]);
         assert_eq!(state.remotes.len(), 4);
         assert_ne!(state.installed, []);
     }
@@ -796,12 +720,12 @@ mod tests {
     #[test]
     fn a_flatpak_that_does_not_answer_is_not_waited_for() {
         let fake = crate::testing::fake::Fake::new();
-        let flatpak = fake.flatpak();
-        fake.hang("remote-ls");
+        let mut flatpak = fake.flatpak();
+        fake.hang("mask");
         let before = std::time::Instant::now();
-        let error = flatpak
-            .ask_within(&["remote-ls", "flathub"], Duration::from_millis(200))
-            .expect_err("it hangs");
+        flatpak.limit = Duration::from_millis(200);
+        let error = flatpak.ask(&["mask", "--user"]).expect_err("it hangs");
+        flatpak.limit = HERE;
         assert!(before.elapsed() < Duration::from_secs(20));
         assert!(format!("{error:#}").contains("no answer in time"));
         assert!(flatpak.ask(&["--version"]).is_ok());
@@ -814,7 +738,7 @@ mod tests {
         fake.answer("--version", "Flatpak 1.10.8", 0);
         assert_eq!(fake.found(), Found::TooOld("1.10.8".to_string()));
         let none = Path::new("/nonexistent/flatpak");
-        assert_eq!(Flatpak::look(none.into(), None, none), Found::Absent);
+        assert_eq!(Flatpak::look(none.into(), none.into()), Found::Absent);
     }
 
     #[cfg(unix)]
@@ -829,8 +753,7 @@ mod tests {
         fake.hang("--version");
         let found = Flatpak::look_within(
             fake.path().join("flatpak"),
-            None,
-            fake.path(),
+            fake.path().join("helper"),
             Duration::from_millis(200)
         );
         let Found::Failing(why) = found else {
@@ -844,7 +767,7 @@ mod tests {
     fn sources_that_are_not_listed_in_time_are_told_of() {
         let fake = crate::testing::fake::Fake::new();
         let mut flatpak = fake.flatpak();
-        fake.hang("remotes");
+        fake.hang(r#"{"remotes""#);
         flatpak.limit = Duration::from_millis(200);
         let known = flatpak.known(fake.path());
         assert_eq!(known.state.remotes, []);

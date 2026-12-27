@@ -1478,17 +1478,18 @@ impl SoftwareCenter {
                 continue;
             }
             cx.spawn(async move |this, cx| {
-                let permissions = cx
+                let coming = cx
                     .background_spawn(async move {
-                        command.permissions(&reference, &remote, &to)
+                        command.coming(&reference, &remote, &to)
                     })
                     .await;
                 // Nothing is said of it otherwise.
-                let Ok(permissions) = permissions else {
+                let Ok(coming) = coming else {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    this.sandboxes.insert(key, permissions.sandbox());
+                    let sandbox = coming.terms.permissions.sandbox();
+                    this.sandboxes.insert(key, sandbox);
                     cx.notify();
                 });
             })

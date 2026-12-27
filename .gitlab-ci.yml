@@ -53,6 +53,8 @@ stages:
   - apt-get install -y libsqlite3-dev
   # The graphical installer (GPUI): windowing, keyboard and font libraries.
   - apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+  # The Software Center's helper for Flatpak.
+  - apt-get install -y libflatpak-dev
 
 .system_libs_vars: &system_libs_vars
   OPENSSL_NO_VENDOR: "1"
@@ -562,7 +564,7 @@ software-center:linux-amd64:
   before_script:
     - *base_apt
     - *system_libs
-    - apt-get install -y zstd curl file patchelf desktop-file-utils
+    - apt-get install -y zstd curl file patchelf desktop-file-utils rpm
     - cargo install cargo-deb cargo-generate-rpm --locked
   script:
     - ./scripts/software-center.sh linux-amd64
@@ -575,8 +577,8 @@ software-center:linux-arm64:
   before_script:
     - dpkg --add-architecture arm64
     - apt-get update -yq
-    - apt-get install -y build-essential gcc-aarch64-linux-gnu g++-aarch64-linux-gnu pkg-config git clang libclang-dev zstd curl file patchelf desktop-file-utils
-    - apt-get install -y libssl-dev:arm64 liblzma-dev:arm64 libwayland-dev:arm64 libxkbcommon-dev:arm64 libxkbcommon-x11-dev:arm64 libxcb1-dev:arm64 libfontconfig-dev:arm64 libfreetype-dev:arm64 libvulkan-dev:arm64
+    - apt-get install -y build-essential gcc-aarch64-linux-gnu g++-aarch64-linux-gnu pkg-config git clang libclang-dev zstd curl file patchelf desktop-file-utils rpm
+    - apt-get install -y libssl-dev:arm64 liblzma-dev:arm64 libwayland-dev:arm64 libxkbcommon-dev:arm64 libxkbcommon-x11-dev:arm64 libxcb1-dev:arm64 libfontconfig-dev:arm64 libfreetype-dev:arm64 libvulkan-dev:arm64 libflatpak-dev:arm64
     - cargo install cargo-deb cargo-generate-rpm --locked
   script:
     - ./scripts/software-center.sh linux-arm64

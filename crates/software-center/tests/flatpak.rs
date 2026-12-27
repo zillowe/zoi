@@ -4,10 +4,15 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead as _, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
-use zoi_software_center::flatpak::updates::Wanted;
+use zoi_software_center::flatpak::protocol::{
+    Message, Place, Reply, Request, receive, send
+};
+use zoi_software_center::flatpak::repo::Repo;
+use zoi_software_center::flatpak::updates::{Want, Wanted};
 use zoi_software_center::flatpak::{
     Change, Flatpak, Found, Installation, Known, Order, Ref
 };
@@ -41,7 +46,10 @@ fn serve(dir: &Path) -> (Server, String) {
     (server, port.trim().to_string())
 }
 
-/// Runs the script that makes the remote.
+/// The helper that is tested.
+const HELPER: &str = env!("CARGO_BIN_EXE_zoi-software-center-flatpak");
+
+/// Runs the script that makes the remote, or changes something in it.
 fn make(dir: &Path, more: &[&str]) {
     let status = Command::new("sh")
         .arg(format!("{DATA}/real-flatpak.sh"))
@@ -107,6 +115,57 @@ fn is_there(flatpak: &Flatpak, reference: &Ref, at: &Installation) -> bool {
         .any(|one| one.reference == *reference && one.installation == *at)
 }
 
+/// Removes `reference` from `at`.
+fn remove(flatpak: &Flatpak, reference: &Ref, at: &Installation) {
+    let order = Order::from(Change::Remove {
+        reference: reference.clone(),
+        from: at.clone(),
+        data: false
+    });
+    carry_out(flatpak, &order);
+    assert!(!is_there(flatpak, reference, at));
+}
+
+/// Removes the runtime from `at`, which nothing needs there.
+fn remove_unused(flatpak: &Flatpak, at: &Installation) {
+    let platform = name("runtime", "Platform", "1");
+    let unused = flatpak.unused(at).expect("what nothing needs");
+    assert_eq!(unused, std::slice::from_ref(&platform));
+    let order = Order::from(Change::RemoveUnused {
+        references: unused,
+        from: at.clone()
+    });
+    carry_out(flatpak, &order);
+    assert!(!is_there(flatpak, &platform, at));
+}
+
+/// What `update` wants, which was not agreed to.
+fn wants(flatpak: &Flatpak, update: &Order) -> Vec<Want> {
+    let error = flatpak
+        .carry_out(update, &Stopper::default(), &|_| {})
+        .expect_err("it asks");
+    let Wanted(wants) = error.downcast::<Wanted>().expect("what it wants");
+    wants
+}
+
+/// `update`, with all agreed to that it wants.
+fn agreed(flatpak: &Flatpak, update: Order) -> Order {
+    let terms = wants(flatpak, &update)
+        .into_iter()
+        .map(|want| (want.reference, want.terms))
+        .collect();
+    Order { terms, ..update }
+}
+
+/// The update of all that is outdated.
+fn update(flatpak: &Flatpak, dir: &Path) -> Order {
+    let changes = look(flatpak, dir).outdated().changes(|_| true);
+    let [change] = changes.as_slice() else {
+        panic!("{changes:?}");
+    };
+    Order::from(change.clone())
+}
+
 /// Installs, adds to, updates and removes Paint at `at`. The update is to
 /// `newer`: a version, and permissions that the one before does not have.
 fn live_with_paint(
@@ -149,45 +208,20 @@ fn live_with_paint(
     assert!(look(flatpak, dir).outdated().is_empty());
 
     // The new version wants more, so it asks first.
-    make(dir, &newer);
+    let [version, permissions] = newer;
+    make(dir, &["paint", version, permissions]);
     let outdated = look(flatpak, dir).outdated();
     let found: Vec<_> = outdated.all().map(|one| &one.reference).collect();
     assert_eq!(found, [&paint]);
-    let changes = outdated.changes(|_| true);
-    let mut update = Order::from(changes.first().expect("an update").clone());
-    let error = flatpak
-        .carry_out(&update, &Stopper::default(), &|_| {})
-        .expect_err("it asks");
-    let Wanted(wants) = error.downcast::<Wanted>().expect("what it wants");
+    let update = agreed(flatpak, update(flatpak, dir));
     assert!(!look(flatpak, dir).outdated().is_empty(), "it was updated");
-    update.terms = wants
-        .into_iter()
-        .map(|want| (want.reference, want.terms))
-        .collect();
     carry_out(flatpak, &update);
     assert!(look(flatpak, dir).outdated().is_empty());
 
     for reference in [&blur, &paint] {
-        carry_out(
-            flatpak,
-            &Order::from(Change::Remove {
-                reference: reference.clone(),
-                from: at.clone(),
-                data: false
-            })
-        );
-        assert!(!is_there(flatpak, reference, at));
+        remove(flatpak, reference, at);
     }
-    let unused = flatpak.unused(at).expect("what nothing needs");
-    assert_eq!(unused, std::slice::from_ref(&platform));
-    carry_out(
-        flatpak,
-        &Order::from(Change::RemoveUnused {
-            references: unused,
-            from: at.clone()
-        })
-    );
-    assert!(!is_there(flatpak, &platform, at));
+    remove_unused(flatpak, at);
 }
 
 /// Cancels a download in its middle, which leaves nothing of it.
@@ -212,6 +246,180 @@ fn cancel(flatpak: &Flatpak) {
     assert!(is_there(flatpak, &large, &Installation::User));
 }
 
+/// Ends the main program's side in the middle of a download, which ends the
+/// helper too and leaves nothing of it.
+fn leave(flatpak: &Flatpak, dir: &Path) {
+    let large = name("app", "Large", "stable");
+    remove(flatpak, &large, &Installation::User);
+    let mut child = Command::new(dir.join("helper"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the helper");
+    let mut input = child.stdin.take().expect("its input");
+    let mut output = BufReader::new(child.stdout.take().expect("its output"));
+    let request = Request::Install {
+        at: Place::User,
+        remote: "tests".to_string(),
+        reference: large.to_string()
+    };
+    send(&mut input, &request).expect("it listens");
+    loop {
+        let message = receive::<Message>(&mut output).expect("a message");
+        match message.expect("not the end") {
+            Message::Ready(_) => {
+                send(&mut input, &Reply::Go).expect("it listens");
+            }
+            Message::Progress { percent, .. } if percent > 10 => break,
+            Message::Done | Message::Failed { .. } => panic!("it is done"),
+            _ => {}
+        }
+    }
+    // Its output stays open: only the input tells it.
+    drop(input);
+    let end = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the helper") {
+            break status;
+        }
+        assert!(Instant::now() < end, "it goes on");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    assert!(!is_there(flatpak, &large, &Installation::User));
+}
+
+/// An application of the user's takes the runtime that is there for
+/// everyone.
+fn share_the_runtime(flatpak: &Flatpak) {
+    let [paint, canvas] =
+        ["Paint", "Canvas"].map(|id| name("app", id, "stable"));
+    let platform = name("runtime", "Platform", "1");
+    let system = Installation::System;
+    carry_out(flatpak, &order(flatpak, &canvas, &system));
+    carry_out(flatpak, &order(flatpak, &paint, &Installation::User));
+    assert!(is_there(flatpak, &platform, &system));
+    assert!(!is_there(flatpak, &platform, &Installation::User));
+    remove(flatpak, &paint, &Installation::User);
+    remove(flatpak, &canvas, &system);
+    remove_unused(flatpak, &system);
+}
+
+/// Only the user's language comes, also with an update.
+fn keep_to_a_language(flatpak: &Flatpak, dir: &Path) {
+    let user = Installation::User;
+    flatpak
+        .ask(&["config", "--user", "--set", "languages", "de"])
+        .expect("a language");
+    let words = name("app", "Words", "stable");
+    let locale = name("runtime", "Words.Locale", "stable");
+    let file = |language: &str| -> PathBuf {
+        dir.join("user/runtime")
+            .join(&locale.id)
+            .join(&locale.arch)
+            .join("stable/active/files")
+            .join(language)
+            .join("words")
+    };
+    let version = || std::fs::read_to_string(file("de")).expect("German");
+    carry_out(flatpak, &order(flatpak, &words, &user));
+    assert_eq!(version().trim(), "1");
+    assert!(!file("fr").exists());
+
+    make(dir, &["words", "2"]);
+    let update = update(flatpak, dir);
+    assert!(update.change.references().contains(&locale), "{update:?}");
+    carry_out(flatpak, &update);
+    assert_eq!(version().trim(), "2");
+    assert!(!file("fr").exists());
+    assert!(look(flatpak, dir).outdated().is_empty());
+    remove(flatpak, &words, &user);
+    remove_unused(flatpak, &user);
+}
+
+/// What the user holds is not said to be updated.
+fn hold(flatpak: &Flatpak, dir: &Path) {
+    let paint = name("app", "Paint", "stable");
+    let user = Installation::User;
+    carry_out(flatpak, &order(flatpak, &paint, &user));
+    make(dir, &["paint", "4", "filesystems=home;host;"]);
+    let update = update(flatpak, dir);
+    assert_eq!(update.change.references(), std::slice::from_ref(&paint));
+    flatpak.ask(&["mask", "--user", &paint.id]).expect("a hold");
+    // It is not offered, and one that was offered before says so.
+    assert!(look(flatpak, dir).outdated().is_empty());
+    let error = flatpak
+        .carry_out(&update, &Stopper::default(), &|_| {})
+        .expect_err("it is held");
+    assert!(error.to_string().contains("you hold it"), "{error:#}");
+    flatpak
+        .ask(&["mask", "--user", "--remove", &paint.id])
+        .expect("no hold");
+    carry_out(flatpak, &update);
+    assert!(look(flatpak, dir).outdated().is_empty());
+}
+
+/// Paint, which is there, goes by another name from now on.
+fn rename(flatpak: &Flatpak, dir: &Path) {
+    let [paint, canvas] =
+        ["Paint", "Canvas"].map(|id| name("app", id, "stable"));
+    let user = Installation::User;
+    make(dir, &["rename"]);
+    let update = agreed(flatpak, update(flatpak, dir));
+    let becomes: Vec<_> = update
+        .terms
+        .iter()
+        .map(|(_, t)| t.becomes.as_ref())
+        .collect();
+    assert_eq!(becomes, [Some(&canvas)]);
+    assert!(is_there(flatpak, &paint, &user));
+    carry_out(flatpak, &update);
+    assert!(!is_there(flatpak, &paint, &user));
+    assert!(is_there(flatpak, &canvas, &user));
+}
+
+/// Adds Flathub, turns it off and removes it. It need not be reached.
+fn use_flathub(flatpak: &Flatpak) {
+    let name = "flathub".to_string();
+    let at = Installation::User;
+    let is_enabled = || {
+        let remotes = flatpak.read().remotes;
+        let found = remotes.into_iter().find(|remote| remote.name == name);
+        found.map(|remote| {
+            assert!(remote.is_flathub(), "{remote:?}");
+            remote.enabled
+        })
+    };
+    for (change, enabled) in [
+        (
+            Change::AddRemote {
+                name: name.clone(),
+                repo: Box::new(Repo::flathub().expect("flathub")),
+                to: at.clone()
+            },
+            Some(true)
+        ),
+        (
+            Change::TurnRemote {
+                name: name.clone(),
+                at: at.clone(),
+                on: false
+            },
+            Some(false)
+        ),
+        (
+            Change::RemoveRemote {
+                name: name.clone(),
+                from: at.clone()
+            },
+            None
+        )
+    ] {
+        carry_out(flatpak, &Order::from(change));
+        assert_eq!(is_enabled(), enabled);
+    }
+}
+
 #[test]
 fn a_real_flatpak_does_what_the_window_asks_for() {
     if std::env::var_os("ZOI_REAL_FLATPAK").is_none() {
@@ -219,16 +427,14 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     }
     let temp = tempfile::tempdir().expect("a directory");
     let dir = temp.path();
-    make(dir, &[]);
+    make(dir, &[HELPER]);
     let (_server, port) = serve(&dir.join("repo"));
-    let found = Flatpak::look(
-        dir.join("flatpak"),
-        Some(dir.join("user")),
-        &dir.join("installations.d")
-    );
+    let found = Flatpak::look(dir.join("flatpak"), dir.join("helper"));
     let Found::Ready(flatpak) = found else {
         panic!("{found:?}");
     };
+    assert_eq!(flatpak.dir(&Installation::User), Some(&*dir.join("user")));
+    use_flathub(&flatpak);
     let key = format!("--gpg-import={}", dir.join("key.gpg").display());
     let address = format!("http://127.0.0.1:{port}/");
     for at in [Installation::User, Installation::System] {
@@ -241,5 +447,10 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     live_with_paint(&flatpak, dir, &Installation::User, home);
     let host = ["3", "filesystems=home;host;"];
     live_with_paint(&flatpak, dir, &Installation::System, host);
+    share_the_runtime(&flatpak);
+    keep_to_a_language(&flatpak, dir);
     cancel(&flatpak);
+    leave(&flatpak, dir);
+    hold(&flatpak, dir);
+    rename(&flatpak, dir);
 }

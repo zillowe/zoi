@@ -43,8 +43,12 @@ allow = [
 ]
 
 confidence-threshold = 0.8
-# Only in fuzzing builds of the image decoders (cfg(fuzzing)), never shipped.
-exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
+exceptions = [
+    # Only in fuzzing builds of the image decoders (cfg(fuzzing)).
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+    # Only runs while the bindings of libflatpak are built, never shipped.
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+]
 
 [licenses.private]
 ignore = false

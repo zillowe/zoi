@@ -1,0 +1,325 @@
+//! What the Software Center and its helper for Flatpak say to each other.
+//!
+//! One JSON value per line. The helper says [`Message::Hello`] first, is
+//! given one [`Request`], answers with other messages and ends with
+//! [`Message::Done`] or [`Message::Failed`]. What it asks meanwhile
+//! ([`Message::Renamed`] and [`Message::Ready`]) is answered with a
+//! [`Reply`]. When its input ends, it cancels what it does and ends too.
+//!
+//! Both programs are built from this file, the helper without anything else
+//! of the Software Center: it needs none of the libraries for the window.
+
+use std::io::{self, BufRead, Read as _, Write};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// The version of all this. It goes up with every change of it.
+pub const VERSION: u32 = 1;
+
+/// The most bytes in a line. The longest has the metadata of all that is
+/// updated at once.
+pub const LONGEST: u64 = 8 * 1024 * 1024;
+
+/// How often the helper says that it is still there, in seconds.
+pub const PULSE: u64 = 10;
+
+/// A place Flatpak installs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Place {
+    /// The user's own.
+    User,
+    /// The one for everyone.
+    System,
+    /// Another one for everyone, by its name.
+    Named(String)
+}
+
+/// What the helper is to do. Refs are whole ones, such as
+/// `app/org.gimp.GIMP/x86_64/stable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Request {
+    /// Tell where the installations are.
+    Installations,
+    /// Tell the remotes.
+    Remotes {
+        /// Of which installation.
+        at: Place
+    },
+    /// Tell what is installed.
+    Installed {
+        /// Where.
+        at: Place
+    },
+    /// Tell which runtimes nothing needs.
+    Unused {
+        /// Where.
+        at: Place
+    },
+    /// Tell all that a remote offers.
+    Offered {
+        /// Where the remote is set up.
+        at: Place,
+        /// Its name.
+        remote: String,
+        /// Whether what Flatpak has of it already will do.
+        cached: bool
+    },
+    /// Tell what a remote says of one thing now, with its metadata.
+    About {
+        /// Where the remote is set up.
+        at: Place,
+        /// Its name.
+        remote: String,
+        /// The thing.
+        reference: String
+    },
+    /// Fetch the catalogue of a remote.
+    Catalogue {
+        /// Where the remote is set up.
+        at: Place,
+        /// Its name.
+        remote: String
+    },
+    /// Use another remote.
+    AddRemote {
+        /// Where to.
+        at: Place,
+        /// Its name from now on.
+        remote: String,
+        /// The text of its `.flatpakrepo` file.
+        file: String
+    },
+    /// Stop using a remote that nothing is installed from.
+    RemoveRemote {
+        /// Where from.
+        at: Place,
+        /// Its name.
+        remote: String
+    },
+    /// Use a remote again, or not for now.
+    TurnRemote {
+        /// Where.
+        at: Place,
+        /// Its name.
+        remote: String,
+        /// Whether it is used from then on.
+        on: bool
+    },
+    /// Install something, with what it needs.
+    Install {
+        /// Where to.
+        at: Place,
+        /// The remote it comes from.
+        remote: String,
+        /// The thing.
+        reference: String
+    },
+    /// Update what is named.
+    Update {
+        /// Where.
+        at: Place,
+        /// The things.
+        references: Vec<String>
+    },
+    /// Remove what is named.
+    Remove {
+        /// Where from.
+        at: Place,
+        /// The things.
+        references: Vec<String>,
+        /// Whether what came with them goes too.
+        related: bool
+    }
+}
+
+/// What the helper is told while it works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reply {
+    /// Yes, to what it asked last.
+    Go,
+    /// No, to what it asked last.
+    Stop,
+    /// Cancel everything.
+    Cancel
+}
+
+/// A remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remote {
+    /// Its name.
+    pub name: String,
+    /// The name people see.
+    pub title: Option<String>,
+    /// Where it is.
+    pub url: Option<String>,
+    /// Whether it is in use.
+    pub enabled: bool,
+    /// Whether it wants no one to look through what it offers.
+    pub hidden: bool,
+    /// Whether signatures are checked.
+    pub signed: bool
+}
+
+/// Something that is installed or on offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thing {
+    /// What it is.
+    pub reference: String,
+    /// The checksum of its build.
+    pub commit: String,
+    /// The remote it came from, when it is installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// How many bytes are downloaded at most, when it is on offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<u64>,
+    /// How many bytes it takes.
+    pub size: u64,
+    /// The runtime an application needs, as its metadata has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Why nobody looks after it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    /// What takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+    /// Its metadata, for [`Request::About`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>
+}
+
+/// What is done to a [`Step`]'s thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Doing {
+    /// It is installed.
+    Install,
+    /// It is updated.
+    Update,
+    /// It is removed.
+    Remove
+}
+
+/// One of the things Flatpak is about to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    /// What.
+    pub doing: Doing,
+    /// To which thing.
+    pub reference: String,
+    /// The checksum of the build that will be there.
+    pub commit: String,
+    /// The metadata of that build. Of what came along only applications have
+    /// it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+    /// The metadata of the build that is there now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>
+}
+
+/// What the helper says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Message {
+    /// The first.
+    Hello {
+        /// Its [`VERSION`].
+        protocol: u32
+    },
+    /// It is still there: every [`PULSE`] seconds.
+    Alive,
+    /// An installation.
+    Installation {
+        /// Which.
+        at: Place,
+        /// Where it is.
+        path: String
+    },
+    /// A remote.
+    Remote(Remote),
+    /// Something that is installed or on offer.
+    Thing(Box<Thing>),
+    /// Something that nothing needs.
+    Unused(String),
+    /// May another thing take the place of this one? Without that it stays
+    /// as it is called now.
+    Renamed {
+        /// This one.
+        reference: String,
+        /// The other one.
+        successor: String
+    },
+    /// This is all that is about to be done. Shall it be?
+    Ready(Vec<Step>),
+    /// How far it is.
+    Progress {
+        /// The step, from 1.
+        step: u32,
+        /// How many there are.
+        steps: u32,
+        /// How much of the step is done, in percent.
+        percent: u8,
+        /// Whether it is a removal.
+        removes: bool
+    },
+    /// A step is done.
+    Finished {
+        /// The thing.
+        reference: String,
+        /// Whether it is another one now.
+        changed: bool
+    },
+    /// Something for people.
+    Line(String),
+    /// It did what it was asked.
+    Done,
+    /// It did not, or not all of it.
+    Failed {
+        /// Whether that was because it was cancelled.
+        cancelled: bool,
+        /// Why.
+        why: String
+    }
+}
+
+/// Writes `value` as a line.
+///
+/// # Errors
+///
+/// Returns an error if nobody reads it any more.
+pub fn send(to: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    to.write_all(&line)?;
+    to.flush()
+}
+
+/// Reads a line; `None` at the end.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be read, is longer than [`LONGEST`], ends
+/// in its middle, or is not one of these values.
+pub fn receive<T: DeserializeOwned>(
+    from: &mut impl BufRead
+) -> io::Result<Option<T>> {
+    let mut line = Vec::new();
+    let count = from.by_ref().take(LONGEST).read_until(b'\n', &mut line)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    // Also one that ends in its middle is not the end of what is said.
+    let wrong = |why| io::Error::new(io::ErrorKind::InvalidData, why);
+    if line.pop() != Some(b'\n') {
+        return Err(wrong("a line that does not end".to_string()));
+    }
+    serde_json::from_slice(&line)
+        .map(Some)
+        .map_err(|e| wrong(e.to_string()))
+}

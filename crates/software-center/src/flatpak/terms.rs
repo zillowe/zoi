@@ -1,17 +1,20 @@
 //! What installing something comes to, and doing only what was agreed to.
 //!
-//! Flatpak's own questions are all answered with yes, so what it could ask
-//! is found out and shown before. It is found out once more directly before
-//! it is run: what is on offer can have changed since.
+//! What somebody agrees to is found out and shown before. Flatpak then tells
+//! all that it is about to do, with the build and the metadata of each, and
+//! goes on only when that is what was agreed to: what is on offer can have
+//! changed since.
 
 use anyhow::{Context as _, Result, bail, ensure};
 use zoi_core::progress::Code;
 
+use super::index::read_details;
 use super::leftovers::data_dir;
 use super::permissions::Permissions;
+use super::protocol::{Doing, Message, Request, Step};
 use super::repo::group;
-use super::updates::{Wanted, is_same_build};
-use super::{Change, Flatpak, Installation, Known, Ref, THERE, bytes};
+use super::updates::is_same_build;
+use super::{Change, Flatpak, Installation, Known, Ref, THERE};
 use crate::process::{Cancelled, Said, Stopper, plain};
 
 /// What somebody agrees to when they install or update something.
@@ -22,7 +25,9 @@ pub struct Terms {
     /// The runtime it brings, unless that is there.
     pub runtime: Option<Ref>,
     /// What an update puts in its place, as it goes by another name now.
-    pub becomes: Option<Ref>
+    pub becomes: Option<Ref>,
+    /// The build it is, by its checksum.
+    pub commit: String
 }
 
 /// What a remote has of an application at this moment.
@@ -65,8 +70,8 @@ pub struct Changed;
 impl std::fmt::Display for Changed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "What it may do, or what it needs, is not what you were shown any \
-             more. Nothing was installed."
+            "What the source has now is not what you were shown any more. \
+             Nothing was changed; look at it again."
         )
     }
 }
@@ -96,14 +101,6 @@ pub enum Need {
         /// not have it.
         from: Vec<String>
     }
-}
-
-/// The value of `label` in what Flatpak prints for people (`  Ref: app/...`).
-fn labelled<'a>(printed: &'a str, label: &str) -> Option<&'a str> {
-    printed.lines().find_map(|line| {
-        let (name, value) = line.split_once(": ")?;
-        (name.trim() == label).then(|| value.trim())
-    })
 }
 
 /// The runtime in the metadata of an application.
@@ -180,37 +177,64 @@ fn marked(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-impl Flatpak {
-    /// The metadata of `reference` in `remote` at this moment.
-    fn metadata(
-        &self,
-        reference: &Ref,
-        remote: &str,
-        installation: &Installation
-    ) -> Result<String> {
-        let option = installation.option();
-        let name = reference.to_string();
-        let args = ["remote-info", "--show-metadata", &option, remote, &name];
-        self.ask_within(&args, THERE).map_err(marked)
-    }
-
-    /// What `reference` from `remote` may do. It needs the network.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the remote could not be asked, or that it does not say.
-    pub fn permissions(
-        &self,
-        reference: &Ref,
-        remote: &str,
-        installation: &Installation
-    ) -> Result<Permissions> {
-        let metadata = self.metadata(reference, remote, installation)?;
-        runtime_in(&metadata)
+/// What there is to agree to for the build `commit` of `reference`, which
+/// has this `metadata`.
+fn terms_of(reference: &Ref, metadata: &str, commit: &str) -> Result<Terms> {
+    let runtime = if reference.app {
+        let runtime = runtime_in(metadata)
             .context("The source does not say what this may do.")?;
-        Ok(Permissions::read(&metadata))
-    }
+        Some(runtime)
+    } else {
+        ensure!(
+            group(metadata, "[Runtime]").is_some(),
+            "The source does not say what this is."
+        );
+        runtime_of_add_on(metadata)
+    };
+    Ok(Terms {
+        permissions: Permissions::read(metadata),
+        runtime,
+        becomes: None,
+        commit: commit.to_string()
+    })
+}
 
+/// Whether `steps` are installing `reference` as `agreed`, with nothing
+/// besides that it does not need.
+fn is_agreed(steps: &[Step], reference: &Ref, agreed: &Terms) -> bool {
+    let name = reference.to_string();
+    let mut is_there = false;
+    for step in steps {
+        if step.reference == name {
+            let metadata = step.metadata.as_deref().unwrap_or_default();
+            is_there = step.doing != Doing::Remove
+                && terms_of(reference, metadata, &step.commit)
+                    .is_ok_and(|terms| terms == *agreed);
+            if !is_there {
+                return false;
+            }
+        } else if step.doing == Doing::Remove
+            || !step.reference.starts_with("runtime/")
+        {
+            // Only runtimes and add-ons come along.
+            return false;
+        }
+    }
+    is_there
+}
+
+/// Whether `steps` only remove. Without `others` they are of `references`
+/// alone.
+fn only_removes(steps: &[Step], references: &[Ref], others: bool) -> bool {
+    steps.iter().all(|step| {
+        step.doing == Doing::Remove
+            && Ref::parse(&step.reference).is_some_and(|one| {
+                references.contains(&one) || others && !one.app
+            })
+    })
+}
+
+impl Flatpak {
     /// What `remote` has as `reference` at this moment, for `installation`.
     /// It needs the network.
     ///
@@ -224,92 +248,138 @@ impl Flatpak {
         remote: &str,
         installation: &Installation
     ) -> Result<Coming> {
-        let option = installation.option();
-        let name = reference.to_string();
-        let printed = self
-            .ask_within(&["remote-info", &option, remote, &name], THERE)
-            .map_err(marked)?;
-        let metadata = self.metadata(reference, remote, installation)?;
-        let runtime = if reference.app {
-            let runtime = runtime_in(&metadata)
-                .context("The source does not say what this may do.")?;
-            Some(runtime)
-        } else {
-            ensure!(
-                group(&metadata, "[Runtime]").is_some(),
-                "The source does not say what this is."
-            );
-            runtime_of_add_on(&metadata)
+        let request = Request::About {
+            at: installation.into(),
+            remote: remote.to_string(),
+            reference: reference.to_string()
         };
-        // Flatpak before 1.14 has shorter names for the sizes.
-        let sized = |labels: [&str; 2]| {
-            labels
-                .iter()
-                .find_map(|label| labelled(&printed, label).and_then(bytes))
-        };
+        let told = self.told(&request, THERE).map_err(marked)?;
+        let thing = told
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Thing(thing) => Some(thing),
+                _ => None
+            })
+            .filter(|thing| thing.reference == reference.to_string())
+            .context("The source does not say what this may do.")?;
+        let (_, details) = read_details(&thing)
+            .context("The source does not say what this is.")?;
+        let metadata = thing.metadata.as_deref().unwrap_or_default();
         Ok(Coming {
-            terms: Terms {
-                permissions: Permissions::read(&metadata),
-                runtime,
-                becomes: None
-            },
-            download: sized(["Download Size", "Download"]),
-            size: sized(["Installed Size", "Installed"]),
-            renamed: labelled(&printed, "End-of-life-rebase").is_some()
+            terms: terms_of(reference, metadata, &thing.commit)?,
+            download: details.download,
+            size: details.size,
+            renamed: thing.successor.is_some()
         })
     }
 
-    /// Carries out `order` like [`Self::run`], unless it is not what was
-    /// agreed to any more.
+    /// Carries out `order`, giving what Flatpak says to `say`, until
+    /// `stopper` cancels it, unless it is not what was agreed to any more.
+    /// Returns the lines it said.
     ///
     /// # Errors
     ///
-    /// Returns [`Changed`] then, [`Wanted`] for updates that want more, and
-    /// what [`Self::run`] returns.
+    /// Returns [`Changed`] then, [`super::updates::Wanted`] for updates that
+    /// want more, [`Cancelled`] when it was cancelled, and otherwise what
+    /// went wrong, in Flatpak's words.
     pub fn carry_out(
         &self,
         order: &Order,
         stopper: &Stopper,
         say: &(dyn Fn(Said) + Sync)
     ) -> Result<Vec<String>> {
-        if let Change::Install {
-            reference,
-            remote,
-            to
-        } = &order.change
-        {
-            let agreed = order.terms.iter().find(|(one, _)| one == reference);
-            let Some((_, agreed)) = agreed else {
-                bail!("Nobody was asked whether to install this.");
-            };
-            let coming = self.coming(reference, remote, to)?;
-            if coming.renamed || coming.terms != *agreed {
-                return Err(Changed.into());
+        let printed = match &order.change {
+            Change::Install { reference, .. } => {
+                self.install(order, reference, stopper, say)
             }
-            if stopper.is_asked() {
-                return Err(Cancelled.into());
+            Change::Update { references, at } => {
+                self.update(order, references, at, stopper, say)
             }
+            Change::Remove {
+                reference, data, ..
+            } => self.remove(order, reference, *data, stopper, say),
+            Change::RemoveUnused { references, from } => {
+                self.ensure_unused(references, from)?;
+                self.run(&order.change, stopper, say, &mut |asked| {
+                    matches!(asked, Message::Ready(steps)
+                        if only_removes(steps, references, false))
+                })
+                .map(|outcome| outcome.printed)
+            }
+            Change::DeleteData { id } => {
+                let dir = data_dir().context("There is no home folder")?;
+                self.delete_data(id, &dir).map(|()| Vec::new())
+            }
+            change => self
+                .run(change, stopper, say, &mut |_| false)
+                .map(|outcome| outcome.printed)
+        };
+        printed.map_err(marked)
+    }
+
+    /// The part of [`Self::carry_out`] that installs `reference`.
+    fn install(
+        &self,
+        order: &Order,
+        reference: &Ref,
+        stopper: &Stopper,
+        say: &(dyn Fn(Said) + Sync)
+    ) -> Result<Vec<String>> {
+        let agreed = order.terms.iter().find(|(one, _)| one == reference);
+        let Some((_, agreed)) = agreed else {
+            bail!("Nobody was asked whether to install this.");
+        };
+        let mut changed = false;
+        let name = reference.to_string();
+        let ran = self.run(&order.change, stopper, say, &mut |asked| {
+            match asked {
+                // Another name was not agreed to, whatever it is of.
+                Message::Renamed { reference, .. } => {
+                    changed |= *reference == name;
+                    false
+                }
+                Message::Ready(steps) => {
+                    changed |= !is_agreed(steps, reference, agreed);
+                    !changed
+                }
+                _ => false
+            }
+        });
+        if changed && !ran.as_ref().is_err_and(anyhow::Error::is::<Cancelled>) {
+            return Err(Changed.into());
         }
-        if let Change::Update { references, at } = &order.change {
-            say(Said::Line("Looking at what the updates may do".to_string()));
-            let wants =
-                self.wants(references, at, &order.terms).map_err(marked)?;
-            if !wants.is_empty() {
-                return Err(Wanted(wants).into());
-            }
-            if stopper.is_asked() {
-                return Err(Cancelled.into());
-            }
-        }
-        if let Change::RemoveUnused { references, from } = &order.change {
-            self.ensure_unused(references, from)?;
-        }
-        if let Change::DeleteData { id } = &order.change {
+        let outcome = ran?;
+        ensure!(
+            outcome.has_changed(reference),
+            "Flatpak ended without installing this."
+        );
+        Ok(outcome.printed)
+    }
+
+    /// The part of [`Self::carry_out`] that removes `reference`, and with
+    /// `data` what the user did with it.
+    fn remove(
+        &self,
+        order: &Order,
+        reference: &Ref,
+        data: bool,
+        stopper: &Stopper,
+        say: &(dyn Fn(Said) + Sync)
+    ) -> Result<Vec<String>> {
+        let one = std::slice::from_ref(reference);
+        let outcome = self.run(&order.change, stopper, say, &mut |asked| {
+            matches!(asked, Message::Ready(steps)
+                    if only_removes(steps, one, true))
+        })?;
+        ensure!(
+            outcome.has_changed(reference),
+            "Flatpak ended without removing this."
+        );
+        if data {
             let dir = data_dir().context("There is no home folder")?;
-            self.delete_data(id, &dir)?;
-            return Ok(Vec::new());
+            self.forget(&reference.id, &dir)?;
         }
-        self.run(&order.change, stopper, say).map_err(marked)
+        Ok(outcome.printed)
     }
 }
 
@@ -465,9 +535,9 @@ mod tests {
             }
         }
 
-        /// Whether it was asked to install anything.
+        /// Whether anything was installed.
         fn has_installed(fake: &Fake) -> bool {
-            fake.asked().iter().any(|args| args.starts_with("install"))
+            fake.has_done()
         }
 
         /// Carries out `order`.
@@ -486,6 +556,7 @@ mod tests {
             assert_eq!(coming.download, Some(12_500_000));
             assert_eq!(coming.size, Some(40_100_000));
             assert_eq!(coming.terms.runtime, Some(platform()));
+            assert!(coming.terms.commit.starts_with("11aa22bb33cc"));
             assert!(!coming.renamed);
             assert!(!coming.terms.permissions.is_usual());
         }
@@ -496,7 +567,7 @@ mod tests {
             let brushes = "runtime/org.example.Paint.Brushes/x86_64/stable";
             let brushes = Ref::parse(brushes).expect("a ref");
             let runtime = |metadata: &str| {
-                fake.answer("remote-info --show-metadata", metadata, 0);
+                fake.offers(&brushes, metadata, "ab");
                 fake.flatpak()
                     .coming(&brushes, "flathub", &Installation::User)
                     .map(|coming| coming.terms.runtime)
@@ -523,22 +594,67 @@ mod tests {
             let now = include_str!("../../tests/data/flatpak-metadata.txt");
             let more = now.replace("xdg-pictures", "host");
             let other = now.replace("org.gnome.Platform", "org.kde.Platform");
-            for metadata in [more, other] {
+            let app = || Step {
+                doing: Doing::Install,
+                reference: paint().to_string(),
+                commit: Fake::PAINT.to_string(),
+                metadata: Some(now.to_string()),
+                before: None
+            };
+            let with = |metadata: &str| Step {
+                metadata: Some(metadata.to_string()),
+                ..app()
+            };
+            let named = |doing, name: &str| Step {
+                doing,
+                reference: name.to_string(),
+                metadata: None,
+                ..app()
+            };
+            let runtime = named(Doing::Install, &platform().to_string());
+            for steps in [
+                vec![with(&more)],
+                vec![with(&other)],
+                // The same permissions, but another build.
+                vec![Step {
+                    commit: "ff".to_string(),
+                    ..app()
+                }],
+                // It does not say what it may do.
+                vec![Step {
+                    metadata: None,
+                    ..app()
+                }],
+                // Without it, with another application, or without another.
+                vec![runtime.clone()],
+                vec![
+                    app(),
+                    named(Doing::Install, "app/org.a.Other/x86_64/stable"),
+                ],
+                vec![app(), named(Doing::Remove, &platform().to_string())]
+            ] {
                 let fake = Fake::new();
                 let order = order(&fake);
-                fake.answer("remote-info --show-metadata", &metadata, 0);
+                fake.plans(r#"{"install""#, &[], &steps);
                 let error = carry_out(&fake, &order).expect_err("it stops");
-                assert!(error.is::<Changed>(), "{error:#}");
+                assert!(error.is::<Changed>(), "{steps:?}: {error:#}");
                 assert!(!has_installed(&fake));
             }
+            // The runtime comes along.
+            let fake = Fake::new();
+            let order = order(&fake);
+            fake.plans(r#"{"install""#, &[], &[runtime, app()]);
+            carry_out(&fake, &order).expect("it works");
+            assert!(has_installed(&fake));
         }
 
         #[test]
         fn another_name_is_not_accepted() {
             let fake = Fake::new();
             let order = order(&fake);
-            let renamed = "End-of-life-rebase: app/a.b.C/x86_64/stable\n";
-            fake.answer("remote-info --user", renamed, 0);
+            let name = paint().to_string();
+            let renamed = [(name.as_str(), "app/a.b.C/x86_64/stable")];
+            fake.plans(r#"{"install""#, &renamed, &[]);
             let error = carry_out(&fake, &order).expect_err("it stops");
             assert!(error.is::<Changed>(), "{error:#}");
             assert!(!has_installed(&fake));
@@ -553,10 +669,18 @@ mod tests {
         }
 
         #[test]
+        fn what_was_not_installed_is_not_said_to_be() {
+            let fake = Fake::new();
+            let order = order(&fake);
+            fake.answer(r#"{"install""#, "\"done\"\n", 0);
+            carry_out(&fake, &order).expect_err("nothing was done");
+        }
+
+        #[test]
         fn a_remote_that_cannot_be_asked_installs_nothing() {
             let fake = Fake::new();
             let order = order(&fake);
-            fake.answer("remote-info", "error: Could not resolve hostname", 1);
+            fake.fail(r#"{"install""#, "Could not resolve hostname");
             let error = carry_out(&fake, &order).expect_err("it stops");
             assert_eq!(Code::of(&error), Some(Code::Download));
             assert!(!has_installed(&fake));
@@ -590,8 +714,8 @@ mod tests {
         fn a_runtime_of_the_user_does_not_do_for_everyone() {
             let fake = Fake::new();
             let own = include_str!("../../tests/data/flatpak-runtimes.tsv");
-            fake.answer("list --user --runtime", own, 0);
-            fake.answer("list --system --runtime", "", 0);
+            fake.installed("user", own);
+            fake.installed("system", "");
             let cache = tempfile::tempdir().expect("a directory");
             let known = fake.flatpak().known(cache.path());
             let known = known.newest();

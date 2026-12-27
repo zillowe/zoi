@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 // Where the real Flathub is. What it says of who makes an application
@@ -157,6 +157,21 @@ impl Flatpak {
         }
     }
 
+    /// Where the files of the application `reference` are, when it is
+    /// installed at `installation`.
+    pub(super) fn files(
+        &self,
+        reference: &Ref,
+        installation: &Installation
+    ) -> Option<PathBuf> {
+        let dir = self.dir(installation)?.join("app").join(&reference.id);
+        Some(
+            dir.join(&reference.arch)
+                .join(&reference.branch)
+                .join("active")
+        )
+    }
+
     /// What the files of `installed` say.
     fn on_disk(&self, installed: &Installed, remotes: &[Remote]) -> OnDisk {
         let reference = &installed.reference;
@@ -169,13 +184,7 @@ impl Flatpak {
                     && !r.hidden
             })
             .map(|r| r.title.clone());
-        let files = self.dir(&installed.installation).map(|dir| {
-            dir.join("app")
-                .join(id)
-                .join(&reference.arch)
-                .join(&reference.branch)
-                .join("active")
-        });
+        let files = self.files(reference, &installed.installation);
         let mut about = None;
         let mut entry = None;
         let mut places = Vec::new();

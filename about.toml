@@ -18,3 +18,7 @@ accepted = [
 # Only in fuzzing builds of the image decoders (cfg(fuzzing)), never shipped.
 [libfuzzer-sys]
 accepted = ["NCSA"]
+
+# Only runs while the bindings of libflatpak are built, never shipped.
+[target-lexicon]
+accepted = ["Apache-2.0 WITH LLVM-exception"]

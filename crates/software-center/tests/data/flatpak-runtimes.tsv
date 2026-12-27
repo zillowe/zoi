@@ -1,3 +1,3 @@
-org.gnome.Platform/x86_64/51	flathub	ab12cd34ef56	1.1 GB
-org.gnome.Platform.Locale/x86_64/51	flathub	12ab34cd56ef	18.4 kB		partial (/de)
-org.gnome.Sdk/x86_64/49	flathub	fe65dc43ba21	1.9 GB
+runtime/org.gnome.Platform/x86_64/51	flathub	ab12cd34ef56	1100000000
+runtime/org.gnome.Platform.Locale/x86_64/51	flathub	12ab34cd56ef	18400
+runtime/org.gnome.Sdk/x86_64/49	flathub	fe65dc43ba21	1900000000

@@ -1,6 +1,0 @@
-
-
- 1.	   	org.gnome.Sdk	49	r
-
-
-Proceed with these changes to the system installation? [Y/n]: n

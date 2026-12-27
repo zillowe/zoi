@@ -1,3 +1,3 @@
-app/org.example.Paint/x86_64/stable	11aa22bb33cc	12.5 MB	40.1 MB	org.gnome.Platform/x86_64/51
-app/org.gnome.Builder/x86_64/stable	9f8e7d6c5b4a	30.0 MB	81.5 MB	org.gnome.Sdk/x86_64/49	eol=It is no longer maintained.
-runtime/org.gnome.Platform/x86_64/51	ab12cd34ef56	402.0 MB	1.1 GB
+app/org.example.Paint/x86_64/stable	11aa22bb33cc	12500000	40100000	runtime/org.gnome.Platform/x86_64/51
+app/org.gnome.Builder/x86_64/stable	9f8e7d6c5b4a	30000000	81500000	runtime/org.gnome.Sdk/x86_64/49	It is no longer maintained.
+runtime/org.gnome.Platform/x86_64/51	ab12cd34ef56	402000000	1100000000

@@ -1,4 +1,4 @@
-app/org.gimp.GIMP/x86_64/stable	22fb0db6b875	90.0 MB	270.0 MB	org.gnome.Platform/x86_64/52
-app/org.gnome.Builder/x86_64/stable	9f8e7d6c5b4a	30.0 MB	81.5 MB	org.gnome.Sdk/x86_64/49	eol=It is no longer maintained.
-runtime/org.gnome.Platform/x86_64/51	cd34ef56ab12	402.0 MB	1.1 GB
-runtime/org.gnome.Platform/x86_64/52	ef56ab12cd34	380.0 MB	1.1 GB
+app/org.gimp.GIMP/x86_64/stable	22fb0db6b875	90000000	270000000	runtime/org.gnome.Platform/x86_64/52
+app/org.gnome.Builder/x86_64/stable	9f8e7d6c5b4a	30000000	81500000	runtime/org.gnome.Sdk/x86_64/49	It is no longer maintained.
+runtime/org.gnome.Platform/x86_64/51	cd34ef56ab12	402000000	1100000000
+runtime/org.gnome.Platform/x86_64/52	ef56ab12cd34	380000000	1100000000

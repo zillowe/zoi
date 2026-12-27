@@ -189,6 +189,11 @@ impl SoftwareCenter {
                 "Flatpak did not answer",
                 format!("{why}\nCheck again, then open this once more.")
             )),
+            Found::NoLibrary => Some((
+                "Flatpak's library is missing",
+                "Install it as it says here, then open this once more."
+                    .to_string()
+            )),
             Found::Absent | Found::TooOld(_) => Some((
                 "This needs Flatpak",
                 "Flatpak is not here, or too old. Open this again once it is."

@@ -5,18 +5,21 @@
 //! the remotes have: `flatpak remote-ls --updates` also lists those the user
 //! holds with `flatpak mask`, and leaves out what goes by another name now.
 
-use std::collections::HashMap;
+use std::fs;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, bail};
 use zoi_core::types::Scope;
 
+use super::change::Outcome;
 use super::index::Details;
 use super::permissions::{Allowed, Permissions};
-use super::terms::Need;
+use super::protocol::{Doing, Message, Step};
+use super::terms::{Changed, Need};
 use super::{
-    Change, Flatpak, Installation, Installed, Known, Ref, THERE, Terms, same
+    Change, Flatpak, Installation, Installed, Known, Order, Ref, Terms, same
 };
 use crate::model::{Update, scope_name};
+use crate::process::{Cancelled, Said, Stopper};
 
 /// The [`Newer::row`] of all runtimes and add-ons in `scope`.
 #[must_use]
@@ -24,8 +27,15 @@ pub fn runtimes(scope: Scope) -> String {
     format!("{}runtimes-{}", same::PREFIX, scope_name(scope))
 }
 
-/// How many applications a remote is asked about at once.
-const AT_ONCE: usize = 4;
+/// How much of a checksum tells one build from another when the user is told
+/// of updates. More would tell them again of those that were told of before
+/// Zoi 1.42.0, which kept as much.
+const SHORT: usize = 12;
+
+/// The start of `commit`.
+fn short(commit: &str) -> &str {
+    commit.get(..SHORT).unwrap_or(commit)
+}
 
 /// Something with a newer build.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +50,7 @@ pub struct Newer {
     pub from: Option<String>,
     /// The new version, when it is known and is another one.
     pub to: Option<String>,
-    /// The start of the new build's checksum.
+    /// The new build's checksum.
     pub commit: String,
     /// About how many bytes of it are downloaded, at most.
     pub download: Option<u64>,
@@ -179,16 +189,13 @@ impl Outdated {
             .apps
             .iter()
             .map(|one| {
-                let to = one.commit.clone();
+                let to = short(&one.commit).to_string();
                 of(one.key(), one.title.clone(), to, one.scope())
             })
             .collect();
         if !self.runtimes.is_empty() {
-            let mut commits: Vec<&str> = self
-                .runtimes
-                .iter()
-                .map(|one| one.commit.as_str())
-                .collect();
+            let mut commits: Vec<&str> =
+                self.runtimes.iter().map(|one| short(&one.commit)).collect();
             commits.sort_unstable();
             updates.push(of(
                 runtimes(Scope::System),
@@ -270,33 +277,40 @@ fn is_held_by(mask: &str, reference: &Ref) -> bool {
     is_it(&reference.id) && is_it(&reference.arch) && is_it(&reference.branch)
 }
 
+/// Whether the user holds `one` with one of `masks`. Add-ons of what is held
+/// stay with it.
+fn is_held(one: &Ref, masks: &[&str]) -> bool {
+    let parent = one.id.rsplit_once('.').map(|(id, _)| Ref {
+        id: id.to_string(),
+        ..one.clone()
+    });
+    masks.iter().any(|mask| {
+        is_held_by(mask, one)
+            || !one.app
+                && parent.as_ref().is_some_and(|parent| {
+                    is_held_by(mask, parent)
+                        || is_held_by(
+                            mask,
+                            &Ref {
+                                app: true,
+                                ..parent.clone()
+                            }
+                        )
+                })
+    })
+}
+
 impl Known {
-    /// Whether the user holds what `installed` is. Add-ons of what is held
-    /// stay with it.
+    /// Whether the user holds what `installed` is.
     fn is_held(&self, installed: &Installed) -> bool {
-        let one = &installed.reference;
-        let parent = one.id.rsplit_once('.').map(|(id, _)| Ref {
-            id: id.to_string(),
-            ..one.clone()
-        });
-        self.state
+        let masks: Vec<&str> = self
+            .state
             .masked
             .iter()
             .filter(|(at, _)| *at == installed.installation)
-            .any(|(_, mask)| {
-                is_held_by(mask, one)
-                    || !one.app
-                        && parent.as_ref().is_some_and(|parent| {
-                            is_held_by(mask, parent)
-                                || is_held_by(
-                                    mask,
-                                    &Ref {
-                                        app: true,
-                                        ..parent.clone()
-                                    }
-                                )
-                        })
-            })
+            .map(|(_, mask)| mask.as_str())
+            .collect();
+        is_held(&installed.reference, &masks)
     }
 
     /// Everything with a newer build in the remote it came from.
@@ -397,97 +411,227 @@ impl Known {
     }
 }
 
+/// Looks at what the updates of `references` are about to do, and keeps what
+/// of that nobody agreed to.
+struct Judge<'a> {
+    /// What is to be updated.
+    references: &'a [Ref],
+    /// What was agreed to.
+    agreed: &'a [(Ref, Terms)],
+    /// What takes the place of what, as agreed.
+    replaced: Vec<(Ref, Ref)>,
+    /// What would take the place of what, which has to be agreed to.
+    renamed: Vec<(Ref, Ref)>,
+    /// What wants more.
+    wants: Vec<Want>,
+    /// Whether something else would be done that is no part of an update.
+    odd: bool
+}
+
+impl Judge<'_> {
+    /// Whether `successor` may take the place of `reference`.
+    fn may_replace(&mut self, reference: &str, successor: &str) -> bool {
+        let names = Ref::parse(reference).zip(Ref::parse(successor));
+        let Some((old, new)) = names else {
+            return false;
+        };
+        if !self.references.contains(&old) {
+            // What belongs to one that is replaced goes the same way.
+            return !old.app
+                && self.replaced.iter().any(|(one, _)| {
+                    old.id
+                        .strip_prefix(&one.id)
+                        .is_some_and(|rest| rest.starts_with('.'))
+                });
+        }
+        // Nobody chose a runtime by itself, and it may do nothing.
+        let is_agreed = !old.app && !new.app
+            || self.agreed.iter().any(|(one, terms)| {
+                *one == old && terms.becomes.as_ref() == Some(&new)
+            });
+        let pairs = if is_agreed {
+            &mut self.replaced
+        } else {
+            &mut self.renamed
+        };
+        pairs.push((old, new));
+        is_agreed
+    }
+
+    /// Whether all of `steps` was agreed to.
+    fn may_do(&mut self, steps: &[Step]) -> bool {
+        for step in steps {
+            // Runtimes and add-ons may do nothing by themselves.
+            if let Some(app) = Ref::parse(&step.reference).filter(|r| r.app) {
+                self.look_at(app, step);
+            }
+        }
+        self.wants.is_empty() && self.renamed.is_empty() && !self.odd
+    }
+
+    /// Looks at `step`, which is about an `app`.
+    fn look_at(&mut self, app: Ref, step: &Step) {
+        if step.doing == Doing::Remove {
+            // The one that ended, for the one that takes its place.
+            self.odd |= !self.replaced.iter().any(|(old, _)| *old == app);
+            return;
+        }
+        let Some(metadata) = &step.metadata else {
+            self.odd = true;
+            return;
+        };
+        let permissions = Permissions::read(metadata);
+        let terms = |becomes| Terms {
+            permissions: permissions.clone(),
+            runtime: None,
+            becomes,
+            commit: step.commit.clone()
+        };
+        let is_agreed = |of: &Ref, terms: &Terms| {
+            self.agreed
+                .iter()
+                .any(|(one, agreed)| one == of && agreed == terms)
+        };
+        let pair = self.replaced.iter().find(|(_, new)| *new == app);
+        if let Some((old, new)) = pair {
+            if !is_agreed(old, &terms(Some(new.clone()))) {
+                // It is another one than was shown.
+                self.renamed.push((old.clone(), new.clone()));
+            }
+            return;
+        }
+        if !self.references.contains(&app) {
+            self.odd = true;
+            return;
+        }
+        let now = Permissions::read(step.before.as_deref().unwrap_or(""));
+        let more = permissions.beyond(&now).in_words();
+        let terms = terms(None);
+        if !more.is_empty() && !is_agreed(&app, &terms) {
+            self.wants.push(Want {
+                reference: app,
+                more,
+                terms
+            });
+        }
+    }
+}
+
 impl Flatpak {
-    /// What the updates of `references` in `at` want that is not among what
-    /// was `agreed` to.
-    ///
-    /// # Errors
-    ///
-    /// Returns why it could not be found out: nothing is to be updated then.
-    pub(super) fn wants(
+    /// The part of [`Self::carry_out`] that updates `references` in `at`.
+    pub(super) fn update(
+        &self,
+        order: &Order,
+        references: &[Ref],
+        at: &Installation,
+        stopper: &Stopper,
+        say: &(dyn Fn(Said) + Sync)
+    ) -> Result<Vec<String>> {
+        say(Said::Line("Looking at what the updates may do".to_string()));
+        let mut judge = Judge {
+            references,
+            agreed: &order.terms,
+            replaced: Vec::new(),
+            renamed: Vec::new(),
+            wants: Vec::new(),
+            odd: false
+        };
+        let ran =
+            self.run(&order.change, stopper, say, &mut |asked| match asked {
+                Message::Renamed {
+                    reference,
+                    successor
+                } => judge.may_replace(reference, successor),
+                Message::Ready(steps) => judge.may_do(steps),
+                _ => false
+            });
+        if let Err(e) = &ran
+            && e.is::<Cancelled>()
+        {
+            return ran.map(|outcome| outcome.printed);
+        }
+        if judge.odd {
+            return Err(Changed.into());
+        }
+        let mut wants = judge.wants;
+        for (old, new) in &judge.renamed {
+            wants.push(self.want_instead(old, new, at)?);
+        }
+        if !wants.is_empty() {
+            return Err(Wanted(wants).into());
+        }
+        let outcome = ran?;
+        self.ensure_updated(references, at, &judge.replaced, &outcome)?;
+        Ok(outcome.printed)
+    }
+
+    /// What there is to agree to before `new` takes the place of `old`.
+    fn want_instead(
+        &self,
+        old: &Ref,
+        new: &Ref,
+        at: &Installation
+    ) -> Result<Want> {
+        let installed = self.installed(at)?;
+        let one = installed
+            .iter()
+            .find(|one| one.reference == *old)
+            .context("It is not installed any more.")?;
+        let coming = self.coming(new, &one.origin, at)?;
+        let now = self
+            .files(old, at)
+            .and_then(|dir| fs::read_to_string(dir.join("metadata")).ok());
+        let now = Permissions::read(now.as_deref().unwrap_or_default());
+        Ok(Want {
+            reference: old.clone(),
+            more: coming.terms.permissions.beyond(&now).in_words(),
+            terms: Terms {
+                runtime: None,
+                becomes: Some(new.clone()),
+                ..coming.terms
+            }
+        })
+    }
+
+    /// Makes sure that an update is only told of where there was one.
+    /// Flatpak passes over what the user holds without a word, and holding
+    /// something can have begun after it was listed here.
+    fn ensure_updated(
         &self,
         references: &[Ref],
         at: &Installation,
-        agreed: &[(Ref, Terms)]
-    ) -> Result<Vec<Want>> {
-        let mut apps = self.installed(at, true)?;
-        apps.retain(|one| references.contains(&one.reference));
-        let mut newest = HashMap::new();
-        for remote in self.remotes(at)? {
-            if apps.iter().any(|one| one.origin == remote.name) {
-                newest.insert(remote.name.clone(), self.newest(&remote)?);
-            }
-        }
-        let asked: Vec<(&Installed, &Details)> = apps
+        replaced: &[(Ref, Ref)],
+        outcome: &Outcome
+    ) -> Result<()> {
+        let left: Vec<&Ref> = references
             .iter()
-            .filter_map(|one| {
-                Some((one, newest.get(&one.origin)?.get(&one.reference)?))
+            .filter(|one| {
+                let successor = replaced
+                    .iter()
+                    .find(|(old, _)| old == *one)
+                    .map(|(_, new)| new);
+                !outcome.has_changed(successor.unwrap_or(one))
             })
             .collect();
-        let mut wants = Vec::new();
-        for some in asked.chunks(AT_ONCE) {
-            let found: Vec<Result<Option<Want>>> =
-                std::thread::scope(|threads| {
-                    let running: Vec<_> = some
-                        .iter()
-                        .map(|(one, new)| {
-                            threads.spawn(move || self.want(one, new))
-                        })
-                        .collect();
-                    running
-                        .into_iter()
-                        .map(|thread| {
-                            thread.join().unwrap_or_else(|_| {
-                                Err(anyhow!("Flatpak could not be asked."))
-                            })
-                        })
-                        .collect()
-                });
-            for want in found {
-                wants.extend(want?);
-            }
+        if left.is_empty() {
+            return Ok(());
         }
-        wants.retain(|want| {
-            !agreed.iter().any(|(one, terms)| {
-                *one == want.reference && *terms == want.terms
-            })
-        });
-        Ok(wants)
-    }
-
-    /// What the build `new` of the application `one` wants, if that is more
-    /// than now.
-    fn want(&self, one: &Installed, new: &Details) -> Result<Option<Want>> {
-        let becomes =
-            new.end_of_life.as_ref().and_then(|e| e.successor.clone());
-        if becomes.is_none() && is_same_build(&one.commit, &new.commit) {
-            return Ok(None);
+        let masks = self.masks(at).context("Not everything was updated")?;
+        let masks: Vec<&str> = masks.iter().map(String::as_str).collect();
+        let held: Vec<&str> = left
+            .iter()
+            .filter(|one| is_held(one, &masks))
+            .map(|one| one.id.as_str())
+            .collect();
+        // The others were the newest already.
+        if !held.is_empty() {
+            bail!(
+                "Not updated, as you hold it: {}. In a terminal, flatpak mask \
+                 lists what you hold, and flatpak mask --remove lets it go.",
+                held.join(", ")
+            );
         }
-        let option = one.installation.option();
-        let old = one.reference.to_string();
-        let name = becomes.as_ref().unwrap_or(&one.reference).to_string();
-        let asked = ["remote-info", "--show-metadata", &option];
-        let args = [asked.as_slice(), &[&one.origin, &name]].concat();
-        let then = Permissions::read(&self.ask_within(&args, THERE)?);
-        let now = Permissions::read(&self.ask(&[
-            "info",
-            "--show-metadata",
-            &option,
-            &old
-        ])?);
-        let more = then.beyond(&now).in_words();
-        if more.is_empty() && becomes.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(Want {
-            reference: one.reference.clone(),
-            more,
-            terms: Terms {
-                permissions: then,
-                runtime: None,
-                becomes
-            }
-        }))
+        Ok(())
     }
 }
 
@@ -524,8 +668,6 @@ mod tests {
         use anyhow::Error;
 
         use super::*;
-        use crate::flatpak::Order;
-        use crate::process::Stopper;
         use crate::testing::fake::Fake;
 
         /// What the remotes have when everything has a newer build.
@@ -538,8 +680,25 @@ mod tests {
         /// A made-up Flatpak with updates.
         fn fake() -> Fake {
             let fake = Fake::new();
-            fake.answer("remote-ls", NEWER, 0);
+            fake.offered(NEWER);
+            fake.plans(r#"{"update""#, &[], &[step(METADATA)]);
             fake
+        }
+
+        /// GIMP.
+        fn gimp() -> Ref {
+            Ref::parse("app/org.gimp.GIMP/x86_64/stable").expect("a ref")
+        }
+
+        /// Its update to a build with `metadata`.
+        fn step(metadata: &str) -> Step {
+            Step {
+                doing: Doing::Update,
+                reference: gimp().to_string(),
+                commit: "22fb0db6b875".to_string(),
+                metadata: Some(metadata.to_string()),
+                before: Some(METADATA.to_string())
+            }
         }
 
         /// What is outdated in `fake`.
@@ -555,10 +714,9 @@ mod tests {
 
         /// Updating GIMP, with `terms`.
         fn order(terms: Vec<(Ref, Terms)>) -> Order {
-            let gimp = Ref::parse("app/org.gimp.GIMP/x86_64/stable");
             Order {
                 change: Change::Update {
-                    references: vec![gimp.expect("a ref")],
+                    references: vec![gimp()],
                     at: Installation::System
                 },
                 terms
@@ -571,12 +729,9 @@ mod tests {
                 .carry_out(order, &Stopper::default(), &|_| {})
         }
 
-        /// Whether it was asked to update anything.
+        /// Whether anything was updated.
         fn has_updated(fake: &Fake) -> bool {
-            fake.asked().iter().any(|args| {
-                args.starts_with("update")
-                    && !args.starts_with("update --appstream")
-            })
+            fake.has_done()
         }
 
         /// What `error` says is wanted.
@@ -649,8 +804,10 @@ mod tests {
         #[test]
         fn a_remote_that_does_not_answer_is_told_of() {
             let fake = fake();
-            let error = "error: Could not resolve hostname";
-            fake.answer("remote-ls --system --all", error, 1);
+            fake.fail(
+                r#"{"offered":{"at":"system","remote":"flathub","cached":false"#,
+                "Could not resolve hostname"
+            );
             let cache = fake.path().join("cache");
             let known = fake.flatpak().known(&cache).newest();
             assert_eq!(known.unasked, ["Flathub: Could not resolve hostname"]);
@@ -661,9 +818,14 @@ mod tests {
         #[test]
         fn a_remote_that_was_just_added_is_asked() {
             let fake = Fake::new();
-            let error = "error: No cached summary for remote 'flathub'";
-            fake.answer("remote-ls --user --cached", error, 1);
-            fake.answer("remote-ls --system --cached", error, 1);
+            for at in ["user", "system"] {
+                for remote in ["fedora", "flathub"] {
+                    let asked = format!(
+                        r#"{{"offered":{{"at":"{at}","remote":"{remote}","cached":true"#
+                    );
+                    fake.fail(&asked, "No cached summary");
+                }
+            }
             let cache = fake.path().join("cache");
             let known = fake.flatpak().known(&cache).newest();
             assert_eq!(known.unasked, [] as [String; 0]);
@@ -683,17 +845,17 @@ mod tests {
         fn an_update_that_wants_more_is_asked_about() {
             let fake = fake();
             let more = METADATA.replace("xdg-pictures", "home");
-            fake.answer("remote-info --show-metadata", &more, 0);
+            fake.plans(r#"{"update""#, &[], &[step(&more)]);
             let error =
                 carry_out(&fake, &order(Vec::new())).expect_err("it stops");
             let wants = wanted(&error);
-            let more: Vec<&str> = wants
+            let asked: Vec<&str> = wants
                 .iter()
                 .flat_map(|want| &want.more)
                 .map(|one| one.text.as_str())
                 .collect();
             assert_eq!(
-                more,
+                asked,
                 ["Read and change everything in your home folder"]
             );
             assert!(!has_updated(&fake));
@@ -707,40 +869,118 @@ mod tests {
             carry_out(&fake, &agreed).expect("it works");
             assert!(has_updated(&fake));
 
-            // But not when it wants even more by then.
+            // But not when it wants even more by then, or is another one.
             let most = METADATA.replace("xdg-pictures", "host");
-            fake.answer("remote-info --show-metadata", &most, 0);
-            let error = carry_out(&fake, &agreed).expect_err("it stops");
-            assert_eq!(wanted(&error).len(), 1);
+            let other = Step {
+                commit: "ff".to_string(),
+                ..step(&more)
+            };
+            for other in [step(&most), other] {
+                let fake = Fake::new();
+                fake.plans(r#"{"update""#, &[], &[other]);
+                let error = carry_out(&fake, &agreed).expect_err("it stops");
+                assert_eq!(wanted(&error).len(), 1);
+                assert!(!has_updated(&fake));
+            }
         }
 
         #[test]
         fn another_name_is_asked_about() {
             let fake = fake();
-            let line = NEWER
-                .lines()
-                .find(|line| line.starts_with("app/org.gimp.GIMP"))
-                .expect("gimp")
-                .to_string()
-                + "\teol-rebase=app/org.gimp.New/x86_64/stable";
-            fake.answer("remote-ls", &line, 0);
+            let new = "app/org.gimp.New/x86_64/stable";
+            let name = gimp().to_string();
+            let renamed = [(name.as_str(), new)];
+            let new = Ref::parse(new).expect("a ref");
+            fake.offers(&new, METADATA, "77aa");
+            fake.plans(r#"{"update""#, &renamed, &[]);
             let error =
                 carry_out(&fake, &order(Vec::new())).expect_err("it stops");
-            let becomes: Vec<Option<String>> = wanted(&error)
-                .iter()
-                .map(|want| {
-                    want.terms.becomes.as_ref().map(ToString::to_string)
-                })
-                .collect();
-            let name = "app/org.gimp.New/x86_64/stable".to_string();
-            assert_eq!(becomes, [Some(name)]);
+            let wants = wanted(&error);
+            let becomes: Vec<Option<&Ref>> =
+                wants.iter().map(|w| w.terms.becomes.as_ref()).collect();
+            assert_eq!(becomes, [Some(&new)]);
             assert!(!has_updated(&fake));
+
+            // Agreed to, it takes its place.
+            let terms: Vec<(Ref, Terms)> = wants
+                .into_iter()
+                .map(|want| (want.reference, want.terms))
+                .collect();
+            let install = Step {
+                doing: Doing::Install,
+                reference: new.to_string(),
+                commit: "77aa".to_string(),
+                before: None,
+                ..step(METADATA)
+            };
+            let remove = Step {
+                doing: Doing::Remove,
+                metadata: None,
+                ..step(METADATA)
+            };
+            let steps = [install, remove];
+            fake.plans(r#"{"update""#, &renamed, &steps);
+            carry_out(&fake, &order(terms.clone())).expect("it works");
+            assert!(has_updated(&fake));
+
+            // But not another build of it than was shown.
+            let [install, remove] = steps;
+            let other = Step {
+                commit: "ff".to_string(),
+                ..install
+            };
+            let fake = Fake::new();
+            fake.offers(&new, METADATA, "ff");
+            fake.plans(r#"{"update""#, &renamed, &[other, remove]);
+            let error = carry_out(&fake, &order(terms)).expect_err("it stops");
+            assert_eq!(wanted(&error).len(), 1);
+            assert!(!has_updated(&fake));
+        }
+
+        #[test]
+        fn no_other_application_comes_with_an_update() {
+            for doing in [Doing::Install, Doing::Remove] {
+                let fake = fake();
+                let other = Step {
+                    doing,
+                    reference: "app/org.a.Other/x86_64/stable".to_string(),
+                    ..step(METADATA)
+                };
+                let steps = [step(METADATA), other];
+                fake.plans(r#"{"update""#, &[], &steps);
+                let error =
+                    carry_out(&fake, &order(Vec::new())).expect_err("it stops");
+                assert!(error.is::<Changed>(), "{error:#}");
+                assert!(!has_updated(&fake));
+            }
+        }
+
+        #[test]
+        fn what_is_held_is_not_said_to_be_updated() {
+            let fake = fake();
+            // What Flatpak does then: nothing, and it says that it is done.
+            fake.answer(r#"{"update""#, "\"done\"\n", 0);
+            fake.answer("mask --system", "  org.gimp.GIMP\n", 0);
+            let error =
+                carry_out(&fake, &order(Vec::new())).expect_err("it is held");
+            let error = error.to_string();
+            assert!(error.contains("org.gimp.GIMP"), "{error}");
+            assert!(error.contains("hold"), "{error}");
+            // One that somebody updated meanwhile is no failure.
+            fake.answer("mask --system", "", 0);
+            carry_out(&fake, &order(Vec::new())).expect("it is the newest");
         }
 
         #[test]
         fn what_cannot_be_compared_is_not_updated() {
             let fake = fake();
-            fake.answer("remote-info", "error: Offline", 1);
+            fake.fail(r#"{"update""#, "Offline");
+            carry_out(&fake, &order(Vec::new())).expect_err("it stops");
+            let silent = Step {
+                metadata: None,
+                ..step(METADATA)
+            };
+            fake.plans(r#"{"update""#, &[], &[silent]);
             carry_out(&fake, &order(Vec::new())).expect_err("it stops");
             assert!(!has_updated(&fake));
         }

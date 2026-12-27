@@ -1,29 +1,9 @@
 #!/bin/sh
-# Stands in for Flatpak in the tests (src/testing/fake.rs), which link to it
-# from a directory of their own. It prints what the first fitting answer there
-# says, and notes what it was asked.
+# Stands in for the command of Flatpak in the tests (src/testing/fake.rs),
+# which link to it from a directory of their own. It prints what the first
+# fitting answer there says, and notes what it was asked.
 dir=${0%/*}
 echo "$*" >> "$dir/asked"
-# As the real one: it asks only in a terminal, and with -y nobody can be asked
-# for a password either.
-case "$1 $*" in
-  *--unused* | *--appstream*) ;;
-  install* | uninstall* | update*)
-    case " $* " in
-      *" -y "* | *" --noninteractive "*)
-        echo "error: Flatpak system operation Deploy not allowed for user" >&2
-        exit 1
-        ;;
-    esac
-    printf 'Proceed with these changes to the installation? [Y/n]: '
-    if ! [ -t 0 ] || ! [ -t 1 ]; then
-      echo n
-      exit 1
-    fi
-    read -r reply
-    [ "$reply" = y ] || exit 1
-    ;;
-esac
 for args in "$dir"/answers/*.args; do
   read -r start < "$args"
   case "$*" in
@@ -38,15 +18,6 @@ for args in "$dir"/answers/*.args; do
     cat "$answer.text" >&2
     exit "$status"
   fi
-  case $1 in
-    install | uninstall | update)
-      if [ -e "$dir/slow" ]; then
-        # As far as the middle of the first download.
-        head -n 3 "$answer.text"
-        exec sleep 60
-      fi
-      ;;
-  esac
   cat "$answer.text"
   exit 0
 done

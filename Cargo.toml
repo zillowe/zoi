@@ -330,6 +330,10 @@ async-channel = { version = "2.5.0", default-features = false, features = [
     "std",
 ] }
 raw-window-handle = { version = "0.6.2", default-features = false }
+# Links to the system's libflatpak, 1.12 or newer (its v1_11_1).
+libflatpak = { version = "0.7.0", default-features = false, features = [
+    "v1_11_1",
+] }
 wayland-client = { version = "0.31.11", default-features = false, features = [
     "system",
 ] }

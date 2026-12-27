@@ -1,14 +1,21 @@
 //! What can be changed with Flatpak, and doing it.
 
-use std::io::Write as _;
+use std::time::Duration;
 
 use anyhow::Result;
+use zoi_core::progress::{self, Cancel, Event, Phase};
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
+use super::asking::can_stop;
+use super::protocol::{Message, Reply, Request};
 use super::repo::Repo;
 use super::{Flatpak, Installation, Ref, is_id, is_name};
-use crate::process::{Said, Stopper, Way, run_command};
+use crate::process::{Said, Stopper, plain};
+
+/// How long Flatpak may take to find out all that is to be done: it asks the
+/// remotes for that.
+const PREPARING: Duration = Duration::from_mins(5);
 
 /// Something the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,15 +148,9 @@ impl Change {
         }
     }
 
-    /// The arguments `flatpak` does it with. What it asks, the window has
-    /// asked already, and it is answered in a terminal of our own.
-    ///
-    /// Neither `-y` nor `--noninteractive` is among them: with both nobody is
-    /// asked for a password either, and what needs one is refused.
-    ///
-    /// Those for remotes ask nothing: one that something is installed from is
-    /// not removed. Of deleting data, Flatpak's part is to forget what the
-    /// application was allowed.
+    /// The arguments `flatpak` does the same with, for people who want to do
+    /// it in a terminal. Only what an application was allowed is forgotten
+    /// with them here too: the library has nothing for that.
     #[must_use]
     pub fn arguments(&self) -> Vec<String> {
         let place = self.installation().option();
@@ -208,6 +209,52 @@ impl Change {
         format!("flatpak {}", words.join(" "))
     }
 
+    /// What the helper is asked for to do it; `None` when it cannot.
+    fn request(&self) -> Option<Request> {
+        let at = self.installation().into();
+        let references: Vec<String> =
+            self.references().iter().map(ToString::to_string).collect();
+        Some(match self {
+            Self::Install {
+                reference, remote, ..
+            } => Request::Install {
+                at,
+                remote: remote.clone(),
+                reference: reference.to_string()
+            },
+            Self::Update { .. } => Request::Update { at, references },
+            Self::Remove { .. } => Request::Remove {
+                at,
+                references,
+                related: true
+            },
+            // Only what was shown goes.
+            Self::RemoveUnused { .. } => Request::Remove {
+                at,
+                references,
+                related: false
+            },
+            Self::AddRemote { name, repo, .. } => Request::AddRemote {
+                at,
+                remote: name.clone(),
+                // What was shown, whatever is at its address by now.
+                file: repo.text().to_string()
+            },
+            Self::RemoveRemote { name, .. } => Request::RemoveRemote {
+                at,
+                remote: name.clone()
+            },
+            Self::TurnRemote { name, on, .. } => Request::TurnRemote {
+                at,
+                remote: name.clone(),
+                on: *on
+            },
+            Self::DeleteData { .. } | Self::ResetPermissions { .. } => {
+                return None;
+            }
+        })
+    }
+
     /// Whether every name in it is one Flatpak takes for a name.
     fn is_valid(&self) -> bool {
         let remote = match self {
@@ -233,41 +280,110 @@ impl Change {
     }
 }
 
+/// What was done.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct Outcome {
+    /// The things that Flatpak finished, and whether each is another one
+    /// now.
+    pub finished: Vec<(Ref, bool)>,
+    /// What it said.
+    pub printed: Vec<String>
+}
+
+impl Outcome {
+    /// Whether something was done to `reference`.
+    pub(super) fn has_changed(&self, reference: &Ref) -> bool {
+        self.finished
+            .iter()
+            .any(|(one, changed)| one == reference && *changed)
+    }
+}
+
+/// How far the whole is when `percent` of its part `step` of `steps` are
+/// done.
+fn progress(
+    [step, steps]: [u32; 2],
+    percent: u8,
+    removes: bool
+) -> progress::Line {
+    let done = u64::from(step.saturating_sub(1)) * 100 + u64::from(percent);
+    let whole = done / u64::from(steps.max(1));
+    let (phase, cancel) = if can_stop(percent, removes) {
+        (Phase::Download, Cancel::Now)
+    } else {
+        (Phase::Change, Cancel::No)
+    };
+    progress::Line {
+        event: Event::Phase { phase, cancel },
+        percent: Some(u8::try_from(whole).unwrap_or(100).min(100))
+    }
+}
+
 impl Flatpak {
     /// Carries out `change`, giving what Flatpak says to `say`, until
     /// `stopper` cancels it. What was finished by then stays: Flatpak changes
-    /// one thing after the other. Returns the lines it printed.
+    /// one thing after the other.
+    ///
+    /// What the helper asks, `agrees` answers: whether something may take the
+    /// place of another, and whether all that is to be done may be done.
+    /// Nothing is changed before.
     ///
     /// # Errors
     ///
     /// Returns [`crate::process::Cancelled`] when it was cancelled, and
     /// otherwise an error saying what went wrong, in Flatpak's words.
-    pub fn run(
+    pub(super) fn run(
         &self,
         change: &Change,
         stopper: &Stopper,
-        say: &(dyn Fn(Said) + Sync)
-    ) -> Result<Vec<String>> {
+        say: &(dyn Fn(Said) + Sync),
+        agrees: &mut dyn FnMut(&Message) -> bool
+    ) -> Result<Outcome> {
         anyhow::ensure!(
             change.is_valid(),
             "This is not something Flatpak can be asked for."
         );
-        let mut argv = vec![self.program().to_string_lossy().into_owned()];
-        argv.extend(change.arguments());
-        // The file that was shown, whatever is at its address by now.
-        let _file = if let Change::AddRemote { repo, .. } = change {
-            let mut file =
-                tempfile::Builder::new().suffix(".flatpakrepo").tempfile()?;
-            file.write_all(repo.text().as_bytes())?;
-            file.flush()?;
-            if let Some(last) = argv.last_mut() {
-                *last = file.path().to_string_lossy().into_owned();
-            }
-            Some(file)
-        } else {
-            None
+        let mut outcome = Outcome::default();
+        let Some(request) = change.request() else {
+            let args = change.arguments();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.ask(&args)?;
+            return Ok(outcome);
         };
-        run_command(&argv, None, Way::Percent, stopper, say)
+        // The others can ask for a password first, which takes as long as it
+        // takes.
+        let limit = (!change.references().is_empty()).then_some(PREPARING);
+        self.talk(&request, limit, stopper, &mut |message| {
+            match message {
+                Message::Renamed { .. } | Message::Ready(_) => {
+                    let goes = agrees(&message) && !stopper.is_asked();
+                    return Some(if goes { Reply::Go } else { Reply::Stop });
+                }
+                Message::Progress {
+                    step,
+                    steps,
+                    percent,
+                    removes
+                } => say(Said::Progress(progress(
+                    [step, steps],
+                    percent,
+                    removes
+                ))),
+                Message::Finished { reference, changed } => {
+                    outcome.finished.extend(
+                        Ref::parse(&reference).map(|one| (one, changed))
+                    );
+                }
+                Message::Line(line) => {
+                    let line = plain(&line);
+                    outcome.printed.push(line.clone());
+                    say(Said::Line(line));
+                }
+                _ => {}
+            }
+            None
+        })?;
+        Ok(outcome)
     }
 }
 
@@ -375,10 +491,24 @@ mod tests {
     }
 
     #[test]
-    fn a_password_can_always_be_asked_for() {
-        let args = install(Installation::System).arguments();
-        for deaf in ["-y", "--assumeyes", "--noninteractive"] {
-            assert!(!args.contains(&deaf.to_string()), "{deaf}");
+    fn how_far_it_is_counts_all_steps() {
+        for (steps, percent, removes, told) in [
+            ([1, 1], 45, false, (45, Cancel::Now)),
+            ([2, 4], 0, false, (25, Cancel::Now)),
+            ([2, 4], 97, false, (49, Cancel::No)),
+            ([4, 4], 100, false, (100, Cancel::No)),
+            ([1, 2], 0, true, (0, Cancel::No)),
+            // It is not trusted with these.
+            ([1, 0], 50, false, (50, Cancel::Now)),
+            ([9, 2], 50, false, (100, Cancel::Now)),
+            ([0, 2], 0, false, (0, Cancel::Now))
+        ] {
+            let line = progress(steps, percent, removes);
+            let Event::Phase { cancel, .. } = line.event else {
+                panic!("{line:?}");
+            };
+            let read = (line.percent.unwrap_or_default(), cancel);
+            assert_eq!(read, told, "{steps:?} {percent}");
         }
     }
 
@@ -410,41 +540,57 @@ mod tests {
     mod running {
         use std::sync::Mutex;
 
-        use zoi_core::progress::{Cancel, Event, Phase};
-
         use super::*;
         use crate::process::Cancelled;
         use crate::testing::fake::Fake;
 
+        /// Has `fake` do `change`, whatever that comes to.
+        fn run(
+            fake: &Fake,
+            change: &Change,
+            stopper: &Stopper,
+            say: &(dyn Fn(Said) + Sync)
+        ) -> Result<Outcome> {
+            fake.flatpak().run(change, stopper, say, &mut |_| true)
+        }
+
         #[test]
-        fn flatpak_gets_the_file_that_was_shown() {
+        fn the_helper_gets_the_file_that_was_shown() {
             let fake = Fake::new();
-            fake.answer("remote-add", "", 0);
+            fake.answer(r#"{"add-remote""#, "\"done\"\n", 0);
+            let repo = Repo::flathub().expect("flathub");
             let add = Change::AddRemote {
                 name: "flathub".to_string(),
-                repo: Box::new(Repo::flathub().expect("flathub")),
+                repo: Box::new(repo.clone()),
                 to: Installation::User
             };
-            fake.flatpak()
-                .run(&add, &Stopper::default(), &|_| {})
-                .expect("it works");
+            run(&fake, &add, &Stopper::default(), &|_| {}).expect("it works");
             let asked = fake.asked().pop().unwrap_or_default();
-            let start = "remote-add --user --from flathub /";
-            assert!(asked.starts_with(start), "{asked}");
-            assert!(asked.ends_with(".flatpakrepo"), "{asked}");
+            assert_eq!(
+                serde_json::from_str::<Request>(&asked).expect("a request"),
+                Request::AddRemote {
+                    at: (&Installation::User).into(),
+                    remote: "flathub".to_string(),
+                    file: repo.text().to_string()
+                }
+            );
         }
 
         #[test]
         fn the_progress_is_told() {
             let fake = Fake::new();
             let said = Mutex::new(Vec::new());
-            fake.flatpak()
-                .run(
-                    &install(Installation::User),
-                    &Stopper::default(),
-                    &|line| said.lock().expect("lock").push(line)
-                )
-                .expect("it works");
+            let change = install(Installation::User);
+            let outcome = run(&fake, &change, &Stopper::default(), &|line| {
+                said.lock().expect("lock").push(line);
+            })
+            .expect("it works");
+            assert!(
+                change
+                    .references()
+                    .iter()
+                    .all(|one| outcome.has_changed(one))
+            );
             let told: Vec<(Option<u8>, Phase, Cancel)> = said
                 .into_inner()
                 .expect("lock")
@@ -470,23 +616,14 @@ mod tests {
                     (Some(100), Phase::Change, Cancel::No)
                 ]
             );
-            assert_eq!(
-                fake.asked().last().map(String::as_str),
-                Some("install --user flathub app/org.gimp.GIMP/x86_64/stable")
-            );
         }
 
         #[test]
         fn a_failure_is_told_in_flatpak_s_words() {
             let fake = Fake::new();
-            fake.answer(
-                "install --user",
-                "Warning: something else\nerror: No space left",
-                1
-            );
-            let error = fake
-                .flatpak()
-                .run(&install(Installation::User), &Stopper::default(), &|_| {})
+            fake.fail(r#"{"install":{"at":"user""#, "No space left");
+            let change = install(Installation::User);
+            let error = run(&fake, &change, &Stopper::default(), &|_| {})
                 .expect_err("it fails");
             assert_eq!(error.to_string(), "No space left");
         }
@@ -496,15 +633,40 @@ mod tests {
             let fake = Fake::new();
             fake.slow();
             let stopper = Stopper::default();
-            let error = fake
-                .flatpak()
-                .run(&install(Installation::User), &stopper, &|said| {
-                    if matches!(said, Said::Progress(_)) {
-                        stopper.stop();
-                    }
-                })
-                .expect_err("it stops");
+            let change = install(Installation::User);
+            let error = run(&fake, &change, &stopper, &|said| {
+                if matches!(said, Said::Progress(_)) {
+                    stopper.stop();
+                }
+            })
+            .expect_err("it stops");
             assert!(error.is::<Cancelled>(), "{error:#}");
+        }
+
+        #[test]
+        fn one_that_was_cancelled_before_changes_nothing() {
+            let fake = Fake::new();
+            let stopper = Stopper::default();
+            stopper.stop();
+            let change = install(Installation::User);
+            let error =
+                run(&fake, &change, &stopper, &|_| {}).expect_err("it stops");
+            assert!(error.is::<Cancelled>(), "{error:#}");
+            assert!(!fake.has_done());
+        }
+
+        #[test]
+        fn nothing_is_done_without_a_yes() {
+            let fake = Fake::new();
+            fake.flatpak()
+                .run(
+                    &install(Installation::User),
+                    &Stopper::default(),
+                    &|_| {},
+                    &mut |_| false
+                )
+                .expect_err("it stops");
+            assert!(!fake.has_done());
         }
 
         #[test]
@@ -514,10 +676,12 @@ mod tests {
                 references: Vec::new(),
                 at: Installation::User
             };
-            let flatpak = fake.flatpak();
+            let _ = fake.flatpak();
             let before = fake.asked().len();
-            assert!(flatpak.run(&wrong, &Stopper::default(), &|_| {}).is_err());
-            assert_eq!(fake.asked().len(), before);
+            run(&fake, &wrong, &Stopper::default(), &|_| {})
+                .expect_err("it is refused");
+            // It is only looked for again.
+            assert_eq!(fake.asked().len(), before + 2);
         }
     }
 }

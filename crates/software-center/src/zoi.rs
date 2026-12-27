@@ -1415,9 +1415,6 @@ fn powershell_string(text: &str) -> String {
 
 /// How `action` is run on `platform`.
 fn way(action: &Action, platform: Platform) -> Way {
-    if matches!(action, Action::Flatpak(_)) {
-        return Way::Percent;
-    }
     let system = action.scope() == Scope::System;
     if matches!(action, Action::Run(Task { args, .. })
         if args.first().is_some_and(|arg| arg == "audit"))
@@ -1469,10 +1466,8 @@ fn way(action: &Action, platform: Platform) -> Way {
 /// Whether `action` can be cancelled before it changes packages.
 #[must_use]
 pub fn can_cancel(action: &Action) -> bool {
-    matches!(
-        way(action, Platform::this()),
-        Way::Signal | Way::Line | Way::Percent
-    )
+    matches!(action, Action::Flatpak(_))
+        || matches!(way(action, Platform::this()), Way::Signal | Way::Line)
 }
 
 /// The commands `action` takes when done with `choices`, in order, each with

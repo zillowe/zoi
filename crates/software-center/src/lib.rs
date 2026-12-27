@@ -34,8 +34,6 @@ pub mod process;
 pub mod questions;
 pub mod reads;
 pub mod settings;
-#[cfg(unix)]
-mod terminal;
 pub mod testing;
 pub mod theme;
 pub mod timer;

@@ -29,6 +29,14 @@ fn why_nothing(flatpak: &Known) -> (&'static str, String) {
         Found::Failing(why) => Some(why),
         // The first is enough: the others mostly fail for the same reason.
         Found::Ready(_) => flatpak.state.unread.first(),
+        Found::NoLibrary => {
+            return (
+                "Flatpak's library is missing",
+                "What Flatpak offers is not known without it, and nothing \
+                 else is on offer. Sources, Flatpak says how to get it."
+                    .to_string()
+            );
+        }
         Found::Absent | Found::TooOld(_) => None
     };
     match why {
@@ -385,6 +393,11 @@ mod tests {
             assert_eq!(line.matches(slow).count(), 1, "{line}");
             assert!(!line.contains("online"), "{line}");
         }
+        let without = Known {
+            found: Found::NoLibrary,
+            ..Known::default()
+        };
+        assert_eq!(why_nothing(&without).0, "Flatpak's library is missing");
         // Without Flatpak it is about the other sources.
         assert_eq!(why_nothing(&Known::default()).0, "Nothing is on offer");
         // A remote that cannot be reached is no fault of Flatpak's.

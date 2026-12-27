@@ -2,11 +2,13 @@
 
 use std::io::{BufRead as _, BufReader};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
-use zoi_core::progress::{self, Cancel, Changed, Code, Details, Event, Phase};
+use zoi_core::progress::{self, Changed, Code, Details, Event};
+
+use crate::flatpak::protocol;
 
 /// What `zoi audit` exits with when it found something: that is an answer.
 const FOUND: i32 = 3;
@@ -33,11 +35,7 @@ pub(crate) enum Way {
     /// It tells its progress, and a signal cancels it.
     Signal,
     /// It tells its progress, and a line to [`CANCELLABLE`] cancels it.
-    Line,
-    /// It is Flatpak: it prints how far it is for people, which is read, asks
-    /// in a terminal, which is answered, and a signal cancels it as long as
-    /// it downloads.
-    Percent
+    Line
 }
 
 impl Way {
@@ -70,12 +68,14 @@ impl std::error::Error for Cancelled {}
 
 /// How the command that runs is cancelled.
 #[derive(Debug)]
-enum Means {
+pub(crate) enum Means {
     /// By a signal to this process.
     #[cfg(unix)]
     Signal(nix::unistd::Pid),
     /// By a line to it.
-    Line(ChildStdin)
+    Line(ChildStdin),
+    /// It is the helper for Flatpak, which is told so.
+    Helper(Arc<Mutex<ChildStdin>>)
 }
 
 /// What a [`Stopper`] knows.
@@ -103,12 +103,18 @@ impl Stopping {
             Some(Means::Line(mut stdin)) => {
                 let _ = std::io::Write::write_all(&mut stdin, b"cancel\n");
             }
+            Some(Means::Helper(input)) => {
+                let mut input =
+                    input.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = protocol::send(&mut *input, &protocol::Reply::Cancel);
+            }
             None => {}
         }
     }
 }
 
-/// Cancels what [`crate::zoi::run`] or [`crate::flatpak::Flatpak::run`] does.
+/// Cancels what [`crate::zoi::run`] or
+/// [`crate::flatpak::Flatpak::carry_out`] does.
 #[derive(Debug, Default)]
 pub struct Stopper(Mutex<Stopping>);
 
@@ -131,7 +137,7 @@ impl Stopper {
     }
 
     /// Sets how the command that runs now is stopped, if it can be.
-    fn set(&self, means: Option<Means>) {
+    pub(crate) fn set(&self, means: Option<Means>) {
         let mut state = self.lock();
         state.means = means;
         if state.asked {
@@ -223,83 +229,6 @@ fn collected(
     told
 }
 
-/// Where Flatpak stops downloading a part and starts to put it in place, in
-/// percent.
-const DOWNLOADED: u8 = 97;
-
-/// Reads a line in which Flatpak tells how far it is, such as
-/// `Installing 1/2… ████▌  45%  1.2 MB/s  00:05`.
-fn flatpak_progress(text: &str) -> Option<progress::Line> {
-    let (doing, rest) = text.split_once('…')?;
-    let (verb, count) = doing.split_once(' ').unwrap_or((doing, "1/1"));
-    let removes = match verb {
-        "Installing" | "Updating" => false,
-        "Uninstalling" => true,
-        _ => return None
-    };
-    let (part, parts) = count.split_once('/')?;
-    let (part, parts): (u32, u32) = (part.parse().ok()?, parts.parse().ok()?);
-    let percent = if rest.trim().is_empty() {
-        0
-    } else {
-        let (before, _) = rest.split_once('%')?;
-        before
-            .split_whitespace()
-            .last()?
-            .parse::<u8>()
-            .ok()?
-            .min(100)
-    };
-    let done = part.checked_sub(1)?.checked_mul(100)?;
-    let whole = done.checked_add(percent.into())?.checked_div(parts)?;
-    let (phase, cancel) = if removes || percent >= DOWNLOADED {
-        (Phase::Change, Cancel::No)
-    } else {
-        (Phase::Download, Cancel::Now)
-    };
-    Some(progress::Line {
-        event: Event::Phase { phase, cancel },
-        percent: Some(u8::try_from(whole).unwrap_or(100).min(100))
-    })
-}
-
-/// Reads what Flatpak prints on `stdout`, and tells `cancellable` whenever
-/// it starts or stops that a signal may end it. Returns the lines for
-/// people.
-fn read_flatpak(
-    stdout: impl std::io::Read,
-    cancellable: &dyn Fn(bool),
-    say: &(dyn Fn(Said) + Sync)
-) -> Vec<String> {
-    let mut printed = Vec::new();
-    let mut last = None;
-    let mut may_stop = true;
-    each_line(stdout, |text| {
-        let Some(line) = flatpak_progress(&text) else {
-            printed.push(text.clone());
-            say(Said::Line(text));
-            return;
-        };
-        if last.as_ref() == Some(&line) {
-            return;
-        }
-        let now = matches!(
-            line.event,
-            Event::Phase {
-                cancel: Cancel::Now,
-                ..
-            }
-        );
-        if now != may_stop {
-            may_stop = now;
-            cancellable(now);
-        }
-        last = Some(line.clone());
-        say(Said::Progress(line));
-    });
-    printed
-}
-
 /// Reads what a command prints on `stdout`. Returns the lines for people and
 /// how it ended, when it told that.
 fn read_output(
@@ -374,37 +303,17 @@ pub(crate) fn run_command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut stdout: Option<Box<dyn std::io::Read + Send>> = None;
-    if way == Way::Percent {
-        in_english(&mut command);
-        #[cfg(unix)]
-        {
-            let (ours, theirs) = crate::terminal::open()?;
-            command
-                // One line after the other, as without a terminal.
-                .env("FLATPAK_FANCY_OUTPUT", "0")
-                .stdin(theirs.try_clone()?)
-                .stdout(theirs);
-            stdout = Some(Box::new(ours));
-        }
-    }
     let mut child = command
         .spawn()
         .with_context(|| format!("{program} could not be started"))?;
-    // It has the command's end of the terminal, which would stay open.
-    drop(command);
     let mut stdin = child.stdin.take();
-    if let Some(pipe) = child.stdout.take() {
-        stdout = Some(Box::new(pipe));
-    }
+    let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     stopper.set(match way {
         Way::Printing | Way::Finding | Way::Checking | Way::Telling => None,
-        Way::Signal | Way::Percent => by_signal(&child),
+        Way::Signal => by_signal(&child),
         Way::Line => stdin.take().map(Means::Line)
     });
-    let cancellable =
-        |now: bool| stopper.set(now.then(|| by_signal(&child)).flatten());
     // All are used at once: a full pipe would stop the command.
     let ((printed, end), errors) = std::thread::scope(|threads| {
         if let (Some(mut stdin), Some(input)) = (stdin, input) {
@@ -415,13 +324,7 @@ pub(crate) fn run_command(
         }
         let printed = threads.spawn(|| {
             stdout
-                .map(|stdout| {
-                    if way == Way::Percent {
-                        (read_flatpak(stdout, &cancellable, say), None)
-                    } else {
-                        read_output(stdout, way, say)
-                    }
-                })
+                .map(|stdout| read_output(stdout, way, say))
                 .unwrap_or_default()
         });
         let mut errors = String::new();
@@ -467,8 +370,6 @@ pub(crate) fn run_command(
             }
             known
         }
-        // It went on and failed: Flatpak says nothing when it is cancelled.
-        None if way == Way::Percent && failure_in(&errors).is_some() => None,
         // Ended at once, before it changed anything.
         None if stopper.is_asked() => return Err(Cancelled.into()),
         _ => None
@@ -488,7 +389,6 @@ pub(crate) fn run_command(
             "Windows did not allow it, or Zoi could not do it. Run the same \
              command in an administrator's terminal to see why."
         ),
-        _ if way == Way::Percent => anyhow!("{}", flatpak_error(&errors)),
         _ => coded(known, anyhow!("{}", last_error(&errors)))
     })
 }
@@ -777,32 +677,6 @@ mod tests {
             "no space\nleft"
         );
         assert_eq!(last_error(""), "Zoi stopped without saying why.");
-    }
-
-    #[test]
-    fn flatpak_s_progress_is_read() {
-        let read = |text| {
-            flatpak_progress(text).map(|line| match line.event {
-                Event::Phase { cancel, .. } => {
-                    (line.percent.unwrap_or_default(), cancel)
-                }
-                other => panic!("{other:?}")
-            })
-        };
-        for (text, told) in [
-            ("Installing…", Some((0, Cancel::Now))),
-            ("Updating… ███  45%  1.2 MB/s", Some((45, Cancel::Now))),
-            ("Installing 2/4…   0%", Some((25, Cancel::Now))),
-            ("Installing 2/4… ███  97%", Some((49, Cancel::No))),
-            ("Installing 4/4… ████ 100%", Some((100, Cancel::No))),
-            ("Uninstalling 1/2…", Some((0, Cancel::No))),
-            ("Installing 1/0…", None),
-            ("Installing 0/2…", None),
-            ("Looking for matches…", None),
-            ("Installation complete.", None)
-        ] {
-            assert_eq!(read(text), told, "{text}");
-        }
     }
 
     #[test]

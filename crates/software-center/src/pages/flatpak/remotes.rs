@@ -7,11 +7,12 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _, px
 };
-use napled::prelude::RadioGroup;
+use napled::prelude::{Button, RadioGroup};
 use zoi_core::types::Scope;
 
 use super::review::{grave, place_item, told};
 use crate::app::{Dialog, SoftwareCenter, View};
+use crate::flatpak::asking::library_package;
 use crate::flatpak::repo::Repo;
 use crate::flatpak::{Change, Found, Installation, Remote};
 use crate::model::Action;
@@ -24,19 +25,51 @@ use crate::widgets::{
     Look, button, column, heading, list, notice, row, terminal_note, text
 };
 
-/// The command that installs Flatpak on a distribution of `family`.
-fn install_command(family: &str) -> Option<&'static str> {
-    Some(match family {
-        "debian" => "sudo apt install flatpak",
-        "fedora" => "sudo dnf install flatpak",
-        "arch" => "sudo pacman -S flatpak",
-        "suse" => "sudo zypper install flatpak",
-        "alpine" => "doas apk add flatpak",
-        "void" => "sudo xbps-install flatpak",
-        "gentoo" => "sudo emerge sys-apps/flatpak",
-        "solus" => "sudo eopkg install flatpak",
+/// The command that installs `package` on a distribution of `family`.
+fn install_command(family: &str, package: &str) -> Option<String> {
+    let manager = match family {
+        "debian" => "sudo apt install",
+        "fedora" => "sudo dnf install",
+        "arch" => "sudo pacman -S",
+        "suse" => "sudo zypper install",
+        "alpine" => "doas apk add",
+        "void" => "sudo xbps-install",
+        "gentoo" => "sudo emerge",
+        "solus" => "sudo eopkg install",
         _ => return None
-    })
+    };
+    Some(format!("{manager} {package}"))
+}
+
+/// The command that installs Flatpak on a distribution of `family`.
+fn flatpak_command(family: &str) -> Option<String> {
+    let package = if family == "gentoo" {
+        "sys-apps/flatpak"
+    } else {
+        "flatpak"
+    };
+    install_command(family, package)
+}
+
+/// What to do about Flatpak's library, which is missing on a distribution of
+/// `family`, and the command for that.
+fn library_help(family: Option<&str>) -> (String, Option<String>) {
+    let package = family.and_then(library_package);
+    let text = match package {
+        Some(package) => format!(
+            "The command is here, but not its library (libflatpak), which the \
+             Software Center needs. Install the package {package}, then check \
+             again."
+        ),
+        None => "The command is here, but not its library (libflatpak), which \
+                 the Software Center needs. Install it with the package \
+                 manager of your distribution, then check again."
+            .to_string()
+    };
+    let command = family
+        .zip(package)
+        .and_then(|(family, package)| install_command(family, package));
+    (text, command)
 }
 
 /// A fingerprint in groups of four, as people compare it.
@@ -394,7 +427,7 @@ impl SoftwareCenter {
             );
         }
         let family = zoi_core::utils::get_linux_distro_family();
-        let command = family.as_deref().and_then(install_command);
+        let command = family.as_deref().and_then(flatpak_command);
         column()
             .items_center()
             .gap(px(18.))
@@ -411,7 +444,40 @@ impl SoftwareCenter {
                 terminal_note(
                     "get-flatpak",
                     "Install it in a terminal:",
-                    command.to_string()
+                    command
+                )
+                .items_center()
+            }))
+            .into_any_element()
+    }
+
+    /// The button that looks for Flatpak again.
+    fn flatpak_check(cx: &mut Context<Self>) -> Button {
+        button("flatpak-check", "Check again", Look::Primary).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.check_again(cx);
+            })
+        )
+    }
+
+    /// What there is to do where only Flatpak's library is missing.
+    fn render_no_library(cx: &mut Context<Self>) -> AnyElement {
+        let family = zoi_core::utils::get_linux_distro_family();
+        let (text, command) = library_help(family.as_deref());
+        column()
+            .items_center()
+            .gap(px(18.))
+            .child(empty(
+                IconName::Blocks,
+                "Flatpak's library is missing",
+                &text,
+                Some(Self::flatpak_check(cx))
+            ))
+            .children(command.map(|command| {
+                terminal_note(
+                    "get-library",
+                    "Install it in a terminal:",
+                    command
                 )
                 .items_center()
             }))
@@ -428,20 +494,13 @@ impl SoftwareCenter {
         }
         match &self.flatpak.found {
             Found::Absent => return self.render_no_flatpak(cx),
+            Found::NoLibrary => return Self::render_no_library(cx),
             Found::Failing(why) => {
                 return empty(
                     IconName::TriangleAlert,
                     "Flatpak did not answer",
-                    &format!(
-                        "It is installed, but could not tell its version. \
-                         {why}"
-                    ),
-                    Some(
-                        button("flatpak-check", "Check again", Look::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.check_again(cx);
-                            }))
-                    )
+                    &format!("It is installed, but cannot be used now. {why}"),
+                    Some(Self::flatpak_check(cx))
                 );
             }
             Found::TooOld(version) => {
@@ -539,6 +598,22 @@ mod tests {
     #[test]
     fn a_fingerprint_can_be_compared() {
         assert_eq!(grouped("6E5C05D979C7"), "6E5C 05D9 79C7");
+    }
+
+    #[test]
+    fn a_missing_library_is_named_with_its_package() {
+        let (text, command) = library_help(Some("debian"));
+        assert!(text.contains("the package libflatpak0"), "{text}");
+        assert_eq!(command.as_deref(), Some("sudo apt install libflatpak0"));
+        for unknown in [Some("other"), None] {
+            let (text, command) = library_help(unknown);
+            assert!(text.contains("libflatpak"), "{text}");
+            assert_eq!(command, None);
+        }
+        assert_eq!(
+            flatpak_command("gentoo").as_deref(),
+            Some("sudo emerge sys-apps/flatpak")
+        );
     }
 
     #[test]

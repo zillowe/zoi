@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation.workspace = true
 publish = false
+default-run = "zoi-software-center"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
@@ -20,11 +21,14 @@ copyright = "2026 Zillowe Foundation"
 license-file = ["../../LICENSE", "4"]
 # GPUI loads the Vulkan loader when it starts.
 depends = "$auto, zoi, libvulkan1"
-recommends = "mesa-vulkan-drivers, pkexec"
+# The helper for Flatpak needs libflatpak0, which flatpak does not bring;
+# scripts/software-center.sh keeps it out of $auto.
+recommends = "mesa-vulkan-drivers, pkexec, flatpak, libflatpak0"
 section = "admin"
 priority = "optional"
 assets = [
   { source = "target/release/zoi-software-center", dest = "/usr/bin/zoi-software-center", mode = "755" },
+  { source = "target/release/zoi-software-center-flatpak", dest = "/usr/libexec/zoi-software-center-flatpak", mode = "755" },
   { source = "data/org.zillowe.SoftwareCenter.desktop", dest = "/usr/share/applications/org.zillowe.SoftwareCenter.desktop", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg", mode = "644" },
@@ -38,6 +42,7 @@ assets = [
 name = "zoi-software-center"
 assets = [
   { source = "target/release/zoi-software-center", dest = "/usr/bin/zoi-software-center", mode = "755" },
+  { source = "target/release/zoi-software-center-flatpak", dest = "/usr/libexec/zoi-software-center-flatpak", mode = "755" },
   { source = "data/org.zillowe.SoftwareCenter.desktop", dest = "/usr/share/applications/org.zillowe.SoftwareCenter.desktop", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg", mode = "644" },
@@ -54,6 +59,12 @@ assets = [
 "/usr/bin/zoi" = "*"
 "libvulkan.so.1()(64bit)" = "*"
 
+# The helper for Flatpak needs the library, which scripts/software-center.sh
+# keeps out of what is required.
+[package.metadata.generate-rpm.recommends]
+flatpak = "*"
+"libflatpak.so.0()(64bit)" = "*"
+
 [lib]
 name = "zoi_software_center"
 path = "src/lib.rs"
@@ -61,6 +72,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "zoi-software-center"
 path = "src/main.rs"
+
+# Only the Software Center starts it, for Flatpak.
+[[bin]]
+name = "zoi-software-center-flatpak"
+path = "src/bin/zoi-software-center-flatpak.rs"
 
 [[test]]
 name = "screens"
@@ -95,10 +111,11 @@ serde_yaml.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["term"] }
+nix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-channel.workspace = true
+libflatpak.workspace = true
 raw-window-handle.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true

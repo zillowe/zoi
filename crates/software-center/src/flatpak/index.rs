@@ -16,9 +16,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    EndOfLife, Flatpak, Installation, Ref, Remote, bytes, end_of_life
-};
+use super::protocol::{Message, Request, Thing};
+use super::{EndOfLife, Flatpak, Installation, Ref, Remote, end_of_life};
 use crate::appstream::{self, Component};
 
 /// The version of what is kept. It goes up whenever [`Component`] or how it
@@ -58,7 +57,7 @@ pub struct Offering {
 /// catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Details {
-    /// The start of its build's checksum.
+    /// Its build's checksum.
     pub commit: String,
     /// About how many bytes are downloaded, at most.
     pub download: Option<u64>,
@@ -205,9 +204,11 @@ impl Flatpak {
             {
                 continue;
             }
-            let option = remote.installation.option();
-            let args = ["update", "--appstream", &option, &remote.name];
-            match self.ask_within(&args, FETCHING) {
+            let request = Request::Catalogue {
+                at: (&remote.installation).into(),
+                remote: remote.name.clone()
+            };
+            match self.told(&request, FETCHING) {
                 Ok(_) => {
                     // Without the note it is only looked for again.
                     let _ = fs::create_dir_all(cache)
@@ -226,7 +227,7 @@ impl Flatpak {
     ///
     /// Returns why Flatpak could not tell, such as that it has nothing yet.
     pub fn details(&self, remote: &Remote) -> Result<HashMap<Ref, Details>> {
-        self.list(remote, &["--cached"])
+        self.list(remote, true)
     }
 
     /// [`Self::details`] as they are at this moment.
@@ -235,46 +236,43 @@ impl Flatpak {
     ///
     /// Returns why the remote could not be asked.
     pub fn newest(&self, remote: &Remote) -> Result<HashMap<Ref, Details>> {
-        self.list(remote, &[])
+        self.list(remote, false)
     }
 
-    /// What `remote` offers, asked with the further options `more`.
+    /// What `remote` offers, or with `cached` what Flatpak has of that.
     fn list(
         &self,
         remote: &Remote,
-        more: &[&str]
+        cached: bool
     ) -> Result<HashMap<Ref, Details>> {
-        let option = remote.installation.option();
-        let mut args = vec!["remote-ls", &option];
-        args.extend(more);
-        args.extend([
-            "--all",
-            "--columns=ref,commit,download-size,installed-size,runtime,options",
-            &remote.name
-        ]);
-        let printed = self.ask_within(&args, super::THERE)?;
-        Ok(printed.lines().filter_map(read_details).collect())
+        let request = Request::Offered {
+            at: (&remote.installation).into(),
+            remote: remote.name.clone(),
+            cached
+        };
+        let told = self.told(&request, super::THERE)?;
+        Ok(told
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Thing(thing) => read_details(&thing),
+                _ => None
+            })
+            .collect())
     }
 }
 
-/// Reads a line of `flatpak remote-ls`. Flatpak leaves out empty cells at the
-/// end of a line.
-fn read_details(line: &str) -> Option<(Ref, Details)> {
-    let mut cells = line.splitn(6, '\t');
-    let reference = Ref::parse(cells.next()?)?;
-    let commit = cells.next()?.to_string();
-    let download = bytes(cells.next()?);
-    let size = bytes(cells.next()?);
-    let runtime = cells.next().unwrap_or_default();
-    let runtime = Ref::parse(&format!("runtime/{runtime}"));
+/// Reads what the helper told of a `thing` that is on offer.
+pub(super) fn read_details(thing: &Thing) -> Option<(Ref, Details)> {
+    // Flatpak has 0 where a remote does not say it.
+    let known = |bytes: u64| Some(bytes).filter(|bytes| *bytes > 0);
     let details = Details {
-        commit,
-        download,
-        size,
-        runtime,
-        end_of_life: end_of_life(cells.next().unwrap_or_default())
+        commit: thing.commit.clone(),
+        download: thing.download.and_then(known),
+        size: known(thing.size),
+        runtime: thing.runtime.as_deref().and_then(Ref::parse),
+        end_of_life: end_of_life(thing)
     };
-    Some((reference, details))
+    Some((Ref::parse(&thing.reference)?, details))
 }
 
 /// The name of the file that keeps the catalogue of `remote`. A `+` is in no
@@ -460,7 +458,7 @@ mod tests {
         let refreshed = || {
             fake.asked()
                 .into_iter()
-                .filter(|line| line.starts_with("update"))
+                .filter(|line| line.starts_with(r#"{"catalogue""#))
                 .collect::<Vec<_>>()
         };
         // Flatpak has looked for this one just now.
@@ -474,8 +472,8 @@ mod tests {
         assert_eq!(
             refreshed(),
             [
-                "update --appstream --user flathub",
-                "update --appstream --system fedora"
+                r#"{"catalogue":{"at":"user","remote":"flathub"}}"#,
+                r#"{"catalogue":{"at":"system","remote":"fedora"}}"#
             ]
         );
         assert_eq!(
@@ -487,7 +485,7 @@ mod tests {
         assert_eq!(asked, [] as [String; 0]);
         assert_eq!(refreshed().len(), 5);
         let tomorrow = now() + FRESH + Duration::from_mins(1);
-        fake.answer("update --appstream --system", "error: Offline", 1);
+        fake.fail(r#"{"catalogue":{"at":"system""#, "Offline");
         assert_eq!(
             flatpak.refresh(&remotes, &cache, tomorrow, false),
             ["Fedora Flatpaks: Offline", "Flathub: Offline"]
@@ -507,7 +505,7 @@ mod tests {
             assert_eq!(failed, [] as [String; 0]);
             fake.asked()
                 .iter()
-                .filter(|line| line.starts_with("update"))
+                .filter(|line| line.starts_with(r#"{"catalogue""#))
                 .count()
         };
         let all = refresh();
@@ -541,6 +539,6 @@ mod tests {
         assert!(builder.end_of_life.is_some());
         let platform = of("runtime/org.gnome.Platform/x86_64/51");
         assert_eq!(platform.runtime, None);
-        assert_eq!(platform.commit, "ab12cd34ef56");
+        assert!(platform.commit.starts_with("ab12cd34ef56"));
     }
 }

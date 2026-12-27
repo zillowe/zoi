@@ -2567,6 +2567,32 @@ fn a_flatpak_that_does_not_answer_is_asked_again(cx: &mut TestAppContext) {
     assert!(!shows(&opened, cx, "flatpak-check".into()));
 }
 
+/// A Flatpak whose library is missing is neither missing nor broken.
+#[gpui_kit::test]
+fn a_missing_library_is_told_by_itself(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        let known = flatpak::Known {
+            found: flatpak::Found::NoLibrary,
+            ..flatpak::Known::default()
+        };
+        c.learn_flatpak(known.into());
+        c.show_file(radio(""), cx);
+    });
+    let Some(Dialog::Failure(failure)) = dialog(&opened, cx) else {
+        panic!("nothing is said");
+    };
+    assert_eq!(failure.title, "Flatpak's library is missing");
+    assert_eq!(opened.view(cx), View::Sources(sources::Tab::Flatpak));
+    opened.update(cx, |c, _, cx| {
+        c.dialog = None;
+        cx.notify();
+    });
+    assert!(!shows(&opened, cx, "get-flatpak".into()));
+    opened.click(cx, "flatpak-check");
+    assert_eq!(opened.actions(cx), [Action::Refresh { scope: Scope::User }]);
+}
+
 #[gpui_kit::test]
 fn the_source_of_a_runtime_is_asked_about_by_itself(cx: &mut TestAppContext) {
     let opened = open(cx);
