@@ -361,7 +361,7 @@ pub fn add_zman(lua: &Lua) -> Result<(), mlua::Error> {
 }
 
 /// Adds the `zshell` function to the Lua environment for staging shell
-/// completions.
+/// completions. Of a link, the content of the file it leads to is installed.
 ///
 /// # Errors
 ///
@@ -381,8 +381,7 @@ pub fn add_zshell(lua: &Lua) -> Result<(), mlua::Error> {
                 .to_string();
 
             let destination = format!("${{pkgstore}}/shell/{shell}/{filename}");
-            let zcp: mlua::Function = lua.globals().get("zcp")?;
-            zcp.call::<()>((source, destination.clone()))?;
+            record_copy(lua, source, destination, Some("zshell"))?;
 
             let shells_table: Table =
                 if let Ok(t) = lua.globals().get("__ZoiPackageShells") {

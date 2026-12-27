@@ -415,8 +415,9 @@ fn stage(build: &Path, code: &str) -> Result<PathBuf, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Of a license, document or page that is a link, the content is installed
-/// under the name asked for: the link would lead nowhere in the package.
+/// Of a license, document, page or completion that is a link, the content is
+/// installed under the name asked for: the link would lead nowhere in the
+/// package.
 #[cfg(unix)]
 #[test]
 fn links_are_staged_as_what_they_lead_to() {
@@ -440,24 +441,25 @@ zlicense("src/COPYING")
 zlicense("src/LICENSE", "LICENSE.demo")
 zdoc("src/README")
 zman("src/LICENSE", "7")
+zshell("src/COPYING", "bash")
 zcp("src/COPYING", "${usrroot}/copy")
 "#
     )
     .expect("staged");
-    let root = staging.join("usrroot");
     for path in [
-        "usr/share/licenses/demo/COPYING",
-        "usr/share/licenses/demo/LICENSE.demo",
-        "usr/share/doc/demo/README",
-        "usr/share/man/man7/LICENSE"
+        "usrroot/usr/share/licenses/demo/COPYING",
+        "usrroot/usr/share/licenses/demo/LICENSE.demo",
+        "usrroot/usr/share/doc/demo/README",
+        "usrroot/usr/share/man/man7/LICENSE",
+        "pkgstore/shell/bash/COPYING"
     ] {
-        let path = root.join(path);
+        let path = staging.join(path);
         assert!(!path.is_symlink(), "{}", path.display());
         assert_eq!(fs::read_to_string(&path).expect("read"), "lgpl");
     }
     // `zcp` copies a link as it is.
     assert_eq!(
-        fs::read_link(root.join("copy")).expect("a link"),
+        fs::read_link(staging.join("usrroot/copy")).expect("a link"),
         Path::new("LICENSES/LGPL.txt")
     );
 }
@@ -481,7 +483,12 @@ fn links_out_of_the_source_are_refused() {
     symlink(&secret, build.join("src/ABSOLUTE")).expect("symlink");
     symlink("UP", build.join("src/TWICE")).expect("symlink");
 
-    for by in ["zlicense", "zdoc", "zman"] {
+    for (by, more) in [
+        ("zlicense", ""),
+        ("zdoc", ""),
+        ("zman", ""),
+        ("zshell", r#", "zsh""#)
+    ] {
         for (file, why) in [
             (
                 "GONE",
@@ -492,7 +499,7 @@ fn links_out_of_the_source_are_refused() {
             ("ABSOLUTE", "which is out of the source directory"),
             ("TWICE", "which is out of the source directory")
         ] {
-            let error = stage(&build, &format!(r#"{by}("src/{file}")"#))
+            let error = stage(&build, &format!(r#"{by}("src/{file}"{more})"#))
                 .expect_err("refused");
             assert!(error.starts_with(&format!("{by}: ")), "{error}");
             assert!(error.contains(why), "{error}");

@@ -336,6 +336,7 @@ function zman(source, section) end
 --- The file is copied to ${pkgstore}/shell/{shell}/{filename} and symlinked
 --- into the user completions directory (<data-dir>/pkgs/shell/{shell}/{package}/,
 --- e.g. ~/.local/share/zoi/pkgs/shell/{shell}/{package}/ on Linux).
+--- Of a link, the content of the file it leads to is installed.
 ---@param source string Path relative to BUILD_DIR or ${pkgluadir}.
 ---@param shell string The shell name: "bash", "zsh", "fish", or "elvish".
 function zshell(source, shell) end

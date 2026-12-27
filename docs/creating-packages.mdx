@@ -517,7 +517,7 @@ The `destination` argument uses special variables to place files in the correct 
 
 #### Links in the Source
 
-`zcp` copies a symbolic link as it is, so what it leads to has to be in the package too. A license is often a link to a file that is not, such as `COPYING -> LICENSES/LGPL-2.1-or-later.txt`: since Zoi 1.40.2, `zlicense`, `zdoc` and `zman` install the content of the file a link leads to, under the name asked for. Before, the package had a link that leads nowhere. The build fails if a link leads to nothing, or out of the source directory (the `BUILD_DIR`, or your package's directory for a file from there).
+`zcp` copies a symbolic link as it is, so what it leads to has to be in the package too. A license is often a link to a file that is not, such as `COPYING -> LICENSES/LGPL-2.1-or-later.txt`: since Zoi 1.40.2, `zlicense`, `zdoc`, `zman` and `zshell` install the content of the file a link leads to, under the name asked for. Before, the package had a link that leads nowhere. The build fails if a link leads to nothing, or out of the source directory (the `BUILD_DIR`, or your package's directory for a file from there).
 
 Given a directory, `zlicense` keeps the links that work inside it and follows the others, `zman` keeps a link to a page beside it (`bar.1 -> foo.1`), and `zdoc` copies the links in it as they are.
 
