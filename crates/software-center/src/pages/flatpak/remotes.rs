@@ -349,6 +349,8 @@ impl SoftwareCenter {
         let family = zoi_core::utils::get_linux_distro_family();
         let command = family.as_deref().and_then(install_command);
         column()
+            .items_center()
+            .gap(px(18.))
             .child(empty(
                 IconName::Blocks,
                 "Flatpak is not installed",
@@ -364,6 +366,7 @@ impl SoftwareCenter {
                     "Install it in a terminal:",
                     command.to_string()
                 )
+                .items_center()
             }))
             .into_any_element()
     }
