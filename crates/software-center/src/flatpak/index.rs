@@ -48,7 +48,10 @@ pub struct Offering {
     pub installation: Installation,
     /// The applications, by what they say of themselves. Two installations
     /// with the same remote share them.
-    pub apps: Arc<Vec<Component>>
+    pub apps: Arc<Vec<Component>>,
+    /// Whether this is not from the remote, but from a file that somebody
+    /// opened.
+    pub from_file: bool
 }
 
 /// What a remote says of an application, a runtime or an add-on besides the
@@ -160,6 +163,7 @@ impl Flatpak {
             };
             shared.insert(same, Arc::clone(&apps));
             found.push(Offering {
+                from_file: false,
                 remote: remote.name.clone(),
                 installation: remote.installation.clone(),
                 apps

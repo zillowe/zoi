@@ -39,7 +39,60 @@ pub struct Repo {
     /// Where the file is from: an address or a path.
     pub source: String,
     /// The file as Flatpak gets it: with what was read, and nothing else.
-    text: String
+    text: String,
+    /// The name it is to have, when an application's file told of it.
+    suggested: Option<String>
+}
+
+/// The lines of the group `header` in `text`, or `None` without one. The last
+/// of two for the same counts, as for Flatpak.
+pub(super) fn group<'a>(
+    text: &'a str,
+    header: &str
+) -> Option<BTreeMap<&'a str, &'a str>> {
+    let mut lines = text.lines().map(str::trim);
+    lines.find(|line| *line == header)?;
+    Some(
+        lines
+            .take_while(|line| !line.starts_with('['))
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect()
+    )
+}
+
+/// What is read from `from`, unless that is too large to be such a file.
+fn take(from: impl std::io::Read) -> Result<String> {
+    let mut bytes = Vec::new();
+    from.take(MOST + 1).read_to_end(&mut bytes)?;
+    // A whole application says so at its start.
+    if u64::try_from(bytes.len())? > MOST && !bytes.starts_with(b"flatpak\0") {
+        bail!("This is no file for Flatpak.");
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Fetches the file at `address`.
+///
+/// # Errors
+///
+/// Returns why there is none.
+pub(super) fn fetch(address: &str) -> Result<String> {
+    let response = crate::pictures::client()?
+        .get(address)
+        .send()?
+        .error_for_status()?;
+    take(response)
+}
+
+/// Reads the file at `path`.
+///
+/// # Errors
+///
+/// Returns why it cannot be read.
+pub(super) fn open(path: &std::path::Path) -> Result<String> {
+    take(std::fs::File::open(path)?)
 }
 
 impl Repo {
@@ -59,17 +112,8 @@ impl Repo {
     /// Returns an error if it is no such file, is not reached over HTTPS, or
     /// has no key: nobody could tell then who made what the remote offers.
     pub fn read(text: &str, source: &str) -> Result<Self> {
-        let mut lines = text.lines().map(str::trim);
-        lines
-            .find(|line| *line == "[Flatpak Repo]")
+        let values = group(text, "[Flatpak Repo]")
             .context("This is no file for a Flatpak source.")?;
-        // The last one counts, as for Flatpak.
-        let values: BTreeMap<&str, &str> = lines
-            .take_while(|line| !line.starts_with('['))
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split_once('='))
-            .map(|(key, value)| (key.trim(), value.trim()))
-            .collect();
         let of = |key: &str| values.get(key).copied().unwrap_or_default();
         ensure!(
             matches!(of("Version"), "" | "1"),
@@ -112,40 +156,53 @@ impl Repo {
             about: about.unwrap_or_default(),
             keys,
             source: source.to_string(),
-            text: kept
+            text: kept,
+            suggested: None
         })
     }
 
-    /// Fetches the file at `address`.
+    /// The remote that the file of an application tells of in `values`, to
+    /// be called `name`. That is Flathub itself, if it has its address and
+    /// key.
     ///
     /// # Errors
     ///
-    /// Returns why there is none, or what [`Self::read`] returns.
-    pub fn fetch(address: &str) -> Result<Self> {
-        let response = crate::pictures::client()?
-            .get(address)
-            .send()?
-            .error_for_status()?;
-        Self::take(response, address)
-    }
-
-    /// Reads the file at `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns why it cannot be read, or what [`Self::read`] returns.
-    pub fn open(path: &std::path::Path) -> Result<Self> {
-        Self::take(std::fs::File::open(path)?, &path.to_string_lossy())
-    }
-
-    /// Reads it from `from`, unless that is too large to be one.
-    fn take(from: impl std::io::Read, source: &str) -> Result<Self> {
-        let mut bytes = Vec::new();
-        from.take(MOST + 1).read_to_end(&mut bytes)?;
-        if u64::try_from(bytes.len())? > MOST {
-            bail!("This is no file for a Flatpak source.");
+    /// Returns what [`Self::read`] returns.
+    pub(super) fn of_ref(
+        values: &BTreeMap<&str, &str>,
+        source: &str,
+        name: String
+    ) -> Result<Self> {
+        let mut text = String::from("[Flatpak Repo]\n");
+        for key in [
+            "Url",
+            "GPGKey",
+            "DeploySideloadCollectionID",
+            "DeployCollectionID",
+            "CollectionID"
+        ] {
+            if let Some(value) = values.get(key) {
+                text = format!("{text}{key}={value}\n");
+            }
         }
-        Self::read(&String::from_utf8_lossy(&bytes), source)
+        // The title in there is that of the application.
+        let url = values.get("Url").copied().unwrap_or_default();
+        let host = url.split('/').nth(2).unwrap_or(url);
+        text = format!("{text}Title={host}\n");
+        let repo = Self::read(&text, source)?;
+        if repo.is_flathub() {
+            return Self::flathub();
+        }
+        Ok(Self {
+            suggested: Some(name),
+            ..repo
+        })
+    }
+
+    /// Whether it has a file of its own, which Flatpak can be given.
+    #[must_use]
+    pub fn has_file(&self) -> bool {
+        self.suggested.is_none()
     }
 
     /// The file as Flatpak gets it.
@@ -172,7 +229,9 @@ impl Repo {
     pub fn name(&self, taken: &[&str]) -> String {
         let file = self.source.split(['?', '#']).next().unwrap_or_default();
         let file = file.rsplit('/').next().unwrap_or_default();
-        let stem = file.strip_suffix(".flatpakrepo").unwrap_or(file);
+        let stem = self.suggested.as_deref().unwrap_or_else(|| {
+            file.strip_suffix(".flatpakrepo").unwrap_or(file)
+        });
         let name: String = stem
             .chars()
             .map(|c| {

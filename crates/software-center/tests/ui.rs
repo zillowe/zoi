@@ -17,6 +17,7 @@ use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::asks::Asked;
 use zoi_software_center::config::Config;
+use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::permissions::Sandbox;
 use zoi_software_center::flatpak::terms::Changed;
 use zoi_software_center::flatpak::updates::{Wanted, runtimes};
@@ -2373,6 +2374,134 @@ fn a_remote_in_use_is_only_turned_off(cx: &mut TestAppContext) {
             "flatpak remote-delete --system flathub"
         ]
     );
+}
+
+/// A file that names Radio, with `more` in it, opened from the disk.
+fn radio(more: &str) -> File {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("Radio.flatpakref");
+    std::fs::write(&path, testing::flatpakref(more)).expect("a file");
+    File::open(&Link::File(path)).expect("it can be opened")
+}
+
+/// The dialog that is open.
+fn dialog(opened: &Opened, cx: &mut TestAppContext) -> Option<Dialog> {
+    opened.read(cx, |c| c.dialog.clone())
+}
+
+#[gpui_kit::test]
+fn a_file_asks_for_its_source_and_then_for_itself(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    // It waits until Flatpak was looked at.
+    opened.update(cx, |c, _, cx| c.show_file(radio("Branch=stable"), cx));
+    assert_eq!(dialog(&opened, cx), None);
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.go_on_after_reading(cx);
+    });
+    let is_remote = |dialog| matches!(dialog, Some(Dialog::Remote { .. }));
+    assert!(is_remote(dialog(&opened, cx)));
+    // Flatpak being read again does not answer it.
+    opened.update(cx, |c, _, cx| c.go_on_after_reading(cx));
+    assert!(is_remote(dialog(&opened, cx)));
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    let [Action::Flatpak(order)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(order.change.remote(), Some("org.example.Radio-origin"));
+    assert_eq!(dialog(&opened, cx), None);
+
+    opened.update(cx, |c, _, cx| {
+        // What was read while it is being added does not have it.
+        c.go_on_after_reading(cx);
+        c.finish(Ok(Vec::new()), cx);
+        // What Zoi has is read first, when the new remote is not known.
+        c.go_on_opening(cx);
+    });
+    assert_eq!(dialog(&opened, cx), None);
+    opened.update(cx, |c, _, cx| {
+        let mut known = testing::flatpak_with(|_| true);
+        known.state.remotes.push(testing::radio_remote());
+        c.learn_flatpak(known.into());
+        c.go_on_after_reading(cx);
+    });
+    let source = "flatpak:org.example.Radio".to_string();
+    assert_eq!(opened.view(cx), View::Details(source.clone()));
+    let Some(Dialog::Flatpak { source: of, change }) = dialog(&opened, cx)
+    else {
+        panic!("it is not asked about");
+    };
+    assert_eq!(of, source);
+    assert!(matches!(
+        change,
+        flatpak::Change::Install { remote, to: Installation::User, .. }
+            if remote == "org.example.Radio-origin"
+    ));
+    // Nobody knows yet what it may do.
+    assert_eq!(opened.read(cx, |c| c.coming.clone()), Some(Load::Loading));
+    assert!(shows(&opened, cx, "install-sheet".into()));
+}
+
+#[gpui_kit::test]
+fn a_source_that_is_not_wanted_ends_it(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.show_file(radio(""), cx);
+    });
+    opened.click(cx, "cancel");
+    opened.update(cx, |c, _, cx| c.go_on_after_reading(cx));
+    assert_eq!(dialog(&opened, cx), None);
+    assert!(opened.read(cx, |c| c.opening.is_none()));
+
+    // One that could not be added ends it too.
+    opened.update(cx, |c, _, cx| c.show_file(radio(""), cx));
+    opened.click(cx, "confirm");
+    opened.update(cx, |c, _, cx| c.finish(Err(anyhow!("no network")), cx));
+    assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
+    assert!(opened.read(cx, |c| c.opening.is_none()));
+}
+
+#[gpui_kit::test]
+fn the_source_of_a_runtime_is_asked_about_by_itself(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        let mut known = testing::flatpak_with(|_| false);
+        known.state.remotes.push(testing::radio_remote());
+        c.learn_flatpak(known.into());
+        let runtime = flatpak::repo::FLATHUB_SOURCE;
+        c.show_file(radio(&format!("RuntimeRepo={runtime}")), cx);
+    });
+    let Some(Dialog::Remote { repo, to, .. }) = dialog(&opened, cx) else {
+        panic!("it is not asked about");
+    };
+    assert!(repo.is_flathub());
+    // It is of use only where the application goes.
+    assert_eq!(to, Installation::User);
+    assert!(!shows(&opened, cx, tab("scope", "1")));
+    opened.click(cx, "without");
+    assert!(matches!(dialog(&opened, cx), Some(Dialog::Flatpak { .. })));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
+#[gpui_kit::test]
+fn a_link_leads_to_an_application(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.open_link(Link::read("appstream://org.example.blanket.desktop"), cx);
+        testing::add_flatpak(c, None);
+        cx.notify();
+    });
+    let blanket = View::Details("flatpak:org.example.Blanket".to_string());
+    assert_eq!(opened.view(cx), blanket);
+    opened.update(cx, |c, _, cx| {
+        c.open_link(Link::read("appstream:org.example.Nothing"), cx);
+        testing::add_flatpak(c, None);
+        cx.notify();
+    });
+    assert_eq!(opened.view(cx), blanket);
+    assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
 }
 
 #[gpui_kit::test]

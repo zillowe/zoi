@@ -15,7 +15,7 @@ pub const PREFIX: &str = "flatpak:";
 
 /// An ID as it is compared: some have capitals or `.desktop` in only one of
 /// the two.
-fn plain(id: &str) -> String {
+pub(crate) fn plain(id: &str) -> String {
     let id = id.to_lowercase();
     id.strip_suffix(".desktop").unwrap_or(&id).to_string()
 }
@@ -212,6 +212,7 @@ mod tests {
             .collect();
         Known {
             offerings: vec![Offering {
+                from_file: false,
                 remote: "flathub".to_string(),
                 installation: Installation::User,
                 apps: apps.into()

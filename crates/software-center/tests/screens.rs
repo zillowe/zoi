@@ -35,7 +35,7 @@ use zoi_software_center::pages::{history, maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::{self, Knowledge};
-use zoi_software_center::{ASSETS, flatpak, testing, theme};
+use zoi_software_center::{ASSETS, flatpak, opening, testing, theme};
 
 /// The output of a task already run to completion.
 fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
@@ -628,6 +628,40 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         if let Ok(repo) = flatpak::repo::Repo::flathub() {
             c.ask_about_remote(repo, cx);
         }
+    });
+    shots.shot("09g-file-source", wide, |c, window, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.go_top(View::Discover, window, cx);
+        let text = testing::flatpakref("Branch=stable");
+        if let Ok(file) = flatpak::links::File::read(&text, "Radio.flatpakref")
+        {
+            c.show_file(file, cx);
+        }
+    });
+    shots.shot("09h-file-runtime", wide, |c, window, cx| {
+        let mut known = testing::flatpak_with(|_| false);
+        known.state.remotes.push(testing::radio_remote());
+        c.learn_flatpak(known.into());
+        c.go_top(View::Discover, window, cx);
+        if let Ok(repo) = flatpak::repo::Repo::flathub() {
+            let purpose = opening::Purpose {
+                title: "Radio".to_string(),
+                runtime: Some(flatpak::Installation::User)
+            };
+            c.ask_about_remote_for(repo, Some(purpose), cx);
+        }
+    });
+    shots.shot("09i-file-install", wide, |c, window, cx| {
+        let mut known = testing::flatpak_with(|_| true);
+        known.state.remotes.push(testing::radio_remote());
+        c.learn_flatpak(known.into());
+        c.go_top(View::Discover, window, cx);
+        let text = testing::flatpakref("Branch=stable");
+        if let Ok(file) = flatpak::links::File::read(&text, "Radio.flatpakref")
+        {
+            c.show_file(file, cx);
+        }
+        c.coming = Some(Load::Ready(testing::coming(true)));
     });
     shots.shot("10-settings", wide, |c, window, cx| {
         c.go_top(View::Settings, window, cx);

@@ -270,6 +270,22 @@ impl Catalogue {
             })
     }
 
+    /// The application with the ID `id`, or else one that says it goes by
+    /// that.
+    #[must_use]
+    pub fn with_id(&self, id: &str) -> Option<&Software> {
+        let id = same::plain(id);
+        let is_it = |other: &String| same::plain(other) == id;
+        let all = &self.software;
+        all.iter()
+            .find(|s| {
+                s.app_id.as_ref().is_some_and(is_it)
+                    || s.flatpaks.iter().any(|o| is_it(&o.reference.id))
+                    || s.copies.iter().any(|c| is_it(&c.installed.reference.id))
+            })
+            .or_else(|| all.iter().find(|s| s.provides.iter().any(is_it)))
+    }
+
     /// What passes `filter`: what Zoi has first, and there those with an
     /// icon.
     #[must_use]

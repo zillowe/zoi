@@ -23,6 +23,7 @@ pub mod model;
 pub mod moving;
 #[cfg(target_os = "linux")]
 pub mod notify;
+pub mod opening;
 pub mod pages;
 pub mod palette;
 pub mod pictures;
@@ -107,7 +108,9 @@ pub const ASSETS: napled::MoreAssets<CenterIcons> =
 #[derive(Parser, Debug, Clone)]
 #[command(name = "zoi-software-center", version, about, long_about = None)]
 pub struct Args {
-    /// A package to show, as repository/name or name
+    /// What to show: a package, as repository/name or name; since Zoi 1.40.2
+    /// also a .flatpakref or .flatpakrepo file, the address of one, or a
+    /// link to an application (appstream:ID)
     #[arg(value_name = "PACKAGE")]
     pub package: Option<String>,
 
@@ -196,7 +199,10 @@ pub fn run(args: &Args) -> Result<()> {
                 if args.updates {
                     center.go_top(app::View::Updates, window, cx);
                 }
-                center.wanted = args.package;
+                if let Some(package) = &args.package {
+                    let link = flatpak::links::Link::read(package);
+                    center.open_link(link, cx);
+                }
                 center
             })
         })
@@ -216,6 +222,26 @@ mod tests {
     use std::path::Path;
 
     use gpui_kit::AssetSource as _;
+
+    /// What it opens is given to it, and it can open what it says.
+    #[test]
+    fn the_desktop_entry_opens_files_and_links() {
+        let entry = include_str!("../data/org.zillowe.SoftwareCenter.desktop");
+        assert!(entry.contains("\nExec=zoi-software-center %u\n"));
+        let types = entry
+            .lines()
+            .find_map(|line| line.strip_prefix("MimeType="))
+            .expect("the types");
+        assert_eq!(
+            types.split_terminator(';').collect::<Vec<_>>(),
+            [
+                "application/vnd.flatpak.ref",
+                "application/vnd.flatpak.repo",
+                "x-scheme-handler/flatpak+https",
+                "x-scheme-handler/appstream"
+            ]
+        );
+    }
 
     /// One that is missing is an empty space, which nothing else tells.
     #[test]

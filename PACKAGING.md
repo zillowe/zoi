@@ -224,9 +224,12 @@ user can still turn it off. Do not where something else tells of updates, as
 Discover and GNOME Software do.
 
 The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
-entry must keep that name. The window's name, its logo, the featured
-applications and the front page's rows are the distribution's: ship them as
-`/usr/share/zoi-software-center/config.yaml`
+entry must keep that name. Since Zoi 1.40.2 the entry also opens `.flatpakref`
+and `.flatpakrepo` files, and `flatpak+https:` and `appstream:` links. Where
+another program opens them too, such as Discover or GNOME Software, a
+distribution chooses the default in `mimeapps.list`. The window's name, its
+logo, the featured applications and the front page's rows are the
+distribution's: ship them as `/usr/share/zoi-software-center/config.yaml`
 (`crates/software-center/data/config.example.yaml` explains every setting).
 
 At run time it needs:

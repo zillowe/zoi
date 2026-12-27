@@ -15,6 +15,7 @@ use crate::app::{Dialog, SoftwareCenter, View};
 use crate::flatpak::repo::Repo;
 use crate::flatpak::{Change, Found, Installation, Remote};
 use crate::model::Action;
+use crate::opening::Purpose;
 use crate::pages::dialogs::{buttons, sheet};
 use crate::pages::setup::setting;
 use crate::pages::{empty, loading};
@@ -78,7 +79,17 @@ impl SoftwareCenter {
     /// Asks whether the remote `repo` tells of is to be used, or says why it
     /// cannot be.
     pub fn ask_about_remote(&mut self, repo: Repo, cx: &mut Context<Self>) {
-        let places = self.places_for(&repo);
+        self.ask_about_remote_for(repo, None, cx);
+    }
+
+    /// The same, for the `purpose` of something that needs it.
+    pub fn ask_about_remote_for(
+        &mut self,
+        repo: Repo,
+        purpose: Option<Purpose>,
+        cx: &mut Context<Self>
+    ) {
+        let places = self.places_for(&repo, purpose.as_ref());
         let preferred = places
             .iter()
             .find(|place| place.scope() == self.settings.scope)
@@ -96,7 +107,8 @@ impl SoftwareCenter {
                 Dialog::Remote {
                     name: repo.name(&names),
                     repo: Box::new(repo),
-                    to
+                    to,
+                    purpose
                 }
             }
             None => Dialog::Failure(crate::failure::Failure::new(
@@ -107,13 +119,20 @@ impl SoftwareCenter {
         self.show_over(dialog, cx);
     }
 
-    /// Where the remote that `repo` tells of is not set up yet.
-    fn places_for(&self, repo: &Repo) -> Vec<Installation> {
+    /// Where the remote that `repo` tells of is not set up yet, and would be
+    /// of use for `purpose`.
+    fn places_for(
+        &self,
+        repo: &Repo,
+        purpose: Option<&Purpose>
+    ) -> Vec<Installation> {
+        let only = purpose.and_then(|purpose| purpose.runtime.as_ref());
         let Some(flatpak) = self.flatpak.found.ready() else {
             return Vec::new();
         };
         flatpak
             .installations()
+            .filter(|place| only.is_none_or(|only| only == *place))
             .filter(|place| {
                 !self.flatpak.state.remotes.iter().any(|remote| {
                     remote.installation == **place && repo.is_at(&remote.url)
@@ -143,10 +162,11 @@ impl SoftwareCenter {
         repo: &Repo,
         name: &str,
         to: &Installation,
+        purpose: Option<&Purpose>,
         cx: &mut Context<Self>
     ) -> AnyElement {
         let title = format!("Use {}?", repo.title);
-        let places = self.places_for(repo);
+        let places = self.places_for(repo, purpose);
         let choices = places.clone();
         let radios = places
             .iter()
@@ -182,7 +202,25 @@ impl SoftwareCenter {
             repo: Box::new(repo.clone()),
             to: to.clone()
         };
-        let command = change.command_line();
+        // Flatpak has no command for the remote in an application's file.
+        let command = repo.has_file().then(|| change.command_line());
+        let spaced = command.is_none();
+        let why = purpose.map(|purpose| {
+            let title = &purpose.title;
+            let says = if purpose.runtime.is_some() {
+                format!(
+                    "{title} may need a runtime from this source, unless that \
+                     is here already"
+                )
+            } else {
+                format!(
+                    "{title} is from this source. You are asked about {title} \
+                     next"
+                )
+            };
+            told(IconName::Package, false, says)
+        });
+        let can_skip = purpose.is_some_and(|p| p.runtime.is_some());
         let keys = repo.keys.iter().map(|key| {
             told(
                 IconName::KeyRound,
@@ -194,13 +232,15 @@ impl SoftwareCenter {
             .id("remote-sheet")
             .role(Role::Dialog)
             .aria_label(SharedString::from(title.clone()))
-            .child(heading(title, 19.))
-            .child(
-                text(repo.about.clone(), 14.5, theme::muted_foreground())
-                    .mt(px(8.))
-                    .mb(px(12.))
-                    .line_clamp(3)
-            )
+            .child(heading(title, 19.).mb(px(12.)))
+            .when(!repo.about.is_empty(), |sheet| {
+                sheet.child(
+                    text(repo.about.clone(), 14.5, theme::muted_foreground())
+                        .mt(px(-4.))
+                        .mb(px(12.))
+                        .line_clamp(3)
+                )
+            })
             .child(radios)
             .child(
                 column()
@@ -208,6 +248,7 @@ impl SoftwareCenter {
                     .flex_shrink_0()
                     .max_h(px(220.))
                     .overflow_y_scroll()
+                    .children(why)
                     .child(who)
                     .child(told(IconName::Globe, false, repo.url.clone()))
                     .children(keys)
@@ -219,19 +260,25 @@ impl SoftwareCenter {
                             .to_string()
                     ))
             )
-            .child(Self::render_command(command, cx))
+            .children(command.map(|line| Self::render_command(line, cx)))
             .child(
                 buttons()
+                    .when(spaced, |buttons| buttons.mt(px(20.)))
                     .child(button("cancel", "Cancel", Look::Plain).on_click(
                         cx.listener(|this, _, _, cx| this.close_dialog(cx))
                     ))
+                    .when(can_skip, |buttons| {
+                        buttons.child(
+                            button("without", "Go on without it", Look::Plain)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.go_without_remote(cx);
+                                }))
+                        )
+                    })
                     .child(
                         button("confirm", "Use it", Look::Primary).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.start(
-                                    Action::Flatpak(change.clone().into()),
-                                    cx
-                                );
+                                this.use_remote(change.clone(), cx);
                             })
                         )
                     )

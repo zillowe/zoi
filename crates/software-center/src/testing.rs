@@ -360,6 +360,7 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         offerings: both
             .iter()
             .map(|installation| Offering {
+                from_file: false,
                 remote: "flathub".to_string(),
                 installation: installation.clone(),
                 apps: std::sync::Arc::clone(&apps)
@@ -559,6 +560,7 @@ pub fn many_flatpaks(count: usize) -> Known {
         .collect();
     Known {
         offerings: vec![Offering {
+            from_file: false,
             remote: "flathub".to_string(),
             installation: Installation::User,
             apps: apps.into()
@@ -571,6 +573,41 @@ pub fn many_flatpaks(count: usize) -> Known {
 #[must_use]
 pub fn merged() -> Catalogue {
     Catalogue::new(same::merge(software(None), &flatpaks(None)))
+}
+
+/// A file that names an application of a source nobody has, with `more` in
+/// it, which counts before the rest.
+///
+/// # Panics
+///
+/// Panics if Flathub's file, whose key it has, is broken.
+#[must_use]
+pub fn flatpakref(more: &str) -> String {
+    let flathub = crate::flatpak::repo::Repo::flathub().expect("flathub");
+    let key = flathub
+        .text()
+        .lines()
+        .find(|line| line.starts_with("GPGKey="))
+        .expect("a key");
+    format!(
+        "[Flatpak Ref]\nTitle=Radio\nName=org.example.Radio\n\
+         Url=https://apps.example.org/repo/\n{key}\n{more}\n"
+    )
+}
+
+/// The remote in that file, as Flatpak lists it for the user.
+#[must_use]
+pub fn radio_remote() -> Remote {
+    Remote {
+        name: "org.example.Radio-origin".to_string(),
+        title: "apps.example.org".to_string(),
+        url: "https://apps.example.org/repo/".to_string(),
+        installation: Installation::User,
+        enabled: true,
+        hidden: false,
+        signed: true,
+        oci: false
+    }
 }
 
 /// Gives `center` the made-up Flatpak, its pictures in `pictures`.

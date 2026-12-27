@@ -106,7 +106,13 @@ impl Remote {
     /// Whether it is Flathub itself.
     #[must_use]
     pub fn is_flathub(&self) -> bool {
-        self.signed && self.url.trim_end_matches('/') == FLATHUB
+        self.signed && self.is_at(FLATHUB)
+    }
+
+    /// Whether it is the one at `url`.
+    #[must_use]
+    pub fn is_at(&self, url: &str) -> bool {
+        self.url.trim_end_matches('/') == url.trim_end_matches('/')
     }
 }
 
@@ -349,7 +355,9 @@ impl Known {
                     version: about.version.clone(),
                     license: about.license.clone(),
                     verified: remote
-                        .is_some_and(Remote::is_flathub)
+                        .is_some_and(|remote| {
+                            remote.is_flathub() && !offering.from_file
+                        })
                         .then_some(about.verified),
                     reference
                 };

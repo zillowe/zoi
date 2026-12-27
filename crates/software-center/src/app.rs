@@ -21,6 +21,7 @@ use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
+use crate::flatpak::links::{Link, Wish};
 use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::repo::Repo;
 use crate::flatpak::updates::{Want, Wanted};
@@ -33,12 +34,13 @@ use crate::model::{
     Action, Category, Change, Choices, HeldBack, Kind, NewZoi, Purpose,
     Software, Task, Update
 };
+use crate::opening::{self, APPSTREAM, Opening};
 use crate::pages::review::listed;
 use crate::pages::settings::set_up_terminal;
 use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
 use crate::plan::Planned;
-use crate::process::{Cancelled, Said, Stopper};
+use crate::process::{Cancelled, Said, Stopper, plain};
 use crate::questions::{self, Question};
 use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
@@ -186,7 +188,9 @@ pub enum Dialog {
         /// Its name here.
         name: String,
         /// Whom it is for.
-        to: flatpak::Installation
+        to: flatpak::Installation,
+        /// What needs it, when it is not added for its own sake.
+        purpose: Option<opening::Purpose>
     },
     /// Flatpak's updates want more than before. Nothing was changed.
     Wanted {
@@ -312,6 +316,17 @@ impl Job {
     #[must_use]
     pub fn changes(&self) -> bool {
         !self.action.only_reads()
+    }
+
+    /// Whether it adds a remote to Flatpak.
+    fn adds_remote(&self) -> bool {
+        matches!(
+            &self.action,
+            Action::Flatpak(Order {
+                change: flatpak::Change::AddRemote { .. },
+                ..
+            })
+        )
     }
 
     /// Takes in what Zoi says about it.
@@ -510,6 +525,10 @@ pub struct SoftwareCenter {
     looked: usize,
     /// A package to show as soon as it is known.
     pub wanted: Option<String>,
+    /// A file that was opened, until what it names is shown.
+    pub opening: Option<Opening>,
+    /// The application that the last one named.
+    pub brought: Option<Wish>,
     /// What the configuration files say.
     pub personal: Personal,
     /// What else the pages show.
@@ -627,6 +646,8 @@ impl SoftwareCenter {
             switching: false,
             looked: 0,
             wanted: None,
+            opening: None,
+            brought: None,
             personal: Personal::default(),
             reads: Reads::default(),
             inside: None,
@@ -819,6 +840,7 @@ impl SoftwareCenter {
                         }
                     }
                 }
+                this.go_on_opening(cx);
                 this.look_inside(cx);
                 // Not before: the packages can be shown without them.
                 this.fetch_catalogues(cx);
@@ -906,6 +928,7 @@ impl SoftwareCenter {
                 let details = this.flatpak.details.clone();
                 let known = Arc::new(Known { details, ..known });
                 this.learn_flatpak(Arc::clone(&known));
+                this.go_on_after_reading(cx);
                 this.asking = known.found.ready().is_some();
                 cx.notify();
                 Some(known)
@@ -974,20 +997,42 @@ impl SoftwareCenter {
     }
 
     /// Makes one catalogue of what Zoi and Flatpak have.
-    fn list_all(&mut self) {
-        let software = same::merge(self.own.to_vec(), &self.flatpak);
+    pub(crate) fn list_all(&mut self) {
+        let own = self.own.to_vec();
+        let software = match &self.brought {
+            Some(wish) => {
+                same::merge(own, &Known::clone(&self.flatpak).with(wish))
+            }
+            None => same::merge(own, &self.flatpak)
+        };
         let catalogue = Catalogue::new(software);
         let found = self
             .wanted
             .as_ref()
-            .and_then(|name| catalogue.named(name).map(|s| s.source.clone()));
+            .and_then(|name| match name.strip_prefix(APPSTREAM) {
+                Some(id) => catalogue.with_id(id),
+                None => catalogue.named(name)
+            })
+            .map(|software| software.source.clone());
         if let Some(source) = found {
             self.wanted = None;
             let from = std::mem::replace(&mut self.view, View::Details(source));
             self.back.push(from);
         } else if self.flatpak_read {
             // Neither has it.
-            self.wanted = None;
+            let wanted = self.wanted.take();
+            if let Some(id) =
+                wanted.as_deref().and_then(|w| w.strip_prefix(APPSTREAM))
+            {
+                self.over(Dialog::Failure(Failure::new(
+                    "This application was not found",
+                    format!(
+                        "None of your sources has {}, or its list was not \
+                         fetched yet.",
+                        plain(id)
+                    )
+                )));
+            }
         }
         self.catalogue = Load::Ready(catalogue);
     }
@@ -1627,7 +1672,7 @@ impl SoftwareCenter {
                 match questions::address(only) {
                     Ok(address) => {
                         self.close_dialog(cx);
-                        self.look_at_remote(move || Repo::fetch(&address), cx);
+                        self.open_file(Link::Address(address), cx);
                         return;
                     }
                     Err(e) => Err(e)
@@ -1676,37 +1721,8 @@ impl SoftwareCenter {
         .detach();
     }
 
-    /// Reads the file of a remote with `read`, and asks whether to use it.
-    fn look_at_remote(
-        &mut self,
-        read: impl FnOnce() -> Result<Repo> + Send + 'static,
-        cx: &mut Context<Self>
-    ) {
-        if !self.options.live {
-            return;
-        }
-        self.fetching = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let repo = cx.background_spawn(async move { read() }).await;
-            let _ = this.update(cx, |this, cx| {
-                this.fetching = false;
-                match repo {
-                    Ok(repo) => this.ask_about_remote(repo, cx),
-                    Err(e) => this.show_over(
-                        Dialog::Failure(Failure::new(
-                            "This source cannot be added",
-                            format!("{e:#}")
-                        )),
-                        cx
-                    )
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Lets the file of a remote be chosen, and asks whether to use it.
+    /// Lets the file of a remote or an application be chosen, and asks about
+    /// what it names.
     pub fn choose_remote(&mut self, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1735,7 +1751,7 @@ impl SoftwareCenter {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.look_at_remote(move || Repo::open(&path), cx);
+                this.open_file(Link::File(path), cx);
             });
         })
         .detach();
@@ -1783,6 +1799,12 @@ impl SoftwareCenter {
     pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             self.placed = false;
+        }
+        if let Some(Dialog::Remote {
+            purpose: Some(_), ..
+        }) = &self.dialog
+        {
+            self.opening = None;
         }
         self.dialog = self.later.pop_front();
         self.look_at(cx);
@@ -2150,6 +2172,9 @@ impl SoftwareCenter {
         self.working = false;
         let job = self.jobs.pop_front();
         let changed = job.as_ref().is_some_and(Job::changes);
+        if job.as_ref().is_some_and(Job::adds_remote) {
+            self.opening = None;
+        }
         if let Some(job) = job
             && job.progress.changed
             && matches!(job.action, Action::Flatpak(_))
@@ -2179,6 +2204,9 @@ impl SoftwareCenter {
             match outcome {
                 Ok(printed) => self.done(job, printed),
                 Err(error) => {
+                    if job.adds_remote() {
+                        self.opening = None;
+                    }
                     let dialog = Self::about_error(job, error);
                     self.over(dialog);
                 }

@@ -371,8 +371,11 @@ impl SoftwareCenter {
                 }))
                 .into_any_element()
         };
-        let mut facts =
-            vec![Self::fact("Version", plain(software.version.clone()))];
+        let mut facts = Vec::new();
+        // The file of a Flatpak does not tell it.
+        if !software.version.is_empty() {
+            facts.push(Self::fact("Version", plain(software.version.clone())));
+        }
         for copy in &software.installed {
             if copy.version != software.version {
                 facts.push(Self::fact(
