@@ -1,23 +1,90 @@
 //! What Flatpak has of an application, on its page: who offers it, whether
 //! that is who makes it, and the copies that are installed.
 
+mod review;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString,
-    Styled, px
+    Anchor, AnyElement, Context, ElementId, Hsla, IntoElement, ParentElement,
+    SharedString, Styled, Window, px
 };
 use napled::Size;
+use napled::menu::{DropdownMenu as _, PopupMenuItem};
 use zoi_core::types::Scope;
 
-use crate::app::SoftwareCenter;
+use crate::app::{Dialog, SoftwareCenter};
 use crate::flatpak::{Change, Offer, OnDisk};
 use crate::model::Software;
 use crate::pages::setup::setting;
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, list, size, terminal_note, text
+    Look, button, column, heading, list, row, size, terminal_note, text
 };
+
+/// A way to install something.
+#[derive(Debug, Clone)]
+pub struct Way {
+    /// Where it comes from, for people.
+    pub title: String,
+    /// Its version and size there.
+    pub about: String,
+    /// What sets it apart from the others, when that is known.
+    pub says: Option<&'static str>,
+    /// The question that is asked first.
+    pub dialog: Dialog
+}
+
+impl Way {
+    /// Whether `dialog` asks about it, whoever it is installed for.
+    fn is(&self, dialog: &Dialog) -> bool {
+        review::is_same_way(&self.dialog, dialog)
+    }
+
+    /// Its row in a menu.
+    fn item(&self) -> PopupMenuItem {
+        let (line, says) = (self.line(), self.says);
+        let label =
+            says.map_or_else(|| line.clone(), |says| format!("{line}. {says}"));
+        PopupMenuItem::element(move |_, _| {
+            column()
+                .py(px(5.))
+                .child(text(line.clone(), 14., theme::foreground()))
+                .children(
+                    says.map(|says| {
+                        text(says, 12.5, theme::muted_foreground())
+                    })
+                )
+        })
+        .accessibility_label(label)
+    }
+
+    /// Its line in a menu.
+    fn line(&self) -> String {
+        if self.about.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{}: {}", self.title, self.about)
+        }
+    }
+}
+
+/// A version and a size, as far as they are known.
+fn in_short(version: &str, download: Option<String>) -> String {
+    let version = Some(version.to_string()).filter(|v| !v.is_empty());
+    let parts: Vec<String> = version.into_iter().chain(download).collect();
+    parts.join(", ")
+}
+
+/// The name of who offers `offer`, with the branch when it is not the usual
+/// one.
+fn title_of(offer: &Offer) -> String {
+    if offer.reference.branch == "stable" {
+        offer.title.clone()
+    } else {
+        format!("{} ({})", offer.title, offer.reference.branch)
+    }
+}
 
 /// The remote that `software` is from, for people.
 pub fn remote_of(software: &Software) -> String {
@@ -186,35 +253,195 @@ fn installed(copy: &OnDisk) -> String {
 }
 
 impl SoftwareCenter {
-    /// The button beside the name of what only Flatpak has.
+    /// The ways to install `software` that are left, the best first: each
+    /// goes to whom the settings prefer, where that is possible.
+    #[must_use]
+    pub fn ways(&self, software: &Software) -> Vec<Way> {
+        let preferred = self.settings.scope;
+        let mut ways = Vec::new();
+        let scopes = software.offered_scopes();
+        let scope = scopes
+            .iter()
+            .find(|scope| **scope == preferred)
+            .or_else(|| scopes.first());
+        if let Some(scope) =
+            scope.filter(|_| !software.is_flatpak() && !software.is_installed())
+        {
+            ways.push(Way {
+                title: "Zoi".to_string(),
+                about: in_short(
+                    &software.version,
+                    software.download_size.map(size)
+                ),
+                says: Some(if self.personal.managed {
+                    "Part of your system's packages"
+                } else {
+                    "Runs without a sandbox"
+                }),
+                dialog: Dialog::Install {
+                    source: software.source.clone(),
+                    scope: *scope
+                }
+            });
+        }
+        let offers: Vec<Offer> = software.free_offers().cloned().collect();
+        for (first, _) in by_remote(&offers) {
+            let is_same = |offer: &&Offer| {
+                offer.remote == first.remote
+                    && offer.reference == first.reference
+            };
+            let offer = offers
+                .iter()
+                .filter(is_same)
+                .find(|offer| offer.installation.scope() == preferred)
+                .unwrap_or(first);
+            let download = offer.details.as_ref().and_then(|d| d.download);
+            ways.push(Way {
+                title: title_of(offer),
+                about: in_short(
+                    offer.version.as_deref().unwrap_or_default(),
+                    download.map(|bytes| format!("about {}", size(bytes)))
+                ),
+                says: self
+                    .sandboxed
+                    .get(&(offer.remote.clone(), offer.reference.clone()))
+                    .map(|is_one| {
+                        if *is_one {
+                            "Runs in a sandbox"
+                        } else {
+                            "Can reach far beyond its sandbox"
+                        }
+                    }),
+                dialog: Dialog::Flatpak {
+                    source: software.source.clone(),
+                    change: offer.install()
+                }
+            });
+        }
+        ways
+    }
+
+    /// The button that installs `software`, with a menu of where it can come
+    /// from when there are several ways.
+    pub(super) fn render_get(
+        &self,
+        software: &Software,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let ways = self.ways(software);
+        let note = match (
+            software.goes_to(Scope::User),
+            software.goes_to(Scope::System)
+        ) {
+            (false, false) => "Only for projects, with the zoi command",
+            (false, true) => "For everyone on this PC",
+            (true, false) => "Only for you",
+            (true, true) => "For you, or for everyone on this PC"
+        };
+        let source = software.source.clone();
+        let several = ways.len() > 1;
+        let install = button("install", "Install", Look::Primary)
+            .size(Size::Lg)
+            .disabled(ways.is_empty())
+            .when(several, |b| b.rounded_r(px(0.)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.press_get(&source, window, cx);
+            }));
+        let center = cx.entity().downgrade();
+        let id: ElementId =
+            (ElementId::from("install"), SharedString::from("menu")).into();
+        let menu = several.then(|| {
+            napled::prelude::Button::new(id)
+                .icon(IconName::ChevronDown)
+                .aria_label("Choose where to install it from")
+                .size(Size::Lg)
+                .rounded_l(px(0.))
+                .dropdown_menu_with_anchor(
+                    Anchor::TopRight,
+                    move |menu, _, _| {
+                        ways.iter().fold(menu, |menu, way| {
+                            let center = center.clone();
+                            let dialog = way.dialog.clone();
+                            menu.item(way.item().on_click(
+                                move |_, window, cx| {
+                                    let dialog = dialog.clone();
+                                    let _ = center.update(cx, |this, cx| {
+                                        this.open_dialog(dialog, window, cx);
+                                    });
+                                }
+                            ))
+                        })
+                    }
+                )
+        });
+        column()
+            .items_end()
+            .gap(px(7.))
+            .child(row().gap(px(1.)).child(install).children(menu))
+            .child(text(note, 13., theme::muted_foreground()))
+            .into_any_element()
+    }
+
+    /// Asks whether `copy` of the software `source` is to go.
+    fn ask_to_remove_flatpak(
+        &mut self,
+        source: String,
+        copy: &OnDisk,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let change = Change::Remove {
+            reference: copy.installed.reference.clone(),
+            from: copy.installed.installation.clone(),
+            data: false
+        };
+        self.open_dialog(Dialog::Flatpak { source, change }, window, cx);
+    }
+
+    /// The buttons beside the name of what only Flatpak has installed.
     pub(super) fn flatpak_actions(
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
         let everyone =
             !software.goes_to(Scope::User) && software.goes_to(Scope::System);
-        let note = match (software.is_here(), everyone) {
-            (true, true) => "Installed for everyone",
-            (true, false) => "Installed for you",
-            (false, _) => "Not installed"
+        let note = match software.copies.as_slice() {
+            [_, _, ..] => "Installed more than once",
+            _ if everyone => "Installed for everyone",
+            _ => "Installed for you"
+        };
+        // With several copies each has a button of its own.
+        let remove = match software.copies.as_slice() {
+            [copy] => {
+                let copy = copy.clone();
+                let source = software.source.clone();
+                Some(button("remove", "Remove", Look::Danger).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        let source = source.clone();
+                        this.ask_to_remove_flatpak(source, &copy, window, cx);
+                    })
+                ))
+            }
+            _ => None
         };
         let open = software.starts().cloned().map(|launch| {
-            button("open", "Open", Look::Primary)
-                .size(Size::Lg)
-                .on_click(cx.listener(move |this, _, window, cx| {
+            button("open", "Open", Look::Primary).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.launch(&launch, window, cx);
-                }))
+                }
+            ))
         });
         column()
             .items_end()
             .gap(px(7.))
-            .children(open)
+            .child(row().gap(px(9.)).children(open).children(remove))
             .child(text(note, 13., theme::muted_foreground()))
             .into_any_element()
     }
 
     /// Everything Flatpak has of `software`, below what it says of itself.
     pub(super) fn render_flatpaks(
+        &self,
         software: &Software,
         cx: &mut Context<Self>
     ) -> Option<AnyElement> {
@@ -238,28 +465,80 @@ impl SoftwareCenter {
                     }
                 ))
             });
+            let source = software.source.clone();
+            let removed = copy.clone();
+            let remove = button(
+                SharedString::from(format!("flatpak-remove-{index}")),
+                "Remove",
+                Look::Open
+            )
+            .aria_label(format!("Remove the one from {from}"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let source = source.clone();
+                this.ask_to_remove_flatpak(source, &removed, window, cx);
+            }));
             rows.push(setting(
                 from,
                 &installed(copy),
-                column().children(open).into_any_element()
+                row()
+                    .gap(px(8.))
+                    .children(open)
+                    .child(remove)
+                    .into_any_element()
+            ));
+        }
+        let ways = self.ways(software);
+        let busy = self.is_busy(&software.source);
+        let get = |at: usize, way: Way, cx: &mut Context<Self>| {
+            button(
+                SharedString::from(format!("way-get-{at}")),
+                "Install",
+                Look::Get
+            )
+            .aria_label(format!("Install the one from {}", way.title))
+            .disabled(busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_dialog(way.dialog.clone(), window, cx);
+            }))
+        };
+        // Its own button at the top is not one that installs then.
+        let zois = ways
+            .iter()
+            .find(|way| matches!(way.dialog, Dialog::Install { .. }))
+            .filter(|_| !software.copies.is_empty());
+        if let Some(way) = zois {
+            let says = format!(
+                "Version {}, {}.",
+                software.version,
+                whom(&software.offered_scopes())
+            );
+            rows.push(setting(
+                "Zoi",
+                &says,
+                get(0, way.clone(), cx).into_any_element()
             ));
         }
         // What is installed says enough.
-        for (offer, scopes) in offers.iter().filter(|(offer, _)| {
-            !software
-                .copies
-                .iter()
-                .any(|copy| copy.installed.reference == offer.reference)
-        }) {
-            let title = if offer.reference.branch == "stable" {
-                offer.title.clone()
-            } else {
-                format!("{} ({})", offer.title, offer.reference.branch)
+        for (at, (offer, scopes)) in
+            offers.iter().enumerate().filter(|(_, (offer, _))| {
+                !software
+                    .copies
+                    .iter()
+                    .any(|copy| copy.installed.reference == offer.reference)
+            })
+        {
+            let change = offer.install();
+            let asks = Dialog::Flatpak {
+                source: software.source.clone(),
+                change
             };
+            let way = ways.iter().find(|way| way.is(&asks)).cloned();
             rows.push(setting(
-                &title,
+                &title_of(offer),
                 &about(offer, scopes),
-                column().into_any_element()
+                column()
+                    .children(way.map(|way| get(at + 1, way, cx)))
+                    .into_any_element()
             ));
         }
         let command = software
@@ -267,14 +546,7 @@ impl SoftwareCenter {
             .is_empty()
             .then(|| offers.first())
             .flatten()
-            .map(|(offer, _)| {
-                Change::Install {
-                    reference: offer.reference.clone(),
-                    remote: offer.remote.clone(),
-                    to: offer.installation.clone()
-                }
-                .command_line()
-            });
+            .map(|(offer, _)| offer.install().command_line());
         Some(
             column()
                 .gap(px(10.))

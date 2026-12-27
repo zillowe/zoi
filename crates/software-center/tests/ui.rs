@@ -17,6 +17,8 @@ use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::asks::Asked;
 use zoi_software_center::config::Config;
+use zoi_software_center::flatpak::terms::Changed;
+use zoi_software_center::flatpak::{Installation, Order, Ref};
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Returning, Task, Update
@@ -28,7 +30,7 @@ use zoi_software_center::process::Said;
 use zoi_software_center::questions::Question;
 use zoi_software_center::reads::Known;
 use zoi_software_center::settings::Appearance;
-use zoi_software_center::{form, testing, theme, upkeep};
+use zoi_software_center::{flatpak, form, testing, theme, upkeep};
 
 /// An open window.
 struct Opened {
@@ -202,7 +204,7 @@ fn a_list_is_of_every_source_until_one_is_chosen(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_flatpak_has_a_page_and_zoi_is_not_asked_for_it(cx: &mut TestAppContext) {
+fn a_flatpak_is_installed_as_agreed_to(cx: &mut TestAppContext) {
     let opened = open(cx);
     opened.update(cx, |c, _, _| testing::add_flatpak(c, None));
     opened.press(cx, "ctrl-k");
@@ -213,9 +215,205 @@ fn a_flatpak_has_a_page_and_zoi_is_not_asked_for_it(cx: &mut TestAppContext) {
     opened.click(cx, "row-org.example.Blanket");
     let blanket = "flatpak:org.example.Blanket".to_string();
     assert_eq!(opened.view(cx), View::Details(blanket.clone()));
-    opened.update(cx, |c, window, cx| c.press_get(&blanket, window, cx));
-    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    opened.click(cx, "install");
+    // Nobody knows yet what it may do.
+    opened.click(cx, "confirm");
     assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    assert!(opened.read(cx, |c| c.review.is_none()));
+
+    let coming = testing::coming(true);
+    opened.update(cx, |c, _, cx| {
+        c.coming = Some(Load::Ready(testing::coming(true)));
+        cx.notify();
+    });
+    opened.click(cx, "confirm");
+    let change = flatpak::Change::Install {
+        reference: blanket_ref(),
+        remote: "flathub".to_string(),
+        to: Installation::User
+    };
+    let order = Order {
+        change: change.clone(),
+        terms: vec![(blanket_ref(), coming.terms)]
+    };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(order)]);
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    assert!(opened.read(cx, |c| c.is_busy(&blanket)));
+
+    // What was agreed to is not what there is any more.
+    opened.update(cx, |c, _, cx| c.finish(Err(Changed.into()), cx));
+    opened.click(cx, "step-review");
+    assert_eq!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Flatpak {
+            source: blanket,
+            change
+        })
+    );
+    assert_eq!(opened.read(cx, |c| c.coming.clone()), Some(Load::Loading));
+}
+
+/// What Flatpak calls Blanket.
+fn blanket_ref() -> Ref {
+    Ref::parse("app/org.example.Blanket/x86_64/stable").expect("a ref")
+}
+
+#[gpui_kit::test]
+fn a_flatpak_can_be_for_everyone(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, window, cx| {
+        testing::add_flatpak(c, None);
+        c.press_get("flatpak:org.example.Blanket", window, cx);
+        c.coming = Some(Load::Ready(testing::coming(false)));
+    });
+    opened.click(cx, tab("scope", "1"));
+    // It can have something else there.
+    assert_eq!(opened.read(cx, |c| c.coming.clone()), Some(Load::Loading));
+    opened.update(cx, |c, _, cx| {
+        c.coming = Some(Load::Ready(testing::coming(false)));
+        cx.notify();
+    });
+    opened.click(cx, "confirm");
+    let scopes: Vec<Scope> =
+        opened.actions(cx).iter().map(Action::scope).collect();
+    assert_eq!(scopes, [Scope::System]);
+}
+
+#[gpui_kit::test]
+fn what_both_have_can_come_from_either(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let inkscape = source("main/inkscape");
+    opened.update(cx, |c, _, cx| {
+        c.go(View::Details(inkscape.clone()), cx);
+    });
+    // Without a Flatpak there is nothing to choose.
+    assert!(!shows(&opened, cx, tab("install", "menu")));
+    opened.update(cx, |c, _, cx| {
+        testing::add_flatpak(c, None);
+        cx.notify();
+    });
+    assert!(shows(&opened, cx, tab("install", "menu")));
+    let ways = opened.read(cx, |c| {
+        let software = c.software(&inkscape).expect("inkscape");
+        let titles = c.ways(software).into_iter().map(|way| way.title);
+        titles.collect::<Vec<_>>()
+    });
+    assert_eq!(ways, ["Zoi", "Flathub"]);
+
+    // A sandbox is only spoken of once it is known to be one.
+    let says = |cx: &mut TestAppContext| {
+        opened.read(cx, |c| {
+            let software = c.software(&inkscape).expect("inkscape");
+            c.ways(software).last().and_then(|way| way.says)
+        })
+    };
+    assert_eq!(says(cx), None);
+    for (is_one, words) in [
+        (true, "Runs in a sandbox"),
+        (false, "Can reach far beyond its sandbox")
+    ] {
+        opened.update(cx, |c, _, _| {
+            let id = "app/org.example.inkscape/x86_64/stable";
+            let key = ("flathub".to_string(), Ref::parse(id).expect("a ref"));
+            c.sandboxed.insert(key, is_one);
+        });
+        assert_eq!(says(cx), Some(words));
+    }
+
+    // Zoi's is the one that the button is about.
+    opened.click(cx, "install");
+    let is_zoi = |cx: &mut TestAppContext| {
+        opened.read(cx, |c| matches!(c.dialog, Some(Dialog::Install { .. })))
+    };
+    assert!(is_zoi(cx));
+    opened.click(cx, "way-1");
+    assert!(!is_zoi(cx));
+    assert!(opened.read(cx, |c| {
+        matches!(c.dialog, Some(Dialog::Flatpak { .. })) && c.review.is_none()
+    }));
+    opened.click(cx, "way-0");
+    assert!(is_zoi(cx));
+    assert!(opened.read(cx, |c| c.coming.is_none() && c.review.is_some()));
+}
+
+#[gpui_kit::test]
+fn the_menu_goes_to_a_source(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        testing::add_flatpak(c, None);
+        c.go(View::Details(source("main/inkscape")), cx);
+    });
+    opened.click(cx, tab("install", "menu"));
+    assert!(shows(&opened, cx, "popup-menu".into()));
+    opened.press(cx, "down");
+    opened.press(cx, "down");
+    opened.press(cx, "enter");
+    assert!(
+        opened
+            .read(cx, |c| { matches!(c.dialog, Some(Dialog::Flatpak { .. })) })
+    );
+}
+
+#[gpui_kit::test]
+fn a_flatpak_is_removed_with_its_files_only_when_asked(
+    cx: &mut TestAppContext
+) {
+    let opened = open(cx);
+    let mail = "flatpak:org.example.Mail";
+    opened.update(cx, |c, _, cx| {
+        testing::add_flatpak(c, None);
+        c.go(View::Details(mail.to_string()), cx);
+    });
+    let remove = |data| {
+        let mail = Ref::parse("app/org.example.Mail/x86_64/stable");
+        Action::Flatpak(Order::from(flatpak::Change::Remove {
+            reference: mail.expect("a ref"),
+            from: Installation::User,
+            data
+        }))
+    };
+    opened.click(cx, "remove");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [remove(false)]);
+
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+    opened.click(cx, "remove");
+    opened.click(cx, "delete-data");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [remove(true)]);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn what_flatpak_finished_before_it_was_cancelled_is_told(
+    cx: &mut TestAppContext
+) {
+    let opened = open(cx);
+    let start = |cx: &mut TestAppContext| {
+        opened.update(cx, |c, window, cx| {
+            testing::add_flatpak(c, None);
+            c.press_get("flatpak:org.example.Blanket", window, cx);
+            c.coming = Some(Load::Ready(testing::coming(false)));
+            c.start_reviewed(cx);
+        });
+    };
+    start(cx);
+    say(&opened, cx, DOWNLOAD);
+    assert!(offers_cancel(&opened, cx));
+    opened.click(cx, "job-cancel");
+    opened.update(cx, |c, _, cx| c.stopped(cx));
+    assert!(opened.read(cx, |c| c.dialog.is_none()), "nothing changed");
+
+    start(cx);
+    say(&opened, cx, CHANGE);
+    assert!(!offers_cancel(&opened, cx));
+    say(&opened, cx, DOWNLOAD);
+    opened.click(cx, "job-cancel");
+    opened.update(cx, |c, _, cx| c.stopped(cx));
+    assert!(
+        opened
+            .read(cx, |c| { matches!(c.dialog, Some(Dialog::Output { .. })) })
+    );
 }
 
 /// The limit is generous: it is there for work that is done again for each

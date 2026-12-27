@@ -33,6 +33,12 @@ const RUNTIMES: &str = include_str!("../../tests/data/flatpak-runtimes.tsv");
 /// and options.
 const OFFERED: &str = include_str!("../../tests/data/flatpak-offered.tsv");
 
+/// What a remote says of an application, for people.
+const ABOUT: &str = include_str!("../../tests/data/flatpak-about.txt");
+
+/// The metadata of that application.
+const METADATA: &str = include_str!("../../tests/data/flatpak-metadata.txt");
+
 /// What it prints while it installs something and the runtime it needs.
 const INSTALLING: &str = "\
 Installing 1/2…
@@ -86,6 +92,8 @@ impl Fake {
             ("list --system --app", APPS),
             ("list --system --runtime", RUNTIMES),
             ("remote-ls", OFFERED),
+            ("remote-info", ABOUT),
+            ("remote-info --show-metadata", METADATA),
             ("install", INSTALLING),
             ("update", INSTALLING),
             ("update --appstream", ""),

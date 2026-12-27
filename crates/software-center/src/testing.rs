@@ -24,8 +24,10 @@ use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
 use crate::flatpak::index::{Details, Offering};
+use crate::flatpak::permissions::Permissions;
 use crate::flatpak::{
-    EndOfLife, Installation, Known, OnDisk, Ref, Remote, State as Has, same
+    Coming, EndOfLife, Installation, Known, OnDisk, Ref, Remote, State as Has,
+    Terms, same
 };
 use crate::inside::{Copy, Inside, Linked, Older};
 use crate::look::{Holder, Holders, Manual};
@@ -302,8 +304,18 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
             }
         ))
     };
-    let known: std::collections::HashMap<_, _> =
+    let mut known: std::collections::HashMap<_, _> =
         apps.iter().filter_map(details).collect();
+    known.extend(runtime.clone().map(|runtime| {
+        let details = Details {
+            commit: "ab12cd34ef56".to_string(),
+            download: Some(402_000_000),
+            size: Some(1_100_000_000),
+            runtime: None,
+            end_of_life: None
+        };
+        (runtime, details)
+    }));
     let on_disk = |id: &str, title: &str, from: Option<&str>, version: &str| {
         let about = app(id, title, "Installed from a file", Category::System);
         let reference = about.flatpak.as_deref().and_then(Ref::parse)?;
@@ -356,6 +368,40 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
             .collect(),
         on_disk,
         ..Known::default()
+    }
+}
+
+/// What Flathub says of an application that asks for much, or for nothing
+/// worth telling.
+///
+/// # Panics
+///
+/// Panics if the made-up runtime has no valid name.
+#[must_use]
+pub fn coming(asks_much: bool) -> Coming {
+    let metadata = if asks_much {
+        [
+            "[Context]",
+            "shared=network;ipc;",
+            "sockets=x11;wayland;pulseaudio;",
+            "devices=all;",
+            "filesystems=home;xdg-run/pipewire-0;",
+            "[Session Bus Policy]",
+            "org.freedesktop.Notifications=talk"
+        ]
+        .join("\n")
+    } else {
+        String::new()
+    };
+    let runtime = Ref::parse("runtime/org.gnome.Platform/x86_64/51");
+    Coming {
+        terms: Terms {
+            permissions: Permissions::read(&metadata),
+            runtime: Some(runtime.expect("a runtime"))
+        },
+        download: Some(48_300_000),
+        size: Some(131_000_000),
+        renamed: false
     }
 }
 

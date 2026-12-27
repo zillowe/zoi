@@ -28,6 +28,19 @@ Flathub has checked that it comes from who makes it, whether its code is open
 and whether it still gets updates. Flatpak's lists of applications are updated
 once a day. Without Flatpak, nothing of this is shown.
 
+Where an application can come from several sources, a menu beside Install has
+them, with the version and size of each; Zoi comes first. It says that an
+application runs in a sandbox once its remote has said what it may do, and only
+if that does not reach your files or other programs. Before *flatpak*
+installs one, the remote is asked what it comes to: how much is downloaded,
+whether the runtime it needs comes too, and what it may do outside its sandbox.
+That is asked once more directly before it is installed, and nothing is
+installed if the answer is another one. *flatpak* asks for the password itself
+where it needs one. Installing can be cancelled while something is downloaded;
+a runtime that was finished by then stays. Removing an application keeps its
+settings and files in *~/.var/app* unless they are ticked to go too. History
+does not list what *flatpak* did, and cannot undo it.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

@@ -4,6 +4,7 @@ use anyhow::Error;
 use zoi_core::progress::{Code, Details};
 use zoi_core::types::Scope;
 
+use crate::flatpak::terms::Changed;
 use crate::model::{Action, Choices, Purpose, Task};
 
 /// What was tried, and how.
@@ -50,6 +51,8 @@ pub struct Failure {
     pub code: Option<Code>,
     /// The files in the way, when they are why.
     pub files: Vec<String>,
+    /// Whether it is not what was agreed to any more.
+    pub outdated: bool,
     /// What was tried, when Zoi did it.
     pub tried: Option<Tried>
 }
@@ -78,6 +81,8 @@ pub enum Step {
     ForMe,
     /// Fetching the lists of software again.
     Refresh,
+    /// Reading again what it comes to, which has changed.
+    Review,
     /// Looking at other software: its source and title.
     Show(String, String),
     /// Looking at what can be updated.
@@ -103,6 +108,7 @@ impl Step {
             Self::Replace(_) => "step-replace",
             Self::ForMe => "step-for-me",
             Self::Refresh => "step-refresh",
+            Self::Review => "step-review",
             Self::Show(..) => "step-show",
             Self::Updates => "step-updates",
             Self::Installed => "step-installed",
@@ -122,6 +128,7 @@ impl Step {
             Self::Replace(_) => "Replace these files",
             Self::ForMe => "Install for me only",
             Self::Refresh => "Fetch the lists again",
+            Self::Review => "Look at it again",
             Self::Show(_, title) => return format!("Show {title}"),
             Self::Updates => "Show updates",
             Self::Installed => "Show what is installed",
@@ -143,6 +150,7 @@ impl Failure {
             log: Vec::new(),
             code: None,
             files: Vec::new(),
+            outdated: false,
             tried: None
         }
     }
@@ -163,6 +171,7 @@ impl Failure {
                 .into_iter()
                 .map(|file| file.path)
                 .collect(),
+            outdated: error.is::<Changed>(),
             tried: Some(tried),
             ..Self::new(title, format!("{error:#}"))
         }
@@ -301,6 +310,14 @@ impl Failure {
         let Some(tried) = &self.tried else {
             return Vec::new();
         };
+        if matches!(tried.action, Action::Flatpak(_)) {
+            return match self.code {
+                _ if self.outdated => vec![Step::Review],
+                Some(Code::NoSpace) => vec![Step::Space, Step::Again],
+                Some(Code::NotInstalled) => vec![Step::Installed],
+                _ => vec![Step::Again]
+            };
+        }
         let choices = tried.heeds_choices();
         match self.code {
             Some(Code::Offline) if self.was_offline() => vec![Step::Online],
@@ -378,6 +395,7 @@ mod tests {
     use zoi_core::progress::BlockedFile;
 
     use super::*;
+    use crate::flatpak::{Installation, Order, Ref};
 
     /// Installing something in `scope`.
     fn install(scope: Scope, declare: bool) -> Action {
@@ -429,6 +447,37 @@ mod tests {
             declared.steps(&Around::default()),
             [Step::Again, Step::Offline]
         );
+    }
+
+    #[test]
+    fn zoi_is_not_checked_for_what_flatpak_could_not_do() {
+        let action = || {
+            let reference = Ref::parse("app/a.b.C/x86_64/stable");
+            Action::Flatpak(Order::from(crate::flatpak::Change::Remove {
+                reference: reference.expect("a ref"),
+                from: Installation::User,
+                data: false
+            }))
+        };
+        for (code, steps) in [
+            (Code::Failed, vec![Step::Again]),
+            (Code::Download, vec![Step::Again]),
+            (Code::NoSpace, vec![Step::Space, Step::Again]),
+            (Code::NotInstalled, vec![Step::Installed])
+        ] {
+            let failure = failed(action(), code, "no");
+            assert_eq!(failure.steps(&Around::default()), steps);
+        }
+        let failure = Failure::of(
+            "Installing C did not work",
+            &Changed.into(),
+            Vec::new(),
+            Tried {
+                action: action(),
+                choices: Choices::default()
+            }
+        );
+        assert_eq!(failure.steps(&Around::default()), [Step::Review]);
     }
 
     #[test]

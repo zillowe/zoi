@@ -1,0 +1,18 @@
+[Application]
+name=org.example.Paint
+runtime=org.gnome.Platform/x86_64/51
+sdk=org.gnome.Sdk/x86_64/51
+command=paint
+
+[Context]
+shared=network;ipc;
+sockets=x11;wayland;pulseaudio;fallback-x11;
+devices=dri;
+filesystems=xdg-pictures;xdg-download:ro;
+
+[Session Bus Policy]
+org.freedesktop.secrets=talk
+
+[Extension org.example.Paint.Brushes]
+directory=share/brushes
+no-autodownload=true

@@ -72,9 +72,6 @@ impl SoftwareCenter {
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        if software.is_flatpak() {
-            return Self::flatpak_actions(software, cx);
-        }
         let source = software.source.clone();
         if self.is_busy(&source) {
             return button("working", "Working…", Look::Plain)
@@ -83,25 +80,11 @@ impl SoftwareCenter {
                 .into_any_element();
         }
         let Some(copy) = software.installed.first() else {
-            let note = match software.offered_scopes().as_slice() {
-                [] => "Only for projects, with the zoi command",
-                [Scope::System] => "For everyone on this PC",
-                [_] => "Only for you",
-                _ => "For you, or for everyone on this PC"
+            return if software.copies.is_empty() {
+                self.render_get(software, cx)
+            } else {
+                Self::flatpak_actions(software, cx)
             };
-            return column()
-                .items_center()
-                .gap(px(7.))
-                .child(
-                    button("install", "Install", Look::Primary)
-                        .size(Size::Lg)
-                        .disabled(software.offered_scopes().is_empty())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.press_get(&source, window, cx);
-                        }))
-                )
-                .child(text(note, 13., theme::muted_foreground()))
-                .into_any_element();
         };
         let scope = copy.scope;
         let everyone = scope == Scope::System;
@@ -534,6 +517,7 @@ impl SoftwareCenter {
                 ))
             );
         };
+        self.ask_about_sandbox(&software, cx);
         let beside = Self::page_width(window) > 620.;
         let about = column()
             .flex_1()
@@ -606,7 +590,7 @@ impl SoftwareCenter {
                     ))
                     .child(facts)
             )
-            .children(Self::render_flatpaks(&software, cx))
+            .children(self.render_flatpaks(&software, cx))
             .children(self.render_installed(&software, cx))
             .into_any_element()
     }

@@ -49,7 +49,7 @@ pub fn listed(names: &[String]) -> String {
 }
 
 /// A line that warns of something.
-fn warning(content: String) -> Div {
+pub(super) fn warning(content: String) -> Div {
     row()
         .items_start()
         .gap(px(11.))
@@ -62,7 +62,7 @@ fn warning(content: String) -> Div {
 }
 
 /// A box whose text scrolls when there is much of it.
-fn boxed(id: &'static str, lines: Vec<Div>) -> Stateful<Div> {
+pub(super) fn boxed(id: &'static str, lines: Vec<Div>) -> Stateful<Div> {
     column()
         .id(id)
         .flex_shrink_0()
@@ -80,7 +80,7 @@ fn boxed(id: &'static str, lines: Vec<Div>) -> Stateful<Div> {
 }
 
 /// The heading over choices.
-fn asks(content: String) -> Div {
+pub(super) fn asks(content: String) -> Div {
     text(content, 14.5, theme::strong())
         .font_weight(theme::semibold())
         .mt(px(12.))
@@ -407,6 +407,66 @@ impl SoftwareCenter {
         }
     }
 
+    /// The icon and name of `software` over the question whether to install
+    /// it, with a line `about` it.
+    pub(super) fn render_head(
+        &self,
+        software: &Software,
+        about: String,
+        cx: &mut Context<Self>
+    ) -> Div {
+        row()
+            .gap(px(14.))
+            .mb(px(18.))
+            .child(self.icon_of(software, 46., cx))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        heading(format!("Install {}", software.title), 19.)
+                            .truncate()
+                    )
+                    .child(text(about, 14., theme::muted_foreground()))
+            )
+    }
+
+    /// The command that does the same in a terminal, to be copied.
+    pub(super) fn render_command(
+        command: String,
+        cx: &mut Context<Self>
+    ) -> Div {
+        let copied = command.clone();
+        row()
+            .mt(px(11.))
+            .mb(px(19.))
+            .px(px(13.))
+            .py(px(10.))
+            .gap(px(9.))
+            .rounded(theme::radius())
+            .bg(theme::code())
+            .border_1()
+            .border_color(theme::hairline())
+            .child(
+                text("$", 13.5, theme::muted_foreground())
+                    .font_family(theme::mono())
+            )
+            .child(
+                text(command, 13.5, theme::foreground())
+                    .font_family(theme::mono())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+            )
+            .child(link("copy", "Copy").on_click(cx.listener(
+                move |_, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        copied.clone()
+                    ));
+                }
+            )))
+    }
+
     /// Installing `software` in `scope`.
     pub(super) fn render_install(
         &self,
@@ -418,7 +478,12 @@ impl SoftwareCenter {
         let plan = review.plan.ready().and_then(Option::as_ref);
         let choices = plan.map(Planned::decided).unwrap_or_default();
         let command = review.action.command_line_with(&choices);
-        let copied = command.clone();
+        let ways = self.render_source_choice(software, cx);
+        let tall = match (&review.refused, &ways) {
+            (Some(_), _) => 170.,
+            (None, Some(_)) => 250.,
+            (None, None) => 300.
+        };
         let offered = software.offered_scopes();
         let (yes, look) = if plan.is_some_and(|plan| plan.asked.is_some()) {
             ("Install anyway", Look::Danger)
@@ -432,44 +497,23 @@ impl SoftwareCenter {
                 "Install {}",
                 software.title
             )))
-            .child(
-                row()
-                    .gap(px(14.))
-                    .mb(px(18.))
-                    .child(self.icon_of(software, 46., cx))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                heading(
-                                    format!("Install {}", software.title),
-                                    19.
-                                )
-                                .truncate()
-                            )
-                            .child(text(
-                                format!(
-                                    "{} from {}",
-                                    software.version,
-                                    self.source_name(&software.registry)
-                                ),
-                                14.,
-                                theme::muted_foreground()
-                            ))
-                    )
-            )
+            .child(self.render_head(
+                software,
+                format!(
+                    "{} from {}",
+                    software.version,
+                    self.source_name(&software.registry)
+                ),
+                cx
+            ))
+            .children(ways)
             .when(!offered.is_empty(), |sheet| {
                 sheet.child(self.scope_choices(offered, scope, cx))
             })
             .child(
                 column()
                     .flex_shrink_0()
-                    .max_h(px(if review.refused.is_some() {
-                        170.
-                    } else {
-                        300.
-                    }))
+                    .max_h(px(tall))
                     .overflow_y_scrollbar()
                     .id("review")
                     .children(plan.into_iter().flat_map(Self::render_warnings))
@@ -485,36 +529,7 @@ impl SoftwareCenter {
                     }))
             )
             .children(review.refused.clone().map(Self::render_refused))
-            .child(
-                row()
-                    .mt(px(11.))
-                    .mb(px(19.))
-                    .px(px(13.))
-                    .py(px(10.))
-                    .gap(px(9.))
-                    .rounded(theme::radius())
-                    .bg(theme::code())
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .child(
-                        text("$", 13.5, theme::muted_foreground())
-                            .font_family(theme::mono())
-                    )
-                    .child(
-                        text(command, 13.5, theme::foreground())
-                            .font_family(theme::mono())
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                    )
-                    .child(link("copy", "Copy").on_click(cx.listener(
-                        move |_, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                copied.clone()
-                            ));
-                        }
-                    )))
-            )
+            .child(Self::render_command(command, cx))
             .child(Self::render_go_on(yes, look, review.is_open(), cx))
             .test_support()
             .into_any_element()
@@ -631,7 +646,7 @@ impl SoftwareCenter {
     }
 
     /// The buttons: not to do it, and to do it, unless it has to `wait`.
-    fn render_go_on(
+    pub(super) fn render_go_on(
         yes: impl Into<SharedString>,
         look: Look,
         wait: bool,

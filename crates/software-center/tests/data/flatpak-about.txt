@@ -1,0 +1,19 @@
+
+Paint - Draw and paint
+
+            ID: org.example.Paint
+           Ref: app/org.example.Paint/x86_64/stable
+          Arch: x86_64
+        Branch: stable
+       Version: 2.1
+       License: GPL-3.0-or-later
+    Collection: org.flathub.Stable
+ Download Size: 12.5 MB
+Installed Size: 40.1 MB
+       Runtime: org.gnome.Platform/x86_64/51
+           Sdk: org.gnome.Sdk/x86_64/51
+
+        Commit: 11aa22bb33cc44dd55ee66ff7788990011aa22bb33cc44dd55ee66ff77889900
+        Parent: 00998877ff66ee55dd44cc33bb22aa1100998877ff66ee55dd44cc33bb22aa11
+       Subject: Update to 2.1 (0a1b2c3d)
+          Date: 2026-12-20 09:12:44 +0000

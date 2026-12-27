@@ -10,7 +10,9 @@
 pub mod change;
 pub mod index;
 pub mod known;
+pub mod permissions;
 pub mod same;
+pub mod terms;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +24,7 @@ use zoi_core::types::Scope;
 pub use self::change::Change;
 pub use self::index::Offering;
 pub use self::known::{Known, Offer, OnDisk};
+pub use self::terms::{Coming, Order, Terms};
 use crate::process::{flatpak_error, in_english, output_within};
 
 /// The oldest Flatpak that can be used.

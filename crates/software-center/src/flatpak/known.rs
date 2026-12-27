@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::index::{Details, Offering};
-use super::{Flatpak, Found, Installation, Installed, Ref, Remote, State};
+use super::{
+    Change, Flatpak, Found, Installation, Installed, Ref, Remote, State
+};
 use crate::appstream::{self, Component};
 use crate::launch::{is_hidden, value};
 use crate::model::{Launch, Picture};
@@ -36,6 +38,18 @@ pub struct Offer {
     pub verified: Option<bool>,
     /// Its size, runtime and whether it has ended, once that is known.
     pub details: Option<Details>
+}
+
+impl Offer {
+    /// Installing it.
+    #[must_use]
+    pub fn install(&self) -> Change {
+        Change::Install {
+            reference: self.reference.clone(),
+            remote: self.remote.clone(),
+            to: self.installation.clone()
+        }
+    }
 }
 
 /// An installed application.

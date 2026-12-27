@@ -35,7 +35,7 @@ use zoi_software_center::pages::{history, maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::{self, Knowledge};
-use zoi_software_center::{ASSETS, testing, theme};
+use zoi_software_center::{ASSETS, flatpak, testing, theme};
 
 /// The output of a task already run to completion.
 fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
@@ -188,7 +188,9 @@ impl Shots {
                 self.cx
                     .update_window(handle, |_, window, cx| {
                         // What is pressed must be in sight.
-                        view.read(cx).scroll.scroll_to_bottom();
+                        if end {
+                            view.read(cx).scroll.scroll_to_bottom();
+                        }
                         window.render_frame(cx);
                         window.render_frame(cx);
                         let list = ElementId::from(*list);
@@ -628,6 +630,83 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             )));
         }
     });
+    let pictures = shots.pictures.clone();
+    let both = move |c: &mut SoftwareCenter,
+                     _: &mut Window,
+                     cx: &mut Context<SoftwareCenter>| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.personal.managed = true;
+        let id = "app/org.example.inkscape/x86_64/stable";
+        if let Some(reference) = flatpak::Ref::parse(id) {
+            c.sandboxed.insert(("flathub".to_string(), reference), true);
+        }
+        c.go(View::Details(inkscape()), cx);
+    };
+    let menu = [("install", "menu")];
+    shots.shot_after("11f-install-menu", wide, both, &menu, false);
+    for (name, source, asks_much) in [
+        (
+            "11g-install-flatpak",
+            "flatpak:org.example.Blanket",
+            Some(false)
+        ),
+        (
+            "11h-install-flatpak-unverified",
+            "flatpak:org.example.Tunes",
+            Some(true)
+        ),
+        (
+            "11i-install-flatpak-asking",
+            "flatpak:org.example.Tunes",
+            None
+        )
+    ] {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, window, cx| {
+            testing::add_flatpak(c, pictures.as_deref());
+            c.go(View::Details(source.to_string()), cx);
+            c.press_get(source, window, cx);
+            if let Some(much) = asks_much {
+                c.coming = Some(Load::Ready(testing::coming(much)));
+            }
+        });
+    }
+    let pictures = shots.pictures.clone();
+    shots.shot("11j-install-either", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go(View::Details(inkscape()), cx);
+        let flathub = c
+            .software(&inkscape())
+            .and_then(|software| c.ways(software).into_iter().nth(1));
+        if let Some(way) = flathub {
+            c.open_dialog(way.dialog, window, cx);
+        }
+        c.coming = Some(Load::Ready(testing::coming(false)));
+    });
+    let pictures = shots.pictures.clone();
+    shots.shot("13c-remove-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        let mail = "flatpak:org.example.Mail".to_string();
+        c.go(View::Details(mail.clone()), cx);
+        let copy = c
+            .software(&mail)
+            .and_then(|s| s.copies.first())
+            .map(|copy| copy.installed.clone());
+        if let Some(copy) = copy {
+            c.open_dialog(
+                Dialog::Flatpak {
+                    source: mail,
+                    change: flatpak::Change::Remove {
+                        reference: copy.reference,
+                        from: copy.installation,
+                        data: false
+                    }
+                },
+                window,
+                cx
+            );
+        }
+    });
     shots.shot("11d-install-planning", wide, move |c, window, cx| {
         c.go(View::Details(inkscape()), cx);
         c.press_get(&inkscape(), window, cx);
@@ -707,6 +786,7 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                 ],
                 code: Some(Code::Download),
                 files: Vec::new(),
+                outdated: false,
                 tried: Some(installing_inkscape())
             }),
             window,

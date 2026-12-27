@@ -649,6 +649,10 @@ impl SoftwareCenter {
                 let review = self.review.clone()?;
                 self.render_install(&software, scope, &review, cx)
             }
+            Dialog::Flatpak { source, change } => {
+                let software = self.software(&source)?.clone();
+                self.render_flatpak(&software, &change, cx)?
+            }
             Dialog::Confirm {
                 title, text, yes, ..
             } if self.review.is_some() => {

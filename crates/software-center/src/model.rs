@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
-use crate::flatpak::{Installation, Offer, OnDisk, Ref, same};
+use crate::flatpak::{Installation, Offer, OnDisk, Order, Ref, same};
 use crate::form::Target;
 
 /// Where a picture is.
@@ -262,6 +262,26 @@ impl Software {
         self.source.starts_with(same::PREFIX)
     }
 
+    /// What Flatpak offers of it where it is not installed yet.
+    pub fn free_offers(&self) -> impl Iterator<Item = &Offer> {
+        self.flatpaks.iter().filter(|offer| {
+            !self.copies.iter().any(|copy| {
+                copy.installed.reference == offer.reference
+                    && copy.installed.installation == offer.installation
+            })
+        })
+    }
+
+    /// Whether `reference` is this, as Flatpak offers or has it.
+    #[must_use]
+    pub fn is_ref(&self, reference: &Ref) -> bool {
+        self.flatpaks.iter().any(|one| one.reference == *reference)
+            || self
+                .copies
+                .iter()
+                .any(|one| one.installed.reference == *reference)
+    }
+
     /// Whether it is installed, by Zoi or by Flatpak.
     #[must_use]
     pub fn is_here(&self) -> bool {
@@ -507,7 +527,9 @@ pub enum Action {
         scope: Scope
     },
     /// Anything else Zoi can do.
-    Run(Task)
+    Run(Task),
+    /// Something that Flatpak does, not Zoi.
+    Flatpak(Order)
 }
 
 impl Action {
@@ -527,6 +549,7 @@ impl Action {
             Self::Undo { .. } | Self::GoBack { .. } | Self::Refresh { .. } => {
                 false
             }
+            Self::Flatpak(_) => true
         }
     }
 }
@@ -703,14 +726,18 @@ impl Action {
             | Self::Undo { scope, .. }
             | Self::Refresh { scope } => *scope,
             Self::GoBack { .. } => Scope::System,
-            Self::Run(task) => task.scope
+            Self::Run(task) => task.scope,
+            Self::Flatpak(order) => order.change.scope()
         }
     }
 
-    /// The arguments `zoi` does it with. `yes` adds the option that answers
-    /// Zoi's questions, which the window has asked already.
+    /// The arguments `zoi`, or `flatpak`, does it with. `yes` adds the option
+    /// that answers its questions, which the window has asked already.
     #[must_use]
     pub fn arguments(&self, yes: bool) -> Vec<String> {
+        if let Self::Flatpak(order) = self {
+            return order.change.arguments(yes);
+        }
         let mut args: Vec<String> = Vec::new();
         if yes {
             args.push("--yes".into());
@@ -793,7 +820,9 @@ impl Action {
                 scoped(&mut args, "sync", *scope);
                 args.push("--no-outdated".into());
             }
-            Self::Run(task) => args.extend(task.args.iter().cloned())
+            Self::Run(task) => args.extend(task.args.iter().cloned()),
+            // See above.
+            Self::Flatpak(_) => {}
         }
         args
     }
@@ -808,6 +837,9 @@ impl Action {
     /// [`Self::command_line`] with `choices`.
     #[must_use]
     pub fn command_line_with(&self, choices: &Choices) -> String {
+        if let Self::Flatpak(order) = self {
+            return order.change.command_line();
+        }
         let words: Vec<String> = self
             .arguments(false)
             .iter()

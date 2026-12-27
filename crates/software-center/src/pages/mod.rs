@@ -595,15 +595,6 @@ impl SoftwareCenter {
                     .into_any_element()
             };
         }
-        // Its page says how.
-        if software.is_flatpak() {
-            return button(id, "View", Look::Open)
-                .aria_label(format!("View {}", software.title))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.go(View::Details(source.clone()), cx);
-                }))
-                .into_any_element();
-        }
         button(id, "Get", Look::Get)
             .aria_label(format!("Get {}", software.title))
             .on_click(cx.listener(move |this, _, window, cx| {

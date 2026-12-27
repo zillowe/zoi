@@ -1,11 +1,11 @@
 //! The window: where it is, what it knows, and what it is doing.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -21,7 +21,7 @@ use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
-use crate::flatpak::{Known, same};
+use crate::flatpak::{self, Coming, Known, Order, Ref, same};
 use crate::form::{self, Drafts, Field, Takes, Target};
 use crate::inside::{self, Inside};
 use crate::look::{Holders, Manual};
@@ -134,6 +134,13 @@ pub enum Dialog {
         source: String,
         /// The scope chosen.
         scope: Scope
+    },
+    /// Installing something with Flatpak, or removing it.
+    Flatpak {
+        /// What it is about.
+        source: String,
+        /// What is done then.
+        change: flatpak::Change
     },
     /// Asking before something is taken away or back.
     Confirm {
@@ -258,7 +265,9 @@ pub struct Progress {
     /// Whether it was cancelled, and Zoi is about to stop.
     pub cancelled: bool,
     /// Whether the command that told this has ended.
-    pub ended: bool
+    pub ended: bool,
+    /// Whether it has changed something. With Flatpak that stays.
+    pub changed: bool
 }
 
 /// Something being done.
@@ -304,6 +313,7 @@ impl Job {
             }
             Event::Phase { phase, cancel } => {
                 progress.phase = Some(*phase);
+                progress.changed |= *phase == Phase::Change;
                 progress.can_cancel =
                     *cancel == Cancel::Now && zoi::can_cancel(&self.action);
             }
@@ -439,7 +449,14 @@ pub struct SoftwareCenter {
     pub dialog: Option<Dialog>,
     /// What the dialog is about to do, where Zoi's plan of it is shown.
     pub review: Option<Reviewed>,
-    /// How often a plan was asked for: only the last counts.
+    /// What the remote says of the Flatpak the dialog is about to install.
+    pub coming: Option<Load<Coming>>,
+    /// Whether the sandbox holds back what a remote offers, by the remote's
+    /// name, where that is known.
+    pub sandboxed: HashMap<(String, Ref), bool>,
+    /// What was asked about that.
+    asked_about: HashSet<(String, Ref)>,
+    /// How often one of the two was asked for: only the last counts.
     planned: usize,
     /// What is shown once that is closed, in order.
     later: VecDeque<Dialog>,
@@ -561,6 +578,9 @@ impl SoftwareCenter {
             manual: None,
             dialog: None,
             review: None,
+            coming: None,
+            sandboxed: HashMap::new(),
+            asked_about: HashSet::new(),
             planned: 0,
             later: VecDeque::new(),
             closing: Closing::No,
@@ -1166,6 +1186,13 @@ impl SoftwareCenter {
     pub fn look_at(&mut self, cx: &mut Context<Self>) {
         // A plan still being made is no longer wanted.
         self.planned += 1;
+        self.coming = None;
+        if let Some(Dialog::Flatpak { change, .. }) = &self.dialog {
+            let change = change.clone();
+            self.review = None;
+            self.ask_remote(change, cx);
+            return;
+        }
         let action = match &self.dialog {
             Some(Dialog::Install { source, scope }) => Action::Install {
                 source: source.clone(),
@@ -1227,6 +1254,148 @@ impl SoftwareCenter {
         .detach();
     }
 
+    /// Asks the remote what `change` comes to, when that installs something.
+    fn ask_remote(&mut self, change: flatpak::Change, cx: &mut Context<Self>) {
+        let flatpak::Change::Install {
+            reference,
+            remote,
+            to
+        } = change
+        else {
+            return;
+        };
+        self.coming = Some(Load::Loading);
+        if !self.options.live {
+            return;
+        }
+        let command = self.flatpak.found.ready().cloned();
+        let planned = self.planned;
+        let key = (remote.clone(), reference.clone());
+        cx.spawn(async move |this, cx| {
+            let coming = cx
+                .background_spawn(async move {
+                    command
+                        .ok_or_else(|| {
+                            anyhow!("Flatpak is not here any more.")
+                        })?
+                        .coming(&reference, &remote, &to)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(coming) = &coming {
+                    let is_one = coming.terms.permissions.is_sandboxed();
+                    this.sandboxed.insert(key, is_one);
+                }
+                if this.planned == planned {
+                    this.coming = Some(match coming {
+                        Ok(coming) => Load::Ready(coming),
+                        Err(e) => Load::Failed(format!("{e:#}"))
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks the remotes whether the sandbox holds `software` back, where
+    /// there are other ways to install it: that is what sets them apart.
+    pub fn ask_about_sandbox(
+        &mut self,
+        software: &Software,
+        cx: &mut Context<Self>
+    ) {
+        if !self.options.live {
+            return;
+        }
+        let ways = self.ways(software);
+        if ways.len() < 2 {
+            return;
+        }
+        for way in ways {
+            let Dialog::Flatpak {
+                change:
+                    flatpak::Change::Install {
+                        reference,
+                        remote,
+                        to
+                    },
+                ..
+            } = way.dialog
+            else {
+                continue;
+            };
+            let key = (remote.clone(), reference.clone());
+            let Some(command) = self.flatpak.found.ready().cloned() else {
+                return;
+            };
+            if !self.asked_about.insert(key.clone()) {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let permissions = cx
+                    .background_spawn(async move {
+                        command.permissions(&reference, &remote, &to)
+                    })
+                    .await;
+                // Nothing is said of it otherwise.
+                let Ok(permissions) = permissions else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.sandboxed.insert(key, permissions.is_sandboxed());
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Does with Flatpak what the dialog that is open asks about, on the
+    /// terms it shows.
+    pub fn start_flatpak(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Flatpak { change, .. }) = &self.dialog else {
+            return;
+        };
+        let change = change.clone();
+        let terms = match (&change, &self.coming) {
+            (
+                flatpak::Change::Install { reference, .. },
+                Some(Load::Ready(coming))
+            ) if !coming.renamed => {
+                vec![(reference.clone(), coming.terms.clone())]
+            }
+            // Nobody knows yet what is agreed to.
+            (flatpak::Change::Install { .. }, _) => return,
+            _ => Vec::new()
+        };
+        self.start(Action::Flatpak(Order { change, terms }), cx);
+    }
+
+    /// Changes what the Flatpak dialog that is open is about.
+    pub fn change_flatpak(
+        &mut self,
+        to: flatpak::Change,
+        cx: &mut Context<Self>
+    ) {
+        if let Some(Dialog::Flatpak { change, .. }) = &mut self.dialog
+            && *change != to
+        {
+            *change = to;
+            self.look_at(cx);
+            cx.notify();
+        }
+    }
+
+    /// The software that `reference` is.
+    fn of_ref(&self, reference: &Ref) -> Option<&Software> {
+        self.catalogue
+            .ready()?
+            .all()
+            .iter()
+            .find(|software| software.is_ref(reference))
+    }
+
     /// Picks something in the plan that is shown, and has it made again.
     pub fn change_plan(
         &mut self,
@@ -1249,6 +1418,10 @@ impl SoftwareCenter {
 
     /// Does what was reviewed, as it was picked.
     pub fn start_reviewed(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(Dialog::Flatpak { .. })) {
+            self.start_flatpak(cx);
+            return;
+        }
         let Some(review) = self.review.clone().filter(|r| !r.is_open()) else {
             return;
         };
@@ -1544,24 +1717,9 @@ impl SoftwareCenter {
         let Some(software) = self.software(source) else {
             return;
         };
-        let offered = software.offered_scopes();
-        let preferred = self.settings.scope;
-        let Some(scope) = offered
-            .iter()
-            .copied()
-            .find(|s| *s == preferred)
-            .or_else(|| offered.first().copied())
-        else {
-            return;
-        };
-        self.open_dialog(
-            Dialog::Install {
-                source: source.to_string(),
-                scope
-            },
-            window,
-            cx
-        );
+        if let Some(way) = self.ways(software).into_iter().next() {
+            self.open_dialog(way.dialog, window, cx);
+        }
     }
 
     // MARK: doing things
@@ -1579,6 +1737,11 @@ impl SoftwareCenter {
             Action::Run(task) => task
                 .replaces()
                 .is_some_and(|source| self.belongs_to(source, wanted)),
+            Action::Flatpak(order) => {
+                self.software(wanted).is_some_and(|software| {
+                    order.change.references().iter().any(|r| software.is_ref(r))
+                })
+            }
             _ => false
         })
     }
@@ -1630,7 +1793,26 @@ impl SoftwareCenter {
             Action::Undo { .. } => "Undoing a change".to_string(),
             Action::GoBack { .. } => "Going back to a snapshot".to_string(),
             Action::Refresh { .. } => "Checking for new versions".to_string(),
-            Action::Run(task) => task.title.clone()
+            Action::Run(task) => task.title.clone(),
+            Action::Flatpak(order) => self.describe_flatpak(&order.change)
+        }
+    }
+
+    /// What Flatpak does, in words.
+    fn describe_flatpak(&self, change: &flatpak::Change) -> String {
+        let does = match change {
+            flatpak::Change::Install { .. } => "Installing",
+            flatpak::Change::Remove { .. } => "Removing",
+            flatpak::Change::Update { .. } => "Updating"
+        };
+        match change.references() {
+            [one] => {
+                let title = self
+                    .of_ref(one)
+                    .map_or_else(|| one.id.clone(), |s| s.title.clone());
+                format!("{does} {title}")
+            }
+            all => format!("{does} {} Flatpaks", all.len())
         }
     }
 
@@ -1692,13 +1874,20 @@ impl SoftwareCenter {
         self.stopper = Arc::clone(&stopper);
         let said = Arc::new(Mutex::new(Vec::<Said>::new()));
         let heard = Arc::clone(&said);
+        let command = self.flatpak.found.ready().cloned();
         let task = cx.background_spawn(async move {
-            zoi::run(&action, &choices, &stopper, &|said| {
+            let say = |said| {
                 heard
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(said);
-            })
+            };
+            match &action {
+                Action::Flatpak(order) => command
+                    .ok_or_else(|| anyhow!("Flatpak is not here any more."))?
+                    .carry_out(order, &stopper, &say),
+                action => zoi::run(action, &choices, &stopper, &say)
+            }
         });
         let result = Arc::new(Mutex::new(None));
         let finished = Arc::clone(&result);
@@ -1766,10 +1955,24 @@ impl SoftwareCenter {
         cx.notify();
     }
 
-    /// The first job was cancelled before it changed anything.
+    /// The first job was cancelled, before it changed anything if Zoi did it.
     pub fn stopped(&mut self, cx: &mut Context<Self>) {
         self.working = false;
-        let changed = self.jobs.pop_front().is_some_and(|job| job.changes());
+        let job = self.jobs.pop_front();
+        let changed = job.as_ref().is_some_and(Job::changes);
+        if let Some(job) = job
+            && job.progress.changed
+            && matches!(job.action, Action::Flatpak(_))
+        {
+            self.over(Dialog::Output {
+                title: format!("{} was cancelled", job.title),
+                log: vec![
+                    "What was finished before stays, such as a runtime it \
+                     needs."
+                        .to_string(),
+                ]
+            });
+        }
         self.go_on(changed, cx);
     }
 
@@ -1913,6 +2116,18 @@ impl SoftwareCenter {
                 }
             }
             Step::Refresh => self.check_again(cx),
+            Step::Review => {
+                if let Action::Flatpak(Order { change, .. }) = action
+                    && let Some(source) = change
+                        .references()
+                        .first()
+                        .and_then(|one| self.of_ref(one))
+                        .map(|software| software.source.clone())
+                {
+                    let dialog = Dialog::Flatpak { source, change };
+                    self.open_dialog(dialog, window, cx);
+                }
+            }
             Step::Show(source, _) => self.go(View::Details(source), cx),
             Step::Updates => self.go_top(View::Updates, window, cx),
             Step::Installed => self.go_top(View::Installed, window, cx),
@@ -1975,6 +2190,7 @@ impl SoftwareCenter {
         self.entries.clear();
         self.entry_error = None;
         self.review = None;
+        self.coming = None;
         self.placed = false;
         self.dialog = Some(dialog);
     }
