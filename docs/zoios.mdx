@@ -361,6 +361,7 @@ Also since Zoi 1.40.0:
 - **Hostname** suggests a name from the first user's name and the machine's model (`alex-thinkpad-x1`). Every network you join sees it, so it is only used when you accept it.
 - **Timezone** can be found from the network. That asks the service the distribution names (`geoip_url`; for Parlex Linux `geoip.kde.org`), which sees the machine's network address, and only happens when you choose it.
 - With **Hibernate** in the swap choices (`"hibernate": true`), the new system gets a swap file as large as the RAM (beside zram, when that is the swap), `resume=` and `resume_offset=` on its kernel command line, and dracut's `resume` module. `systemctl hibernate` then works. Secure Boot locks the kernel down, which forbids hibernation, so the installers refuse both together. They also refuse it with `/` on F2FS, which moves the swap file when it is turned on, and on thin LVM volumes, whose pool would change while the memory is saved.
+- Parlex Linux has four profiles: `minimal`, `server` (everything `minimal` has, and more), `plasma` and `gnome`. All of them get a firewall and SELinux (AppArmor or none can be chosen). The desktops start with Limine and a splash, the other two with systemd-boot (GRUB on BIOS, Limine when the disk is encrypted there). Since Zoi 1.40.2 there is no `development` profile: an answer file with `"profile": "development"` is refused with the names of the four. Use `minimal` with `"app_groups": ["development"]` instead.
 - On a desktop profile, a user can be logged in automatically at every start (`"autologin": "alex"`).
 - Groups of applications can be added to the profile: drawing and photos, video, programming, containers, virtual machines (`"app_groups": ["graphics"]`). Each is a collection, so `zoi install @main/parlex/apps:graphics` adds it later. Virtual machines also enables libvirt's services, which users who may use sudo can use; when you add it later, run `zoi service enable libvirt`. For an [offline installation](#offline-installation), add the collection to the package set.
 - **Privacy and security** has stricter settings than most computers need, all off unless chosen: stricter kernel settings, memory protected from devices, only signed drivers, one thread per processor core, a new network address for every connection, a firewall that lets nothing in, no new USB devices, programs in a sandbox, programs kept from the internet, a security log, notifications about what was refused, a weekly check, and a [daily virus scan](#daily-virus-scan) (`"hardening": ["kernel", "usbguard"]`). Each says what it costs, and is only offered when it works with the other choices. Most are sub-packages of `@main/parlex/hardening`, so they can be added or removed later.
@@ -692,8 +693,8 @@ login:
 ```
 
 Packages held by `zoi pin` are not counted. `zoi update --all` removes the
-notice. The installer enables the timer in the `minimal`, `server`,
-`development` and `gnome` profiles (GNOME Software shows the updates the sync
+notice. The installer enables the timer in the `minimal`, `server` and `gnome`
+profiles (GNOME Software shows the updates the sync
 finds; Discover looks for them itself); `sudo systemctl disable --now zoi-update-notice.timer`,
 or `["zoi-update-notice.timer"] = { enable = false }` in `services({...})`,
 turns it off.

@@ -2155,16 +2155,16 @@ impl InstallConfig {
                  name or address, and maybe a port (logs.lan:514)"
             ));
         }
-        if !distro.profiles.is_empty()
-            && distro.profile(&self.profile).is_none()
-        {
-            problems.push(format!("there is no profile '{}'", self.profile));
+        let known_profile = distro.profiles.is_empty()
+            || distro.profile(&self.profile).is_some();
+        if !known_profile {
+            problems.push(distro.no_profile(&self.profile));
         }
         for name in &self.app_groups {
             match distro.app_groups.iter().find(|g| g.name == *name) {
                 None => problems
                     .push(format!("there is no application group '{name}'")),
-                Some(group) if !group.suits(&self.profile) => {
+                Some(group) if known_profile && !group.suits(&self.profile) => {
                     problems.push(format!(
                         "the application group '{name}' is not for the \
                          profile '{}'",
@@ -2174,7 +2174,10 @@ impl InstallConfig {
                 Some(_) => {}
             }
         }
-        problems.extend(self.hardening_problems(distro));
+        // What suits a profile that does not exist cannot be told.
+        if known_profile {
+            problems.extend(self.hardening_problems(distro));
+        }
         if let Some(spec) = &self.offline_packages
             && !crate::offline::valid_spec(spec)
         {
@@ -2817,6 +2820,33 @@ mod tests {
         assert!(all.contains("does not package AppArmor"), "{all}");
     }
 
+    /// Parlex had a `development` profile until Zoi 1.40.2: its answer files
+    /// are told so, and nothing else that follows from it.
+    #[test]
+    fn a_profile_that_is_gone_is_told_with_those_there_are() {
+        let distro = Distro::builtin().expect("distro");
+        let (config, credentials) = complete(&distro);
+        let mut saved = serde_json::to_value(&config).expect("json");
+        for (key, value) in [
+            ("profile", serde_json::json!("development")),
+            ("app_groups", serde_json::json!(["development", "graphics"])),
+            ("hardening", serde_json::json!(["sandbox"]))
+        ] {
+            saved
+                .as_object_mut()
+                .expect("an object")
+                .insert(key.to_string(), value);
+        }
+        let read: InstallConfig = serde_json::from_value(saved).expect("reads");
+        assert_eq!(
+            read.problems(&credentials, &distro, true),
+            [
+                "Parlex Linux has no profile 'development' (it has: minimal, \
+                 server, plasma, gnome)"
+            ]
+        );
+    }
+
     #[test]
     fn swap_files_are_sized_after_the_ram() {
         assert_eq!(default_swap_gib(0), 1);
@@ -3406,11 +3436,16 @@ mod tests {
         if let Some(DiskConfig::WholeDisk(disk)) = &mut config.disk {
             disk.encrypt = true;
         }
-        config.profile = "server".to_string();
-        assert_eq!(kind(&config, true), Bootloader::SystemdBoot);
-        assert_eq!(kind(&config, false), Bootloader::Limine);
-        config.profile = "gnome".to_string();
-        assert_eq!(kind(&config, true), Bootloader::Limine);
+        for profile in ["minimal", "server"] {
+            config.profile = profile.to_string();
+            assert_eq!(kind(&config, true), Bootloader::SystemdBoot);
+            assert_eq!(kind(&config, false), Bootloader::Limine);
+        }
+        for profile in ["plasma", "gnome"] {
+            config.profile = profile.to_string();
+            assert_eq!(kind(&config, true), Bootloader::Limine);
+            assert_eq!(kind(&config, false), Bootloader::Limine);
+        }
         let default = config.default_bootloader(&distro, true);
         assert_eq!(default.timeout, Some(3));
         assert!(!default.uki && !default.removable);

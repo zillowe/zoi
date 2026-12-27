@@ -18,10 +18,12 @@ base_packages:
 # the installed system gets them too. The official registry is always there.
 registries: []
 
-# Every profile is guarded by firewalld: these three with its public zone,
-# which lets in SSH and DHCPv6 only, the desktops with parlex-desktop. chrony
-# keeps the clock with NTS (authenticated time) in all of them; the `ntp`
-# answer enables it.
+# Parlex has four profiles, in the installers and as ISOs: these two without
+# a desktop, plasma and gnome. All of them are guarded by firewalld: minimal
+# and server with its public zone, which lets in SSH and DHCPv6 only, the
+# desktops with parlex-desktop. chrony keeps the clock with NTS (authenticated
+# time) in all of them; the `ntp` answer enables it. SELinux confines programs
+# in all of them unless AppArmor or none is chosen (see features).
 profiles:
   - name: minimal
     title: Minimal
@@ -35,42 +37,35 @@ profiles:
       - systemd-oomd.service
       # Says at login how many updates there are; it installs nothing.
       - zoi-update-notice.timer
+      # TRIM weekly, for SSDs and thin virtual disks (from util-linux).
+      - fstrim.timer
+  # Minimal and more: first everything minimal has, in its order (a test
+  # compares them), then what a server adds.
   - name: server
     title: Server
     description: OpenSSH server running at boot, and console tools
     packages:
+      # As minimal.
       - "@main/firewalld"
       - "@main/chrony"
+      # The server's own.
       - "@core/smartmontools"
       - "@core/audit"
       - "@core/audit:rules"
       - "@main/tmux"
       - "@main/htop"
     services:
+      # As minimal.
       - firewalld.service
-      # Stops what uses up the memory before the machine freezes.
       - systemd-oomd.service
-      # Says at login how many updates there are; it installs nothing.
       - zoi-update-notice.timer
+      - fstrim.timer
+      # The server's own.
       - sshd.service
       # Warns about disks that are about to fail, and logs what matters for
       # security (logins, privileges, what SELinux refused).
       - smartd.service
       - auditd.service
-  - name: development
-    title: Development tools
-    description: The build toolchain (GCC, make, autotools, pkgconf) and Git
-    packages:
-      - "@core/base:dev"
-      - "@core/git"
-      - "@main/firewalld"
-      - "@main/chrony"
-    services:
-      - firewalld.service
-      # Stops what uses up the memory before the machine freezes.
-      - systemd-oomd.service
-      # Says at login how many updates there are; it installs nothing.
-      - zoi-update-notice.timer
   # The desktops, as Fedora's KDE Plasma and Workstation editions install
   # them (Wayland only). They boot quietly behind Plymouth's splash, which
   # only shows with `splash`: Fedora's flicker-free boot (`rhgb quiet`,
@@ -86,9 +81,9 @@ profiles:
   # parlex-desktop zone (SSH, KDE Connect, .local names and the Samba
   # client only). Discover and GNOME Software notify about updates. They
   # boot with Limine, on UEFI and BIOS and with an encrypted disk, with the
-  # Parlex theme. The other profiles use systemd-boot on UEFI and, on BIOS,
-  # GRUB, or Limine when the disk is encrypted (GRUB cannot read /boot
-  # inside it).
+  # Parlex theme. Minimal and server show the boot's text and use
+  # systemd-boot on UEFI and, on BIOS, GRUB, or Limine when the disk is
+  # encrypted (GRUB cannot read /boot inside it).
   - name: plasma
     title: KDE Plasma
     desktop: KDE
@@ -254,7 +249,7 @@ hardening:
     packages: ["@main/parlex/hardening:network"]
     needs: [networkmanager]
     # Not a server, whose address has to stay the same.
-    profiles: [minimal, development, plasma, gnome]
+    profiles: [minimal, plasma, gnome]
   - name: firewall
     title: Let nothing in
     description: >-
@@ -279,7 +274,7 @@ hardening:
     packages: ["@main/parlex/hardening:sandbox"]
     # Only its members can use Firejail.
     groups: [firejail]
-    profiles: [development, plasma, gnome]
+    profiles: [plasma, gnome]
   - name: outgoing
     title: Block programs from the internet
     description: >-
@@ -288,7 +283,7 @@ hardening:
       browser and downloads too, has to be set up for it first.
     packages: ["@main/parlex/hardening:outgoing"]
     services: [parlex-outgoing.service, parlex-proxy.service]
-    profiles: [minimal, development, plasma, gnome]
+    profiles: [minimal, plasma, gnome]
   - name: audit
     title: Security log
     description: >-
@@ -297,7 +292,7 @@ hardening:
     packages: ["@main/parlex/hardening:audit"]
     services: [auditd.service]
     # The server has it.
-    profiles: [minimal, development, plasma, gnome]
+    profiles: [minimal, plasma, gnome]
   - name: notify
     title: Security notifications
     description: >-

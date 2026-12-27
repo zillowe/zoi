@@ -452,17 +452,9 @@ impl Distro {
             profiles.to_vec()
         };
         for name in &wanted {
-            let profile = self.profile(name).ok_or_else(|| {
-                anyhow!(
-                    "{} has no profile '{name}' (it has: {})",
-                    self.name,
-                    self.profiles
-                        .iter()
-                        .map(|p| p.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })?;
+            let profile = self
+                .profile(name)
+                .ok_or_else(|| anyhow!(self.no_profile(name)))?;
             add(&profile.packages);
         }
         for (feature, packages) in &self.features {
@@ -497,6 +489,18 @@ impl Distro {
     #[must_use]
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// Says that there is no profile `name`, and which there are.
+    #[must_use]
+    pub fn no_profile(&self, name: &str) -> String {
+        let names: Vec<&str> =
+            self.profiles.iter().map(|p| p.name.as_str()).collect();
+        format!(
+            "{} has no profile '{name}' (it has: {})",
+            self.name,
+            names.join(", ")
+        )
     }
 
     /// The logo to show on a light background, or on a dark one. One made
@@ -645,14 +649,56 @@ mod tests {
         assert!(Distro::parse(bad).is_err());
     }
 
+    /// The user's decision: these four, in the installers and as ISOs.
     #[test]
-    fn every_profile_has_a_firewall() {
+    fn parlex_has_four_profiles() {
+        let distro = Distro::builtin().expect("distro");
+        let names: Vec<&str> =
+            distro.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["minimal", "server", "plasma", "gnome"]);
+        // Programming is a group of applications, for all of them.
+        for name in names {
+            assert!(
+                distro.app_groups_for(name).any(|g| g.name == "development"),
+                "{name}"
+            );
+        }
+    }
+
+    /// A server is a minimal system with more: what minimal has comes first
+    /// in the file, in the same order.
+    #[test]
+    fn a_server_has_everything_minimal_has() {
+        let distro = Distro::builtin().expect("distro");
+        let minimal = distro.profile("minimal").expect("minimal");
+        let server = distro.profile("server").expect("server");
+        assert!(server.packages.starts_with(&minimal.packages));
+        assert!(server.services.starts_with(&minimal.services));
+        assert!(server.packages.len() > minimal.packages.len());
+        assert!(server.services.contains(&"sshd.service".to_string()));
+        assert_eq!(server.network, minimal.network);
+        assert_eq!(server.kernel_params, minimal.kernel_params);
+        assert_eq!(server.boot_menu, minimal.boot_menu);
+        assert_eq!(server.bootloader, minimal.bootloader);
+    }
+
+    #[test]
+    fn every_profile_has_a_firewall_and_trims_disks() {
         let distro = Distro::builtin().expect("distro");
         for profile in &distro.profiles {
+            let name = &profile.name;
+            for unit in ["firewalld.service", "fstrim.timer"] {
+                assert!(profile.services.iter().any(|s| s == unit), "{name}");
+            }
+            // A desktop's collection brings it (@main/parlex/desktop).
+            let brought = profile
+                .packages
+                .iter()
+                .any(|p| p.starts_with("@main/parlex/desktop:"));
+            assert_eq!(brought, profile.desktop.is_some(), "{name}");
             assert!(
-                profile.services.iter().any(|s| s == "firewalld.service"),
-                "{}",
-                profile.name
+                brought || profile.packages.contains(&"@main/firewalld".into()),
+                "{name}"
             );
         }
     }
@@ -724,7 +770,7 @@ mod tests {
                 "{name}"
             );
         }
-        for name in ["minimal", "server", "development"] {
+        for name in ["minimal", "server"] {
             let profile = distro.profile(name).expect("profile");
             assert!(profile.kernel_params.is_empty(), "{name}");
             assert!(!profile.hides_boot_menu(), "{name}");

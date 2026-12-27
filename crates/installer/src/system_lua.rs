@@ -694,6 +694,45 @@ mod tests {
         }
     }
 
+    /// `SELinux` unless another is chosen, whatever the profile.
+    #[test]
+    fn every_profile_has_selinux_or_what_is_chosen() {
+        let distro = Distro::builtin().expect("distro");
+        assert_eq!(
+            distro.access_controls(),
+            [
+                AccessControl::Selinux,
+                AccessControl::Apparmor,
+                AccessControl::Off
+            ]
+        );
+        for profile in &distro.profiles {
+            let mut config = InstallConfig::defaults(&distro);
+            config.choose_profile(&distro, &profile.name);
+            for (chosen, expected) in [
+                (None, AccessControl::Selinux),
+                (Some(AccessControl::Apparmor), AccessControl::Apparmor),
+                (Some(AccessControl::Off), AccessControl::Off)
+            ] {
+                config.access_control = chosen;
+                let read = read_back(&config, &distro);
+                for (control, package) in [
+                    (AccessControl::Selinux, "@core/selinux-policy"),
+                    (AccessControl::Apparmor, "@core/apparmor")
+                ] {
+                    assert_eq!(
+                        read.packages.contains(&package.to_string()),
+                        control == expected,
+                        "{} {chosen:?}: {package}",
+                        profile.name
+                    );
+                }
+                let set = read.security.and_then(|s| s.access_control);
+                assert_eq!(set, Some(expected), "{}", profile.name);
+            }
+        }
+    }
+
     #[test]
     fn only_services_nothing_else_brings_are_the_user_s() {
         let distro = Distro::builtin().expect("distro");
