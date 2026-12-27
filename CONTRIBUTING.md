@@ -210,10 +210,18 @@ ZOI_SCREENS_DIR=/tmp/screens cargo test -p zoi-software-center --test screens
 ```
 
 On Linux it is two programs: `zoi-software-center-flatpak` does what needs
-Flatpak's library, so building needs its development files (`libflatpak-dev`,
-`flatpak-devel`), also for `just lint`. The two talk in lines of JSON
-(`src/flatpak/protocol.rs`); raise the version there with every change. The
-tests use a made-up helper; with `ZOI_REAL_FLATPAK=1`, as in CI, `--test flatpak`
+Flatpak's library, so building, linting or testing the Software Center or the
+whole workspace needs its development files, 1.12 or newer:
+
+```sh
+sudo dnf install flatpak-devel       # Fedora
+sudo apt-get install libflatpak-dev  # Debian, Ubuntu
+```
+
+`./configure --with-bin=zoi-software-center`, `just check`, `just lint`,
+`just test`, `just bump` and the `center` recipes say so when they are missing.
+The two talk in lines of JSON (`src/flatpak/protocol.rs`); raise the version
+there with every change. The tests use a made-up helper; with `ZOI_REAL_FLATPAK=1`, as in CI, `--test flatpak`
 uses the real one on a remote of its own, in a directory of its own.
 
 Building GPUI takes a lot of memory: avoid running another large cargo build

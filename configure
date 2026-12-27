@@ -114,6 +114,13 @@ Linux,*zoios-installer-gui,* | Linux,*zoi-software-center,* | Linux,*zoios-media
   ;;
 esac
 
+# Its helper for Flatpak links Flatpak's library.
+case "$(uname -s),$WITH_BIN," in
+Linux,*zoi-software-center,*)
+  "$(dirname "$0")/scripts/need-libflatpak.sh" || MISSING_DEPS=1
+  ;;
+esac
+
 if [ $MISSING_DEPS -eq 1 ]; then
   echo ""
   echo "Some required dependencies are missing. Please install them and try again."

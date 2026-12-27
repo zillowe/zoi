@@ -58,6 +58,12 @@ if [[ ! "$NUMBER" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; the
     exit 1
 fi
 
+# - The `cargo check` at the end is over the workspace: ask for the library it
+# - needs before any file is changed.
+if [ "${ZOI_BUMP_SKIP_LOCK:-}" != "1" ]; then
+    "$(dirname "$0")/need-libflatpak.sh"
+fi
+
 # Map the branch to its ZFVM identifier.
 # BRANCH holds the identifier (Prod, Dev, Spec, Pub), not the long name: the
 # ZFVM Canonical Form requires the identifier, so `Development Beta 1.2.3` is

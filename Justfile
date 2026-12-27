@@ -19,6 +19,8 @@ WITH_BIN := env("WITH_BIN", "zoi")
 CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; zoi-software-center) printf " -p zoi-software-center" ;; zoios-media-writer) printf " -p zoios-media-writer" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
 
 BINDIR := env("BINDIR", PREFIX + "/bin")
+LIBEXECDIR := env("LIBEXECDIR", PREFIX + "/libexec")
+export ZOI_LIBEXEC_DIR := LIBEXECDIR
 MANDIR := env("MANDIR", PREFIX + "/share/man")
 DEBUGDIR := env("DEBUGDIR", "dist")
 DEV_BINDIR := DEBUGDIR + "/bin"
@@ -30,6 +32,9 @@ DAEMON_NAME := "zoid"
 INSTALLER_NAME := "zoios-installer"
 GUI_NAME := "zoios-installer-gui"
 CENTER_NAME := "zoi-software-center"
+# What the Software Center does with Flatpak's library, a program only it
+# starts: from beside itself, or from the LIBEXECDIR it was built with.
+CENTER_HELPER_NAME := "zoi-software-center-flatpak"
 WRITER_NAME := "zoios-media-writer"
 # The graphical installer, the Software Center and the Media Writer are checked,
 # linted and tested with the workspace, but need graphical libraries: `all`
@@ -113,6 +118,7 @@ dev:
     fi
     @if [[ ",{{ WITH_BIN }}," == *",zoi-software-center,"* ]]; then \
         cp -f "{{ CENTER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
+        if [ "{{ OS_NAME }}" = "linux" ]; then cp -f "target/debug/{{ CENTER_HELPER_NAME }}" "{{ DEV_BINDIR }}/"; fi; \
         echo "Software Center (debug) copied to {{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
     fi
     @if [[ ",{{ WITH_BIN }}," == *",zoios-media-writer,"* ]]; then \
@@ -179,6 +185,9 @@ install:
             cp -f "{{ CENTER_SRC_BIN }}" "{{ BINDIR }}/{{ CENTER_NAME }}.exe"; \
         else \
             install -m 755 "{{ CENTER_SRC_BIN }}" "{{ BINDIR }}/{{ CENTER_NAME }}"; \
+            if [ "{{ OS_NAME }}" = "linux" ]; then \
+                install -Dm 755 "target/{{ PROFILE }}/{{ CENTER_HELPER_NAME }}" "{{ LIBEXECDIR }}/{{ CENTER_HELPER_NAME }}"; \
+            fi; \
         fi; \
         echo "Software Center installed successfully to {{ BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
     fi
@@ -217,6 +226,7 @@ uninstall:
     @rm -f "{{ BINDIR }}/{{ DAEMON_NAME }}{{ EXE_EXT }}"
     @rm -f "{{ BINDIR }}/{{ INSTALLER_NAME }}{{ EXE_EXT }}"
     @rm -f "{{ BINDIR }}/{{ GUI_NAME }}{{ EXE_EXT }}"
+    @rm -f "{{ BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}" "{{ LIBEXECDIR }}/{{ CENTER_HELPER_NAME }}"
     @if [ -f "/usr/lib/systemd/system/zoid.service" ]; then \
         sudo systemctl disable --now zoid 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoid.service"; \
@@ -299,19 +309,23 @@ fmt-check:
     fi
 
 # Check Rust code for error
-check:
+check: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo check --workspace --all-targets --tests
 
+# The workspace has the Software Center, which needs Flatpak's library
+_need-libflatpak:
+    @./scripts/need-libflatpak.sh
+
 # Run lints on Rust code
-lint:
+lint: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo clippy --workspace --all-targets --all-features
 
 # Run lints on Rust code and apply fixes where possible
-lint-fix:
+lint-fix: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
 
 # Run Zoi test suite
-test:
+test: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo test --workspace --all-targets --all-features
 
 # Build the graphical installer (debug) into DEBUGDIR/bin
@@ -334,22 +348,23 @@ gui-test:
     @{{ SYSTEM_LIBS }}cargo test -p {{ GUI_NAME }} --all-targets --all-features
 
 # Build the Software Center (debug) into DEBUGDIR/bin
-center:
+center: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo build -p {{ CENTER_NAME }}
     @mkdir -p "{{ DEV_BINDIR }}"
     @cp -f "{{ CENTER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"
+    @if [ "{{ OS_NAME }}" = "linux" ]; then cp -f "target/debug/{{ CENTER_HELPER_NAME }}" "{{ DEV_BINDIR }}/"; fi
     @echo "Software Center (debug) copied to {{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"
 
 # Run the Software Center (debug): it changes this computer when told to
-center-run *args:
+center-run *args: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo run -p {{ CENTER_NAME }} -- {{ args }}
 
 # Run lints on the Software Center
-center-lint:
+center-lint: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo clippy -p {{ CENTER_NAME }} --all-targets --all-features
 
 # Run the Software Center's tests (headless windows; they also save screenshots)
-center-test:
+center-test: _need-libflatpak
     @{{ SYSTEM_LIBS }}cargo test -p {{ CENTER_NAME }} --all-targets --all-features
 
 # Build the Media Writer (debug) into DEBUGDIR/bin

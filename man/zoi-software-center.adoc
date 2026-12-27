@@ -36,9 +36,10 @@ if all of that is known and none of it is a way out, such as keys, or places
 that programs outside the sandbox start or trust. Before *flatpak*
 installs one, the remote is asked what it comes to: how much is downloaded,
 whether the runtime it needs comes too, and what it may do outside its sandbox.
-That is asked once more directly before it is installed, and nothing is
-installed if the answer is another one. *flatpak* asks for the password itself
-where it needs one. Installing can be cancelled while something is downloaded;
+Since Zoi 1.42.0 exactly that build is installed: directly before anything is
+changed, all that Flatpak is about to do is compared with it, and nothing is
+installed if it is something else. Flatpak asks for the password itself where it
+needs one. Installing can be cancelled while something is downloaded;
 a runtime that was finished by then stays. Removing an application keeps its
 settings and files in *~/.var/app* unless they are ticked to go too. History
 does not list what *flatpak* did, and cannot undo it.
@@ -59,6 +60,14 @@ turned on and off there, and removed once nothing is installed from them.
 Without *flatpak*, the tab says how to install it. When *flatpak* is there but
 fails or takes too long, the tab says that instead, and can check again.
 
+Since Zoi 1.42.0 the Software Center uses Flatpak's library, _libflatpak_, in a
+program of its own, *zoi-software-center-flatpak*. It is no command for people:
+the Software Center starts it, as the user, from beside itself or from
+*/usr/libexec* (or where it was built for), and never from *PATH*. Should it
+crash, the Software Center stays open and says so. Where only the library is
+missing, which some distributions have in a package of its own, the Flatpak tab
+says which package to install.
+
 Since Zoi 1.41.0 Maintenance lists, under Space, the runtimes of *flatpak* that
 nothing needs, and the data in *~/.var/app* of applications that are gone. Both
 are only removed when asked. The page of an application forgets what it was
@@ -76,7 +85,8 @@ which it lets go. Where Zoi is no package itself, a newer Zoi is there too.
 
 Since Zoi 1.41.0 Updates also lists what *flatpak* can update, with all of its
 runtimes and add-ons in one row for each of the user and everyone. What is held
-with *flatpak mask* is left out. An application whose new version may do more
+with *flatpak mask* is left out. Since Zoi 1.42.0 one that was held after
+it was listed is named as not updated, instead of being passed over. An application whose new version may do more
 than the installed one, or that goes by another name now, is asked about before
 anything is updated. Updates of *flatpak* cannot be downloaded to be installed
 later, and it does not say which of them fix security problems.

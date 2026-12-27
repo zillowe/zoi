@@ -196,22 +196,32 @@ every other file:
 
 | File | What it is |
 | --- | --- |
-| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its desktop entry, metadata and icon under `share/`, and its systemd units under `lib/` |
+| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its helper for Flatpak under `libexec/` (since 1.42.0), its desktop entry, metadata and icon under `share/`, and its systemd units under `lib/` |
 | `zoi-software-center-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
-| `zoi-software-center_VERSION_{amd64,arm64}.deb`, `zoi-software-center-VERSION.{x86_64,aarch64}.rpm` | packages that depend on `zoi` |
+| `zoi-software-center_VERSION_{amd64,arm64}.deb`, `zoi-software-center-VERSION.{x86_64,aarch64}.rpm` | packages that depend on `zoi`, and recommend `flatpak` and its library |
 | `zoi-software-center-macos-{amd64,arm64}.zip` | `Software Center.app`, not notarized by Apple |
 
 `scripts/software-center.sh` builds them. ZoiOS distributions package it
 from Zoi's source tarball instead. It needs the same development files as the graphical installer on
-Linux, which `./configure --with-bin=zoi-software-center` checks for:
+Linux, and since 1.42.0 those of Flatpak's library, 1.12 or newer
+(`libflatpak-dev`, `flatpak-devel`), which
+`./configure --with-bin=zoi-software-center` checks for:
 
 ```sh
 cargo build -p zoi-software-center --release
 ```
 
+`zoi-software-center-flatpak`, which only the Software Center starts, is the one
+program that links that library, so everything else works without it. It is
+looked for beside the Software Center and then in `/usr/libexec`, never on
+`PATH`. For another directory, set `ZOI_LIBEXEC_DIR` to its absolute path when
+building. Both programs have to be from the same build. Do not make the helper
+setuid: Flatpak asks polkit itself.
+
 | File | Installed as |
 | --- | --- |
 | `target/release/zoi-software-center` | `/usr/bin/zoi-software-center` |
+| `target/release/zoi-software-center-flatpak` | `/usr/libexec/zoi-software-center-flatpak` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.desktop` | `/usr/share/applications/org.zillowe.SoftwareCenter.desktop` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.metainfo.xml` | `/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg` |
@@ -246,7 +256,10 @@ At run time it needs:
 - `pkexec` (polkit, with the desktop's agent) for changes for everyone,
 - recommended: the Zeno fonts (`@main/fonts/zeno`),
 - optional, since Zoi 1.41.0: `flatpak` 1.12 or newer, for the applications of
-  Flatpak. Without it nothing of them is shown.
+  Flatpak. Without it nothing of them is shown. Since Zoi 1.42.0 its library
+  (`libflatpak.so.0`) too, which some distributions package apart from the
+  command: `libflatpak0` in Debian, `flatpak-libs` in Fedora. Recommend both
+  rather than requiring them.
 
 ### The Media Writer
 

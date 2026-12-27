@@ -3,8 +3,8 @@
 # Builds the Software Center for a release, for Linux and macOS, into
 # scripts/release/software-center:
 #
-# - Linux: a .tar.zst with the program and its files under share/ and lib/, a
-#   .deb and an .rpm (cargo-deb and cargo-generate-rpm), and an .AppImage.
+# - Linux: a .tar.zst with the program and its files under libexec/, share/
+#   and lib/, a .deb and an .rpm (cargo-deb and cargo-generate-rpm), and an .AppImage.
 # - macOS: a .zip with "Software Center.app".
 #
 # Usage: scripts/software-center.sh linux-amd64|linux-arm64|macos-amd64|macos-arm64
@@ -46,6 +46,8 @@ fi
 
 ZOI_COMMIT_HASH="$COMMIT" cargo build -p zoi-software-center --target "$TARGET" --release
 BINARY="target/${TARGET}/release/${NAME}"
+# What the Software Center does with Flatpak's library, on Linux.
+HELPER="${NAME}-flatpak"
 
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
@@ -55,6 +57,49 @@ fetch() {
   local url=$1 file=$2 sha256=$3
   curl -fsSL --retry 3 -o "$file" "$url"
   echo "$sha256  $file" | sha256sum -c --quiet -
+}
+
+# Runs a tool that makes a package, which asks PATH's dpkg-shlibdeps or ldd for
+# the libraries of each program in it and has the package require them. Those
+# of the helper are only for who uses Flatpak: the package recommends them.
+without_helper_libraries() {
+  local shims="$STAGE/shims"
+  mkdir -p "$shims"
+  cat >"$shims/dpkg-shlibdeps" <<EOF
+#!/bin/sh
+case "\$*" in
+*/$HELPER) echo "shlibs:Depends=libc6" ;;
+*) exec $(command -v dpkg-shlibdeps) "\$@" ;;
+esac
+EOF
+  cat >"$shims/ldd" <<EOF
+#!/bin/sh
+case "\$*" in
+*/$HELPER) ;;
+*) exec $(command -v ldd) "\$@" ;;
+esac
+EOF
+  chmod +x "$shims"/*
+  PATH="$shims:$PATH" "$@"
+}
+
+# Fails unless the packages have the helper, recommend its library and do not
+# require it.
+check_packages() {
+  local deb rpm
+  # The newest, where there are older ones.
+  deb=$(find "$OUTPUT_DIR" -name '*.deb' -printf '%T@ %p\n' | sort -n | tail -n1 | cut -d' ' -f2-)
+  rpm=$(find "$OUTPUT_DIR" -name '*.rpm' -printf '%T@ %p\n' | sort -n | tail -n1 | cut -d' ' -f2-)
+  # Not grep -q, which would end the first command of a pipe too early.
+  dpkg-deb -c "$deb" | grep " \./usr/libexec/$HELPER\$" >/dev/null
+  dpkg-deb -f "$deb" Recommends | grep -w libflatpak0 >/dev/null
+  rpm -qpl "$rpm" | grep -x "/usr/libexec/$HELPER" >/dev/null
+  rpm -qp --recommends "$rpm" | grep '^libflatpak\.so\.0' >/dev/null
+  if { dpkg-deb -f "$deb" Depends && rpm -qp --requires "$rpm"; } |
+    grep -E 'libflatpak|libostree|libglib'; then
+    echo -e "${RED}The packages must not require these for Flatpak.${NC}"
+    exit 1
+  fi
 }
 
 # Copies the libraries BINARY needs into DIR, and theirs, except those every
@@ -92,6 +137,9 @@ appimage() {
   mkdir -p "$dir/usr/bin" "$tools"
   cp -r "$STAGE/share" "$dir/usr/share"
   install -m755 "$STAGE/$NAME" "$dir/usr/bin/$NAME"
+  # Beside the program, which looks there first. It uses the system's
+  # libflatpak, which fits the system's Flatpak, or says that there is none.
+  install -m755 "$STAGE/libexec/$HELPER" "$dir/usr/bin/$HELPER"
   bundle_libraries "$dir/usr/bin/$NAME" "$dir/usr/lib" "${arch}-linux-gnu"
   patchelf --set-rpath '$ORIGIN/../lib' "$dir/usr/bin/$NAME"
   ln -s "usr/bin/$NAME" "$dir/AppRun"
@@ -115,6 +163,12 @@ case "$PLATFORM" in
 linux-*)
   ID="org.zillowe.SoftwareCenter"
   install -Dm755 "$BINARY" "$STAGE/$NAME"
+  install -Dm755 "target/${TARGET}/release/$HELPER" "$STAGE/libexec/$HELPER"
+  if [ "$PLATFORM" = "linux-$(dpkg --print-architecture)" ]; then
+    # It starts, and greets. It is not asked for anything.
+    greeting=$("$STAGE/libexec/$HELPER" </dev/null 2>/dev/null || true)
+    [[ "$greeting" == '{"hello":'* ]]
+  fi
   install -Dm644 "$DATA/$ID.desktop" "$STAGE/share/applications/$ID.desktop"
   install -Dm644 "$DATA/$ID.metainfo.xml" "$STAGE/share/metainfo/$ID.metainfo.xml"
   install -Dm644 "$DATA/$ID.svg" "$STAGE/share/icons/hicolor/scalable/apps/$ID.svg"
@@ -125,9 +179,12 @@ linux-*)
   # systemd/user/timers.target.d.
   install -Dm644 -t "$STAGE/share/doc/zoi-software-center" "$DATA/systemd/50-zoi-software-center.conf"
   ARCHIVE="$OUTPUT_DIR/${NAME}-${PLATFORM}.tar.zst"
-  tar -C "$STAGE" -cf - "$NAME" share lib | zstd -T0 -19 -q -f -o "$ARCHIVE"
-  cargo deb -p "$NAME" --target "$TARGET" --no-build --no-strip --output "$OUTPUT_DIR/"
-  cargo generate-rpm -p crates/software-center --target "$TARGET" --output "$OUTPUT_DIR/"
+  tar -C "$STAGE" -cf - "$NAME" libexec share lib | zstd -T0 -19 -q -f -o "$ARCHIVE"
+  without_helper_libraries cargo deb -p "$NAME" --target "$TARGET" --no-build --no-strip --output "$OUTPUT_DIR/"
+  # Its own way of asking: that of the package rpm, for the check, differs.
+  without_helper_libraries cargo generate-rpm -p crates/software-center --auto-req builtin \
+    --target "$TARGET" --output "$OUTPUT_DIR/"
+  check_packages
   case "$PLATFORM" in
   linux-amd64) appimage x86_64 "$ID" 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
   linux-arm64) appimage aarch64 "$ID" 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;

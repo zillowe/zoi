@@ -213,12 +213,15 @@ client or AppImageUpdate updates it by downloading only what changed.
 mkdir software-center
 tar -xf zoi-software-center-linux-amd64.tar.zst -C software-center
 install -Dm755 software-center/zoi-software-center ~/.local/bin/zoi-software-center
+# For Flatpak (since Zoi 1.42.0): it is looked for beside the program.
+install -Dm755 software-center/libexec/zoi-software-center-flatpak ~/.local/bin/zoi-software-center-flatpak
 mkdir -p ~/.local/share
 cp -r software-center/share/. ~/.local/share/
 ```
 
 On Linux it needs a Vulkan driver, a Wayland or X11 session, and `pkexec` for changes
-for everyone.
+for everyone. For the applications of Flatpak it needs `flatpak` and its library,
+which is a package of its own in Debian and Ubuntu (`libflatpak0`).
 
 **macOS:** unzip `zoi-software-center-macos-arm64.zip` (Apple silicon) or
 `zoi-software-center-macos-amd64.zip` (Intel) and move `Software Center.app`
