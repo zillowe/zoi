@@ -434,6 +434,9 @@ pub fn find_registry_info_for_package(
 pub(crate) fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
     static MISSING: LazyLock<Mutex<HashMap<String, bool>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(missing) = crate::published::carefully_missing(info) {
+        return missing;
+    }
     let key = info
         .hash_url
         .clone()
@@ -802,8 +805,10 @@ pub fn get_package_sizes(
             if let Some(size_url) = &info.size_url {
                 // An unpublished archive has no size file either; the
                 // install command reports it as unpublished instead of
-                // warning about the size file.
+                // warning about the size file. A check of the archives
+                // needs no sizes.
                 if zoi_core::offline::is_offline()
+                    || crate::published::is_careful()
                     || archive_missing_cached(&info)
                 {
                     (download_size, installed_size)

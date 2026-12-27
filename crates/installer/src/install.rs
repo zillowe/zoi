@@ -1738,6 +1738,7 @@ case "$*" in
 *@a/gone) fail not-found 'no gone' ;;
 *@a/broken) fail dependencies 'needs gone' ;;
 *@a/unsynced) fail failed 'not synced' ;;
+*@a/silent) fail download 'no answer. Try again later' ;;
 *) echo 'Error: killed' >&2; exit 1 ;;
 esac
 "#
@@ -1765,9 +1766,11 @@ esac
                 Some(why)
             );
         }
-        for (package, why) in
-            [("@a/unsynced", "not synced"), ("@a/other", "killed")]
-        {
+        for (package, why) in [
+            ("@a/unsynced", "not synced"),
+            ("@a/silent", "Try again later"),
+            ("@a/other", "killed")
+        ] {
             let error = ask(&zoi, package).expect_err("unknown").to_string();
             assert!(error.contains(why), "{error}");
             assert!(error.contains(UNCHANGED), "{error}");

@@ -6,7 +6,9 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::tempdir;
-use zoi::pkg::install::published::{previous_versions, unpublished_downloads};
+use zoi::pkg::install::published::{
+    CarefulLookup, previous_versions, unpublished_downloads
+};
 
 mod common;
 
@@ -260,4 +262,141 @@ fn unpublished_archives_are_reported_before_installing() {
         unpublished_downloads(&nodes, &plan).is_empty(),
         "offline, nothing can be known to be missing"
     );
+}
+
+/// Serves every path on a background thread: `status` answers for the path
+/// and how often it was asked before. Returns the address, and how often
+/// anything was asked.
+fn serve_statuses(
+    status: impl Fn(&str, usize) -> &'static str + Send + 'static
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::Ordering;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind an ephemeral port");
+    let address = listener.local_addr().expect("read the bound address");
+    let requests = std::sync::Arc::default();
+    let counter: std::sync::Arc<std::sync::atomic::AtomicUsize> =
+        std::sync::Arc::clone(&requests);
+    std::thread::spawn(move || {
+        let mut asked = std::collections::HashMap::<String, usize>::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let reader = BufReader::new(stream.try_clone().expect("clone"));
+            // Up to the empty line that ends the request.
+            let lines: Vec<String> = reader
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let path = lines
+                .first()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or_default()
+                .to_string();
+            counter.fetch_add(1, Ordering::SeqCst);
+            let before = asked.entry(path.clone()).or_default();
+            let status = status(&path, *before);
+            *before += 1;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: \
+                     close\r\n\r\n"
+                )
+                .as_bytes()
+            );
+        }
+    });
+    (format!("http://{address}"), requests)
+}
+
+/// The nodes and the plan that download `archives` from `base`, with
+/// `mirror` as another source.
+fn downloads(
+    base: &str,
+    archives: &[&str],
+    mirror: Option<&str>
+) -> (
+    std::collections::HashMap<String, zoi::pkg::install::resolver::InstallNode>,
+    std::collections::HashMap<String, zoi::pkg::install::plan::InstallAction>
+) {
+    use zoi::pkg::install::plan::InstallAction;
+
+    archives
+        .iter()
+        .map(|&name| {
+            let archive = format!("{name}-1.0-2.zpa");
+            let (node, mut action) = download_node(base, name, "1.0", &archive);
+            if let InstallAction::DownloadAndInstall(details) = &mut action {
+                details.info.mirror_urls = mirror
+                    .map(|m| format!("{m}/{archive}"))
+                    .into_iter()
+                    .collect();
+            }
+            ((name.to_string(), node), (name.to_string(), action))
+        })
+        .unzip()
+}
+
+/// `zoi download --check`: a busy server is asked again, and its answer
+/// counts.
+#[test]
+fn a_careful_lookup_asks_a_busy_server_again() {
+    let _ctx = common::TestContextGuard::acquire();
+    common::TestContextGuard::set_offline(false);
+    let (base, _) = serve_statuses(|path, before| {
+        if before == 0 {
+            "503 Service Unavailable"
+        } else if path.contains("unbuilt") {
+            "404 Not Found"
+        } else {
+            "200 OK"
+        }
+    });
+    let (nodes, plan) = downloads(&base, &["again", "again-unbuilt"], None);
+    let lookup = CarefulLookup::start();
+    assert_eq!(lookup.unanswered(&plan), None);
+    assert_eq!(
+        unpublished_downloads(&nodes, &plan),
+        ["again-unbuilt 1.0-2 (testreg)"]
+    );
+}
+
+/// Without a clear answer it is unknown whether an archive is there, unless
+/// a mirror has it. An install goes on as if it were.
+#[test]
+fn a_careful_lookup_tells_when_no_server_answers() {
+    use std::sync::atomic::Ordering;
+
+    let _ctx = common::TestContextGuard::acquire();
+    common::TestContextGuard::set_offline(false);
+    let (base, requests) = serve_statuses(|_, _| "503 Service Unavailable");
+    let names: Vec<String> = (0..200).map(|i| format!("never-{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (nodes, plan) = downloads(&base, &names, None);
+    {
+        let lookup = CarefulLookup::start();
+        let why = lookup.unanswered(&plan).expect("unknown");
+        assert!(why.contains("503"), "{why}");
+        // Unknown is not missing.
+        assert_eq!(unpublished_downloads(&nodes, &plan), Vec::<String>::new());
+        // Not all of them, each at both URLs and a few times.
+        let asked = requests.load(Ordering::SeqCst);
+        assert!(asked > 1, "{asked}");
+        assert!(asked < 1600, "{asked}");
+    }
+
+    let (mirror, _) = serve_statuses(|_, _| "200 OK");
+    let (_, plan) = downloads(&base, &["mirrored"], Some(&mirror));
+    assert_eq!(CarefulLookup::start().unanswered(&plan), None);
+    // A mirror without it may only be behind.
+    let (behind, _) = serve_statuses(|_, _| "404 Not Found");
+    let (nodes, plan) = downloads(&base, &["behind"], Some(&behind));
+    assert!(CarefulLookup::start().unanswered(&plan).is_some());
+
+    // No careful lookup goes on any more: asked once, and it counts as there.
+    let before = requests.load(Ordering::SeqCst);
+    assert_eq!(unpublished_downloads(&nodes, &plan), Vec::<String>::new());
+    assert_eq!(requests.load(Ordering::SeqCst), before + 1);
 }

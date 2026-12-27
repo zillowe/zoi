@@ -392,14 +392,22 @@ pub(crate) fn fresh_root() -> Result<tempfile::TempDir> {
 ///
 /// Returns an error that names those that cannot, on one line, which
 /// `zoios-installer` shows. It has [`Code::NotPublished`], offline too: the
-/// installer tells by the code that asking again is of no use.
+/// installer tells by the code that asking again is of no use. When no server
+/// said whether an archive is there, it has [`Code::Download`] instead.
 fn check_archives(
     nodes: &HashMap<String, InstallNode>,
-    plan: &HashMap<String, zoi_install::plan::InstallAction>
+    plan: &HashMap<String, zoi_install::plan::InstallAction>,
+    lookup: &zoi_install::published::CarefulLookup
 ) -> Result<()> {
     let missing = if zoi_core::offline::is_offline() {
         zoi_install::plan::missing_offline(nodes, plan)
     } else {
+        if let Some(why) = lookup.unanswered(plan) {
+            return Err(Code::Download.mark(anyhow!(
+                "The server did not say whether the archives are there \
+                 ({why}). Try again later"
+            )));
+        }
         zoi_install::published::unpublished_downloads(nodes, plan)
     };
     if !missing.is_empty() {
@@ -524,10 +532,14 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
             non_zoi_deps.join(", ")
         );
     }
+    // Planning asks for the archives already.
+    let lookup = request
+        .check
+        .then(zoi_install::published::CarefulLookup::start);
     let plan =
         zoi_install::plan::create_install_plan(&graph.nodes, None, false)?;
-    if request.check {
-        return check_archives(&graph.nodes, &plan);
+    if let Some(lookup) = &lookup {
+        return check_archives(&graph.nodes, &plan, lookup);
     }
     println!(
         "{} {} packages to download into {}",

@@ -356,7 +356,8 @@ downloaded and verified as an install verifies it, then copied with its
 signature into the output directory (default: the current directory).
 Packages with no pre-built archive are listed as an error.
 *--check*:: With *--deps*, download nothing: only check that every archive is
-published (offline: is here), and fail with the names of those that are not.
+published (offline: is here), and fail with the names of those that are not. It also fails when no server
+gives a clear answer, after asking a few times and the mirrors.
 *--for* _DISTRO_:: Resolve for a fresh system of a ZoiOS distribution
 (*parlex*, *zoios*) instead of this machine: in an empty root that
 identifies as ZoiOS, as *zoi system distro build* resolves, so neither this

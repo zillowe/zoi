@@ -15,9 +15,14 @@
 //! Shallow clones and `.zrepo` snapshots carry no history, so they keep failing
 //! as before.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use colored::Colorize;
+use rayon::prelude::*;
+use reqwest::StatusCode;
 use zoi_core::{types, utils};
 
 use crate::plan::{InstallAction, PrebuiltDetails};
@@ -45,6 +50,246 @@ pub fn archive_missing(info: &types::PrebuiltInfo) -> bool {
         None => client.head(&info.final_url).send()
     };
     response.is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
+}
+
+/// How often a [`CarefulLookup`] asks one URL that gives no clear answer.
+const ATTEMPTS: u32 = 4;
+
+/// How long it waits for each answer: they are small, or only headers.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// After this many URLs in a row without a clear answer, a server is not
+/// asked any more.
+const GIVE_UP_AFTER: u32 = 4;
+
+/// What is known about an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Answer {
+    /// It is there.
+    Published,
+    /// The registry does not have it.
+    Missing,
+    /// No server gave a clear answer, for this reason.
+    Unknown(String)
+}
+
+/// The answers of a [`CarefulLookup`].
+#[derive(Debug, Default)]
+struct Lookup {
+    /// Those about archives, by the URL asked first.
+    answers: Mutex<HashMap<String, Answer>>,
+    /// How many URLs in a row each server gave no clear answer for.
+    refused: Mutex<HashMap<String, u32>>,
+    /// Why the first archive stayed unknown. No more is asked then: not
+    /// everything can be known any more.
+    unknown: OnceLock<String>
+}
+
+impl Lookup {
+    /// Whether the archive `info` names is published, asked once.
+    fn answer(&self, info: &types::PrebuiltInfo) -> Answer {
+        let key = info.hash_url.as_ref().unwrap_or(&info.final_url);
+        let known = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if let Some(answer) = known {
+            return answer;
+        }
+        if let Some(why) = self.unknown.get() {
+            return Answer::Unknown(why.clone());
+        }
+        let answer = self.ask(info);
+        if let Answer::Unknown(why) = &answer {
+            let _ = self.unknown.set(why.clone());
+        }
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), answer.clone());
+        answer
+    }
+
+    /// Asks the registry, and everywhere else the archive can be downloaded
+    /// from when that gives no clear answer. Only the registry itself can
+    /// say that an archive is missing: a mirror may be behind.
+    fn ask(&self, info: &types::PrebuiltInfo) -> Answer {
+        let hash_url = info.hash_url.as_deref();
+        let first = match hash_url {
+            Some(url) => self.status(url, false),
+            None => self.status(&info.final_url, true)
+        };
+        let why = match first {
+            Ok(status) if status.is_success() => return Answer::Published,
+            Ok(StatusCode::NOT_FOUND) => return Answer::Missing,
+            Ok(status) => format!("{} answers {status}", server(info)),
+            Err(why) => why
+        };
+        let hashes = hash_url
+            .map(zoi_core::cache::mirror_candidate_urls)
+            .unwrap_or_default()
+            .into_iter()
+            .skip(1)
+            .map(|url| (url, false));
+        let archives = crate::util::archive_candidate_urls(info)
+            .into_iter()
+            .skip(usize::from(hash_url.is_none()))
+            .map(|url| (url, true));
+        let found = hashes.chain(archives).any(|(url, head)| {
+            self.status(&url, head).is_ok_and(|s| s.is_success())
+        });
+        if found {
+            Answer::Published
+        } else {
+            Answer::Unknown(why)
+        }
+    }
+
+    /// The status `url` answers with, for its headers only with `head`. A
+    /// server that is busy or does not answer is asked again after a short
+    /// pause.
+    ///
+    /// # Errors
+    ///
+    /// Returns why there was no clear answer.
+    fn status(&self, url: &str, head: bool) -> Result<StatusCode, String> {
+        let client =
+            utils::get_http_client().map_err(|error| format!("{error:#}"))?;
+        let host = host(url);
+        let refused = |count: Option<u32>| {
+            let mut all =
+                self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+            let times = all.entry(host.clone()).or_default();
+            *times = count.map_or(0, |count| *times + count);
+            *times
+        };
+        let mut why = format!("{host} does not answer");
+        if refused(Some(0)) >= GIVE_UP_AFTER {
+            return Err(why);
+        }
+        for attempt in 1..=ATTEMPTS {
+            let request = if head {
+                client.head(url)
+            } else {
+                client.get(url)
+            };
+            match request.timeout(ANSWER_TIMEOUT).send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let busy = status.is_server_error()
+                        || status == StatusCode::TOO_MANY_REQUESTS
+                        || status == StatusCode::REQUEST_TIMEOUT;
+                    if !busy {
+                        refused(None);
+                        return Ok(status);
+                    }
+                    why = format!("{host} answers {status}");
+                }
+                Err(error) if error.is_timeout() => {
+                    why = format!("{host} does not answer in time");
+                }
+                Err(_) => why = format!("{host} cannot be reached")
+            }
+            // Another archive is unknown already: this one changes nothing.
+            if attempt == ATTEMPTS || self.unknown.get().is_some() {
+                break;
+            }
+            utils::retry_backoff_sleep(attempt);
+        }
+        refused(Some(1));
+        Err(why)
+    }
+}
+
+/// The server of `url`, with its port if it names one.
+fn host(url: &str) -> String {
+    let parsed = reqwest::Url::parse(url).ok();
+    parsed
+        .as_ref()
+        .and_then(|url| {
+            let host = url.host_str()?;
+            Some(url.port().map_or_else(
+                || host.to_string(),
+                |port| format!("{host}:{port}")
+            ))
+        })
+        .unwrap_or_else(|| url.to_string())
+}
+
+/// The server asked first about the archive `info` names.
+fn server(info: &types::PrebuiltInfo) -> String {
+    host(info.hash_url.as_deref().unwrap_or(&info.final_url))
+}
+
+/// The careful lookup going on, if any.
+static CAREFUL: Mutex<Option<Arc<Lookup>>> = Mutex::new(None);
+
+/// The lookup of the [`CarefulLookup`] going on, if any.
+fn careful() -> Option<Arc<Lookup>> {
+    CAREFUL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// While it lives, whether archives are published is found out carefully,
+/// for `zoi download --check`: a server without a clear answer (a timeout,
+/// no connection, a 5xx) is asked again, then the archive's other sources,
+/// and what is still unknown is told by [`Self::unanswered`]. Otherwise such
+/// an archive counts as published (see [`archive_missing`]).
+#[derive(Debug)]
+pub struct CarefulLookup(Arc<Lookup>);
+
+impl CarefulLookup {
+    /// Begins it, for the whole process.
+    #[must_use]
+    pub fn start() -> Self {
+        let lookup = Arc::new(Lookup::default());
+        *CAREFUL.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Arc::clone(&lookup));
+        Self(lookup)
+    }
+
+    /// Why it is unknown whether an archive that `plan` downloads is
+    /// published, if it is for any. Asks in parallel for those planning did
+    /// not ask about.
+    #[must_use]
+    pub fn unanswered(
+        &self,
+        plan: &HashMap<String, InstallAction>
+    ) -> Option<String> {
+        plan.par_iter().find_map_any(|(_, action)| {
+            let InstallAction::DownloadAndInstall(details) = action else {
+                return None;
+            };
+            if crate::plan::archive_is_here(details) {
+                return None;
+            }
+            match self.0.answer(&details.info) {
+                Answer::Unknown(why) => Some(why),
+                _ => None
+            }
+        })
+    }
+}
+
+impl Drop for CarefulLookup {
+    fn drop(&mut self) {
+        *CAREFUL.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// Whether a [`CarefulLookup`] is going on.
+pub(crate) fn is_careful() -> bool {
+    careful().is_some()
+}
+
+/// Whether the archive `info` names is missing, for the [`CarefulLookup`]
+/// going on; `None` without one.
+pub(crate) fn carefully_missing(info: &types::PrebuiltInfo) -> Option<bool> {
+    careful().map(|lookup| lookup.answer(info) == Answer::Missing)
 }
 
 /// The packages `plan` would download whose archive the registry has not
