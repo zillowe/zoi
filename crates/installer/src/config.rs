@@ -1403,6 +1403,11 @@ pub struct User {
     pub ssh_keys: Vec<String>
 }
 
+/// What stands for the password hash of an account that is locked on purpose,
+/// because something else lets its user in later (cloud-init, a first start
+/// that asks for the password).
+pub const LOCKED: &str = "!";
+
 /// Passwords: hashes for accounts, the passphrase for disk encryption.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1410,7 +1415,8 @@ pub struct Credentials {
     /// The root password's hash (yescrypt); `None` leaves root locked.
     #[serde(default)]
     pub root_password_hash: Option<String>,
-    /// Each user's password hash, by login name.
+    /// Each user's password hash, by login name; [`LOCKED`] is an account
+    /// that has none on purpose.
     #[serde(default)]
     pub users: BTreeMap<String, String>,
     /// The disk encryption passphrase.
@@ -1447,6 +1453,12 @@ impl Credentials {
             .get(name)
             .map(String::as_str)
             .filter(|h| !h.is_empty())
+    }
+
+    /// Whether the user `name` is locked on purpose ([`LOCKED`]).
+    #[must_use]
+    pub fn is_locked(&self, name: &str) -> bool {
+        self.user_hash(name) == Some(LOCKED)
     }
 }
 
@@ -1684,7 +1696,8 @@ impl InstallConfig {
 
     /// Whether somebody can administer the new system: root with a password
     /// or by SSH key, a user with sudo and a password (which sudo asks for),
-    /// or the one made at the first start.
+    /// or the one made at the first start. A user with sudo who is locked on
+    /// purpose ([`LOCKED`]) counts: whoever wrote that knows.
     #[must_use]
     pub fn has_administrator(
         &self,
@@ -3211,6 +3224,22 @@ mod tests {
             assert!(all.contains("set a root password"), "{hash:?}: {all}");
         }
         credentials.root_password_hash = Some("$y$x".to_string());
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_sudo_user_can_be_locked_on_purpose() {
+        let distro = Distro::example();
+        let (config, mut credentials) = complete(&distro);
+        credentials.root_password_hash = None;
+        credentials.users =
+            serde_json::from_str(r#"{"zaid": "!"}"#).expect("users");
+        assert!(credentials.is_locked("zaid"));
+        assert!(!credentials.is_locked("ada"));
+        assert!(config.has_administrator(&credentials, &distro));
         assert_eq!(
             config.problems(&credentials, &distro, true),
             Vec::<String>::new()

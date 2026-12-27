@@ -194,6 +194,14 @@ fn silent_checks(
     if let Some(problem) = unseen_recovery_key(config) {
         return Err(anyhow!(problem));
     }
+    // Now, not when the countdown to erasing the disk is over.
+    let problems = config.problems(credentials, distro, uefi);
+    if !problems.is_empty() {
+        return Err(anyhow!(
+            "the configuration is not complete; no disk was changed:\n  {}",
+            problems.join("\n  ")
+        ));
+    }
     let mut machine = Machine::detect(uefi, &args.target)
         .with_disk_details(config)
         .with_unknown_services(config, distro, zoi);
@@ -637,11 +645,15 @@ fn attempt(
             {
                 return Ok(true);
             }
-            Err(anyhow!(
-                "{e:#}\n\nThe installation stopped; {} is left mounted to \
-                 look at.{log}",
-                args.target.display()
-            ))
+            let left = if runner.opened().is_empty() {
+                ".".to_string()
+            } else {
+                format!(
+                    "; {} is left mounted to look at.",
+                    args.target.display()
+                )
+            };
+            Err(anyhow!("{e:#}\n\nThe installation stopped{left}{log}"))
         }
     }
 }
@@ -718,6 +730,31 @@ mod tests {
             check(&distro, &config, &Credentials::default(), true, NO_ZOI)
                 .expect_err("no administrator");
         assert!(error.to_string().contains("root password"), "{error}");
+    }
+
+    #[test]
+    fn nothing_counts_down_for_an_incomplete_configuration() {
+        let distro = example();
+        let (config, _) = answers(&distro);
+        let args = Args::try_parse_from([
+            "zoios-installer",
+            "--silent",
+            "--config",
+            "a.json"
+        ])
+        .expect("arguments");
+        let error = silent_checks(
+            &args,
+            &distro,
+            &config,
+            &Credentials::default(),
+            true,
+            NO_ZOI
+        )
+        .expect_err("no administrator");
+        let error = error.to_string();
+        assert!(error.contains("root password"), "{error}");
+        assert!(error.contains("no disk was changed"), "{error}");
     }
 
     #[test]

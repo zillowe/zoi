@@ -1467,8 +1467,11 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
 
 /// What the review adds to a user's line when there is no password.
 fn password_note(user: &User, credentials: &Credentials) -> &'static str {
-    if credentials.user_hash(&user.name).is_some() {
+    let locked = credentials.is_locked(&user.name);
+    if credentials.user_hash(&user.name).is_some() && !locked {
         ""
+    } else if locked && user.ssh_keys.is_empty() {
+        ", locked on purpose: nobody can log in yet"
     } else if user.ssh_keys.is_empty() {
         ", no password: locked"
     } else if user.sudo {
@@ -2162,6 +2165,16 @@ mod tests {
         let shown = text(&config, &credentials);
         assert!(
             shown.contains("zaid (groups: wheel), no password: locked"),
+            "{shown}"
+        );
+        let locked = Credentials {
+            users: [("zaid".to_string(), "!".to_string())].into(),
+            ..Default::default()
+        };
+        assert_eq!(credential_findings(&config, &locked), []);
+        let shown = text(&config, &locked);
+        assert!(
+            shown.contains("(groups: wheel), locked on purpose"),
             "{shown}"
         );
         if let Some(user) = config.users.first_mut() {

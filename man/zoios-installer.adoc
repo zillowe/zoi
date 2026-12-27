@@ -162,10 +162,10 @@ erased does not come back. Commands of the configuration run again.
 
 *--silent*::
   Install the *--config* and *--creds* without asking anything (requires
-  *--config*). An incomplete configuration is an error, and so is an
-  encrypted *--creds* file without its password. The computer then restarts
-  or turns off when the configuration has *after*; otherwise the new system
-  stays mounted.
+  *--config*). An incomplete configuration is an error, before a disk is
+  changed, and so is an encrypted *--creds* file without its password. The
+  computer then restarts or turns off when the configuration has *after*;
+  otherwise the new system stays mounted.
 
 *--check*::
   Check the *--config* and *--creds*, show the review and what is wrong with
@@ -397,10 +397,10 @@ once the packages' hooks have run; others are created.
 
 *zoios-credentials.json*::
   *root_password_hash* (yescrypt; absent leaves root locked), *users* (each
-  user's password hash, by login name) and *encryption_password* (the disk
-  encryption passphrase, which cannot be hashed), and *backup_passphrase*, a
-  second one that also opens the disk. Written readable by its
-  owner only. *Save configuration* can also encrypt it with a password, as
+  user's password hash, by login name; *!* instead of a hash is an account
+  that is locked on purpose) and *encryption_password* (the disk encryption
+  passphrase, which cannot be hashed), and *backup_passphrase*, a second one
+  that also opens the disk. Written readable by its owner only. *Save configuration* can also encrypt it with a password, as
   archinstall does: the file is then `{"encrypted": {"kdf": "argon2id",
   "m_cost": ..., "t_cost": ..., "p_cost": ..., "cipher": "aes-256-gcm",
   "salt": ..., "nonce": ..., "ciphertext": ...}}` (base64 fields), the key
@@ -413,8 +413,11 @@ permissions, so encrypting the credentials is suggested there.
 
 An installation needs a disk setup, a bootloader, and a root password, a
 user who may use sudo and has a password (which *sudo* asks for), or an SSH
-key of root and the SSH server. A user cannot have the name of an account of
-the system itself, such as _mail_.
+key of root and the SSH server. An image that lets its user in later, with
+cloud-init or a first start that asks for the password, says so with *!* as
+the password hash of a user who may use sudo: `{"users": {"alex": "!"}}`.
+Nobody can log in as that user until then. A user cannot have the name of an
+account of the system itself, such as _mail_.
 
 == Automatic answers
 
