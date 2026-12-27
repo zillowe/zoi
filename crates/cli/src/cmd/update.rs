@@ -653,6 +653,39 @@ fn hand_over(
     Ok(())
 }
 
+/// Refuses packages of another scope than the system's for a root helper. The
+/// user can write the store of those, which would tell root what to change.
+///
+/// # Errors
+///
+/// Returns an error if one of `manifests` is of another scope.
+fn check_system_scope<'a>(
+    manifests: impl IntoIterator<Item = &'a types::InstallManifest>
+) -> Result<()> {
+    for manifest in manifests {
+        if manifest.scope != types::Scope::System {
+            return Err(anyhow!(
+                "'{}' is no system package, and only those are changed as root",
+                manifest_label(manifest)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`hand_over_in_store`] for `zoi helper hand-over`.
+///
+/// # Errors
+///
+/// Returns an error as that does, or, changing nothing, if one of the packages
+/// is of another scope than the system's.
+pub fn hand_over_as_root(work: &HandOver) -> Result<()> {
+    check_system_scope(
+        std::iter::once(&work.from).chain(work.to.iter().map(|(new, _)| new))
+    )?;
+    hand_over_in_store(work)
+}
+
 /// The part of [`hand_over`] that writes the store. What is written is what
 /// the store says of the packages; `work` only names them.
 ///
@@ -3622,15 +3655,18 @@ fn finish_lost(
     Ok(())
 }
 
-/// The part of [`finish_lost`] that root does.
+/// The part of [`finish_lost`] that root does. Which sub-packages stand for all
+/// of the package is what the recipe in the store says, if it is there, not
+/// what is asked for: the files of a missing one would go.
 ///
 /// # Errors
 ///
 /// Returns an error if the installed packages cannot be read, or, changing
-/// nothing, if `whole` is not one that an earlier version of Zoi left behind
-/// or `new` is another package.
-pub fn finish_split_in_store(work: &FinishSplit) -> Result<()> {
+/// nothing, if `whole` is no system package, not one that an earlier version
+/// of Zoi left behind or not completely replaced, or `new` is another package.
+pub fn finish_split_as_root(work: &FinishSplit) -> Result<()> {
     let FinishSplit { whole, new } = work;
+    check_system_scope([whole])?;
     let installed = local::get_installed_manifests_in_scope(whole.scope)?;
     let lost = split::lost(&installed).into_iter().find(|lost| {
         same_package(lost, whole)
@@ -3645,6 +3681,14 @@ pub fn finish_split_in_store(work: &FinishSplit) -> Result<()> {
             whole.store_version()
         ));
     };
+    let kept = split::kept_recipe(&lost);
+    let new = kept.as_ref().unwrap_or(new);
+    if !split::is_replaced(&lost, new) {
+        return Err(anyhow!(
+            "a sub-package that stands for '{}' is not installed",
+            whole.name
+        ));
+    }
     split::finish_lost(&lost, new);
     Ok(())
 }

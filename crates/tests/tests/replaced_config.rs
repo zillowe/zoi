@@ -2899,6 +2899,97 @@ fn what_is_left_of_a_system_package_is_cleared_away_for_a_user() {
     fixture.unprotect_system();
 }
 
+/// Runs `zoi helper <name>` with `work`, here and as this user, and returns
+/// why it refused that.
+fn refused_by_helper(name: &str, work: &impl serde::Serialize) -> String {
+    use clap::Parser as _;
+    let input = tempfile::NamedTempFile::new().expect("file");
+    serde_json::to_writer(&input, work).expect("write");
+    let path = input.path().to_str().expect("utf-8");
+    let command = zoi::cmd::helper::HelperCommand::try_parse_from([
+        "helper",
+        name,
+        "--input-json",
+        path
+    ])
+    .expect("a helper command");
+    let error = cmd::helper::run(command).expect_err("refused");
+    format!("{error:#}")
+}
+
+/// The root helpers only change system packages: the user can write the store
+/// of the others, which would tell root what to delete.
+#[test]
+fn root_helpers_refuse_packages_of_other_scopes() {
+    let fixture = Fixture::new();
+    fixture.publish("new", "1.0.0", "", "", &[("", CONF, "1")]);
+    install("@core/new");
+    fixture.installed_audit();
+    let whole = build_of("audit");
+    for (sub, file) in [("libs", LIB), ("main", TOOL), ("rules", RULES)] {
+        fixture.installed_by_earlier_zoi(&whole, sub, file, "2");
+    }
+    let recipe = zoi_install::split::kept_recipe(&whole).expect("its recipe");
+    for scope in [Scope::User, Scope::Project] {
+        let in_scope =
+            |manifest: &types::InstallManifest| types::InstallManifest {
+                scope,
+                ..manifest.clone()
+            };
+        let hand_over = cmd::update::HandOver {
+            from: in_scope(&whole),
+            to: vec![(in_scope(&build_of("new")), true)]
+        };
+        let finish_split = cmd::update::FinishSplit {
+            whole: in_scope(&whole),
+            new: recipe.clone()
+        };
+
+        for error in [
+            refused_by_helper("hand-over", &hand_over),
+            refused_by_helper("finish-split", &finish_split)
+        ] {
+            assert!(error.contains("is no system package"), "{error}");
+        }
+    }
+    assert_eq!(read(GONE).as_deref(), Some("1"));
+    assert!(zoi_core::recorder::is_recorded(&whole).expect("record"));
+}
+
+/// Which parts stand for the package is not for the caller of the root helper
+/// to say: the files of a missing one would be deleted.
+#[test]
+fn a_root_helper_reads_the_main_parts_from_the_store() {
+    let fixture = Fixture::new();
+    let (tool, rules) =
+        ("${usrroot}/usr/bin/tool", "${usrroot}/usr/share/rules");
+    let scopes = "scopes = { \"system\" },";
+    let files = [("", tool, "1"), ("", rules, "1")];
+    fixture.publish("audit", "1.0.0", scopes, "", &files);
+    install_in("@core/audit", InstallScope::System);
+    let whole = build_of("audit");
+    let fields = format!(
+        "{scopes} sub_packages = {{ \"main\", \"rules\" }}, main_subs = {{ \
+         \"main\", \"rules\" }},"
+    );
+    let files = [("main", tool, "2"), ("rules", rules, "2")];
+    fixture.publish("audit", "2.0.0", &fields, "", &files);
+    fixture.installed_by_earlier_zoi(&whole, "main", tool, "2");
+    let mut recipe =
+        zoi_install::split::kept_recipe(&whole).expect("its recipe");
+    recipe.main_subs = Some(vec!["main".to_string()]);
+    let work = cmd::update::FinishSplit {
+        whole: whole.clone(),
+        new: recipe
+    };
+
+    let error = refused_by_helper("finish-split", &work);
+
+    assert!(error.contains("is not installed"), "{error}");
+    assert_eq!(read(rules).as_deref(), Some("1"));
+    assert!(zoi_core::recorder::is_recorded(&whole).expect("record"));
+}
+
 /// The root helper of a rename only takes packages the store has.
 #[test]
 fn a_hand_over_names_installed_packages() {

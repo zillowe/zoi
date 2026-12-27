@@ -314,13 +314,13 @@ fn run_command(args: HelperCommand) -> Result<()> {
         }
         HelperCommands::HandOver(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
-            crate::cmd::update::hand_over_in_store(&serde_json::from_str(
+            crate::cmd::update::hand_over_as_root(&serde_json::from_str(
                 &input
             )?)
         }
         HelperCommands::FinishSplit(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
-            crate::cmd::update::finish_split_in_store(&serde_json::from_str(
+            crate::cmd::update::finish_split_as_root(&serde_json::from_str(
                 &input
             )?)
         }

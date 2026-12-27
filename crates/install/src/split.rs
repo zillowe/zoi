@@ -476,6 +476,18 @@ fn recipe_of(manifest: &InstallManifest) -> Option<Package> {
     Some(pkg)
 }
 
+/// The recipe kept with the newest installed piece of the package `whole`.
+#[must_use]
+pub fn kept_recipe(whole: &InstallManifest) -> Option<Package> {
+    let installed = local::get_installed_manifests_in_scope(whole.scope)
+        .unwrap_or_default();
+    installed
+        .iter()
+        .filter(|piece| is_piece_of_installed(piece, whole))
+        .max_by(|a, b| full_version(a).cmp(&full_version(b)))
+        .and_then(recipe_of)
+}
+
 /// [`is_main`] for the installed `manifest`, by the recipe kept with it.
 #[must_use]
 pub fn is_installed_main(manifest: &InstallManifest) -> bool {
