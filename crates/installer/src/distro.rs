@@ -686,6 +686,9 @@ mod tests {
         assert_eq!(has_fwupd(server), (true, true));
         assert_eq!(has_fwupd(minimal), (false, false));
         assert!(server.services.contains(&"sshd.service".to_string()));
+        // Its owner turns it on.
+        assert!(server.packages.contains(&"@main/tailscale".to_string()));
+        assert!(!server.services.iter().any(|s| s.contains("tailscale")));
         assert_eq!(server.network, minimal.network);
         assert_eq!(server.kernel_params, minimal.kernel_params);
         assert_eq!(server.boot_menu, minimal.boot_menu);

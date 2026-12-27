@@ -67,6 +67,8 @@ profiles:
       - "@core/tcpdump"
       - "@core/mtr"
       - "@core/ethtool"
+      # Not enabled: it is of use once its owner logs in (tailscale up).
+      - "@main/tailscale"
     services:
       # As minimal.
       - firewalld.service
