@@ -1,18 +1,61 @@
 //! The user's own set-up as `home.lua` describes it.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, px};
+use gpui_kit::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, px
+};
 use serde_json::Value;
-use zoi_system::edit::same_package;
+use zoi_core::types::Scope;
+use zoi_system::edit::{Change, same_package};
+use zoi_system::home::generations::Generation;
 
 use crate::app::SoftwareCenter;
 use crate::form::Target;
-use crate::machine;
-use crate::moving::Saved;
+use crate::model::{Purpose, Task};
+use crate::moving::{Saved, Step};
+use crate::pages::chores::Press;
+use crate::pages::history::said;
 use crate::pages::page_title;
 use crate::pages::review::listed;
 use crate::pages::setup::setting;
-use crate::widgets::{Look, button, column, heading, list, notice, row};
+use crate::widgets::{Look, button, column, heading, list, notice, row, text};
+use crate::{machine, theme};
+
+/// Asks whether the changed file `file`, the dotfile `name`, is the user's
+/// alone from now on.
+fn keep_mine(file: &str, name: String) -> Press {
+    let mut task = Task::new(
+        "Changing your setup",
+        &["home", "edit", "-"],
+        Scope::User,
+        Purpose::Change
+    );
+    let changes = [Change::Unset {
+        path: vec!["dotfiles".to_string(), name]
+    }];
+    task.input = Some(serde_json::json!(changes).to_string());
+    Press::ask(
+        format!("Keep your {file}?"),
+        "It stays as it is, and is taken out of home.lua: Zoi does not manage \
+         it any more."
+            .to_string(),
+        "Keep mine",
+        task
+    )
+}
+
+/// What changed when `one` of `all` was applied, on one line.
+fn what_changed(one: &Generation, all: &[Generation]) -> String {
+    if let Some(id) = one.back_to {
+        return all.iter().find(|other| other.id == id).map_or_else(
+            || "Went back to an earlier setup".to_string(),
+            |other| {
+                format!("Went back to the setup of {}", said(other.created_at))
+            }
+        );
+    }
+    listed(&one.changes)
+}
 
 impl SoftwareCenter {
     /// What `home.lua` declares.
@@ -57,6 +100,8 @@ impl SoftwareCenter {
         let now = self.now(Target::Home).unwrap_or_default();
         let groups = machine::home(&now);
         let apply = self.render_apply(cx);
+        let changed = self.render_changed(cx);
+        let earlier = self.render_earlier(cx);
         let moving = self.render_moving(cx);
         column()
             .child(title)
@@ -64,8 +109,10 @@ impl SoftwareCenter {
                 column()
                     .gap(px(26.))
                     .children(apply)
+                    .children(changed)
                     .child(self.render_groups(Target::Home, &groups, cx))
                     .child(self.render_packages(&now, cx))
+                    .children(earlier)
                     .child(moving)
             )
             .into_any_element()
@@ -119,10 +166,117 @@ impl SoftwareCenter {
         let button = button("home-apply", "Apply", Look::Open)
             .aria_label(format!("{title}: Apply"))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.preview_setup(window, cx);
+                this.preview_setup(Step::Apply, window, cx);
             }));
         Some(
             list(vec![setting(title, &line, button.into_any_element())])
+                .into_any_element()
+        )
+    }
+
+    /// The files that are another than Zoi put there: whether theirs or the
+    /// one of `home.lua` counts.
+    fn render_changed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let changed = &self.personal.changed;
+        // An edit that is not carried out yet may be about them.
+        if changed.is_empty() || self.drafts.count(Target::Home) > 0 {
+            return None;
+        }
+        let rows = changed
+            .iter()
+            .map(|file| {
+                let keep = machine::dotfile_named(&self.personal.home, file)
+                    .map(|name| {
+                        let press = keep_mine(file, name);
+                        self.press_button(
+                            format!("keep-{file}"),
+                            "Keep mine",
+                            file,
+                            press,
+                            cx
+                        )
+                    });
+                let named = file.clone();
+                let replace = button(
+                    SharedString::from(format!("replace-{file}")),
+                    "Replace",
+                    Look::Open
+                )
+                .aria_label(format!("{file}: Replace"))
+                .on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        let step = Step::Replace(named.clone());
+                        this.preview_setup(step, window, cx);
+                    }
+                ));
+                setting(
+                    file,
+                    "",
+                    row()
+                        .gap(px(7.))
+                        .flex_shrink_0()
+                        .children(keep)
+                        .child(replace)
+                        .into_any_element()
+                )
+            })
+            .collect();
+        Some(
+            column()
+                .gap(px(10.))
+                .child(heading("Changed by you", 18.))
+                .child(text(
+                    "These files are not what your setup says any more, so \
+                     Zoi leaves them alone. Keep yours, or replace it: yours \
+                     is then kept beside it, ending in .zoi-bak.",
+                    13.5,
+                    theme::muted_foreground()
+                ))
+                .child(list(rows))
+                .into_any_element()
+        )
+    }
+
+    /// The times the setup was applied, to go back to one.
+    fn render_earlier(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let all = &self.personal.earlier;
+        if all.len() < 2 {
+            return None;
+        }
+        let rows = all
+            .iter()
+            .enumerate()
+            .map(|(index, one)| {
+                let id = one.id;
+                let control = if index == 0 {
+                    text("In use", 14., theme::muted_foreground())
+                        .into_any_element()
+                } else {
+                    button(
+                        SharedString::from(format!("back-to-{id}")),
+                        "Go back",
+                        Look::Open
+                    )
+                    .aria_label(format!("{}: Go back", said(one.created_at)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.preview_setup(Step::GoBack(id), window, cx);
+                    }))
+                    .into_any_element()
+                };
+                setting(&said(one.created_at), &what_changed(one, all), control)
+            })
+            .collect();
+        Some(
+            column()
+                .gap(px(10.))
+                .child(heading("Earlier setups", 18.))
+                .child(text(
+                    "What your setup was each time it changed, for when \
+                     something looks wrong.",
+                    13.5,
+                    theme::muted_foreground()
+                ))
+                .child(list(rows))
                 .into_any_element()
         )
     }

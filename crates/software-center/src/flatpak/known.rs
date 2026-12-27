@@ -6,6 +6,10 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
+// Where the real Flathub is. What it says of who makes an application
+// counts only from there: anyone can call a remote `flathub`.
+pub(super) use zoi_system::home::flatpak::FLATHUB;
+
 use super::addons::{Point, points};
 use super::index::{Details, Offering};
 use super::{
@@ -14,10 +18,6 @@ use super::{
 use crate::appstream::{self, Component};
 use crate::launch::{is_hidden, value};
 use crate::model::{Launch, Picture};
-
-/// Where the real Flathub is. What it says of who makes an application counts
-/// only from there: anyone can call a remote `flathub`.
-pub(super) const FLATHUB: &str = "https://dl.flathub.org/repo";
 
 /// An application as a remote offers it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -118,7 +118,8 @@ removes; and one for the extensions of Zoi. It says what an extension changes
 before it adds it, and lets the plugins be trusted that extensions bring.
 
 My setup shows the user's *home.lua* and applies it, after showing what that
-changes and removes. It saves that file, or
+changes and removes. Files of the setup that the user changed since are listed,
+to keep them or to replace them, and earlier setups, to go back to one. It saves that file, or
 the list of what is installed (*zoi.lock*), for another computer, and takes in
 either from there: a *home.lua* becomes changes to look at and apply, and the
 packages of a *zoi.lock* that are missing are offered to install.

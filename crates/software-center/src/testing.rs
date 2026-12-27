@@ -4,8 +4,10 @@
 #[cfg(unix)]
 pub mod fake;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use zoi_core::alternatives::{Alternative, AlternativeStatus};
 use zoi_core::pgp::ShownKey;
@@ -15,6 +17,7 @@ use zoi_core::shell_profile::Found;
 use zoi_core::types::Scope;
 use zoi_plugins::extension::{Change as Changes, Extension};
 use zoi_plugins::{PluginFile, Trust};
+use zoi_system::home::generations::Generation;
 use zoi_system::kernel::KernelStatus;
 use zoi_system::secure_boot::SecureBootState;
 
@@ -1340,4 +1343,24 @@ pub fn manage(center: &mut SoftwareCenter) {
         }),
         ..Personal::default()
     };
+}
+
+/// Has the user of `center` change two files of the setup [`manage`] gave
+/// them, after applying it twice.
+pub fn change_setup(center: &mut SoftwareCenter) {
+    let applied = |id: u32, change: &str| {
+        let time = 1_700_000_000 + i64::from(id) * 86_400;
+        Generation {
+            id,
+            created_at: Timestamp::from_second(time).unwrap_or_default(),
+            file: PathBuf::from("/home/me/.config/zoi/home.lua"),
+            changes: vec![change.to_string()],
+            back_to: None,
+            sources: BTreeMap::new()
+        }
+    };
+    center.personal.changed =
+        vec![".config/zoi/env".to_string(), ".zshrc".to_string()];
+    center.personal.earlier =
+        vec![applied(2, "+ EDITOR: nvim"), applied(1, "+ @main/btop")];
 }

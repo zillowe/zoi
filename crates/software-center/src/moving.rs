@@ -186,6 +186,43 @@ pub fn planned(printed: &str) -> Result<Option<String>> {
     Ok(Some(parts.join("\n\n")))
 }
 
+/// Something that is done with the user's setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// It is applied.
+    Apply,
+    /// It is applied, and this file, which the user changed, is replaced.
+    Replace(String),
+    /// What it was then comes back.
+    GoBack(u32)
+}
+
+impl Step {
+    /// The arguments Zoi does it with.
+    fn arguments(&self) -> Vec<String> {
+        match self {
+            Self::Apply => vec!["home".to_string(), "apply".to_string()],
+            Self::Replace(file) => vec![
+                "home".to_string(),
+                "apply".to_string(),
+                format!("--replace={file}"),
+            ],
+            Self::GoBack(id) => {
+                vec!["home".to_string(), "rollback".to_string(), id.to_string()]
+            }
+        }
+    }
+
+    /// What is asked about it, and the button that does it.
+    fn question(&self) -> (String, &'static str) {
+        match self {
+            Self::Apply => ("Apply your setup?".to_string(), "Apply"),
+            Self::Replace(file) => (format!("Replace {file}?"), "Replace"),
+            Self::GoBack(_) => ("Go back to this setup?".to_string(), "Go back")
+        }
+    }
+}
+
 /// The packages a `zoi.lock` records.
 fn recorded(lock: &Value) -> Option<&Map<String, Value>> {
     lock.get("installed_packages")?.as_object()
@@ -299,53 +336,71 @@ impl SoftwareCenter {
         .detach();
     }
 
-    /// Has Zoi look at what applying the setup would do, and asks about it.
-    pub fn preview_setup(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Has Zoi look at what `step` would do, and asks about it.
+    pub fn preview_setup(
+        &mut self,
+        step: Step,
+        window: &Window,
+        cx: &mut Context<Self>
+    ) {
         cx.spawn_in(window, async move |this, cx| {
+            let mut args = step.arguments();
+            args.extend(["--dry-run", "--json"].map(str::to_string));
             let printed = cx
                 .background_executor()
-                .spawn(async {
-                    zoi::ask(&["home", "apply", "--dry-run", "--json"])
+                .spawn(async move {
+                    let args: Vec<&str> =
+                        args.iter().map(String::as_str).collect();
+                    zoi::ask(&args)
                 })
                 .await;
             let _ = this.update_in(cx, |this, _, cx| {
-                this.ask_about_setup(printed, cx);
+                this.ask_about_setup(&step, printed, cx);
             });
         })
         .detach();
     }
 
-    /// Asks whether to apply the setup, by what Zoi `printed` about it.
+    /// Asks whether to do `step`, by what Zoi `printed` about it.
     pub fn ask_about_setup(
         &mut self,
+        step: &Step,
         printed: Result<String>,
         cx: &mut Context<Self>
     ) {
+        let (title, yes) = step.question();
         let dialog = match printed.and_then(|printed| planned(&printed)) {
-            Ok(Some(text)) => Dialog::Confirm {
-                title: "Apply your setup?".to_string(),
-                text,
-                yes: "Apply".to_string(),
-                action: Action::Run(Task::new(
-                    "Applying your setup",
-                    &["home", "apply"],
-                    Scope::User,
-                    Purpose::Change
-                ))
-            },
+            Ok(Some(mut text)) => {
+                if matches!(step, Step::GoBack(_)) {
+                    text.push_str(
+                        "\n\nYour home.lua stays as it is, so applying it \
+                         brings the newer setup back."
+                    );
+                }
+                let args = step.arguments();
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                Dialog::Confirm {
+                    title,
+                    text,
+                    yes: yes.to_string(),
+                    action: Action::Run(Task::new(
+                        "Changing your setup",
+                        &args,
+                        Scope::User,
+                        Purpose::Change
+                    ))
+                }
+            }
             Ok(None) => Dialog::Output {
                 title: "Your setup".to_string(),
-                log: vec![
-                    "Everything is as home.lua describes it.".to_string(),
-                ]
+                log: vec!["Everything is like that already.".to_string()]
             },
             Err(error) => Dialog::Failure(Failure::new(
-                "Zoi could not tell what applying it would do",
+                "Zoi could not tell what this would do",
                 format!("{error:#}")
             ))
         };
         self.show_over(dialog, cx);
-        cx.notify();
     }
 
     /// Takes in what another computer has: its setup as changes to this

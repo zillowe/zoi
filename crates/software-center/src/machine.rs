@@ -11,6 +11,9 @@ use zoi_core::config_settings::{self as settings, Kind, SETTINGS, Setting};
 use zoi_core::types::Config;
 use zoi_system::home::desktop::{Desktop, name_of};
 use zoi_system::home::dotfile::Dotfile;
+use zoi_system::home::files;
+use zoi_system::home::generations::{Generation, Generations};
+use zoi_system::home::record::Store;
 use zoi_system::home::services::HomeService;
 
 use crate::form::{Field, Group, Takes, Target};
@@ -26,6 +29,11 @@ pub struct Personal {
     pub home_error: Option<String>,
     /// Whether there is a `home.lua`.
     pub has_home: bool,
+    /// The files it put in place that were changed since, by their paths in
+    /// the home folder.
+    pub changed: Vec<String>,
+    /// The times it was applied, the last one first.
+    pub earlier: Vec<Generation>,
     /// What Zoi goes by for this user: each setting's value by its key.
     pub config: Value,
     /// The same as the system's file has it.
@@ -72,6 +80,8 @@ pub fn read() -> Personal {
                 Err(e) => found.home_error = Some(format!("{e:#}"))
             }
         }
+        (found.changed, found.earlier) =
+            applied(&zoi_system::home::real_path(&path));
     }
     zoi_core::utils::invalidate_run_caches();
     let config = zoi_core::config::read_config().unwrap_or_default();
@@ -105,6 +115,35 @@ pub fn read() -> Personal {
     found.config = Value::Object(mine);
     found.system_config = Value::Object(everyones);
     found
+}
+
+/// The files the `home.lua` at `file` put in place that were changed since,
+/// and the times it was applied, the last one first.
+fn applied(file: &std::path::Path) -> (Vec<String>, Vec<Generation>) {
+    let (Ok(store), Some(home)) =
+        (Store::open(), zoi_core::utils::get_user_home())
+    else {
+        return Default::default();
+    };
+    let changed = store
+        .load(false)
+        .map(|loaded| files::changed(&home, &loaded.record, file))
+        .unwrap_or_default();
+    let mut earlier = Generations::of(&store).list().unwrap_or_default();
+    earlier.retain(|one| one.file == file);
+    earlier.reverse();
+    (changed, earlier)
+}
+
+/// How the dotfile of the file `key` is called in the `home.lua` `now`; there
+/// is none for the files with the variables, say.
+#[must_use]
+pub fn dotfile_named(now: &Value, key: &str) -> Option<String> {
+    now.get("dotfiles")?
+        .as_object()?
+        .keys()
+        .find(|name| files::normal_key(name).is_ok_and(|name| name == key))
+        .cloned()
 }
 
 impl Personal {

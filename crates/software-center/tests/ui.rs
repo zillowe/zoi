@@ -26,7 +26,7 @@ use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Returning, Task, Update
 };
-use zoi_software_center::moving::Brought;
+use zoi_software_center::moving::{Brought, Step};
 use zoi_software_center::pages::{history, maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::process::Said;
@@ -2954,7 +2954,9 @@ fn a_setup_is_applied(cx: &mut TestAppContext) {
         ]}],
         "warnings": [], "problems": []
     });
-    opened.update(cx, |c, _, cx| c.ask_about_setup(Ok(plan.to_string()), cx));
+    opened.update(cx, |c, _, cx| {
+        c.ask_about_setup(&Step::Apply, Ok(plan.to_string()), cx);
+    });
     let text = opened.read(cx, |c| match &c.dialog {
         Some(Dialog::Confirm { text, .. }) => text.clone(),
         other => panic!("{other:?}")
@@ -2966,6 +2968,68 @@ fn a_setup_is_applied(cx: &mut TestAppContext) {
         (task.args, task.scope),
         (words(&["home", "apply"]), Scope::User)
     );
+}
+
+#[gpui_kit::test]
+fn changed_files_and_earlier_setups_are_there(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| testing::manage(c));
+    opened.click(cx, "place-home");
+    assert!(!shows(&opened, cx, "keep-.zshrc".into()));
+    assert!(!shows(&opened, cx, "back-to-1".into()));
+    opened.update(cx, |c, _, cx| {
+        testing::change_setup(c);
+        cx.notify();
+    });
+    for (id, is_shown) in [
+        ("keep-.zshrc", true),
+        ("replace-.zshrc", true),
+        // Not one of the dotfiles, so it cannot be the user's alone.
+        ("keep-.config/zoi/env", false),
+        ("replace-.config/zoi/env", true),
+        ("back-to-1", true),
+        ("back-to-2", false)
+    ] {
+        assert_eq!(shows(&opened, cx, id.into()), is_shown, "{id}");
+    }
+    opened.click(cx, "keep-.zshrc");
+    opened.click(cx, "confirm");
+    let keep = task(&opened, cx).expect("something to do");
+    assert_eq!(keep.args, words(&["home", "edit", "-"]));
+    let input = keep.input.expect("the change");
+    assert!(
+        input.contains("unset") && input.contains(".zshrc"),
+        "{input}"
+    );
+    opened.update(cx, |c, _, cx| {
+        c.finish(Ok(Vec::new()), cx);
+        c.close_dialog(cx);
+    });
+
+    let plan = json!({
+        "sections": [{"title": "Files", "changes": [
+            {"kind": "change", "text": ".zshrc", "lines": []}
+        ]}],
+        "warnings": [], "problems": []
+    });
+    for (step, args) in [
+        (
+            Step::Replace(".zshrc".to_string()),
+            &["home", "apply", "--replace=.zshrc"][..]
+        ),
+        (Step::GoBack(1), &["home", "rollback", "1"][..])
+    ] {
+        opened.update(cx, |c, _, cx| {
+            c.ask_about_setup(&step, Ok(plan.to_string()), cx);
+        });
+        opened.click(cx, "confirm");
+        let task = task(&opened, cx).expect("something to do");
+        assert_eq!(task.args, words(args));
+        opened.update(cx, |c, _, cx| {
+            c.finish(Ok(Vec::new()), cx);
+            c.close_dialog(cx);
+        });
+    }
 }
 
 /// `all` as arguments.

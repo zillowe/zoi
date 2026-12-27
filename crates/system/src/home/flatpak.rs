@@ -18,7 +18,7 @@ use crate::plan::Change;
 pub const FLATHUB_FILE: &str = include_str!("../../data/flathub.flatpakrepo");
 
 /// Where Flathub is.
-const FLATHUB: &str = "https://dl.flathub.org/repo";
+pub const FLATHUB: &str = "https://dl.flathub.org/repo";
 
 /// What such an entry starts with.
 const PREFIX: &str = "flatpak:";
