@@ -223,9 +223,39 @@ mod tests {
         const UNUSED: &str =
             include_str!("../../tests/data/flatpak-unused.txt");
 
-        /// The runtime in that.
+        /// What is installed for everyone, on a computer with an `x86_64`.
+        const RUNTIMES: &str =
+            include_str!("../../tests/data/flatpak-runtimes.tsv");
+
+        /// A processor that is not the one of this computer.
+        fn other() -> &'static str {
+            if ARCH == "aarch64" {
+                "x86_64"
+            } else {
+                "aarch64"
+            }
+        }
+
+        /// The runtime in [`UNUSED`], for the processor `arch`.
+        fn sdk_for(arch: &str) -> Ref {
+            Ref::parse(&format!("runtime/org.gnome.Sdk/{arch}/49"))
+                .expect("a ref")
+        }
+
+        /// The same for this computer.
         fn sdk() -> Ref {
-            Ref::parse("runtime/org.gnome.Sdk/x86_64/49").expect("a ref")
+            sdk_for(ARCH)
+        }
+
+        /// One where nothing needs the runtime. Flatpak names no processor in
+        /// that list when it is the usual one, so what is installed has to be
+        /// for this computer.
+        fn fake() -> Fake {
+            let fake = Fake::new();
+            let runtimes = RUNTIMES.replace("x86_64", ARCH);
+            fake.answer("list --system --runtime", &runtimes, 0);
+            fake.answer("uninstall --unused --system", UNUSED, 0);
+            fake
         }
 
         /// Whether anything was removed.
@@ -247,8 +277,7 @@ mod tests {
 
         #[test]
         fn what_nothing_needs_is_found() {
-            let fake = Fake::new();
-            fake.answer("uninstall --unused --system", UNUSED, 0);
+            let fake = fake();
             let left = fake.flatpak().leftovers(None);
             assert_eq!(left.unread, [] as [String; 0]);
             assert_eq!(left.data, []);
@@ -272,16 +301,34 @@ mod tests {
 
         #[test]
         fn only_what_was_shown_is_removed() {
-            let fake = Fake::new();
-            fake.answer("uninstall --unused --system", UNUSED, 0);
+            let fake = fake();
             remove(&fake).expect("it works");
             assert_eq!(
-                fake.asked().last().map(String::as_str),
-                Some(
-                    "uninstall -y --system --no-related \
-                     runtime/org.gnome.Sdk/x86_64/49"
-                )
+                fake.asked().last(),
+                Some(&format!("uninstall -y --system --no-related {}", sdk()))
             );
+        }
+
+        #[test]
+        fn one_for_another_processor_is_told_from_the_usual_one() {
+            let fake = fake();
+            let both = [ARCH, other()].map(|a| RUNTIMES.replace("x86_64", a));
+            fake.answer("list --system --runtime", &both.concat(), 0);
+            let line = format!("org.gnome.Sdk\t{}\t49", other());
+            let unused = UNUSED.replace("org.gnome.Sdk\t49", &line);
+            assert_ne!(unused, UNUSED);
+            fake.answer("uninstall --unused --system", &unused, 0);
+            let left = fake.flatpak().leftovers(None);
+            let refs: Vec<&Ref> = left
+                .runtimes
+                .iter()
+                .flat_map(|(_, runtimes)| runtimes)
+                .map(|one| &one.reference)
+                .collect();
+            assert_eq!(refs, [&sdk_for(other())]);
+            // The usual one is still needed.
+            remove(&fake).expect_err("it stops");
+            assert!(!has_removed(&fake));
         }
 
         #[test]
