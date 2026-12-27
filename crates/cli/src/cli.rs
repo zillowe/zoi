@@ -2114,6 +2114,10 @@ fn run_command_line() -> anyhow::Result<()> {
             } => {
                 cmd::update::set_download_only(download_only);
                 cmd::update::set_allow_broken(allow_broken);
+                let mentions_firmware = all
+                    && !plan_json
+                    && !download_only
+                    && matches!(scope, None | Some(InstallScope::System));
                 cmd::update::run_scoped(
                     scope.map(Into::into),
                     all,
@@ -2125,6 +2129,11 @@ fn run_command_line() -> anyhow::Result<()> {
                     verbose,
                     interactive
                 )
+                .map(|()| {
+                    if mentions_firmware {
+                        cmd::firmware::mention_updates();
+                    }
+                })
                 .map_err(|e| cmd::ux::with_failure_hint("update", e))
             }
             Commands::Install(args) => args

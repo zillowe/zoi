@@ -113,6 +113,28 @@ pub fn get_download_client() -> Result<&'static reqwest::blocking::Client> {
     })
 }
 
+/// Builds a client like [`get_download_client`]'s that names itself
+/// `user_agent`, for a server that serves only programs it knows.
+///
+/// # Errors
+///
+/// Returns an error if Zoi is in offline mode or if the HTTP client cannot be
+/// built.
+pub fn build_download_client(
+    user_agent: &str
+) -> Result<reqwest::blocking::Client> {
+    if crate::offline::is_offline() {
+        return Err(Code::Offline.mark(anyhow!(
+            "Cannot create HTTP client: Zoi is in offline mode."
+        )));
+    }
+    http_client_builder(HTTP_STALL_TIMEOUT)
+        .http2_adaptive_window(true)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| anyhow!("Failed to build HTTP client: {e}"))
+}
+
 /// Builds a blocking HTTP client with a custom timeout.
 ///
 /// # Errors

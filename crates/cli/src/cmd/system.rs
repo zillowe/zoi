@@ -134,6 +134,12 @@ pub enum SystemSubcommands {
         /// Live patching subcommands.
         #[command(subcommand)]
         command: LivepatchSubcommands
+    },
+    /// Update the devices' own firmware (UEFI, SSDs, docks) through fwupd
+    Firmware {
+        /// Firmware subcommands.
+        #[command(subcommand)]
+        command: crate::cmd::firmware::FirmwareSubcommands
     }
 }
 
@@ -395,7 +401,8 @@ pub fn is_daemon_command(command: &SystemSubcommands) -> bool {
     )
 }
 
-/// Refuses `--root` for subcommands that go through `zoid`.
+/// Refuses `--root` for subcommands that go through `zoid`, and for those
+/// about the computer's devices.
 ///
 /// The daemon has no notion of an alternate root: it always applies to, and
 /// reports on, the machine it runs on. Silently ignoring `--root` would make
@@ -403,7 +410,7 @@ pub fn is_daemon_command(command: &SystemSubcommands) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error if `sysroot` is set and `command` is daemon-backed.
+/// Returns an error if `sysroot` is set and `command` is one of these.
 pub fn check_root_supported(
     command: &SystemSubcommands,
     sysroot: Option<&std::path::Path>
@@ -419,6 +426,15 @@ pub fn check_root_supported(
             root.display()
         ));
     }
+    if let Some(root) = sysroot
+        && matches!(command, SystemSubcommands::Firmware { .. })
+    {
+        return Err(anyhow!(
+            "'--root {}' is not supported for this command: firmware belongs \
+             to the devices of the running computer.",
+            root.display()
+        ));
+    }
     Ok(())
 }
 
@@ -427,7 +443,7 @@ pub fn check_root_supported(
 /// # Errors
 ///
 /// Returns an error if:
-/// - The command is not run on `ZoiOS` (except for secrets and distro
+/// - The command is not run on `ZoiOS` (except for secrets, distro and firmware
 ///   commands).
 /// - Package validation fails during a distro build.
 /// - The user aborts a build.
@@ -443,8 +459,11 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
 
     let is_secret = matches!(args.command, SystemSubcommands::Secret { .. });
     let is_distro = matches!(args.command, SystemSubcommands::Distro { .. });
+    // fwupd is the same everywhere.
+    let is_firmware =
+        matches!(args.command, SystemSubcommands::Firmware { .. });
 
-    if !is_secret && !is_distro && !is_zoios() {
+    if !is_secret && !is_distro && !is_firmware && !is_zoios() {
         return Err(anyhow!(
             "OS management features are only available on ZoiOS systems."
         ));
@@ -988,6 +1007,9 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
             crate::cmd::kernel::run(&command)?;
         }
         SystemSubcommands::Livepatch { command } => run_livepatch(&command)?,
+        SystemSubcommands::Firmware { command } => {
+            crate::cmd::firmware::run(&command, yes)?;
+        }
         SystemSubcommands::Apply {
             file,
             allow_lockout,

@@ -253,6 +253,8 @@ is outside it.
 Afterwards the old versions are removed from the store, except the newest
 three when *rollback_enabled* is set and the recipe does not say *rollback =
 false*, and any version a sub-package that was not upgraded still uses.
+In a terminal, *--all* ends by saying whether fwupd knows of firmware updates;
+*system firmware update* installs those.
 +
 *--all*:: Update all installed packages (conflicts with package list).
 *--scope*=_SCOPE_:: Only update packages installed in _SCOPE_ (*user*,
@@ -1141,6 +1143,20 @@ themselves; *zoi-livepatch.service* loads it at boot, with *--boot*, which
 does nothing after *livepatch disable*.
 *livepatch disable*:: Stop using live patches until *livepatch load*, as
 root.
+*firmware list* [*--json*]:: List the devices whose own firmware (UEFI, SSDs,
+docks) fwupd knows. The *firmware* commands work on every Linux system with
+fwupd, since Zoi 1.41.0, and need no root: fwupd asks for a password through
+polkit where one is needed.
+*firmware check* [*--json*]:: Show the firmware updates there are, with what is
+new in them. fwupd's lists of updates are renewed first when they are old (a
+day), unless *--offline* is given.
+*firmware update* [_DEVICE_] [*--json*]:: Install firmware updates, of all
+devices or of _DEVICE_ (the start of its ID, its GUID or a part of its name),
+after showing them and asking. It warns when the power has to be plugged in,
+and when an update changes what the TPM measures: a disk that the TPM2 unlocks
+then asks for its passphrase or recovery key at the next start. It says when a
+restart is needed to finish. *--json* needs *--yes*.
+*firmware history* [*--json*]:: Show the firmware updates installed before.
 *secret hash* [*-a*, *--algorithm*=*yescrypt*|*argon2*]::
 One-way password hash for system.lua. *hash*, *encrypt* and *import-key* ask
 for the secret, or read it from standard input. The default, *yescrypt*, is what PAM

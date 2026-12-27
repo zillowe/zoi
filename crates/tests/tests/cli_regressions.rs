@@ -127,6 +127,18 @@ fn root_is_refused_for_daemon_backed_system_commands() {
 }
 
 #[test]
+fn root_is_refused_for_the_devices_firmware() {
+    let command = SystemSubcommands::Firmware {
+        command: zoi::cmd::firmware::FirmwareSubcommands::List { json: false }
+    };
+    assert!(!zoi::cmd::system::is_daemon_command(&command));
+    let err = check_root_supported(&command, Some(Path::new("/mnt/target")))
+        .expect_err("another root has no devices");
+    assert!(err.to_string().contains("--root /mnt/target"), "{err}");
+    assert!(check_root_supported(&command, None).is_ok());
+}
+
+#[test]
 fn secure_boot_commands_run_locally_and_take_a_root() {
     use zoi::cmd::system::SecureBootSubcommands;
 

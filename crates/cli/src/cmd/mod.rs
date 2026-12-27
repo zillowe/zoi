@@ -41,6 +41,8 @@ pub mod exec;
 pub mod extension;
 /// The `files` command.
 pub mod files;
+/// The `system firmware` command.
+pub mod firmware;
 /// The `helper` command.
 pub mod helper;
 /// The `history` command.

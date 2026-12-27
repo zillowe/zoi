@@ -32,6 +32,9 @@ pub mod early_boot;
 pub mod edit;
 /// Copies of the EFI system partition on other disks.
 pub mod esp_copies;
+/// Updates of the devices' own firmware, through fwupd.
+#[cfg(target_os = "linux")]
+pub mod firmware;
 /// Generation this record belongs to.
 pub mod generation;
 /// Home directory path.

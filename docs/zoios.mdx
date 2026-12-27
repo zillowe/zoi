@@ -256,6 +256,44 @@ A package of live patches installs, for each kernel build it covers:
 
 `kernel` is the version `uname -r` prints and `module` the module's name, with underscores. `needs_reboot` lists what cannot be live patched; when nothing can, leave `module` out, and Zoi recommends a reboot.
 
+### `zoi system firmware`
+
+Updates the devices' own firmware (UEFI, SSDs, docks, mice) through [fwupd](https://fwupd.org), which gets it from the makers over the LVFS. It works on every Linux system with fwupd, not only on ZoiOS. Since Zoi 1.41.0.
+
+- **`zoi system firmware list`**: the devices whose firmware fwupd knows, with their version, their ID, and whether they can be updated.
+- **`zoi system firmware check`**: the updates there are, with what is new in each version, the security problems it fixes, and why one cannot be installed now.
+- **`zoi system firmware update [<device>]`**: shows the updates and what to know before each, asks, and installs them. `<device>` is the start of an ID (4 characters or more), a GUID or a part of a name.
+- **`zoi system firmware history`**: the updates installed before, with the versions and how they went.
+
+```sh
+zoi system firmware check
+zoi system firmware update
+zoi system firmware update "system firmware"
+```
+
+Nothing is installed without a yes (or `--yes`), and none of the commands needs `sudo`: fwupd asks for a password itself, through polkit, where one is needed. Before an update is installed:
+
+- Zoi warns when the update changes what the TPM measures (its PCRs): the system's firmware, and the keys and lists of Secure Boot (db, dbx). **A disk that the TPM2 unlocks asks for its passphrase or recovery key at the next start.** Have it at hand. Zoi cannot see whether a disk is unlocked that way, so it always says so for these devices.
+- On a computer with a battery, the power has to be plugged in. An update that fwupd holds back, because the battery is too low for example, is shown with the reason and not installed.
+- The firmware is downloaded from the server fwupd names. Its SHA-256 or SHA-512 checksum has to be the one fwupd gives, and fwupd checks the signature.
+
+Many updates are only finished by a restart, and some by shutting down; the command says so at the end. Ctrl+C stops a download and the updates after it, but not one that fwupd is installing already.
+
+`check` and `update` first renew fwupd's lists of updates when they are older than their server wants (a day for the LVFS). If that fails, or with `--offline`, they warn and use the lists there are. Without fwupd, the commands say how to install it (`zoi install @main/fwupd` on ZoiOS).
+
+`zoi update --all` in a terminal says when fwupd knows of firmware updates, and never installs them. It fetches no list for that and waits three seconds at most.
+
+With `--json`, the commands print one object:
+
+| Command   | Keys                                                                                                                                               |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list`    | `devices`                                                                                                                                          |
+| `check`   | `updates`, each with `device`, `releases` (the first is the one to install), `blocked` and `warnings`; `unchecked`, each with `device` and `error` |
+| `update`  | `results`, each with `device`, `device_id`, `from`, `to`, `outcome`, `finish` and `error`; `blocked`, as in `updates`; `finish`                    |
+| `history` | `history`, each with `device`, `device_id`, `from`, `to`, `state`, `error` and `time`                                                              |
+
+`warnings` has any of `unlock`, `plug-in`, `keep-on`, `keep-connected`, `not-usable`, `community`, `restart` and `shut-down`. `outcome` is `installed`, `already-done` or `failed`, and `finish` is `nothing`, `restart` or `shut-down`. Times are in seconds since 1970, 0 when not known. `update --json` asks nobody, so it needs `--yes`.
+
 ### `zoi system secret`
 
 Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
