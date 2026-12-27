@@ -50,6 +50,10 @@ profiles:
       - "@main/chrony"
       # The server's own.
       - "@core/smartmontools"
+      # Firmware updates (sudo fwupdmgr update). It brings what it needs:
+      # polkit, udisks2, which finds the ESP, and its EFI application, which
+      # is signed for Secure Boot like the boot files.
+      - "@main/fwupd"
       - "@core/audit"
       - "@core/audit:rules"
       - "@main/tmux"
@@ -75,6 +79,8 @@ profiles:
       # security (logins, privileges, what SELinux refused).
       - smartd.service
       - auditd.service
+      # Fetches what firmware there is; it installs nothing.
+      - fwupd-refresh.timer
   # The desktops, as Fedora's KDE Plasma and Workstation editions install
   # them (Wayland only). They boot quietly behind Plymouth's splash, which
   # only shows with `splash`: Fedora's flicker-free boot (`rhgb quiet`,

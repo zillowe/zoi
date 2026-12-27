@@ -675,6 +675,16 @@ mod tests {
         assert!(server.packages.starts_with(&minimal.packages));
         assert!(server.services.starts_with(&minimal.services));
         assert!(server.packages.len() > minimal.packages.len());
+        // Firmware: on what runs on real machines for long.
+        let has_fwupd = |profile: &Profile| {
+            let timer = "fwupd-refresh.timer".to_string();
+            (
+                profile.packages.contains(&"@main/fwupd".to_string()),
+                profile.services.contains(&timer)
+            )
+        };
+        assert_eq!(has_fwupd(server), (true, true));
+        assert_eq!(has_fwupd(minimal), (false, false));
         assert!(server.services.contains(&"sshd.service".to_string()));
         assert_eq!(server.network, minimal.network);
         assert_eq!(server.kernel_params, minimal.kernel_params);
