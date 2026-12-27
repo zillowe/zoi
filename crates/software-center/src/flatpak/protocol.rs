@@ -117,6 +117,30 @@ pub enum Request {
         /// The thing.
         reference: String
     },
+    /// Tell what is in a `.flatpak` file, which changes nothing.
+    Bundle {
+        /// Where the file is.
+        path: String
+    },
+    /// Install what is in a `.flatpak` file, with what it needs.
+    InstallBundle {
+        /// Where to.
+        at: Place,
+        /// Where the file is.
+        path: String,
+        /// The name of the source of its updates. It is not installed if
+        /// Flatpak would use another one.
+        remote: String,
+        /// The address of that, as [`Bundle::address`] was. It
+        /// is not installed if that is another one now.
+        address: Option<String>,
+        /// Whether they are signed, as [`Bundle::signed`] was. The same goes
+        /// for that.
+        signed: bool,
+        /// Whether what it needs is there. That is not looked for then, which
+        /// takes the network.
+        alone: bool
+    },
     /// Update what is named.
     Update {
         /// Where.
@@ -161,7 +185,11 @@ pub struct Remote {
     /// Whether it wants no one to look through what it offers.
     pub hidden: bool,
     /// Whether signatures are checked.
-    pub signed: bool
+    pub signed: bool,
+    /// The one thing it is there for, if it is one that Flatpak set up for a
+    /// file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_ref: Option<String>
 }
 
 /// Something that is installed or on offer.
@@ -191,6 +219,26 @@ pub struct Thing {
     /// Its metadata, for [`Request::About`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>
+}
+
+/// What a `.flatpak` file has in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bundle {
+    /// The application, with its metadata.
+    pub thing: Thing,
+    /// The address its updates come from, if the file has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Whether the file has a key that they, and it, are signed with.
+    pub signed: bool,
+    /// The address of the `.flatpakrepo` file of the remote that may have the
+    /// runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_at: Option<String>,
+    /// What it says of the application for people: compressed `AppStream` in
+    /// base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appstream: Option<String>
 }
 
 /// What is done to a [`Step`]'s thing.
@@ -245,6 +293,8 @@ pub enum Message {
     Remote(Remote),
     /// Something that is installed or on offer.
     Thing(Box<Thing>),
+    /// What a file has in it.
+    Bundle(Box<Bundle>),
     /// Something that nothing needs.
     Unused(String),
     /// May another thing take the place of this one? Without that it stays

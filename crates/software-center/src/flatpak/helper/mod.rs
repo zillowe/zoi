@@ -1,6 +1,7 @@
 //! The helper itself. This is part of the program
 //! `zoi-software-center-flatpak`, not of the Software Center.
 
+mod bundle;
 mod channel;
 mod reading;
 mod work;
@@ -77,6 +78,22 @@ fn answer(channel: &Rc<Channel>, request: Request) -> Result<(), glib::Error> {
             remote,
             reference
         } => work::install(channel, &at(&place)?, &remote, &reference),
+        Request::Bundle { path } => bundle::tell(channel, &path),
+        Request::InstallBundle {
+            at: place,
+            path,
+            remote,
+            address,
+            signed,
+            alone
+        } => {
+            let agreed = bundle::Source {
+                name: remote,
+                address,
+                signed
+            };
+            bundle::install(channel, &at(&place)?, &path, &agreed, alone)
+        }
         Request::Update {
             at: place,
             references

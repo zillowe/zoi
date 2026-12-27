@@ -112,7 +112,8 @@ pub const ASSETS: napled::MoreAssets<CenterIcons> =
 pub struct Args {
     /// What to show: a package, as repository/name or name; since Zoi 1.41.0
     /// also a .flatpakref or .flatpakrepo file, the address of one, or a
-    /// link to an application (appstream:ID)
+    /// link to an application (appstream:ID); since Zoi 1.42.0 also a
+    /// .flatpak file
     #[arg(value_name = "PACKAGE")]
     pub package: Option<String>,
 
@@ -252,6 +253,7 @@ mod tests {
         assert_eq!(
             types.split_terminator(';').collect::<Vec<_>>(),
             [
+                "application/vnd.flatpak",
                 "application/vnd.flatpak.ref",
                 "application/vnd.flatpak.repo",
                 "x-scheme-handler/flatpak+https",

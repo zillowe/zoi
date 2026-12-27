@@ -211,8 +211,22 @@ _FILE_::
   that starts with _https://_ or _flatpak+https://_. A _.flatpakref_ file can
   name remotes that are not set up. Each is asked about by itself, with the
   fingerprint of its key, before the question whether to install the
-  application, and none is added without that. _.flatpak_ files, which have the
-  whole application in them, are for *flatpak install* in a terminal.
+  application, and none is added without that.
++
+Since Zoi 1.42.0 it can also be a _.flatpak_ file, which has the whole
+application in it and has to be on this computer. The question whether to
+install it says that nothing proves who made it, and shows what it may do and
+the address its updates come from, which is added as a source; without an
+address in the file there are no updates. The runtime it needs comes from the
+sources that are set up; one that the file names is asked about first.
++
+A file never changes a source that is there. It cannot take the place of an
+application from one of your sources. A newer file for an application that came
+from a file has to have the same address and be signed with the same key as that
+one's source. Nothing is installed if not, or if it cannot be told which
+application a source of the same name is for. Where that is another application,
+it keeps its source, and the new one gets another name, which the question shows
+(_paint1-origin_ beside _paint-origin_).
 
 _LINK_::
   Since Zoi 1.41.0: show the application with this ID, given as

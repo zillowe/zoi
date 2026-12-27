@@ -2,14 +2,18 @@
 //! remote an application is from, the one its runtime is from, and then the
 //! application. Each is asked about by itself.
 
+use std::path::PathBuf;
+
 use gpui_kit::{AppContext as _, Context};
 
 #[cfg(target_os = "linux")]
 use crate::app::Closing;
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::failure::Failure;
+use crate::flatpak::bundle::{Bundle, Room, in_the_way};
 use crate::flatpak::links::{File, Link, Wish};
 use crate::flatpak::repo::Repo;
+use crate::flatpak::terms::Need;
 use crate::flatpak::{Change, Found, Installation, Remote};
 #[cfg(target_os = "linux")]
 use crate::handover::{self, Request};
@@ -210,8 +214,109 @@ impl SoftwareCenter {
                 self.go(View::Sources(sources::Tab::Flatpak), cx);
                 self.ask_about_remote(*repo, cx);
             }
-            File::App(wish) => self.go_on_with(opening, *wish, cx)
+            File::App(wish) => self.go_on_with(opening, *wish, cx),
+            File::Unread(path) => self.read_bundle(path, cx),
+            File::Bundle { bundle, runtime } => {
+                self.go_on_with_bundle(opening, bundle, runtime, cx);
+            }
         }
+    }
+
+    /// Has Flatpak read the file at `path`, and asks about what is in it.
+    fn read_bundle(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(flatpak) = self.flatpak.found.ready().cloned() else {
+            return;
+        };
+        if !self.options.live {
+            return;
+        }
+        self.fetching = true;
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    let bundle = flatpak.open_bundle(&path)?;
+                    let runtime = bundle.runtime_source().map(Box::new);
+                    anyhow::Ok(File::Bundle {
+                        bundle: Box::new(bundle),
+                        runtime
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.fetching = false;
+                match read {
+                    Ok(file) => this.show_file(file, cx),
+                    Err(e) => this.fail("This cannot be opened", &e, cx)
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Takes the next step to install `bundle`, whose runtime may be from
+    /// the remote `source`.
+    fn go_on_with_bundle(
+        &mut self,
+        opening: Opening,
+        bundle: Box<Bundle>,
+        source: Option<Box<Repo>>,
+        cx: &mut Context<Self>
+    ) {
+        let rooms = self.rooms_for(&bundle);
+        let copy = self
+            .of_ref(&bundle.reference)
+            .map(|software| software.source.clone());
+        let details = copy.map_or(View::Installed, View::Details);
+        if rooms.iter().any(|(_, room)| *room == Room::Same) {
+            self.go(details, cx);
+            return;
+        }
+        // Another place is not taken silently where a source is in the way.
+        let wanted = rooms
+            .iter()
+            .find(|(place, _)| Some(place) == opening.to.as_ref())
+            .or_else(|| {
+                rooms
+                    .iter()
+                    .find(|(place, _)| place.scope() == self.settings.scope)
+            });
+        let to = wanted
+            .filter(|(_, room)| !matches!(room, Room::Taken))
+            .or_else(|| rooms.iter().find(|(_, room)| room.source().is_some()));
+        let Some((to, room)) = to else {
+            self.go(details, cx);
+            self.fail(
+                format!("{} is installed from a source", bundle.title),
+                &"This file would take its place, and its updates would come \
+                  from elsewhere then. Remove what is installed first, then \
+                  open the file again.",
+                cx
+            );
+            return;
+        };
+        if let Some(why) = in_the_way(&bundle, room) {
+            self.go(details, cx);
+            self.fail(format!("{} is not installed", bundle.title), &why, cx);
+            return;
+        }
+        let to = to.clone();
+        let is_nowhere = matches!(
+            self.need_of(&bundle, &to),
+            Need::Missing { from, .. } if from.is_empty()
+        );
+        if let Some(source) = source.filter(|_| is_nowhere && !opening.asked) {
+            let is_there = self.flatpak.state.remotes.iter().any(|remote| {
+                remote.installation == to && source.is_at(&remote.url)
+            });
+            if !is_there {
+                let title = bundle.title.clone();
+                self.ask_for(opening, *source, Some(to), title, cx);
+                return;
+            }
+        }
+        self.go(View::Installed, cx);
+        self.show_over(Dialog::Bundle { bundle, to }, cx);
     }
 
     /// Takes the next step to install what `wish` names.

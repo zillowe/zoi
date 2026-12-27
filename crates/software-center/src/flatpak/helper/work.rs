@@ -261,7 +261,7 @@ fn tell_results(
 /// Runs what `fill` puts into a transaction at `place`, which is about
 /// `wanted`, as far as the Software Center agrees to it. With `all` it goes
 /// on with the others after one step that failed.
-fn run(
+pub(super) fn run(
     channel: &Rc<Channel>,
     place: &Installation,
     wanted: &[String],

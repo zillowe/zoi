@@ -12,12 +12,14 @@ pub(super) use zoi_system::home::flatpak::FLATHUB;
 
 use super::addons::{Point, points};
 use super::index::{Details, Offering};
+use super::repo::host;
 use super::{
     Change, Flatpak, Found, Installation, Installed, Ref, Remote, State
 };
 use crate::appstream::{self, Component};
 use crate::launch::{is_hidden, value};
 use crate::model::{Launch, Picture};
+use crate::process::plain;
 
 /// An application as a remote offers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +61,11 @@ pub struct OnDisk {
     /// What it is and where.
     pub installed: Installed,
     /// The name for people of the remote it is from; `None` when that is
-    /// gone, or was only set up for a file.
+    /// gone, or has no address. One that was only set up for a file goes by
+    /// where it is.
     pub from: Option<String>,
+    /// Whether it was installed from a file.
+    pub from_file: bool,
     /// Its version, as its own files say.
     pub version: Option<String>,
     /// What its own files say of it, for one that no remote offers.
@@ -176,14 +181,20 @@ impl Flatpak {
     fn on_disk(&self, installed: &Installed, remotes: &[Remote]) -> OnDisk {
         let reference = &installed.reference;
         let id = &reference.id;
-        let from = remotes
-            .iter()
-            .find(|r| {
-                r.installation == installed.installation
-                    && r.name == installed.origin
-                    && !r.hidden
+        let remote = remotes.iter().find(|r| {
+            r.installation == installed.installation
+                && r.name == installed.origin
+        });
+        let from_file = remote.is_some_and(|remote| remote.hidden);
+        let from = remote
+            .map(|r| {
+                if r.hidden {
+                    plain(host(&r.url))
+                } else {
+                    r.title.clone()
+                }
             })
-            .map(|r| r.title.clone());
+            .filter(|from| !from.is_empty());
         let files = self.files(reference, &installed.installation);
         let mut about = None;
         let mut entry = None;
@@ -223,6 +234,7 @@ impl Flatpak {
         OnDisk {
             installed: installed.clone(),
             from,
+            from_file,
             version: about.version.clone(),
             about,
             points: places,

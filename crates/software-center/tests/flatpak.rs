@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use zoi_software_center::flatpak::bundle::{Bundle, Room};
+use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::protocol::{
     Message, Place, Reply, Request, receive, send
 };
@@ -420,6 +422,274 @@ fn use_flathub(flatpak: &Flatpak) {
     }
 }
 
+/// The name Flatpak gives the source of Paint's updates.
+const FIRST: &str = "paint-origin";
+
+/// The one it gives the next.
+const SECOND: &str = "paint1-origin";
+
+/// Paint as it is now in a file that `who` made (`own`, `other` or `nobody`,
+/// who signs nothing), whose updates come from `address`.
+fn in_a_file(dir: &Path, who: &str, address: &str) -> PathBuf {
+    let path = dir.join(format!("Paint by {who}.flatpak"));
+    let name = path.to_str().expect("a name");
+    make(dir, &["bundle", who, address, name]);
+    path
+}
+
+/// Installing `bundle` for the user, with its updates from `source`.
+fn from_file(bundle: &Bundle, source: &str) -> Order {
+    Order::from(Change::InstallBundle {
+        bundle: Box::new(bundle.clone()),
+        to: Installation::User,
+        source: source.to_string(),
+        alone: false
+    })
+}
+
+/// Why `bundle` is not installed. It leaves everything as it was.
+fn refused(flatpak: &Flatpak, bundle: &Bundle) -> String {
+    let before = flatpak.read();
+    let error = flatpak
+        .carry_out(&from_file(bundle, FIRST), &Stopper::default(), &|_| {})
+        .expect_err("it is refused");
+    assert_eq!(flatpak.read(), before);
+    format!("{error:#}")
+}
+
+/// Installs Paint from files, updates it from another one and from the
+/// remote at `address`, and has those refused that would change a source.
+fn live_with_a_file(flatpak: &Flatpak, dir: &Path, address: &str) {
+    let at = Installation::User;
+    let paint = name("app", "Paint", "stable");
+    let host = "filesystems=home;host;";
+    let replaces = || Room::Replaces(FIRST.to_string());
+    let open = |who: &str, address: &str| {
+        let path = in_a_file(dir, who, address);
+        flatpak.open_bundle(&path).expect("it can be read")
+    };
+    let room = |bundle: &Bundle| flatpak.read().room_for(bundle, &at);
+    make(dir, &["paint", "5", host]);
+
+    // Reading it sets nothing up.
+    let before = flatpak.read();
+    let first = open("own", address);
+    let link = Link::File(first.path.clone());
+    let file = File::open(&link).expect("a file");
+    assert_eq!(file, File::Unread(first.path.clone()));
+    assert_eq!(first.title, "Paint");
+    assert_eq!(first.version.as_deref(), Some("5"));
+    assert_eq!(first.origin.as_deref(), Some(address));
+    assert!(first.signed && first.size.is_some(), "{first:?}");
+    assert_eq!(flatpak.read(), before);
+    assert_eq!(room(&first), Room::Free(FIRST.to_string()));
+
+    // Not what was shown: also the source that Flatpak made for it goes.
+    let mut shown = first.clone();
+    shown.terms.commit = "00".repeat(32);
+    let error = refused(flatpak, &shown);
+    assert!(error.contains("not what you were shown"), "{error}");
+    let mut shown = first.clone();
+    shown.origin = Some("https://example.org/".to_string());
+    let error = refused(flatpak, &shown);
+    assert!(error.contains("source for its updates"), "{error}");
+
+    carry_out(flatpak, &from_file(&first, FIRST));
+    assert_eq!(room(&first), Room::Same);
+    let known = look(flatpak, dir);
+    let copy = known
+        .on_disk
+        .iter()
+        .find(|copy| copy.installed.reference == paint)
+        .expect("Paint");
+    assert!(copy.from_file);
+    let place = address.trim_start_matches("http://").trim_end_matches('/');
+    assert_eq!(copy.from.as_deref(), Some(place));
+    assert!(known.outdated().is_empty());
+
+    // Only one from the same source, with its key, takes its place.
+    make(dir, &["paint", "6", host]);
+    let keys = || {
+        std::fs::read(dir.join("user/repo/paint-origin.trustedkeys.gpg"))
+            .expect("the keys")
+    };
+    let ours = keys();
+    let other = open("other", address);
+    assert_eq!(room(&other), replaces());
+    let error = refused(flatpak, &other);
+    assert!(error.contains("another key"), "{error}");
+    for (who, address) in [("nobody", address), ("own", "http://127.0.0.1:9/")]
+    {
+        let other = open(who, address);
+        assert!(matches!(room(&other), Room::Conflict(_)), "{who}");
+        let error = refused(flatpak, &other);
+        assert!(error.contains("source paint-origin"), "{error}");
+    }
+    assert_eq!(keys(), ours);
+
+    // A newer file does, and so do the updates from where it says.
+    let second = open("own", address);
+    assert_eq!(room(&second), replaces());
+    carry_out(flatpak, &from_file(&second, FIRST));
+    assert_eq!(room(&second), Room::Same);
+    make(dir, &["paint", "7", host]);
+    let update = update(flatpak, dir);
+    assert_eq!(update.change.references(), std::slice::from_ref(&paint));
+    carry_out(flatpak, &update);
+    assert_eq!(room(&second), replaces());
+    remove(flatpak, &paint, &at);
+    assert_eq!(flatpak.read().remotes, before.remotes);
+
+    // It does not replace one from a source.
+    carry_out(flatpak, &order(flatpak, &paint, &at));
+    assert_eq!(room(&second), Room::Taken);
+    let error = refused(flatpak, &second);
+    assert!(error.contains("Remove it first"), "{error}");
+    remove(flatpak, &paint, &at);
+
+    // One without a source gets no updates.
+    let alone = open("nobody", "");
+    assert_eq!((&alone.origin, alone.signed), (&None, false));
+    carry_out(flatpak, &from_file(&alone, FIRST));
+    let known = look(flatpak, dir);
+    let mut copies = known.on_disk.iter();
+    let copy = copies.find(|copy| copy.installed.reference == paint);
+    assert_eq!(copy.expect("Paint").from, None);
+    assert!(known.outdated().is_empty());
+    remove(flatpak, &paint, &at);
+}
+
+/// Has the helper begin to install `bundle` with its updates from `source`,
+/// and cancels that when it asks.
+fn cancel_a_file(flatpak: &Flatpak, dir: &Path, bundle: &Bundle, source: &str) {
+    let before = flatpak.read();
+    let mut child = Command::new(dir.join("helper"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the helper");
+    let mut input = child.stdin.take().expect("its input");
+    let mut output = BufReader::new(child.stdout.take().expect("its output"));
+    let request = Request::InstallBundle {
+        at: Place::User,
+        path: bundle.path.to_str().expect("a path").to_string(),
+        remote: source.to_string(),
+        address: bundle.origin.clone(),
+        signed: bundle.signed,
+        alone: false
+    };
+    send(&mut input, &request).expect("it listens");
+    loop {
+        let message = receive::<Message>(&mut output).expect("a message");
+        match message.expect("not the end") {
+            Message::Ready(_) => {
+                // Flatpak has set the source up by now.
+                let remotes = flatpak.read().remotes;
+                let new: Vec<_> = remotes
+                    .iter()
+                    .filter(|one| !before.remotes.contains(one))
+                    .collect();
+                let [new] = new.as_slice() else {
+                    panic!("{new:?}");
+                };
+                assert_eq!(new.name, source);
+                assert_eq!(remotes.len(), before.remotes.len() + 1);
+                send(&mut input, &Reply::Cancel).expect("it listens");
+            }
+            Message::Failed { cancelled, .. } => {
+                assert!(cancelled);
+                break;
+            }
+            Message::Done => panic!("it was installed"),
+            _ => {}
+        }
+    }
+    drop(input);
+    assert!(!child.wait().expect("the helper").success());
+    assert_eq!(flatpak.read(), before);
+}
+
+/// Two applications called Paint, each from a file, have a source each.
+fn live_with_a_neighbour(flatpak: &Flatpak, dir: &Path, address: &str) {
+    let at = Installation::User;
+    let paint = name("app", "Paint", "stable");
+    let start = flatpak.read();
+    let room = |bundle: &Bundle| flatpak.read().room_for(bundle, &at);
+    let free = |name: &str| Room::Free(name.to_string());
+    let neighbour = |address: &str| {
+        let path = dir.join("Neighbour.flatpak");
+        make(dir, &["neighbour", address, path.to_str().expect("a name")]);
+        flatpak.open_bundle(&path).expect("it can be read")
+    };
+    let source = |name: &str| {
+        let mut remotes = flatpak.read().remotes.into_iter();
+        remotes.find(|remote| remote.name == name)
+    };
+    let keys = |name: &str| {
+        std::fs::read(dir.join(format!("user/repo/{name}.trustedkeys.gpg")))
+            .ok()
+    };
+
+    let path = in_a_file(dir, "own", address);
+    let ours = flatpak.open_bundle(&path).expect("it can be read");
+    carry_out(flatpak, &from_file(&ours, FIRST));
+    let (first, first_keys) = (source(FIRST), keys(FIRST));
+    assert!(first.is_some() && first_keys.is_some());
+    let is_untouched = || source(FIRST) == first && keys(FIRST) == first_keys;
+
+    // The same server by another name.
+    let elsewhere = address.replace("127.0.0.1", "localhost");
+    let other = neighbour(&elsewhere);
+    assert_eq!(other.reference.id, "org.other.Paint");
+    assert_eq!(room(&other), free(SECOND));
+    // The name that was shown has to be the one it gets.
+    let error = refused(flatpak, &other);
+    assert!(error.contains("not what you were shown"), "{error}");
+    cancel_a_file(flatpak, dir, &other, SECOND);
+    assert!(is_untouched());
+    assert_eq!((source(SECOND), keys(SECOND)), (None, None));
+
+    carry_out(flatpak, &from_file(&other, SECOND));
+    assert!(is_untouched());
+    let second = source(SECOND).expect("its own source");
+    assert_eq!(second.url, elsewhere);
+    assert_eq!(second.main_ref.as_ref(), Some(&other.reference));
+    assert_ne!(keys(SECOND), first_keys);
+    for one in [&paint, &other.reference] {
+        assert!(is_there(flatpak, one, &at));
+    }
+
+    // Each goes with its own source.
+    remove(flatpak, &paint, &at);
+    assert_eq!(source(FIRST), None);
+    assert_eq!(source(SECOND).as_ref(), Some(&second));
+    assert_eq!(room(&ours), free(FIRST));
+    cancel_a_file(flatpak, dir, &ours, FIRST);
+    assert_eq!(source(SECOND).as_ref(), Some(&second));
+    remove(flatpak, &other.reference, &at);
+    assert_eq!(flatpak.read().remotes, start.remotes);
+
+    // One that does not say whose it is stops the installation.
+    flatpak
+        .ask(&[
+            "remote-add",
+            "--user",
+            "--no-enumerate",
+            "--no-gpg-verify",
+            FIRST,
+            address
+        ])
+        .expect("a source");
+    for bundle in [&ours, &other] {
+        assert!(matches!(room(bundle), Room::Unclear(_)));
+        let error = refused(flatpak, bundle);
+        assert!(error.contains("which application it is for"), "{error}");
+    }
+    flatpak
+        .ask(&["remote-delete", "--user", FIRST])
+        .expect("no source");
+}
+
 #[test]
 fn a_real_flatpak_does_what_the_window_asks_for() {
     if std::env::var_os("ZOI_REAL_FLATPAK").is_none() {
@@ -451,6 +721,8 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     keep_to_a_language(&flatpak, dir);
     cancel(&flatpak);
     leave(&flatpak, dir);
+    live_with_a_file(&flatpak, dir, &address);
+    live_with_a_neighbour(&flatpak, dir, &address);
     hold(&flatpak, dir);
     rename(&flatpak, dir);
 }

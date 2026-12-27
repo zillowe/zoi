@@ -137,6 +137,17 @@ pub fn read_installed(
         .find(|one| one.id.strip_suffix(".desktop").unwrap_or(&one.id) == id))
 }
 
+/// Reads what the application `id` says of itself in a compressed catalogue,
+/// without its icon; `None` when it says nothing, or that cannot be read.
+#[must_use]
+pub fn read_packed(packed: &[u8], id: &str) -> Option<Component> {
+    let unpacked = GzDecoder::new(packed).take(4 * MAX_PIECE);
+    components(std::io::BufReader::new(unpacked), Path::new(""))
+        .ok()?
+        .into_iter()
+        .find(|one| one.id.strip_suffix(".desktop").unwrap_or(&one.id) == id)
+}
+
 /// Those of [`components`] that Flatpak installs.
 fn flatpaks(catalogue: impl BufRead, icons: &Path) -> Result<Vec<Component>> {
     let mut found = components(catalogue, icons)?;

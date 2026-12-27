@@ -5,6 +5,9 @@
 #   DIR paint VERSION PERMISSIONS   another version of Paint
 #   DIR words VERSION               another version of Words and its languages
 #   DIR rename                      Paint is called Canvas from now on
+#   DIR bundle WHO ADDRESS FILE     Paint as it is now in a file by WHO: own,
+#                                   other or nobody, who signs nothing
+#   DIR neighbour ADDRESS FILE      another application called Paint in a file
 set -eu
 dir=$1
 gpg="$dir/gpg"
@@ -80,6 +83,7 @@ END
 case $2 in
 paint)
   app Paint "$3" "$4"
+  echo "$3" > "$dir/paint"
   export_ref "$dir/build/Paint-$3" stable
   publish
   exit
@@ -87,6 +91,41 @@ paint)
 words)
   words "$3"
   publish
+  exit
+  ;;
+bundle)
+  from=$dir/repo keys=$dir/key.gpg
+  if [ "$3" != own ]; then
+    from=$dir/repo-$3 keys=$dir/$3.gpg
+    set -- "$@" "$dir/build/Paint-$(cat "$dir/paint")" stable
+    if [ "$3" = other ]; then
+      flatpak build-export --disable-sandbox --gpg-homedir="$dir/gpg-other" \
+        --gpg-sign="$(cat "$dir/key-other")" "$from" "$6" "$7"
+    else
+      flatpak build-export --disable-sandbox "$from" "$6" "$7"
+    fi
+  fi
+  file=$5
+  if [ -n "$4" ]; then
+    set -- --repo-url="$4"
+  else
+    set --
+  fi
+  [ ! -e "$keys" ] || set -- "$@" --gpg-keys="$keys"
+  flatpak build-bundle "$@" "$from" "$file" $name.Paint stable
+  exit
+  ;;
+neighbour)
+  to="$dir/build/neighbour"
+  if [ ! -e "$to" ]; then
+    cp -r "$dir/build/Paint-1" "$to"
+    rm -r "$to/files/share/app-info"
+    sed -i "s/$name\.Paint/org.other.Paint/g" "$to/metadata"
+    flatpak build-export --disable-sandbox --gpg-homedir="$dir/gpg-other" \
+      --gpg-sign="$(cat "$dir/key-other")" "$dir/repo-neighbour" "$to" stable
+  fi
+  flatpak build-bundle --repo-url="$3" --gpg-keys="$dir/other.gpg" \
+    "$dir/repo-neighbour" "$4" org.other.Paint stable
   exit
   ;;
 rename)
@@ -102,12 +141,17 @@ rename)
 esac
 
 mkdir -p "$gpg" "$dir/build" "$dir/user" "$dir/system" "$dir/run" "$dir/home"
-chmod 700 "$gpg"
-gpg --homedir "$gpg" --batch --passphrase '' \
-  --quick-gen-key tests@example.org rsa2048 sign never
-gpg --homedir "$gpg" --with-colons --list-keys |
-  awk -F: '$1 == "fpr" { print $10; exit }' > "$dir/key"
-gpg --homedir "$gpg" --export > "$dir/key.gpg"
+new_key() { # directory of the keys, and the files for its name and itself
+  mkdir -p "$1"
+  chmod 700 "$1"
+  gpg --homedir "$1" --batch --passphrase '' \
+    --quick-gen-key tests@example.org rsa2048 sign never
+  gpg --homedir "$1" --with-colons --list-keys |
+    awk -F: '$1 == "fpr" { print $10; exit }' > "$2"
+  gpg --homedir "$1" --export > "$3"
+}
+new_key "$gpg" "$dir/key" "$dir/key.gpg"
+new_key "$dir/gpg-other" "$dir/key-other" "$dir/other.gpg"
 
 # The programs that are tested. Being replaced by the real ones, they are
 # ended by the same signals.

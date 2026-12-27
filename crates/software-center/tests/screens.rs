@@ -692,6 +692,16 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         }
         c.coming = Some(Load::Ready(testing::coming(true)));
     });
+    shots.shot("09j-bundle", wide, |c, window, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.go_top(View::Installed, window, cx);
+        let origin = Some("https://apps.example.org/repo/");
+        let file = flatpak::links::File::Bundle {
+            bundle: Box::new(testing::radio_bundle(origin, true)),
+            runtime: None
+        };
+        c.show_file(file, cx);
+    });
     shots.shot("10-settings", wide, |c, window, cx| {
         c.go_top(View::Settings, window, cx);
     });

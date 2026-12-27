@@ -2615,6 +2615,114 @@ fn the_source_of_a_runtime_is_asked_about_by_itself(cx: &mut TestAppContext) {
     assert_eq!(opened.actions(cx), [] as [Action; 0]);
 }
 
+/// A file with Radio in it, and the source of its runtime if `with_source`.
+fn radio_in_a_file(with_source: bool) -> File {
+    let flathub = flatpak::repo::Repo::flathub().expect("flathub");
+    File::Bundle {
+        bundle: Box::new(testing::radio_bundle(None, false)),
+        runtime: with_source.then(|| Box::new(flathub))
+    }
+}
+
+/// `known` with Radio installed from its own source for the user.
+fn with_radio(mut known: flatpak::Known) -> flatpak::Known {
+    known.state.remotes.push(testing::radio_remote());
+    known.state.installed.push(flatpak::Installed {
+        reference: testing::radio_bundle(None, false).reference,
+        installation: Installation::User,
+        origin: testing::radio_remote().name,
+        commit: "0123456789ab".to_string(),
+        size: 1,
+        runtime: None,
+        end_of_life: None
+    });
+    known
+}
+
+#[gpui_kit::test]
+fn what_is_in_a_file_is_installed_after_a_question(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.show_file(radio_in_a_file(true), cx);
+    });
+    // A source has its runtime, so there is no question about another.
+    assert!(shows(&opened, cx, "bundle-sheet".into()));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    let [Action::Flatpak(order)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(
+        order.change.command_line(),
+        "flatpak install --user --bundle /home/ada/Downloads/radio.flatpak"
+    );
+    assert_eq!(dialog(&opened, cx), None);
+}
+
+#[gpui_kit::test]
+fn a_file_asks_for_the_source_of_its_runtime(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| false).into());
+        c.show_file(radio_in_a_file(true), cx);
+    });
+    let Some(Dialog::Remote { repo, to, .. }) = dialog(&opened, cx) else {
+        panic!("it is not asked about");
+    };
+    assert!(repo.is_flathub());
+    assert_eq!(to, Installation::User);
+    opened.click(cx, "without");
+    assert!(shows(&opened, cx, "bundle-sheet".into()));
+}
+
+#[gpui_kit::test]
+fn a_file_does_not_replace_what_is_from_a_source(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(with_radio(testing::flatpak_with(|_| true)).into());
+        c.show_file(radio_in_a_file(false), cx);
+    });
+    // There is none for everyone.
+    let Some(Dialog::Bundle { to, .. }) = dialog(&opened, cx) else {
+        panic!("it is not asked about");
+    };
+    assert_eq!(to, Installation::System);
+    opened.click(cx, "cancel");
+    opened.update(cx, |c, _, cx| {
+        let mut known = with_radio(testing::flatpak_with(|_| true));
+        let mut other = known.state.installed.last().expect("Radio").clone();
+        other.installation = Installation::System;
+        known.state.installed.push(other);
+        c.learn_flatpak(known.into());
+        c.show_file(radio_in_a_file(false), cx);
+    });
+    assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
+#[gpui_kit::test]
+fn a_file_does_not_change_the_source_of_another(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        let mut known = testing::flatpak_with(|_| true);
+        known.state.remotes.push(flatpak::Remote {
+            name: "radio-origin".to_string(),
+            hidden: true,
+            main_ref: Some(testing::radio_bundle(None, false).reference),
+            ..testing::radio_remote()
+        });
+        c.learn_flatpak(known.into());
+        c.show_file(radio_in_a_file(false), cx);
+    });
+    let Some(Dialog::Failure(failure)) = dialog(&opened, cx) else {
+        panic!("it goes on");
+    };
+    assert!(failure.error.contains("radio-origin"), "{failure:?}");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
 #[gpui_kit::test]
 fn a_link_leads_to_an_application(cx: &mut TestAppContext) {
     let opened = open(cx);

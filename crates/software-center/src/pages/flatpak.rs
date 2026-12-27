@@ -2,6 +2,7 @@
 //! that is who makes it, and the copies that are installed.
 
 mod addons;
+mod bundle;
 mod leftovers;
 mod remotes;
 mod review;
@@ -113,6 +114,17 @@ fn is_proprietary(license: &str) -> bool {
 /// and the words.
 pub fn flatpak_origin(software: &Software) -> (IconName, Hsla, String) {
     let Some(offer) = software.flatpaks.first() else {
+        let from = software.copies.iter().find_map(|copy| {
+            let from = copy.from.as_ref()?;
+            Some(if copy.from_file {
+                format!("From a file, with updates from {from}")
+            } else {
+                format!("From {from}")
+            })
+        });
+        if let Some(from) = from {
+            return (IconName::Globe, theme::muted_foreground(), from);
+        }
         return (
             IconName::Unlink,
             theme::muted_foreground(),
@@ -245,6 +257,11 @@ fn installed(copy: &OnDisk) -> String {
         .as_ref()
         .map_or_else(String::new, |v| format!(", version {v}"));
     let mut line = format!("Installed {whose}{version}.");
+    if let Some(from) = copy.from.as_ref().filter(|_| copy.from_file) {
+        line.push_str(" It came from a file. Its updates come from ");
+        line.push_str(from);
+        line.push('.');
+    }
     if copy.from.is_none() {
         line.push_str(
             " It came from a file, or from a source that is gone, so it gets \

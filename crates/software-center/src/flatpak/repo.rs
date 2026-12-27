@@ -94,10 +94,19 @@ pub(super) fn open(path: &std::path::Path) -> Result<String> {
 
 /// The computer that `url` leads to, without a name or password before it:
 /// `https://flathub.org@example.org/` is at `example.org`.
-fn host(url: &str) -> &str {
+pub(super) fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let place = rest.split(['/', '?', '#']).next().unwrap_or_default();
     place.rsplit('@').next().unwrap_or(place)
+}
+
+/// The remote whose file is at `address`, for a runtime. That is no address
+/// people were shown, so it says nothing when there is none.
+pub(super) fn for_runtime(address: &str) -> Option<Repo> {
+    if address == FLATHUB_SOURCE {
+        return Repo::flathub().ok();
+    }
+    Repo::read(&fetch(address).ok()?, address).ok()
 }
 
 /// Whether people would read `title` as that of Flathub, also when it is

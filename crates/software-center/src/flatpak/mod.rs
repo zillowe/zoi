@@ -10,6 +10,7 @@
 
 pub mod addons;
 pub mod asking;
+pub mod bundle;
 pub mod change;
 pub mod index;
 pub mod known;
@@ -171,7 +172,10 @@ pub struct Remote {
     pub signed: bool,
     /// Whether it is a registry of container images, which has its
     /// catalogue in another place.
-    pub oci: bool
+    pub oci: bool,
+    /// The one thing it is there for, if it is one that Flatpak set up for a
+    /// file.
+    pub main_ref: Option<Ref>
 }
 
 /// Why nobody looks after something any more.
@@ -505,7 +509,8 @@ fn read_remote(
         hidden: told.hidden,
         // Flatpak does not check signatures of container images.
         signed: !oci && told.signed,
-        oci
+        oci,
+        main_ref: told.main_ref.as_deref().and_then(Ref::parse)
     };
     // It can be set up elsewhere, and change its title later.
     remote.title =
@@ -645,7 +650,8 @@ mod tests {
                 url: Some(url.to_string()),
                 enabled: true,
                 hidden: false,
-                signed: true
+                signed: true,
+                main_ref: None
             };
             let remote = read_remote(told, &Installation::User);
             remote.expect("a remote").title

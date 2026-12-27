@@ -26,6 +26,7 @@ use crate::appstream::Component;
 use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
+use crate::flatpak::bundle::Bundle;
 use crate::flatpak::index::{Details, Offering};
 use crate::flatpak::leftovers::{Data, Leftovers};
 use crate::flatpak::permissions::Permissions;
@@ -288,7 +289,8 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         enabled: true,
         hidden: false,
         signed: true,
-        oci: false
+        oci: false,
+        main_ref: None
     };
     let both = [Installation::User, Installation::System];
     let runtime = Ref::parse("runtime/org.gnome.Platform/x86_64/51");
@@ -341,6 +343,7 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
                 end_of_life: None
             },
             from: from.map(|_| "Flathub".to_string()),
+            from_file: from.is_none(),
             version: Some(version.to_string()),
             about
         })
@@ -692,7 +695,45 @@ pub fn radio_remote() -> Remote {
         enabled: true,
         hidden: false,
         signed: true,
-        oci: false
+        oci: false,
+        main_ref: None
+    }
+}
+
+/// A made-up file with Radio in it, whose updates come from `origin`, and
+/// whether that is `signed`.
+///
+/// # Panics
+///
+/// Panics if its names are wrong.
+#[must_use]
+pub fn radio_bundle(origin: Option<&str>, signed: bool) -> Bundle {
+    let metadata = concat!(
+        "[Application]\n",
+        "name=org.example.Radio\n",
+        "runtime=org.gnome.Platform/x86_64/51\n",
+        "[Context]\n",
+        "shared=network;\n",
+        "sockets=pulseaudio;\n",
+        "filesystems=home;\n"
+    );
+    Bundle {
+        path: PathBuf::from("/home/ada/Downloads/radio.flatpak"),
+        reference: Ref::parse("app/org.example.Radio/x86_64/stable")
+            .expect("a ref"),
+        title: "Radio".to_string(),
+        summary: "Listen to stations everywhere".to_string(),
+        version: Some("1.4".to_string()),
+        terms: Terms {
+            commit: "5d".repeat(32),
+            permissions: Permissions::read(metadata),
+            runtime: Ref::parse("runtime/org.gnome.Platform/x86_64/51"),
+            becomes: None
+        },
+        size: Some(23_000_000),
+        origin: origin.map(ToString::to_string),
+        signed,
+        runtime_at: None
     }
 }
 

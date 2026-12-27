@@ -70,7 +70,7 @@ pub struct Changed;
 impl std::fmt::Display for Changed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "What the source has now is not what you were shown any more. \
+            "What would be installed now is not what you were shown any more. \
              Nothing was changed; look at it again."
         )
     }
@@ -179,7 +179,11 @@ fn marked(error: anyhow::Error) -> anyhow::Error {
 
 /// What there is to agree to for the build `commit` of `reference`, which
 /// has this `metadata`.
-fn terms_of(reference: &Ref, metadata: &str, commit: &str) -> Result<Terms> {
+pub(super) fn terms_of(
+    reference: &Ref,
+    metadata: &str,
+    commit: &str
+) -> Result<Terms> {
     let runtime = if reference.app {
         let runtime = runtime_in(metadata)
             .context("The source does not say what this may do.")?;
@@ -201,7 +205,11 @@ fn terms_of(reference: &Ref, metadata: &str, commit: &str) -> Result<Terms> {
 
 /// Whether `steps` are installing `reference` as `agreed`, with nothing
 /// besides that it does not need.
-fn is_agreed(steps: &[Step], reference: &Ref, agreed: &Terms) -> bool {
+pub(super) fn is_agreed(
+    steps: &[Step],
+    reference: &Ref,
+    agreed: &Terms
+) -> bool {
     let name = reference.to_string();
     let mut is_there = false;
     for step in steps {
@@ -291,6 +299,9 @@ impl Flatpak {
         let printed = match &order.change {
             Change::Install { reference, .. } => {
                 self.install(order, reference, stopper, say)
+            }
+            Change::InstallBundle { bundle, .. } => {
+                self.install_bundle(&order.change, bundle, stopper, say)
             }
             Change::Update { references, at } => {
                 self.update(order, references, at, stopper, say)

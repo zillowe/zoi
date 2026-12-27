@@ -653,6 +653,9 @@ impl SoftwareCenter {
                 let software = self.software(&source)?.clone();
                 self.render_flatpak(&software, &change, cx)?
             }
+            Dialog::Bundle { bundle, to } => {
+                self.render_bundle(&bundle, &to, cx)
+            }
             Dialog::Confirm {
                 title, text, yes, ..
             } if self.review.is_some() => {

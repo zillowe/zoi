@@ -294,17 +294,25 @@ impl SoftwareCenter {
                 .into_any_element(),
             ];
         }
-        let needed = coming.terms.runtime.as_ref().map(|runtime| {
+        let need = coming.terms.runtime.as_ref().map(|runtime| {
             let to = &offer.installation;
-            (runtime, self.flatpak.need(runtime, &offer.remote, to))
+            self.flatpak.need(runtime, &offer.remote, to)
         });
-        let none = Need::Nothing;
-        let need = needed.as_ref().map_or(&none, |(_, need)| need);
+        Self::render_terms(coming, &need.unwrap_or(Need::Nothing), mine)
+    }
+
+    /// How much `coming` is with what it `need`s, and what it may do. `mine`
+    /// is whether it can be installed for the user only.
+    pub(super) fn render_terms(
+        coming: &Coming,
+        need: &Need,
+        mine: bool
+    ) -> Vec<AnyElement> {
         let mut parts = vec![
             told(IconName::Download, false, how_much(coming, need))
                 .into_any_element(),
         ];
-        if let Some((runtime, need)) = &needed {
+        if let Some(runtime) = &coming.terms.runtime {
             parts.extend(about_runtime(runtime, need, mine).into_iter().map(
                 |says| told(IconName::Package, false, says).into_any_element()
             ));
@@ -593,7 +601,10 @@ impl SoftwareCenter {
         } else {
             "It is removed for everyone on this PC. "
         };
-        let back = if copy.from.is_some() {
+        let back = if copy.from_file && copy.from.is_some() {
+            "History cannot bring it back: without the file it came from you \
+             cannot install it again."
+        } else if copy.from.is_some() {
             "History cannot bring it back, but you can install it again."
         } else {
             "It came from a file, or from a source that is gone: without that \

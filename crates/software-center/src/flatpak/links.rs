@@ -1,6 +1,6 @@
 //! What the window can be asked to open from outside: links to
-//! applications, and the files that name one (`.flatpakref`) or a remote
-//! (`.flatpakrepo`).
+//! applications, and the files that name one (`.flatpakref`), have one in
+//! them (`.flatpak`), or name a remote (`.flatpakrepo`).
 //!
 //! Such a file can come from anywhere. It is read here and shown, and
 //! nothing in it is done before somebody agreed to it: given the file itself,
@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 
+use super::bundle::{self, Bundle};
 use super::index::ARCH;
 use super::repo::{self, Repo};
 use super::{Known, Offering, Ref};
@@ -155,13 +156,7 @@ impl Wish {
     /// It, with the remote for its runtime. Without that, Flatpak says so if
     /// the runtime is missing in the end.
     fn with_runtime(mut self) -> Self {
-        let runtime = self.runtime_at.as_deref().and_then(|address| {
-            if address == repo::FLATHUB_SOURCE {
-                return Repo::flathub().ok();
-            }
-            let text = repo::fetch(address).ok()?;
-            Repo::read(&text, address).ok()
-        });
+        let runtime = self.runtime_at.as_deref().and_then(repo::for_runtime);
         self.runtime = runtime.filter(|other| !other.is_at(&self.url));
         self
     }
@@ -180,7 +175,16 @@ pub enum File {
     /// It names a remote.
     Remote(Box<Repo>),
     /// It names an application.
-    App(Box<Wish>)
+    App(Box<Wish>),
+    /// It has one in it, and Flatpak has to read it.
+    Unread(PathBuf),
+    /// It has one in it.
+    Bundle {
+        /// What it says.
+        bundle: Box<Bundle>,
+        /// The remote that may have its runtime.
+        runtime: Option<Box<Repo>>
+    }
 }
 
 impl File {
@@ -192,8 +196,8 @@ impl File {
     pub fn read(text: &str, source: &str) -> Result<Self> {
         ensure!(
             !text.starts_with("flatpak\0"),
-            "This file has a whole application in it, and does not say who \
-             made it. Flatpak installs it in a terminal, with flatpak install."
+            "This file has a whole application in it. Download it, then open \
+             it here."
         );
         if repo::group(text, "[Flatpak Ref]").is_some() {
             return Wish::read(text, source).map(|w| Self::App(Box::new(w)));
@@ -215,6 +219,9 @@ impl File {
                 );
                 Self::read(&repo::fetch(address)?, address)?
             }
+            Link::File(path) if bundle::is_one(path) => {
+                return Ok(Self::Unread(path.clone()));
+            }
             Link::File(path) => {
                 Self::read(&repo::open(path)?, &path.to_string_lossy())?
             }
@@ -222,7 +229,7 @@ impl File {
         };
         Ok(match file {
             Self::App(wish) => Self::App(Box::new(wish.with_runtime())),
-            Self::Remote(repo) => Self::Remote(repo)
+            other => other
         })
     }
 }
@@ -362,7 +369,7 @@ mod tests {
         assert!(refused("Url=").contains("where it is from"));
         let bundle = File::read("flatpak\0\u{1}\0", "/tmp/a.flatpak");
         let error = format!("{:#}", bundle.expect_err("it is refused"));
-        assert!(error.contains("terminal"), "{error}");
+        assert!(error.contains("Download it"), "{error}");
         assert!(File::read("<html>", "/tmp/a.flatpakref").is_err());
         let plain = Link::Address("http://a.example/b.flatpakref".to_string());
         assert!(File::open(&plain).is_err());

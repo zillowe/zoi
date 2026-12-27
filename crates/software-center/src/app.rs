@@ -147,6 +147,13 @@ pub enum Dialog {
         /// What is done then.
         change: flatpak::Change
     },
+    /// Installing what a file has in it.
+    Bundle {
+        /// What it says.
+        bundle: Box<flatpak::bundle::Bundle>,
+        /// Where to.
+        to: flatpak::Installation
+    },
     /// Asking before something is taken away or back.
     Confirm {
         /// The question.
@@ -1581,6 +1588,12 @@ impl SoftwareCenter {
             self.start_flatpak(cx);
             return;
         }
+        if let Some(Dialog::Bundle { bundle, to }) = &self.dialog {
+            // What was agreed to is in it.
+            let change = self.install_bundle(bundle, to);
+            self.start(Action::Flatpak(change.into()), cx);
+            return;
+        }
         let Some(review) = self.review.clone().filter(|r| !r.is_open()) else {
             return;
         };
@@ -2022,6 +2035,9 @@ impl SoftwareCenter {
     fn describe_flatpak(&self, change: &flatpak::Change) -> String {
         let does = match change {
             flatpak::Change::Install { .. } => "Installing",
+            flatpak::Change::InstallBundle { bundle, .. } => {
+                return format!("Installing {}", bundle.title);
+            }
             flatpak::Change::Remove { .. }
             | flatpak::Change::RemoveRemote { .. } => "Removing",
             flatpak::Change::Update { .. } => "Updating",
@@ -2414,6 +2430,15 @@ impl SoftwareCenter {
             }
             Step::Refresh => self.check_again(cx),
             Step::Review => {
+                if let Action::Flatpak(Order {
+                    change: flatpak::Change::InstallBundle { bundle, .. },
+                    ..
+                }) = action
+                {
+                    // It is read again, as it may be another by now.
+                    self.open_file(Link::File(bundle.path), cx);
+                    return;
+                }
                 if let Action::Flatpak(Order { change, .. }) = action
                     && let Some(source) = change
                         .references()

@@ -64,7 +64,8 @@ pub(super) fn remotes(
             url: text(remote.url()),
             enabled: !remote.is_disabled(),
             hidden: remote.is_noenumerate(),
-            signed: remote.is_gpg_verify()
+            signed: remote.is_gpg_verify(),
+            main_ref: text(remote.main_ref())
         }));
     }
     Ok(())

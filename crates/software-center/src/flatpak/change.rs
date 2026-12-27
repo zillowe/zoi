@@ -8,6 +8,7 @@ use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
 use super::asking::can_stop;
+use super::bundle::Bundle;
 use super::protocol::{Message, Reply, Request};
 use super::repo::Repo;
 use super::{Flatpak, Installation, Ref, is_id, is_name};
@@ -28,6 +29,18 @@ pub enum Change {
         remote: String,
         /// Where to.
         to: Installation
+    },
+    /// Install what a file has in it.
+    InstallBundle {
+        /// The file.
+        bundle: Box<Bundle>,
+        /// Where to.
+        to: Installation,
+        /// The name of the source of its updates, as it was shown.
+        source: String,
+        /// Whether its runtime is here. Flatpak then does not look for that,
+        /// which needs the network.
+        alone: bool
     },
     /// Remove something.
     Remove {
@@ -94,7 +107,9 @@ impl Change {
     #[must_use]
     pub fn installation(&self) -> &Installation {
         match self {
-            Self::Install { to, .. } | Self::AddRemote { to, .. } => to,
+            Self::Install { to, .. }
+            | Self::InstallBundle { to, .. }
+            | Self::AddRemote { to, .. } => to,
             Self::Remove { from, .. }
             | Self::RemoveRemote { from, .. }
             | Self::RemoveUnused { from, .. } => from,
@@ -118,6 +133,9 @@ impl Change {
         match self {
             Self::Install { reference, .. }
             | Self::Remove { reference, .. } => std::slice::from_ref(reference),
+            Self::InstallBundle { bundle, .. } => {
+                std::slice::from_ref(&bundle.reference)
+            }
             Self::Update { references, .. }
             | Self::RemoveUnused { references, .. } => references,
             Self::AddRemote { .. }
@@ -155,6 +173,15 @@ impl Change {
     pub fn arguments(&self) -> Vec<String> {
         let place = self.installation().option();
         match self {
+            Self::InstallBundle { bundle, alone, .. } => {
+                let mut args = vec!["install".to_string(), place];
+                if *alone {
+                    args.push("--no-deps".to_string());
+                }
+                args.push("--bundle".to_string());
+                args.push(bundle.path.to_string_lossy().into_owned());
+                return args;
+            }
             Self::AddRemote { name, repo, .. } => {
                 return ["remote-add", &place, "--from", name, &repo.source]
                     .map(ToString::to_string)
@@ -222,6 +249,19 @@ impl Change {
                 remote: remote.clone(),
                 reference: reference.to_string()
             },
+            Self::InstallBundle {
+                bundle,
+                source,
+                alone,
+                ..
+            } => Request::InstallBundle {
+                at,
+                remote: source.clone(),
+                path: bundle.path.to_str()?.to_string(),
+                address: bundle.origin.clone(),
+                signed: bundle.signed,
+                alone: *alone
+            },
             Self::Update { .. } => Request::Update { at, references },
             Self::Remove { .. } => Request::Remove {
                 at,
@@ -258,7 +298,8 @@ impl Change {
     /// Whether every name in it is one Flatpak takes for a name.
     fn is_valid(&self) -> bool {
         let remote = match self {
-            Self::Install { remote, .. } => is_name(remote),
+            Self::Install { remote, .. }
+            | Self::InstallBundle { source: remote, .. } => is_name(remote),
             _ => self.remote().is_none_or(is_name)
         };
         let id = self.id().is_none_or(is_id);
@@ -488,6 +529,24 @@ mod tests {
             from: Installation::User
         };
         assert!(!wrong.is_valid());
+    }
+
+    #[test]
+    fn a_file_is_installed_by_its_path() {
+        let mut bundle = crate::testing::radio_bundle(None, false);
+        bundle.path = "/tmp/my radio.flatpak".into();
+        let change = |alone| Change::InstallBundle {
+            bundle: Box::new(bundle.clone()),
+            to: Installation::User,
+            source: "radio-origin".to_string(),
+            alone
+        };
+        assert!(change(true).is_valid());
+        assert_eq!(
+            change(false).command_line(),
+            "flatpak install --user --bundle '/tmp/my radio.flatpak'"
+        );
+        assert!(change(true).arguments().iter().any(|a| a == "--no-deps"));
     }
 
     #[test]

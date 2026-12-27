@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use crate::flatpak::protocol::{Doing, Message, Place, Remote, Step, Thing};
+use crate::flatpak::protocol::{
+    Bundle, Doing, Message, Place, Remote, Step, Thing
+};
 use crate::flatpak::{Flatpak, Found, Ref};
 
 /// The scripts. They are linked to, not written: a program that was just
@@ -78,7 +80,8 @@ fn remotes(rows: &str) -> Vec<Message> {
                     .map(ToString::to_string),
                 enabled: !has("disabled"),
                 hidden: has("no-enumerate"),
-                signed: !has("no-gpg-verify")
+                signed: !has("no-gpg-verify"),
+                main_ref: None
             })
         })
         .collect()
@@ -287,6 +290,15 @@ impl Fake {
             metadata: Some(metadata.to_string())
         };
         self.tells(r#"{"about""#, vec![Message::Thing(Box::new(thing))]);
+    }
+
+    /// Has the helper say of every file that `bundle` is in it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the answer cannot be written.
+    pub fn tells_bundle(&self, bundle: Bundle) {
+        self.tells(r#"{"bundle""#, vec![Message::Bundle(Box::new(bundle))]);
     }
 
     /// Has nothing at `at` need the runtimes `references`.
