@@ -35,7 +35,7 @@ It provides two interfaces:
 * A *PackageKit* D-Bus service on the system bus
   (`org.freedesktop.PackageKit` at `/org/freedesktop/PackageKit`). This is the
   cross-desktop standard interface, and it is what allows GNOME Software, KDE
-  Discover, *pkcon* and similar tools to install and remove packages on a
+  Discover, *pkgcli* and similar tools to install and remove packages on a
   ZoiOS system. Clients create a transaction with `CreateTransaction`, which
   returns an object path; every query and mutation is then a method on
   `org.freedesktop.PackageKit.Transaction` at that path, and results arrive
@@ -153,8 +153,7 @@ removes packages as an administrator.
 *zoid* serves `org.freedesktop.PackageKit.Offline` at
 `/org/freedesktop/PackageKit`, the interface GNOME Software and KDE Discover
 use for "Restart & Update", with the files and formats of PackageKit's own
-offline updates, so *pkcon offline-get-prepared*, *offline-trigger*,
-*offline-cancel* and *offline-status* work too.
+offline updates, so *pkgcli offline-update* works too.
 
 . *Prepare*: UpdatePackages or UpgradeSystem with `ONLY_DOWNLOAD` runs *zoi
   update --all --download-only*, which downloads and verifies the archives of
@@ -447,15 +446,14 @@ Run without claiming the PackageKit name on a headless system:
 
   zoid start --foreground --no-packagekit
 
-Prepare, trigger and check an offline update from a terminal:
+Prepare an offline update for the next restart from a terminal, and check it:
 
-  pkcon update --only-download
-  pkcon offline-trigger
-  pkcon offline-status
+  pkgcli offline-update prepare
+  pkgcli offline-update status
 
 == See also
 
-*zoi*(1), *zoios-installer*(8), *systemd*(1), *pkcon*(1)
+*zoi*(1), *zoios-installer*(8), *systemd*(1), *pkgcli*(1)
 
 Full online documentation: https://zillowe.qzz.io/docs/zds/zoi
 
