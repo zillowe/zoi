@@ -647,9 +647,10 @@ pub(crate) fn remove_all(
 /// removed.
 fn remove_rest_of(whole: &types::InstallManifest, yes: bool) -> Result<()> {
     let installed = pkg::local::get_installed_manifests_in_scope(whole.scope)?;
-    if installed.iter().any(|m| {
-        same_package(m, whole) || split::is_piece_of_installed(m, whole)
-    }) {
+    if installed
+        .iter()
+        .any(|m| split::is_piece_of_installed(m, whole))
+    {
         return Ok(());
     }
     println!(

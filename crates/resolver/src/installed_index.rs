@@ -340,6 +340,11 @@ fn recorded_dir(
     conn: &Connection,
     package_dir: &Path
 ) -> Result<Option<Vec<IndexedPackage>>> {
+    // What is installed is then for the lockfile to say, which is not in the
+    // fingerprint (see `installed_manifest_paths`).
+    if !package_dir.join("latest").exists() {
+        return Ok(None);
+    }
     let key = package_dir.to_string_lossy();
     let recorded: Option<(String, i64)> = conn
         .prepare_cached(

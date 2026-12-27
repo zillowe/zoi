@@ -405,6 +405,11 @@ fn read_version_dirs(package_dir: &Path) -> Result<Vec<PathBuf>> {
 /// `manifest.json` is only ever read from `latest`, as older builds kept
 /// for a rollback are not installed.
 ///
+/// The exception is a package of which `latest` leads nowhere and no
+/// sub-package is installed: then it is the build the lockfile records. Zoi
+/// 1.38 left that behind when it installed sub-packages over a package in one
+/// piece and removed them again because its update failed.
+///
 /// A directory that cannot be read counts as empty: see [`check_manifests`]
 /// for a caller that must not miss a package.
 #[must_use]
@@ -430,19 +435,32 @@ fn find_installed_manifests(
         .filter_map(|path| manifest_file_sub(path))
         .collect();
     let latest_target = fs::canonicalize(&latest).ok();
-    for dir in checked(read_version_dirs(package_dir))? {
+    let dirs = checked(read_version_dirs(package_dir))?;
+    for dir in &dirs {
         if latest_target.is_some()
-            && fs::canonicalize(&dir).ok() == latest_target
+            && fs::canonicalize(dir).ok() == latest_target
         {
             continue;
         }
-        for path in checked(manifest_paths_in_latest(&dir))? {
+        for path in checked(manifest_paths_in_latest(dir))? {
             if let Some(sub) = manifest_file_sub(&path)
                 && seen.insert(sub)
             {
                 paths.push(path);
             }
         }
+    }
+    if paths.is_empty() && latest_target.is_none() {
+        paths.extend(
+            dirs.iter()
+                .filter_map(|dir| find_store_manifest(dir, None))
+                .find(|path| {
+                    read_store_manifest(path).is_ok_and(|manifest| {
+                        zoi_core::recorder::is_recorded(&manifest)
+                            .unwrap_or(false)
+                    })
+                })
+        );
     }
     Ok(paths)
 }

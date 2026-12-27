@@ -1930,6 +1930,61 @@ fn unused_parts_of_a_package_that_is_not_completely_split_are_removed() {
     assert_audit_is_gone(&asked_for);
 }
 
+/// The update of Zoi 1.38 failed after it had installed parts over the whole
+/// package, and it removed them again: `latest` leads nowhere. The package is
+/// still installed, as the lockfile says, and is updated.
+#[test]
+fn a_package_an_earlier_zoi_did_not_put_back_is_installed() {
+    let fixture = Fixture::new();
+    fixture.installed_audit();
+    let whole = build_of("audit");
+    let request = zoi_resolver::resolve::parse_source_string("@core/audit")
+        .expect("a source");
+    let is_found = || {
+        !local::find_installed_manifests_matching(&request, Scope::User)
+            .expect("installed")
+            .is_empty()
+    };
+    let conn = zoi_db::open_connection("local").expect("database");
+    let mut store = PathBuf::new();
+    for (sub, file) in [("libs", LIB), ("main", TOOL)] {
+        fixture.installed_by_earlier_zoi(&whole, sub, file, "2");
+        let piece = build_of(&format!("audit:{sub}"));
+        zoi_core::recorder::remove_package_from_record(&piece).expect("record");
+        zoi_db::delete_package(
+            &conn,
+            "audit",
+            Some(sub),
+            "core",
+            Some(Scope::User),
+            Some(REGISTRY)
+        )
+        .expect("row");
+        store = local::get_package_version_dir(
+            piece.scope,
+            &piece.registry_handle,
+            &piece.repo,
+            &piece.name,
+            &piece.store_version()
+        )
+        .expect("directory");
+    }
+    assert!(!is_found(), "its parts are installed");
+    fs::remove_dir_all(&store).expect("remove");
+
+    assert_eq!(installed(), ["audit"]);
+    assert!(is_found());
+    // An old build that is only kept is not on record.
+    zoi_core::recorder::remove_package_from_record(&whole).expect("record");
+    assert_eq!(installed(), Vec::<String>::new());
+    assert!(!is_found());
+    zoi::pkg::uninstall::record_installed(&whole).expect("recorded");
+
+    update_all();
+
+    assert_audit_is_split();
+}
+
 /// It can have installed all of them, too. What only the whole package had is
 /// left then, and goes with the next update.
 #[test]
