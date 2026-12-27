@@ -736,7 +736,7 @@ impl Action {
     #[must_use]
     pub fn arguments(&self, yes: bool) -> Vec<String> {
         if let Self::Flatpak(order) = self {
-            return order.change.arguments(yes);
+            return order.change.arguments();
         }
         let mut args: Vec<String> = Vec::new();
         if yes {

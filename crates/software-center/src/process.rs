@@ -34,8 +34,9 @@ pub(crate) enum Way {
     Signal,
     /// It tells its progress, and a line to [`CANCELLABLE`] cancels it.
     Line,
-    /// It is Flatpak: it prints how far it is for people, which is read, and
-    /// a signal cancels it as long as it downloads.
+    /// It is Flatpak: it prints how far it is for people, which is read, asks
+    /// in a terminal, which is answered, and a signal cancels it as long as
+    /// it downloads.
     Percent
 }
 
@@ -373,14 +374,29 @@ pub(crate) fn run_command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let mut stdout: Option<Box<dyn std::io::Read + Send>> = None;
     if way == Way::Percent {
         in_english(&mut command);
+        #[cfg(unix)]
+        {
+            let (ours, theirs) = crate::terminal::open()?;
+            command
+                // One line after the other, as without a terminal.
+                .env("FLATPAK_FANCY_OUTPUT", "0")
+                .stdin(theirs.try_clone()?)
+                .stdout(theirs);
+            stdout = Some(Box::new(ours));
+        }
     }
     let mut child = command
         .spawn()
         .with_context(|| format!("{program} could not be started"))?;
+    // It has the command's end of the terminal, which would stay open.
+    drop(command);
     let mut stdin = child.stdin.take();
-    let stdout = child.stdout.take();
+    if let Some(pipe) = child.stdout.take() {
+        stdout = Some(Box::new(pipe));
+    }
     let stderr = child.stderr.take();
     stopper.set(match way {
         Way::Printing | Way::Finding | Way::Checking | Way::Telling => None,

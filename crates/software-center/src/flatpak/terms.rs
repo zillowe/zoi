@@ -1,6 +1,6 @@
 //! What installing something comes to, and doing only what was agreed to.
 //!
-//! `-y` has Flatpak answer its own questions with yes, so all it could ask
+//! Flatpak's own questions are all answered with yes, so what it could ask
 //! is found out and shown before. It is found out once more directly before
 //! it is run: what is on offer can have changed since.
 

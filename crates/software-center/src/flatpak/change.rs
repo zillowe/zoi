@@ -141,17 +141,17 @@ impl Change {
         }
     }
 
-    /// The arguments `flatpak` does it with. `yes` adds the option that
-    /// answers its questions, which the window has asked already.
+    /// The arguments `flatpak` does it with. What it asks, the window has
+    /// asked already, and it is answered in a terminal of our own.
     ///
-    /// That is `-y`, not `--noninteractive`: with the latter nobody is asked
-    /// for a password either, and what needs one fails.
+    /// Neither `-y` nor `--noninteractive` is among them: with both nobody is
+    /// asked for a password either, and what needs one is refused.
     ///
     /// Those for remotes ask nothing: one that something is installed from is
     /// not removed. Of deleting data, Flatpak's part is to forget what the
     /// application was allowed.
     #[must_use]
-    pub fn arguments(&self, yes: bool) -> Vec<String> {
+    pub fn arguments(&self) -> Vec<String> {
         let place = self.installation().option();
         match self {
             Self::AddRemote { name, repo, .. } => {
@@ -181,9 +181,6 @@ impl Change {
             _ => "update"
         };
         let mut args = vec![command.to_string()];
-        if yes {
-            args.push("-y".to_string());
-        }
         args.push(place);
         match self {
             Self::Install { remote, .. } => args.push(remote.clone()),
@@ -204,7 +201,7 @@ impl Change {
     #[must_use]
     pub fn command_line(&self) -> String {
         let words: Vec<String> = self
-            .arguments(false)
+            .arguments()
             .iter()
             .map(|word| shell_quote(word))
             .collect();
@@ -256,7 +253,7 @@ impl Flatpak {
             "This is not something Flatpak can be asked for."
         );
         let mut argv = vec![self.program().to_string_lossy().into_owned()];
-        argv.extend(change.arguments(true));
+        argv.extend(change.arguments());
         // The file that was shown, whatever is at its address by now.
         let _file = if let Change::AddRemote { repo, .. } = change {
             let mut file =
@@ -303,8 +300,8 @@ mod tests {
     fn a_change_names_exactly_what_it_changes() {
         let install = install(Installation::System);
         assert_eq!(
-            install.arguments(true).join(" "),
-            "install -y --system flathub app/org.gimp.GIMP/x86_64/stable"
+            install.arguments().join(" "),
+            "install --system flathub app/org.gimp.GIMP/x86_64/stable"
         );
         assert_eq!(
             install.command_line(),
@@ -315,8 +312,8 @@ mod tests {
             at: Installation::User
         };
         assert_eq!(
-            update.arguments(true).join(" "),
-            "update -y --user app/org.gnome.Builder/x86_64/stable \
+            update.arguments().join(" "),
+            "update --user app/org.gnome.Builder/x86_64/stable \
              runtime/org.gnome.Platform/x86_64/51"
         );
         let remove = |data| Change::Remove {
@@ -325,13 +322,13 @@ mod tests {
             data
         };
         assert_eq!(
-            remove(false).arguments(true).join(" "),
-            "uninstall -y --installation=games \
+            remove(false).arguments().join(" "),
+            "uninstall --installation=games \
              app/org.gnome.Builder/x86_64/stable"
         );
         assert!(
             remove(true)
-                .arguments(true)
+                .arguments()
                 .contains(&"--delete-data".to_string())
         );
         assert_eq!(remove(true).scope(), Scope::System);
@@ -356,7 +353,7 @@ mod tests {
             on: false
         };
         assert_eq!(
-            off.arguments(true).join(" "),
+            off.arguments().join(" "),
             "remote-modify --system --disable flathub"
         );
         let remove = Change::RemoveRemote {
@@ -364,7 +361,7 @@ mod tests {
             from: Installation::System
         };
         assert_eq!(
-            remove.arguments(true).join(" "),
+            remove.arguments().join(" "),
             "remote-delete --system flathub"
         );
         for change in [add, off, remove] {
@@ -379,8 +376,10 @@ mod tests {
 
     #[test]
     fn a_password_can_always_be_asked_for() {
-        let args = install(Installation::System).arguments(true);
-        assert!(!args.contains(&"--noninteractive".to_string()));
+        let args = install(Installation::System).arguments();
+        for deaf in ["-y", "--assumeyes", "--noninteractive"] {
+            assert!(!args.contains(&deaf.to_string()), "{deaf}");
+        }
     }
 
     #[test]
@@ -473,9 +472,7 @@ mod tests {
             );
             assert_eq!(
                 fake.asked().last().map(String::as_str),
-                Some(
-                    "install -y --user flathub app/org.gimp.GIMP/x86_64/stable"
-                )
+                Some("install --user flathub app/org.gimp.GIMP/x86_64/stable")
             );
         }
 
@@ -483,7 +480,7 @@ mod tests {
         fn a_failure_is_told_in_flatpak_s_words() {
             let fake = Fake::new();
             fake.answer(
-                "install -y --user",
+                "install --user",
                 "Warning: something else\nerror: No space left",
                 1
             );

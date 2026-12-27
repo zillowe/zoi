@@ -4,6 +4,26 @@
 # says, and notes what it was asked.
 dir=${0%/*}
 echo "$*" >> "$dir/asked"
+# As the real one: it asks only in a terminal, and with -y nobody can be asked
+# for a password either.
+case "$1 $*" in
+  *--unused* | *--appstream*) ;;
+  install* | uninstall* | update*)
+    case " $* " in
+      *" -y "* | *" --noninteractive "*)
+        echo "error: Flatpak system operation Deploy not allowed for user" >&2
+        exit 1
+        ;;
+    esac
+    printf 'Proceed with these changes to the installation? [Y/n]: '
+    if ! [ -t 0 ] || ! [ -t 1 ]; then
+      echo n
+      exit 1
+    fi
+    read -r reply
+    [ "$reply" = y ] || exit 1
+    ;;
+esac
 for args in "$dir"/answers/*.args; do
   read -r start < "$args"
   case "$*" in

@@ -573,9 +573,10 @@ mod tests {
 
         /// Whether it was asked to update anything.
         fn has_updated(fake: &Fake) -> bool {
-            fake.asked()
-                .iter()
-                .any(|args| args.starts_with("update -y"))
+            fake.asked().iter().any(|args| {
+                args.starts_with("update")
+                    && !args.starts_with("update --appstream")
+            })
         }
 
         /// What `error` says is wanted.

@@ -260,9 +260,10 @@ mod tests {
 
         /// Whether anything was removed.
         fn has_removed(fake: &Fake) -> bool {
-            fake.asked()
-                .iter()
-                .any(|args| args.starts_with("uninstall -y"))
+            fake.asked().iter().any(|args| {
+                args.starts_with("uninstall")
+                    && !args.starts_with("uninstall --unused")
+            })
         }
 
         /// Has `fake` remove the runtime.
@@ -305,7 +306,7 @@ mod tests {
             remove(&fake).expect("it works");
             assert_eq!(
                 fake.asked().last(),
-                Some(&format!("uninstall -y --system --no-related {}", sdk()))
+                Some(&format!("uninstall --system --no-related {}", sdk()))
             );
         }
 
