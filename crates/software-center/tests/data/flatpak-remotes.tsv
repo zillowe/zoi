@@ -1,0 +1,3 @@
+fedora	oci+https://registry.fedoraproject.org	system,oci,no-gpg-verify	Fedora Flatpaks
+flathub	https://dl.flathub.org/repo/	system	Flathub
+testing	https://example.org/testing/	system,disabled	-

@@ -5,7 +5,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, anyhow};
-use zoi_core::progress::{self, Changed, Code, Details, Event};
+use zoi_core::progress::{self, Cancel, Changed, Code, Details, Event, Phase};
 
 /// What `zoi audit` exits with when it found something: that is an answer.
 const FOUND: i32 = 3;
@@ -32,13 +32,16 @@ pub(crate) enum Way {
     /// It tells its progress, and a signal cancels it.
     Signal,
     /// It tells its progress, and a line to [`CANCELLABLE`] cancels it.
-    Line
+    Line,
+    /// It is Flatpak: it prints how far it is for people, which is read, and
+    /// a signal cancels it as long as it downloads.
+    Percent
 }
 
 impl Way {
     /// Whether it tells its progress.
     pub(crate) fn tells(self) -> bool {
-        !matches!(self, Self::Printing | Self::Finding | Self::Checking)
+        matches!(self, Self::Telling | Self::Signal | Self::Line)
     }
 }
 
@@ -103,7 +106,7 @@ impl Stopping {
     }
 }
 
-/// Cancels what [`crate::zoi::run`] does.
+/// Cancels what [`crate::zoi::run`] or [`crate::flatpak::Flatpak::run`] does.
 #[derive(Debug, Default)]
 pub struct Stopper(Mutex<Stopping>);
 
@@ -147,6 +150,90 @@ pub(crate) fn without_console(command: &mut Command) -> &mut Command {
         );
     }
     command
+}
+
+/// `command` in English, whatever the user's language: what it prints is
+/// read. Names in it stay as they are, which the plain `C` would not leave
+/// them.
+pub(crate) fn in_english(command: &mut Command) -> &mut Command {
+    command.env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE")
+}
+
+/// Where Flatpak stops downloading a part and starts to put it in place, in
+/// percent.
+const DOWNLOADED: u8 = 97;
+
+/// Reads a line in which Flatpak tells how far it is, such as
+/// `Installing 1/2… ████▌  45%  1.2 MB/s  00:05`.
+fn flatpak_progress(text: &str) -> Option<progress::Line> {
+    let (doing, rest) = text.split_once('…')?;
+    let (verb, count) = doing.split_once(' ').unwrap_or((doing, "1/1"));
+    let removes = match verb {
+        "Installing" | "Updating" => false,
+        "Uninstalling" => true,
+        _ => return None
+    };
+    let (part, parts) = count.split_once('/')?;
+    let (part, parts): (u32, u32) = (part.parse().ok()?, parts.parse().ok()?);
+    let percent = if rest.trim().is_empty() {
+        0
+    } else {
+        let (before, _) = rest.split_once('%')?;
+        before
+            .split_whitespace()
+            .last()?
+            .parse::<u8>()
+            .ok()?
+            .min(100)
+    };
+    let done = part.checked_sub(1)?.checked_mul(100)?;
+    let whole = done.checked_add(percent.into())?.checked_div(parts)?;
+    let (phase, cancel) = if removes || percent >= DOWNLOADED {
+        (Phase::Change, Cancel::No)
+    } else {
+        (Phase::Download, Cancel::Now)
+    };
+    Some(progress::Line {
+        event: Event::Phase { phase, cancel },
+        percent: Some(u8::try_from(whole).unwrap_or(100).min(100))
+    })
+}
+
+/// Reads what Flatpak prints on `stdout`, and tells `cancellable` whenever
+/// it starts or stops that a signal may end it. Returns the lines for
+/// people.
+fn read_flatpak(
+    stdout: impl std::io::Read,
+    cancellable: &dyn Fn(bool),
+    say: &(dyn Fn(Said) + Sync)
+) -> Vec<String> {
+    let mut printed = Vec::new();
+    let mut last = None;
+    let mut may_stop = true;
+    each_line(stdout, |text| {
+        let Some(line) = flatpak_progress(&text) else {
+            printed.push(text.clone());
+            say(Said::Line(text));
+            return;
+        };
+        if last.as_ref() == Some(&line) {
+            return;
+        }
+        let now = matches!(
+            line.event,
+            Event::Phase {
+                cancel: Cancel::Now,
+                ..
+            }
+        );
+        if now != may_stop {
+            may_stop = now;
+            cancellable(now);
+        }
+        last = Some(line.clone());
+        say(Said::Progress(line));
+    });
+    printed
 }
 
 /// Reads what a command prints on `stdout`. Returns the lines for people and
@@ -223,6 +310,9 @@ pub(crate) fn run_command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if way == Way::Percent {
+        in_english(&mut command);
+    }
     let mut child = command
         .spawn()
         .with_context(|| format!("{program} could not be started"))?;
@@ -231,9 +321,11 @@ pub(crate) fn run_command(
     let stderr = child.stderr.take();
     stopper.set(match way {
         Way::Printing | Way::Finding | Way::Checking | Way::Telling => None,
-        Way::Signal => by_signal(&child),
+        Way::Signal | Way::Percent => by_signal(&child),
         Way::Line => stdin.take().map(Means::Line)
     });
+    let cancellable =
+        |now: bool| stopper.set(now.then(|| by_signal(&child)).flatten());
     // All are used at once: a full pipe would stop the command.
     let ((printed, end), errors) = std::thread::scope(|threads| {
         if let (Some(mut stdin), Some(input)) = (stdin, input) {
@@ -244,7 +336,13 @@ pub(crate) fn run_command(
         }
         let printed = threads.spawn(|| {
             stdout
-                .map(|stdout| read_output(stdout, way, say))
+                .map(|stdout| {
+                    if way == Way::Percent {
+                        (read_flatpak(stdout, &cancellable, say), None)
+                    } else {
+                        read_output(stdout, way, say)
+                    }
+                })
                 .unwrap_or_default()
         });
         let mut errors = String::new();
@@ -290,6 +388,8 @@ pub(crate) fn run_command(
             }
             known
         }
+        // It went on and failed: Flatpak says nothing when it is cancelled.
+        None if way == Way::Percent && failure_in(&errors).is_some() => None,
         // Ended at once, before it changed anything.
         None if stopper.is_asked() => return Err(Cancelled.into()),
         _ => None
@@ -309,6 +409,7 @@ pub(crate) fn run_command(
             "Windows did not allow it, or Zoi could not do it. Run the same \
              command in an administrator's terminal to see why."
         ),
+        _ if way == Way::Percent => anyhow!("{}", flatpak_error(&errors)),
         _ => coded(known, anyhow!("{}", last_error(&errors)))
     })
 }
@@ -357,27 +458,60 @@ pub fn plain(text: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// The error in what Zoi printed, without "Error:".
-pub(crate) fn last_error(text: &str) -> String {
-    let lines: Vec<String> = text
-        .lines()
+/// The lines of `text` that say something.
+fn telling_lines(text: &str) -> Vec<String> {
+    text.lines()
         .map(plain)
         .filter(|l| !l.trim().is_empty())
-        .collect();
-    let start = lines.iter().rposition(|l| l.starts_with("Error:"));
-    let shown = match start {
-        Some(start) => lines.get(start..).unwrap_or_default(),
-        None => lines
-            .get(lines.len().saturating_sub(3)..)
-            .unwrap_or_default()
+        .collect()
+}
+
+/// The last of `lines`, for a command that failed without naming an error.
+fn last_words(lines: &[String], whose: &str) -> String {
+    let shown = lines.get(lines.len().saturating_sub(3)..);
+    let text = shown.unwrap_or_default().join("\n");
+    if text.trim().is_empty() {
+        format!("{whose} stopped without saying why.")
+    } else {
+        text.trim().to_string()
+    }
+}
+
+/// The error in what Zoi printed, without "Error:".
+pub(crate) fn last_error(text: &str) -> String {
+    let lines = telling_lines(text);
+    let Some(start) = lines.iter().rposition(|l| l.starts_with("Error:"))
+    else {
+        return last_words(&lines, "Zoi");
     };
-    let text = shown.join("\n");
+    let text = lines.get(start..).unwrap_or_default().join("\n");
     let text = text.strip_prefix("Error:").unwrap_or(&text).trim();
     if text.is_empty() {
-        "Zoi stopped without saying why.".to_string()
+        last_words(&[], "Zoi")
     } else {
         text.to_string()
     }
+}
+
+/// The last error Flatpak named in `text`. It writes `Error:` for one part
+/// of several and `error:` when it ends, where it may only say that there
+/// were some.
+fn failure_in(text: &str) -> Option<String> {
+    telling_lines(text)
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("error:")
+                .or_else(|| line.strip_prefix("Error:"))
+        })
+        .map(str::trim)
+        .rfind(|e| !e.is_empty() && *e != "There were one or more errors")
+        .map(ToString::to_string)
+}
+
+/// The error in what Flatpak printed, without "error:".
+pub(crate) fn flatpak_error(text: &str) -> String {
+    failure_in(text)
+        .unwrap_or_else(|| last_words(&telling_lines(text), "Flatpak"))
 }
 
 #[cfg(test)]
@@ -537,6 +671,48 @@ mod tests {
             "no space\nleft"
         );
         assert_eq!(last_error(""), "Zoi stopped without saying why.");
+    }
+
+    #[test]
+    fn flatpak_s_progress_is_read() {
+        let read = |text| {
+            flatpak_progress(text).map(|line| match line.event {
+                Event::Phase { cancel, .. } => {
+                    (line.percent.unwrap_or_default(), cancel)
+                }
+                other => panic!("{other:?}")
+            })
+        };
+        for (text, told) in [
+            ("Installing…", Some((0, Cancel::Now))),
+            ("Updating… ███  45%  1.2 MB/s", Some((45, Cancel::Now))),
+            ("Installing 2/4…   0%", Some((25, Cancel::Now))),
+            ("Installing 2/4… ███  97%", Some((49, Cancel::No))),
+            ("Installing 4/4… ████ 100%", Some((100, Cancel::No))),
+            ("Uninstalling 1/2…", Some((0, Cancel::No))),
+            ("Installing 1/0…", None),
+            ("Installing 0/2…", None),
+            ("Looking for matches…", None),
+            ("Installation complete.", None)
+        ] {
+            assert_eq!(read(text), told, "{text}");
+        }
+    }
+
+    #[test]
+    fn flatpak_s_error_is_the_one_that_says_something() {
+        for (text, error) in [
+            ("error: No remote refs found", "No remote refs found"),
+            (
+                "Warning: one\nError: No space left\nerror: There were one or \
+                 more errors\n",
+                "No space left"
+            ),
+            ("something\n", "something"),
+            ("", "Flatpak stopped without saying why.")
+        ] {
+            assert_eq!(flatpak_error(text), error);
+        }
     }
 
     #[test]

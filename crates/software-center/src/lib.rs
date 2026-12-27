@@ -13,6 +13,7 @@ pub mod asks;
 pub mod catalogue;
 pub mod config;
 pub mod failure;
+pub mod flatpak;
 pub mod form;
 pub mod inside;
 pub mod launch;

@@ -1,6 +1,9 @@
 //! Made-up software, for tests and screenshots: nothing here is read from,
 //! or done to, the computer the tests run on.
 
+#[cfg(unix)]
+pub mod fake;
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
