@@ -132,7 +132,10 @@ fn is_node(node: &InstallNode, manifest: &InstallManifest) -> bool {
 pub fn add_packages(config: &SystemConfig, plan: &mut Plan) {
     let mut changes = Vec::new();
     let installed = match local::get_installed_packages() {
-        Ok(installed) => installed,
+        Ok(mut installed) => {
+            zoi_install::split::take_over_reasons(&mut installed);
+            installed
+        }
         Err(e) => {
             plan.problems
                 .push(format!("Cannot read the installed packages: {e:#}"));

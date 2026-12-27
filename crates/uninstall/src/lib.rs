@@ -1300,6 +1300,38 @@ pub fn remove_replaced(
     remove_as(manifest, Removal::Replaced, yes, quiet).map(|_| ())
 }
 
+/// Removes what is left of the package `whole`, installed in one piece before
+/// it was split, once its last sub-package is gone: the files none of them had,
+/// its builds in the store and its records. The sub-packages ran the hooks for
+/// a removal, so they do not run again, and a changed configuration file stays
+/// where it is.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be removed.
+pub fn remove_rest_of(
+    whole: &types::InstallManifest,
+    yes: bool,
+    quiet: bool
+) -> anyhow::Result<()> {
+    if core_utils::system_scope_needs_escalation(whole.scope) {
+        remove_escalated(whole, None, Removal::Replaced, yes, quiet)?;
+    } else {
+        remove_installed(whole, None, Removal::Replaced, yes, quiet)?;
+    }
+    recorder::remove_package_from_record(whole)?;
+    let conn = db::open_connection("local")?;
+    db::delete_package(
+        &conn,
+        &whole.name,
+        None,
+        &whole.repo,
+        Some(whole.scope),
+        Some(&whole.registry_handle)
+    )?;
+    Ok(())
+}
+
 /// Why a package is removed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Removal {
@@ -2366,10 +2398,13 @@ fn backup_unchanged(
 /// Removes the shims of `manifest`'s `bins` that are still this package's:
 /// links to a Zoi executable (or into the package's store) that no other
 /// installed package provides. Anything else at that path, such as a program
-/// another package or the system put there, is left alone.
+/// another package or the system put there, is left alone. The package in one
+/// piece it was split off is no other one (`replaced_whole`, see
+/// [`has_replaced_whole`]).
 fn remove_shims(
     manifest: &types::InstallManifest,
     package_dir: &std::path::Path,
+    replaced_whole: bool,
     quiet: bool
 ) -> anyhow::Result<()> {
     let Some(bins) = &manifest.bins else {
@@ -2391,7 +2426,8 @@ fn remove_shims(
                 |providers| {
                     providers.iter().any(|p| {
                         !(p.name == manifest.name
-                            && p.sub_package == manifest.sub_package
+                            && (p.sub_package == manifest.sub_package
+                                || replaced_whole && p.sub_package.is_none())
                             && p.repo == manifest.repo
                             && p.registry.as_deref()
                                 == Some(manifest.registry_handle.as_str()))
@@ -2478,6 +2514,18 @@ impl OtherFiles {
     }
 }
 
+/// Whether `manifest` is a sub-package that took the place of the package in
+/// one piece. That one stays on record while something that stands for all of
+/// it is missing, but is not installed.
+fn has_replaced_whole(
+    manifest: &types::InstallManifest,
+    package_dir: &std::path::Path
+) -> bool {
+    manifest.sub_package.is_some()
+        && local::find_store_manifest(&package_dir.join("latest"), None)
+            .is_none()
+}
+
 /// Removes the files of the active version of an installed package (see
 /// [`remove_installed`]), up to and including its `post_remove` hook.
 fn remove_active_version(
@@ -2559,20 +2607,28 @@ fn remove_active_version(
         }
     };
 
-    remove_shims(manifest, package_dir, quiet)?;
+    let replaced_whole = has_replaced_whole(manifest, package_dir);
+    remove_shims(manifest, package_dir, replaced_whole, quiet)?;
     remove_completion_links(manifest, &version_dir, quiet)?;
 
-    let pkg_id = db_conn.as_ref().and_then(|conn| {
-        db::get_package_id_scoped(
-            conn,
-            &manifest.name,
-            sub_package,
-            &manifest.repo,
-            &manifest.registry_handle,
-            Some(scope)
-        )
-        .ok()
-    });
+    let id_of = |sub_package: Option<&str>| {
+        db_conn.as_ref().and_then(|conn| {
+            db::get_package_id_scoped(
+                conn,
+                &manifest.name,
+                sub_package,
+                &manifest.repo,
+                &manifest.registry_handle,
+                Some(scope)
+            )
+            .ok()
+        })
+    };
+    // The whole package this one was split off is no other owner.
+    let own_ids: Vec<i64> = id_of(sub_package)
+        .into_iter()
+        .chain(replaced_whole.then(|| id_of(None)).flatten())
+        .collect();
 
     for file_path_str in &manifest.installed_files {
         let expanded = core_utils::expand_placeholders(
@@ -2595,12 +2651,11 @@ fn remove_active_version(
         // The database may know packages whose manifest cannot be read.
         let shared = !file_path.starts_with(&version_dir)
             && (others.have(&file_path)
-                || db_conn.as_ref().zip(pkg_id).is_some_and(
-                    |(conn, pkg_id)| {
-                        db::has_other_owners(conn, file_path_str, pkg_id)
+                || db_conn.as_ref().is_some_and(|conn| {
+                    !own_ids.is_empty()
+                        && db::has_owner_besides(conn, file_path_str, &own_ids)
                             .unwrap_or(false)
-                    }
-                ));
+                }));
         if shared {
             if !quiet {
                 println!(

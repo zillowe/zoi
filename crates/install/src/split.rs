@@ -28,7 +28,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use zoi_core::types::{DEBUG_SUB_PACKAGE, InstallManifest, Package};
+use zoi_core::types::{
+    DEBUG_SUB_PACKAGE, InstallManifest, InstallReason, Package
+};
 use zoi_db as db;
 use zoi_resolver::local;
 use zoi_resolver::resolve::PackageRequest;
@@ -305,6 +307,25 @@ pub fn lost(installed: &[InstallManifest]) -> Vec<InstallManifest> {
         found.extend(lost_whole(&pkg, &piece.registry_handle));
     }
     found
+}
+
+/// Has the pieces among `installed` count as packages the user asked for when
+/// that is what the whole package was that is not completely replaced (see
+/// [`lost`]). An earlier version of Zoi installed them as something others
+/// need, and the next update corrects that. Until then they are not unused.
+pub fn take_over_reasons(installed: &mut [InstallManifest]) {
+    let wholes = lost(installed);
+    for whole in wholes
+        .iter()
+        .filter(|whole| matches!(whole.reason, InstallReason::Direct))
+    {
+        for piece in installed
+            .iter_mut()
+            .filter(|piece| is_piece_of_installed(piece, whole))
+        {
+            piece.reason = InstallReason::Direct;
+        }
+    }
 }
 
 /// Remembers that pieces of the build `by` (its full version) take the place

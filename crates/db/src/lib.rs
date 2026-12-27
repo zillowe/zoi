@@ -1867,16 +1867,33 @@ pub fn has_other_owners(
     path: &str,
     current_package_id: i64
 ) -> Result<bool> {
+    has_owner_besides(conn, path, &[current_package_id])
+}
+
+/// [`has_other_owners`], for a file that several packages (`package_ids`) do
+/// not count as an owner of.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn has_owner_besides(
+    conn: &Connection,
+    path: &str,
+    package_ids: &[i64]
+) -> Result<bool> {
     if is_package_store_path(path) {
         return Ok(false);
     }
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM package_files WHERE path = ?1 AND package_id != \
-         ?2",
-        params![path, current_package_id],
-        |row| row.get(0)
+    let mut stmt = conn.prepare_cached(
+        "SELECT package_id FROM package_files WHERE path = ?1"
     )?;
-    Ok(count > 0)
+    let owners = stmt.query_map(params![path], |row| row.get::<_, i64>(0))?;
+    for owner in owners {
+        if !package_ids.contains(&owner?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns the names of the packages that claim `path`, newest claim first.

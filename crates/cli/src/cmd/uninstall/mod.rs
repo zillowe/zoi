@@ -13,6 +13,7 @@ use mlua::LuaSerdeExt;
 use serde_json::json;
 use walkdir::WalkDir;
 use zoi_core::progress::{self, Code, Phase, State};
+use zoi_install::split;
 
 use crate::cmd::{utils, ux};
 use crate::pkg::uninstall::plan::{Installed, same_package};
@@ -68,7 +69,8 @@ pub fn run(
         ));
     }
 
-    let installed_packages = pkg::local::get_installed_packages()?;
+    let mut installed_packages = pkg::local::get_installed_packages()?;
+    split::take_over_reasons(&mut installed_packages);
 
     let mut manifests_to_uninstall: Vec<types::InstallManifest> = Vec::new();
     // Identities (without version) the user explicitly pinned with
@@ -408,6 +410,8 @@ pub(crate) fn remove_all(
         }
     }
 
+    // Looked up while their sub-packages are there, which they are found by.
+    let mut wholes = split::lost(manifests_to_uninstall);
     // Ctrl+C from here on puts back what was removed.
     let _interrupts = crate::interrupt::start_change();
     progress::plan(
@@ -593,6 +597,17 @@ pub(crate) fn remove_all(
     if let Err(e) = crate::cmd::post_transaction::commit(&transaction.id) {
         eprintln!("{} Failed to commit transaction: {e}", "Error:".red());
         problems.push(format!("the transaction was not committed: {e}"));
+        wholes.clear();
+    }
+    // Only now: a rollback brings back the sub-packages, not this.
+    for whole in &wholes {
+        if let Err(e) = remove_rest_of(whole, yes) {
+            problems.push(format!(
+                "what is left of the earlier '{}' {} was not removed: {e:#}",
+                whole.name,
+                whole.store_version()
+            ));
+        }
     }
 
     if save
@@ -619,6 +634,31 @@ pub(crate) fn remove_all(
         ));
     }
     Ok(())
+}
+
+/// Removes what is left of the package `whole`, which was installed in one
+/// piece before it was split (see [`split::lost`]), unless a sub-package of it
+/// is still installed: the files of a missing one stay for the next update
+/// then.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read or it cannot be
+/// removed.
+fn remove_rest_of(whole: &types::InstallManifest, yes: bool) -> Result<()> {
+    let installed = pkg::local::get_installed_manifests_in_scope(whole.scope)?;
+    if installed.iter().any(|m| {
+        same_package(m, whole) || split::is_piece_of_installed(m, whole)
+    }) {
+        return Ok(());
+    }
+    println!(
+        "{} Removing what is left of the earlier '{}' {}...",
+        "::".bold().blue(),
+        whole.name.cyan(),
+        whole.store_version()
+    );
+    pkg::uninstall::remove_rest_of(whole, yes, false)
 }
 
 /// How [`progress`] names the package of `manifest`.

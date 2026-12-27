@@ -34,7 +34,9 @@ fn unused_packages(
         "Cannot tell which packages are unused. Reinstall the package with \
          the damaged manifest first"
     )?;
-    let installed = Installed::new(local::get_installed_packages()?)?;
+    let mut installed = local::get_installed_packages()?;
+    zoi_install::split::take_over_reasons(&mut installed);
+    let installed = Installed::new(installed)?;
     let mut unused = installed.removal_order(installed.unused());
     unused.retain(|m| only.is_none_or(|scope| m.scope == scope));
     Ok(unused)

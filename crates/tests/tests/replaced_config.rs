@@ -1636,6 +1636,7 @@ impl Fixture {
         let recipe = self.recipe_dir("core", name);
         let recipe = recipe.join(format!("{name}.pkg.lua"));
         local::persist_package_source(&piece, &recipe).expect("recipe");
+        zoi::pkg::uninstall::record_installed(&piece).expect("recorded");
     }
 
     /// Publishes 1.0.0 of `audit`, in one piece, and installs it. Then
@@ -1790,6 +1791,101 @@ fn a_split_interrupted_between_two_main_parts_is_not_lost() {
         update_all();
         assert_audit_is_split();
     }
+}
+
+/// Asserts that nothing is left of `audit`, whose build in one piece was
+/// `whole`: no file, nothing in the store and nothing on record.
+fn assert_audit_is_gone(whole: &types::InstallManifest) {
+    assert_eq!(installed(), Vec::<String>::new());
+    for file in [TOOL, LIB, RULES, GONE] {
+        assert_eq!(read(file), None, "{file}");
+    }
+    let dir = local::get_package_dir(
+        whole.scope,
+        &whole.registry_handle,
+        &whole.repo,
+        &whole.name
+    )
+    .expect("directory");
+    assert!(!dir.exists(), "the store has nothing of it");
+    assert!(!zoi_core::recorder::is_recorded(whole).expect("record"));
+    assert!(!has_row(whole), "the database has nothing of it");
+}
+
+/// Whether the database lists the package of `manifest` as installed.
+fn has_row(manifest: &types::InstallManifest) -> bool {
+    let conn = zoi_db::open_connection("local").expect("database");
+    zoi_db::get_package_id_scoped(
+        &conn,
+        &manifest.name,
+        manifest.sub_package.as_deref(),
+        &manifest.repo,
+        &manifest.registry_handle,
+        Some(manifest.scope)
+    )
+    .is_ok()
+}
+
+/// The whole package stays on record while a part that stands for it is
+/// missing. It does not keep the files of a part the user removes, and those
+/// of the missing one stay until the last part is gone.
+#[test]
+fn parts_of_a_package_that_is_not_completely_split_can_be_removed() {
+    let fixture = Fixture::new();
+    fixture.installed_audit();
+    let whole = build_of("audit");
+    fixture.installed_by_earlier_zoi(&whole, "libs", LIB, "2");
+    fixture.installed_by_earlier_zoi(&whole, "main", TOOL, "2");
+
+    uninstall("audit:main");
+
+    assert_eq!(installed(), ["audit:libs"]);
+    assert_eq!(read(TOOL), None, "it is no file of another package");
+    assert_eq!(read(LIB).as_deref(), Some("2"));
+    assert_eq!(read(RULES).as_deref(), Some("1"), "nothing has it yet");
+    assert_eq!(read(GONE).as_deref(), Some("1"));
+    assert!(zoi_core::recorder::is_recorded(&whole).expect("record"));
+
+    uninstall("audit:libs");
+
+    assert_audit_is_gone(&whole);
+    update_all();
+    assert_audit_is_gone(&whole);
+}
+
+/// The same for parts that nothing needs any more. When the user asked for the
+/// whole package, they are not unused.
+#[test]
+fn unused_parts_of_a_package_that_is_not_completely_split_are_removed() {
+    let fixture = Fixture::new();
+    fixture.installed_audit();
+    let asked_for = build_of("audit");
+    fixture.installed_by_earlier_zoi(&asked_for, "libs", LIB, "2");
+    fixture.installed_by_earlier_zoi(&asked_for, "main", TOOL, "2");
+    let autoremove = || cmd::autoremove::run(true, false).expect("autoremove");
+
+    autoremove();
+
+    assert_eq!(installed(), ["audit:libs", "audit:main"]);
+
+    // It was there for something that is gone, and the user wants one part.
+    let reason = build_of("audit:libs").reason;
+    local::update_manifest_reason(&asked_for, reason.clone()).expect("reason");
+    let main = build_of("audit:main");
+    local::update_manifest_reason(&main, types::InstallReason::Direct)
+        .expect("reason");
+    autoremove();
+
+    assert_eq!(installed(), ["audit:main"]);
+    assert_eq!(read(LIB), None);
+    assert_eq!(read(TOOL).as_deref(), Some("2"));
+    assert_eq!(read(RULES).as_deref(), Some("1"), "nothing has it yet");
+    assert!(zoi_core::recorder::is_recorded(&asked_for).expect("record"));
+
+    local::update_manifest_reason(&main, reason).expect("reason");
+    autoremove();
+
+    assert_audit_is_gone(&asked_for);
 }
 
 /// It can have installed all of them, too. What only the whole package had is
