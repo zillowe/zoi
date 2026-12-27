@@ -461,6 +461,26 @@ impl Runner {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Runs a command that changes nothing, also in a dry run, with nothing
+    /// on standard input, and returns what it printed and how it ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be started.
+    pub(crate) fn ask(
+        &mut self,
+        program: &str,
+        args: &[&str]
+    ) -> Result<std::process::Output> {
+        self.announce(&command_line(program, args));
+        Command::new(program)
+            .args(args)
+            .envs(self.environment.clone())
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("starting {program}"))
+    }
+
     /// Writes `contents` to `path` with permission bits `mode`, creating its
     /// directory.
     ///

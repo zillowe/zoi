@@ -6,6 +6,7 @@ use pubgrub::{DependencyProvider, Ranges, resolve as pubgrub_resolve};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use zoi_core::autodeps::DetectedDeps;
+use zoi_core::progress::Code;
 use zoi_core::types::{self, InstallReason, Package};
 use zoi_deps as dependencies;
 use zoi_project::lockfile::FrozenLockPackage;
@@ -772,15 +773,15 @@ fn pin_names_version(spec: &str, version: &SemVersion) -> bool {
 pub fn check_sub_package(pkg: &Package, sub: &str) -> Result<()> {
     match pkg.sub_packages.as_ref().filter(|subs| !subs.is_empty()) {
         Some(subs) if subs.iter().any(|s| s == sub) => Ok(()),
-        Some(subs) => Err(anyhow!(
+        Some(subs) => Err(Code::NotFound.mark(anyhow!(
             "'{}' has no sub-package '{sub}'. Its sub-packages are: {}.",
             pkg.name,
             subs.join(", ")
-        )),
-        None => Err(anyhow!(
+        ))),
+        None => Err(Code::NotFound.mark(anyhow!(
             "'{}' is not a split package, so it has no sub-package '{sub}'.",
             pkg.name
-        ))
+        )))
     }
 }
 
@@ -1387,7 +1388,7 @@ pub fn resolve_dependency_graph(
                         );
                     }
                 }
-                return Err(zoi_core::progress::Code::Dependencies
+                return Err(Code::Dependencies
                     .mark(anyhow!("Dependency resolution failed: {message}")));
             }
         };
@@ -1581,12 +1582,21 @@ fn root_package() -> PkgName {
 
 /// Reads a solver error other than a conflict, with its causes: "Retrieving
 /// dependencies of X failed" alone does not say which dependency, or why.
+/// It has [`Code::Dependencies`] when they cannot be satisfied, not when that
+/// could not be found out.
 fn solver_error(
     e: &pubgrub::PubGrubError<ZoiDependencyProvider>
 ) -> anyhow::Error {
+    let mark = |error| match e {
+        pubgrub::PubGrubError::ErrorRetrievingDependencies {
+            source: ZoiSolverError::Dependency(_) | ZoiSolverError::Version(_),
+            ..
+        } => Code::Dependencies.mark(error),
+        _ => error
+    };
     let error_msg = format!("{e:?}");
     if error_msg.contains("DependencyProviderError") {
-        return anyhow!("Dependency resolution failed: {error_msg}");
+        return mark(anyhow!("Dependency resolution failed: {error_msg}"));
     }
     let mut message = e.to_string();
     let mut source = std::error::Error::source(e);
@@ -1595,7 +1605,7 @@ fn solver_error(
             std::fmt::Write::write_fmt(&mut message, format_args!(": {cause}"));
         source = cause.source();
     }
-    anyhow!("Dependency resolution failed: {message}")
+    mark(anyhow!("Dependency resolution failed: {message}"))
 }
 
 /// The recommended (weak) edges a conflict's derivation goes through.
@@ -1700,7 +1710,8 @@ fn solve(
                 let is_dependency = matches!(
                     &e,
                     pubgrub::PubGrubError::ErrorRetrievingDependencies {
-                        source: ZoiSolverError::Dependency(_),
+                        source: ZoiSolverError::Dependency(_)
+                            | ZoiSolverError::LookUp(_),
                         ..
                     }
                 );

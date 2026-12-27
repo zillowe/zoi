@@ -385,6 +385,11 @@ pub enum ZoiSolverError {
     /// A general dependency error with a descriptive message.
     #[error("Dependency error: {0}")]
     Dependency(String),
+    /// A dependency that could not be looked up, which says nothing about
+    /// whether it exists: its registry is not synced, or its recipe could
+    /// not be downloaded.
+    #[error("Dependency error: {0}")]
+    LookUp(String),
     /// A version-related error.
     #[error("Version error: {0}")]
     Version(String),
@@ -398,6 +403,18 @@ pub enum ZoiSolverError {
     /// [`ZoiDependencyProvider::deadline`]).
     #[error("the solver ran out of time")]
     Cancelled
+}
+
+impl ZoiSolverError {
+    /// The error for a dependency that did not resolve because of `e`, as
+    /// `message` tells.
+    fn unresolved(e: &anyhow::Error, message: String) -> Self {
+        use zoi_core::progress::Code;
+        match Code::of(e) {
+            Some(Code::NotFound) => Self::Dependency(message),
+            _ => Self::LookUp(message)
+        }
+    }
 }
 
 /// Choices the command line makes for every resolution in this run.
@@ -2056,9 +2073,10 @@ impl ZoiDependencyProvider {
                 self.warn(&format!(
                     "Dependency resolution failed for '{dep_source}': {e}"
                 ));
-                return Err(ZoiSolverError::Dependency(format!(
-                    "resolve fail for '{dep_source}': {e}"
-                )));
+                return Err(ZoiSolverError::unresolved(
+                    &e,
+                    format!("resolve fail for '{dep_source}': {e}")
+                ));
             }
         };
         // A dependency on a moved package's old ID is one on its new ID, so
@@ -2116,9 +2134,10 @@ impl ZoiDependencyProvider {
                     self.warn(&format!(
                         "Version resolution failed for '{dep_source}': {e}"
                     ));
-                    return Err(ZoiSolverError::Dependency(format!(
-                        "version resolve fail for '{dep_source}': {e}"
-                    )));
+                    return Err(ZoiSolverError::unresolved(
+                        &e,
+                        format!("version resolve fail for '{dep_source}': {e}")
+                    ));
                 }
             }
         } else {
@@ -3150,9 +3169,10 @@ impl DependencyProvider for ZoiDependencyProvider {
             return self.dependencies_of(package, version);
         }
         match self.quietly(|| self.dependencies_of(package, version)) {
-            Err(ZoiSolverError::Dependency(reason)) => {
-                Ok(Dependencies::Unavailable(reason))
-            }
+            Err(
+                ZoiSolverError::Dependency(reason)
+                | ZoiSolverError::LookUp(reason)
+            ) => Ok(Dependencies::Unavailable(reason)),
             result => result
         }
     }

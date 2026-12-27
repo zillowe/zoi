@@ -355,6 +355,8 @@ version constraints, recommends unless *--no-recommends*), every archive
 downloaded and verified as an install verifies it, then copied with its
 signature into the output directory (default: the current directory).
 Packages with no pre-built archive are listed as an error.
+*--check*:: With *--deps*, download nothing: only check that every archive is
+published (offline: is here), and fail with the names of those that are not.
 *--for* _DISTRO_:: Resolve for a fresh system of a ZoiOS distribution
 (*parlex*, *zoios*) instead of this machine: in an empty root that
 identifies as ZoiOS, as *zoi system distro build* resolves, so neither this

@@ -147,6 +147,16 @@ fn offline_package_sets_are_made_and_used_from_the_command_line() {
         .try_get_matches_from(vec!["zoi", "download", "--for", "parlex", "x"])
         .expect_err("--for needs --deps");
     assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    // As zoios-installer asks before it erases anything.
+    Cli::command()
+        .try_get_matches_from(vec![
+            "zoi", "download", "--deps", "--check", "--for", "zoios", "--", "x",
+        ])
+        .expect("download --deps --check");
+    let err = Cli::command()
+        .try_get_matches_from(vec!["zoi", "download", "--check", "x"])
+        .expect_err("--check needs --deps");
+    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
 
     // --archives is global: install and distro build take it.
     for args in [

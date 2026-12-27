@@ -1,11 +1,12 @@
 //! Implementation of the `download` command for downloading package archives.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use zoi_core::cache;
+use zoi_core::progress::Code;
 use zoi_install::resolver::{
     DependencyGraph, InstallNode, resolve_dependency_graph
 };
@@ -287,6 +288,8 @@ pub struct DepsRequest {
     pub scope: Option<zoi_core::types::Scope>,
     /// An offline package set whose database to resolve with.
     pub db: Option<PathBuf>,
+    /// Only check that every archive can be downloaded.
+    pub check: bool,
     /// Show more.
     pub verbose: bool
 }
@@ -382,12 +385,41 @@ pub(crate) fn fresh_root() -> Result<tempfile::TempDir> {
     Ok(root)
 }
 
+/// `zoi download --deps --check`: whether every archive of `plan` (over
+/// `nodes`) can be had: from its registry, or offline from what is here.
+///
+/// # Errors
+///
+/// Returns an error that names those that cannot, on one line, which
+/// `zoios-installer` shows. It has [`Code::NotPublished`], offline too: the
+/// installer tells by the code that asking again is of no use.
+fn check_archives(
+    nodes: &HashMap<String, InstallNode>,
+    plan: &HashMap<String, zoi_install::plan::InstallAction>
+) -> Result<()> {
+    let missing = if zoi_core::offline::is_offline() {
+        zoi_install::plan::missing_offline(nodes, plan)
+    } else {
+        zoi_install::published::unpublished_downloads(nodes, plan)
+    };
+    if !missing.is_empty() {
+        return Err(Code::NotPublished
+            .mark(anyhow!("There is no archive of {}", missing.join(", "))));
+    }
+    println!(
+        "{} The archives of all {} packages are there.",
+        "::".bold().green(),
+        plan.len()
+    );
+    Ok(())
+}
+
 /// `zoi download --deps`: resolves `request.packages` (and its distro's)
 /// with their whole dependency closure as `zoi install` would (for this
 /// machine, or with `--for` for a fresh `ZoiOS` system), downloads and
 /// verifies every archive as an install does, and copies them with their
 /// signatures into the output directory, recording them in the package
-/// set's manifest with `--db`.
+/// set's manifest with `--db`. With `--check`, only checks that it could.
 ///
 /// # Errors
 ///
@@ -442,8 +474,11 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
                 .map(|d| d.join(zoi_sync::offline_set::ARCHIVES_DIR))
         })
         .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&output)
-        .map_err(|e| anyhow!("Cannot create '{}': {e}", output.display()))?;
+    if !request.check {
+        std::fs::create_dir_all(&output).map_err(|e| {
+            anyhow!("Cannot create '{}': {e}", output.display())
+        })?;
+    }
 
     let mut sources = request.packages.clone();
     for package in distro_packages(request)? {
@@ -475,7 +510,7 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
     let (graph, non_zoi_deps) = resolve_dependency_graph(
         &sources, scope, false, true, false, None, false, None
     )?;
-    if !non_zoi_deps.is_empty() {
+    if !request.check && !non_zoi_deps.is_empty() {
         if for_distro.is_some() {
             return Err(anyhow!(
                 "These dependencies come from other package managers and \
@@ -491,6 +526,9 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
     }
     let plan =
         zoi_install::plan::create_install_plan(&graph.nodes, None, false)?;
+    if request.check {
+        return check_archives(&graph.nodes, &plan);
+    }
     println!(
         "{} {} packages to download into {}",
         "::".bold().blue(),

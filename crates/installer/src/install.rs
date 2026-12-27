@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
+use zoi_core::progress::{Code, Event, Line};
 use zoi_core::types::SnapshotPolicy;
 use zoi_system::config::AccessControl;
 
@@ -795,41 +796,65 @@ pub(crate) fn set_up_disks(
 /// configuration, checks that its packages can be installed: from the synced
 /// registries, or the offline package set. If one cannot (a registry that
 /// does not carry it yet), returns a copy of `config` with the next choice
-/// that can, after a note; `None` otherwise. An installation never fails
-/// over a default.
+/// that can, after a warning; `None` otherwise.
+///
+/// # Errors
+///
+/// Returns an error if none of them can: only who asks for it gets a system
+/// without access control.
 pub(crate) fn defaulted_access_control_checked(
     runner: &mut Runner,
     distro: &Distro,
     config: &InstallConfig,
     zoi: &str,
     offline: Option<&str>
-) -> Option<InstallConfig> {
+) -> Result<Option<InstallConfig>> {
     if config.chosen_access_control().is_some() || runner.dry_run() {
-        return None;
+        return Ok(None);
     }
-    let mut replaced = false;
-    for choice in distro.access_controls() {
+    let mut left_off = Vec::new();
+    for choice in distro
+        .access_controls()
+        .into_iter()
+        .filter(|choice| *choice != AccessControl::Off)
+    {
         let packages = distro.feature(choice.name());
         let missing = packages
             .iter()
             .find(|p| !package_available(zoi, p, offline));
-        let Some(missing) = missing else {
-            return replaced.then(|| {
-                let mut config = config.clone();
-                config.access_control = Some(choice);
-                config
-            });
-        };
-        runner.note(&format!(
-            "{} is left off: {missing} is not in the package registries; turn \
-             it on later with security({{ access_control = \"{}\" }}) in \
-             /etc/zoi/system.lua",
-            choice.label(),
-            choice.name()
-        ));
-        replaced = true;
+        if let Some(missing) = missing {
+            left_off.push((choice, missing.clone()));
+            continue;
+        }
+        for (other, missing) in &left_off {
+            runner.warn(&format!(
+                "{} is left off, {} is used instead: {missing} is not in the \
+                 package registries; turn it on later with security({{ \
+                 access_control = \"{}\" }}) in /etc/zoi/system.lua",
+                other.label(),
+                choice.label(),
+                other.name()
+            ));
+        }
+        return Ok((!left_off.is_empty()).then(|| {
+            let mut config = config.clone();
+            config.access_control = Some(choice);
+            config
+        }));
     }
-    None
+    if left_off.is_empty() {
+        return Ok(None);
+    }
+    let missing: Vec<String> = left_off
+        .iter()
+        .map(|(choice, missing)| format!("{} needs {missing}", choice.label()))
+        .collect();
+    Err(anyhow!(
+        "no access control can be installed: {}, not among the packages to \
+         install from. A system without any has to be asked for \
+         (access_control: none). {UNCHANGED}",
+        missing.join(", ")
+    ))
 }
 
 /// Leaves out the application groups and the privacy and security options
@@ -869,6 +894,139 @@ pub(crate) fn without_unpublished(
     }
     (!left_out.is_empty() && missing(&distro.base_packages).is_none())
         .then_some((fewer, left_out))
+}
+
+/// What an error before the disks are set up ends with.
+const UNCHANGED: &str = "The disks were not changed";
+
+/// Asks `zoi` whether `packages` can be installed in a new system, with all
+/// they need: they resolve, and there is an archive of each, in its registry
+/// or in the package set `offline`. Resolves as `zoi system distro build`
+/// does, for an empty system. Returns why they cannot, or `None`.
+///
+/// # Errors
+///
+/// Returns an error if that could not be found out, which says nothing about
+/// the packages: another time they may well be installed.
+fn not_installable(
+    runner: &mut Runner,
+    zoi: &str,
+    packages: &[String],
+    offline: Option<&str>
+) -> Result<Option<String>> {
+    // The outcome with its code, on standard output.
+    let mut args = vec!["--progress-fd", "1"];
+    if let Some(dir) = offline {
+        args.extend(["--archives", dir]);
+    }
+    args.extend(["download", "--deps", "--check", "--for", "zoios", "--"]);
+    args.extend(packages.iter().map(String::as_str));
+    let output = runner.ask(zoi, &args)?;
+    if output.status.success() {
+        return Ok(None);
+    }
+    let code = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .filter_map(Line::parse)
+        .find_map(|line| match line.event {
+            Event::End { code, .. } => code,
+            _ => None
+        });
+    let why = crate::security::reason(&String::from_utf8_lossy(&output.stderr));
+    match code {
+        Some(Code::NotPublished | Code::NotFound | Code::Dependencies) => {
+            Ok(Some(why))
+        }
+        _ => Err(anyhow!(
+            "could not check whether the packages can be installed: {why}. \
+             {UNCHANGED}"
+        ))
+    }
+}
+
+/// Finds out what of `config` can be installed, before anything is erased:
+/// `check` tells why the packages of a configuration cannot be, or `None`.
+///
+/// Returns `None` if all of it can. Else the application groups and the
+/// privacy and security options that cannot are left out, and with
+/// `defaulted` (nobody asked for its access control) that is replaced by the
+/// distribution's next; returned with what to tell about each.
+///
+/// # Errors
+///
+/// Returns an error if what is left cannot be installed either, also when
+/// only a system without access control could be: that has to be asked for.
+/// Also returns the first error of `check`: nothing is left out for what is
+/// not known.
+fn without_uninstallable(
+    distro: &Distro,
+    config: &InstallConfig,
+    defaulted: bool,
+    mut check: impl FnMut(&InstallConfig) -> Result<Option<String>>
+) -> Result<Option<(InstallConfig, Vec<String>)>> {
+    if check(config)?.is_none() {
+        return Ok(None);
+    }
+    let mut fewer = config.clone();
+    fewer.app_groups.clear();
+    fewer.hardening.clear();
+    let mut left_out = Vec::new();
+    if let Some(first) = check(&fewer)? {
+        let current = config.access_control(distro);
+        let others = distro
+            .access_controls()
+            .into_iter()
+            .skip_while(|choice| *choice != current)
+            .skip(1)
+            .filter(|choice| defaulted && *choice != AccessControl::Off);
+        let mut next = None;
+        for choice in others {
+            fewer.access_control = Some(choice);
+            if check(&fewer)?.is_none() {
+                next = Some(choice);
+                break;
+            }
+        }
+        let Some(next) = next else {
+            return Err(anyhow!(
+                "the packages cannot be installed: {first}. {UNCHANGED}"
+            ));
+        };
+        left_out.push(format!(
+            "{} is left off, {} is used instead: {first}. It can be turned on \
+             later with security({{ access_control = \"{}\" }}) in \
+             /etc/zoi/system.lua",
+            current.label(),
+            next.label(),
+            current.name()
+        ));
+    }
+    // One after the other, each with those before it.
+    let groups = distro
+        .app_groups
+        .iter()
+        .filter(|group| config.app_groups.contains(&group.name))
+        .map(|group| (true, &group.name, group.title()));
+    let options = config
+        .hardening_chosen(distro)
+        .map(|option| (false, &option.name, option.title()));
+    for (is_group, name, title) in groups.chain(options) {
+        let mut more = fewer.clone();
+        if is_group {
+            more.app_groups.push(name.clone());
+        } else {
+            more.hardening.push(name.clone());
+        }
+        match check(&more)? {
+            None => fewer = more,
+            Some(why) => left_out.push(format!(
+                "{title} is left out: {why}. It can be installed later, once \
+                 that is solved"
+            ))
+        }
+    }
+    Ok(Some((fewer, left_out)))
 }
 
 /// Warns of the services in `added` that are not `enabled` in the new
@@ -1111,13 +1269,14 @@ fn install_steps(
         sync_registries(runner, distro, config, zoi)?;
         None
     };
+    let defaulted = config.chosen_access_control().is_none();
     let checked = defaulted_access_control_checked(
         runner,
         distro,
         config,
         zoi,
         offline.as_deref()
-    );
+    )?;
     let config = checked.as_ref().unwrap_or(config);
     // Nothing was synced in a dry run.
     let fewer = if runner.dry_run() {
@@ -1126,6 +1285,38 @@ fn install_steps(
         without_unpublished(distro, config, |package| {
             package_available(zoi, package, offline.as_deref())
         })
+    };
+    let config = fewer.as_ref().map_or(config, |(fewer, left_out)| {
+        for what in left_out {
+            runner.warn(what);
+        }
+        fewer
+    });
+    // The registries can offer what has no archive yet: found out now, not
+    // by the build once the disks are erased.
+    runner.stage("Checking that all packages can be installed");
+    let fewer = if runner.dry_run() {
+        None
+    } else {
+        // What setting the disks up would make, without doing it. If that
+        // fails, only the disks' tools are not checked.
+        let layout = set_up_disks(
+            &mut Runner::silent_dry_run(),
+            distro,
+            config,
+            credentials,
+            options
+        )
+        .unwrap_or_default();
+        without_uninstallable(distro, config, defaulted, |config| {
+            let packages = system_lua::packages(
+                config,
+                distro,
+                &layout,
+                &extras(distro, config, options)
+            );
+            not_installable(runner, zoi, &packages, offline.as_deref())
+        })?
     };
     let config = fewer.as_ref().map_or(config, |(fewer, left_out)| {
         for what in left_out {
@@ -1379,6 +1570,209 @@ mod tests {
         assert!(without_unpublished(&distro, &config, |_| true).is_none());
         // Without package lists, nothing is known about these either.
         assert!(without_unpublished(&distro, &config, |_| false).is_none());
+    }
+
+    /// Whether the packages of `config`, none of which may be in `missing`,
+    /// can be installed.
+    fn check_without(
+        distro: &Distro,
+        config: &InstallConfig,
+        missing: &[&str]
+    ) -> Option<String> {
+        system_lua::packages(
+            config,
+            distro,
+            &Layout::default(),
+            &Extras::default()
+        )
+        .iter()
+        .find(|p| missing.contains(&p.as_str()))
+        .map(|p| format!("There is no archive of {p}"))
+    }
+
+    #[test]
+    fn only_what_is_optional_is_left_out_without_an_archive() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "plasma");
+        config.toggle_app_group("graphics");
+        config.toggle_app_group("virtualization");
+        config.toggle_hardening("devices");
+        config.toggle_hardening("virus-scan");
+        let find = |config: &InstallConfig, defaulted, missing: &[&str]| {
+            without_uninstallable(&distro, config, defaulted, |config| {
+                Ok(check_without(&distro, config, missing))
+            })
+        };
+        assert!(find(&config, true, &[]).expect("all").is_none());
+
+        let missing = [
+            "@main/parlex/apps:virtualization",
+            "@main/clamav:desktop-scan"
+        ];
+        let (fewer, left_out) = find(&config, true, &missing)
+            .expect("the rest")
+            .expect("two are missing");
+        assert_eq!(fewer.app_groups, ["graphics"]);
+        assert_eq!(fewer.hardening, ["devices"]);
+        assert_eq!(fewer.access_control, config.access_control);
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+
+        // A default gives way, a choice does not.
+        let selinux = distro.feature("selinux");
+        let selinux: Vec<&str> = selinux.iter().map(String::as_str).collect();
+        let (fewer, left_out) = find(&config, true, &selinux)
+            .expect("the next")
+            .expect("another");
+        assert_eq!(fewer.access_control, Some(AccessControl::Apparmor));
+        assert_eq!(fewer.app_groups, ["graphics", "virtualization"]);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        config.access_control = Some(AccessControl::Selinux);
+        assert!(find(&config, false, &selinux).is_err());
+        config.access_control = None;
+
+        // No system without access control that nobody asked for.
+        let apparmor = distro.feature("apparmor");
+        let both: Vec<&str> =
+            apparmor.iter().map(String::as_str).chain(selinux).collect();
+        let error = find(&config, true, &both).expect_err("neither");
+        assert!(error.to_string().contains(UNCHANGED), "{error}");
+        config.access_control = Some(AccessControl::Off);
+        assert!(find(&config, false, &both).expect("chosen").is_none());
+        config.access_control = None;
+
+        let base = distro.base_packages.first().expect("a base package");
+        let error = find(&config, true, &[base.as_str()])
+            .expect_err("needed")
+            .to_string();
+        assert!(error.contains(base.as_str()), "{error}");
+        assert!(error.contains(UNCHANGED), "{error}");
+    }
+
+    /// What failed for a passing reason says nothing about the options.
+    #[test]
+    fn nothing_is_left_out_when_the_check_itself_fails() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "plasma");
+        config.toggle_app_group("graphics");
+        // At once, and once options are tried one by one.
+        for works in 0..3 {
+            let mut asked = 0;
+            let error = without_uninstallable(&distro, &config, true, |_| {
+                asked += 1;
+                if asked > works {
+                    return Err(anyhow!("no answer"));
+                }
+                Ok((asked == 1).then(|| "There is no archive".to_string()))
+            })
+            .expect_err("not known");
+            assert_eq!(error.to_string(), "no answer");
+            assert_eq!(asked, works + 1);
+        }
+    }
+
+    /// The older check, of the packages' recipes.
+    #[test]
+    fn a_default_never_ends_without_access_control() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        let set = tempfile::tempdir().expect("tempdir");
+        let dir = set.path().to_string_lossy().into_owned();
+        let check = |config: &InstallConfig| {
+            let mut runner = Runner::silent();
+            let checked = defaulted_access_control_checked(
+                &mut runner,
+                &distro,
+                config,
+                "zoi",
+                Some(&dir)
+            );
+            (checked, runner.warnings().len())
+        };
+        let publish = |feature: &str| {
+            for package in distro.feature(feature) {
+                let name = package.rsplit('/').next().unwrap_or_default();
+                let name = name.split(':').next().unwrap_or_default();
+                std::fs::write(set.path().join(format!("{name}-1.zpa")), "")
+                    .expect("archive");
+            }
+        };
+
+        let error = check(&config).0.expect_err("neither").to_string();
+        assert!(error.contains(UNCHANGED), "{error}");
+        config.access_control = Some(AccessControl::Off);
+        assert!(check(&config).0.expect("chosen").is_none());
+        config.access_control = None;
+
+        publish("apparmor");
+        let (checked, warnings) = check(&config);
+        let next = checked.expect("the next").expect("another");
+        assert_eq!(next.access_control, Some(AccessControl::Apparmor));
+        assert_eq!(warnings, 1);
+
+        publish("selinux");
+        let (checked, warnings) = check(&config);
+        assert!(checked.expect("the default").is_none());
+        assert_eq!(warnings, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zoi_says_why_packages_cannot_be_installed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zoi = dir.path().join("zoi");
+        std::fs::write(
+            &zoi,
+            r#"#!/bin/sh
+fail() {
+    echo "{\"event\":\"end\",\"ok\":false,\"changed\":\"no\",\"code\":\"$1\"}"
+    echo "Error: $2" >&2
+    exit 1
+}
+case "$*" in
+'--progress-fd 1 --archives /set download --deps --check --for zoios -- @a/good') ;;
+*@a/new) fail not-published 'There is no archive of new' ;;
+*@a/gone) fail not-found 'no gone' ;;
+*@a/broken) fail dependencies 'needs gone' ;;
+*@a/unsynced) fail failed 'not synced' ;;
+*) echo 'Error: killed' >&2; exit 1 ;;
+esac
+"#
+        )
+        .expect("script");
+        std::fs::set_permissions(&zoi, PermissionsExt::from_mode(0o755))
+            .expect("mode");
+        let ask = |zoi: &str, package: &str| {
+            not_installable(
+                &mut Runner::silent(),
+                zoi,
+                &[package.to_string()],
+                Some("/set")
+            )
+        };
+        let zoi = zoi.to_string_lossy();
+        assert_eq!(ask(&zoi, "@a/good").expect("good"), None);
+        for (package, why) in [
+            ("@a/new", "There is no archive of new"),
+            ("@a/gone", "no gone"),
+            ("@a/broken", "needs gone")
+        ] {
+            assert_eq!(
+                ask(&zoi, package).expect("known").as_deref(),
+                Some(why)
+            );
+        }
+        for (package, why) in
+            [("@a/unsynced", "not synced"), ("@a/other", "killed")]
+        {
+            let error = ask(&zoi, package).expect_err("unknown").to_string();
+            assert!(error.contains(why), "{error}");
+            assert!(error.contains(UNCHANGED), "{error}");
+        }
+        assert!(ask("/nonexistent/zoi", "@a/good").is_err());
     }
 
     #[test]

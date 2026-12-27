@@ -1239,7 +1239,7 @@ fn find_package_in_db(
         .into_iter()
         .next()
         {
-            return Err(anyhow!(
+            return Err(Code::NotFound.mark(anyhow!(
                 "Package '{}' is obsolete{}: {}",
                 obsolete.matcher.id(),
                 obsolete
@@ -1248,7 +1248,7 @@ fn find_package_in_db(
                     .map(|d| format!(" since {d}"))
                     .unwrap_or_default(),
                 obsolete.reason
-            ));
+            )));
         }
         let replacements = crate::moved::find_replacements(
             &registry_db_path,
@@ -1278,7 +1278,7 @@ fn find_package_in_db(
                 )?);
             }
             several => {
-                return Err(anyhow!(
+                return Err(Code::NotFound.mark(anyhow!(
                     "Package '{}' was replaced by several packages: {}. \
                      Install the one you need.",
                     request.name,
@@ -1287,7 +1287,7 @@ fn find_package_in_db(
                         .map(|r| r.new_id(sub))
                         .collect::<Vec<_>>()
                         .join(", ")
-                ));
+                )));
             }
         }
     }

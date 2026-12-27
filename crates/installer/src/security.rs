@@ -206,7 +206,7 @@ impl SecurityCheck {
 }
 
 /// The reason in what Zoi printed on standard error.
-fn reason(stderr: &str) -> String {
+pub(crate) fn reason(stderr: &str) -> String {
     let line = stderr
         .lines()
         .rev()
@@ -287,7 +287,11 @@ pub fn check(
         config,
         zoi,
         offline.as_deref()
-    );
+    )
+    .unwrap_or_else(|e| {
+        unchecked.push(format!("the access control: {e:#}"));
+        None
+    });
     let config = checked.as_ref().unwrap_or(config);
     let (fewer, left_out) =
         install::without_unpublished(distro, config, |package| {

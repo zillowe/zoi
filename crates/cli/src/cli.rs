@@ -436,6 +436,11 @@ enum Commands {
         #[arg(long)]
         deps: bool,
 
+        /// Download nothing: only check that every archive could be, and
+        /// fail with those that are not published
+        #[arg(long, requires = "deps", conflicts_with = "output_dir")]
+        check: bool,
+
         /// Resolve for a fresh system of this distribution (parlex, zoios)
         /// instead of this machine: this machine's libraries and installed
         /// packages satisfy nothing
@@ -2273,6 +2278,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 source,
                 output_dir,
                 deps,
+                check,
                 for_distro,
                 distro,
                 profiles,
@@ -2295,6 +2301,7 @@ fn run_command_line() -> anyhow::Result<()> {
                             }
                         }),
                         db,
+                        check,
                         verbose: false
                     })
                 } else {

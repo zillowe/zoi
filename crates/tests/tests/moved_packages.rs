@@ -7,6 +7,7 @@ use std::fs;
 use tempfile::tempdir;
 use zoi::pkg::install::resolver::resolve_dependency_graph;
 use zoi::pkg::{config, types};
+use zoi_core::progress::Code;
 use zoi_install::pubgrub::version_in_range;
 use zoi_resolver::moved::{PackageMatcher, parse_obsolete, replaces_entries};
 
@@ -176,11 +177,48 @@ fn an_old_id_resolves_to_the_sub_package_that_replaces_it() {
         "",
         r#"dependencies({ runtime = { "zoi:@core/lvm2:device-mapper" } })"#
     );
+    // What needs a package nobody has, and one that cannot be looked up.
+    add(
+        "broken",
+        "",
+        r#"dependencies({ runtime = { "zoi:@core/nowhere" } })"#
+    );
+    add(
+        "unsynced",
+        "",
+        r#"dependencies({ runtime = { "zoi:#elsewhere@core/lvm2" } })"#
+    );
     fs::write(
         registry.join("repo.yaml"),
         "name: testreg\nhandle: testreg\n"
     )
     .expect("repo.yaml");
+
+    // zoios-installer leaves out what cannot be installed, and only that.
+    let code = |source: &str| {
+        let error = resolve_dependency_graph(
+            &[source.to_string()],
+            Some(types::Scope::User),
+            false,
+            true,
+            false,
+            None,
+            true,
+            None
+        )
+        .map(|_| ())
+        .expect_err(source);
+        (Code::of(&error), format!("{error:#}"))
+    };
+    for (source, expected) in [
+        ("@core/nowhere", Some(Code::NotFound)),
+        ("@core/lvm2:nowhere", Some(Code::NotFound)),
+        ("@core/broken", Some(Code::Dependencies)),
+        ("@core/unsynced", None)
+    ] {
+        let (code, error) = code(source);
+        assert_eq!(code, expected, "{source}: {error}");
+    }
 
     let lvm2_subs = |sources: &[&str]| -> Vec<Option<String>> {
         let sources: Vec<String> =
