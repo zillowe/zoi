@@ -18,6 +18,16 @@ the software of the configured registries, with the title, description,
 icon and screenshots their recipes give (see *zoi-lua*(5)), and installs,
 updates and removes it by running *zoi*.
 
+Since Zoi 1.40.2 it also shows, on Linux, what *flatpak*(1) has, in version 1.12
+or newer: the applications of its remotes, such as Flathub, and those that are
+installed. An application that Zoi and Flatpak both have is one entry, whose
+page tells what each has. Zoi's come first, and the lists can be limited to
+either. The search also finds applications by their names and keywords in other
+languages. The page of an application says which remote it is from, whether
+Flathub has checked that it comes from who makes it, whether its code is open
+and whether it still gets updates. Flatpak's lists of applications are updated
+once a day. Without Flatpak, nothing of this is shown.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.
@@ -166,7 +176,7 @@ _PACKAGE_::
   `night` (pure black) as `appearance`.
 
 ~/.cache/zoi-software-center::
-  Downloaded icons and screenshots, and the updates that were told of.
+  Downloaded icons and screenshots, what Flatpak's remotes offer, and the updates that were told of.
   Pictures not shown for 60 days are removed, and with more than 300 MB those
   shown longest ago.
 
@@ -180,4 +190,4 @@ See what can be updated::
 
 == See also
 
-*zoi*(1), *zoi-lua*(5), *zoid*(8)
+*zoi*(1), *zoi-lua*(5), *zoid*(8), *flatpak*(1)

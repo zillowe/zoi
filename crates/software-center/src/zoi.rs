@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use zoi_core::types::{
     InstallManifest, InstallReason, Package, PackageType, Registry, RepoEntry,
     Scope, Transaction, TransactionOperation
@@ -37,6 +37,9 @@ use crate::process::{
 
 /// The most changes shown in the history.
 const MAX_CHANGES: usize = 200;
+
+/// Why Zoi is not asked for something that only Flatpak has.
+const NOT_ZOI: &str = "This is from Flatpak, not from Zoi.";
 
 /// A registry software comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,7 +473,13 @@ fn software(
     let mut author = package.author.as_ref().map(|a| a.name.clone());
     let mut website = package.website.clone();
     let mut launch = None;
+    let mut translated = Vec::new();
+    let mut app_id = None;
+    let mut provides = Vec::new();
     if let Some(component) = component {
+        translated = component.translated;
+        app_id = Some(component.id).filter(|id| !id.is_empty());
+        provides = component.provides;
         launch = component.launch.map(Launch::Entry);
         if screenshots.is_empty() {
             screenshots = component.screenshots;
@@ -556,7 +565,12 @@ fn software(
         // Looked up here, once: it reads files, which drawing must not.
         launch: launch.filter(|l| !copies.is_empty() && is_ready(l)),
         installed: copies,
-        orphan: false
+        orphan: false,
+        translated,
+        app_id,
+        provides,
+        flatpaks: Vec::new(),
+        copies: Vec::new()
     }
 }
 
@@ -633,7 +647,12 @@ fn orphans(
             tags: Vec::new(),
             launch: launch.filter(is_ready),
             installed: vec![copy],
-            orphan: true
+            orphan: true,
+            translated: Vec::new(),
+            app_id: None,
+            provides: Vec::new(),
+            flatpaks: Vec::new(),
+            copies: Vec::new()
         });
     }
     found
@@ -1461,6 +1480,9 @@ pub fn commands(
     system_synced: bool,
     platform: Platform
 ) -> Vec<Vec<String>> {
+    if action.names_flatpak() {
+        return Vec::new();
+    }
     let zoi = zoi.to_string_lossy().into_owned();
     let way = way(action, platform);
     let arguments = |action: &Action, choices: &Choices| {
@@ -1625,6 +1647,7 @@ fn ask_first(
 ///
 /// Returns why Zoi has no plan: the action would fail for that too.
 pub fn plan(action: &Action, choices: &Choices) -> Result<Option<Planned>> {
+    ensure!(!action.names_flatpak(), NOT_ZOI);
     let Some(arguments) = plan::arguments(action, choices) else {
         return Ok(None);
     };
@@ -1649,6 +1672,7 @@ pub fn run(
     stopper: &Stopper,
     say: &(dyn Fn(Said) + Sync)
 ) -> Result<Vec<String>> {
+    ensure!(!action.names_flatpak(), NOT_ZOI);
     let (registries, _) = registries();
     let system_databases = utils::get_system_data_dir().join("pkgs/db");
     let synced = registries.iter().all(|r| {

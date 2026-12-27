@@ -19,9 +19,14 @@ use zoi_system::kernel::KernelStatus;
 use zoi_system::secure_boot::SecureBootState;
 
 use crate::app::{Load, Options, SoftwareCenter, View};
+use crate::appstream::Component;
 use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
+use crate::flatpak::index::{Details, Offering};
+use crate::flatpak::{
+    EndOfLife, Installation, Known, OnDisk, Ref, Remote, State as Has, same
+};
 use crate::inside::{Copy, Inside, Linked, Older};
 use crate::look::{Holder, Holders, Manual};
 use crate::machine::Personal;
@@ -197,7 +202,12 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
                         direct: sample.kind != Kind::Library
                     })
                     .collect(),
-                orphan: false
+                orphan: false,
+                translated: Vec::new(),
+                app_id: Some(format!("org.example.{name}")),
+                provides: Vec::new(),
+                flatpaks: Vec::new(),
+                copies: Vec::new()
             }
         })
         .collect()
@@ -207,6 +217,189 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
 #[must_use]
 pub fn catalogue() -> Catalogue {
     Catalogue::new(software(None))
+}
+
+/// What a made-up Flatpak has: Flathub for the user and for everyone, with
+/// two applications Zoi has too, others it does not have, and one installed
+/// from a file. Their pictures are in `pictures`.
+#[must_use]
+pub fn flatpaks(pictures: Option<&Path>) -> Known {
+    let app = |id: &str, title: &str, summary: &str, category| Component {
+        id: format!("org.example.{id}"),
+        title: title.to_string(),
+        summary: summary.to_string(),
+        description: format!("{summary}."),
+        categories: vec![category],
+        author: Some(format!("The {title} team")),
+        website: Some(format!("https://example.org/{id}")),
+        version: Some("2.4".to_string()),
+        license: Some("GPL-3.0-or-later".to_string()),
+        flatpak: Some(format!("app/org.example.{id}/x86_64/stable")),
+        verified: true,
+        graphical: true,
+        ..Component::default()
+    };
+    let apps = vec![
+        Component {
+            version: Some("1.4.3".to_string()),
+            ..app("inkscape", "Inkscape", "Draw anything", Category::Create)
+        },
+        Component {
+            version: Some("3.2.6".to_string()),
+            ..app("gimp", "GIMP", "Edit photos", Category::Create)
+        },
+        Component {
+            translated: vec!["Hintergrundgeräusche".to_string()],
+            screenshots: vec![Shot {
+                picture: picture(pictures, "img", "light-1.webp"),
+                caption: "Sounds to pick".to_string()
+            }],
+            ..app(
+                "Blanket",
+                "Blanket",
+                "Listen to rain, birds and other sounds",
+                Category::Media
+            )
+        },
+        Component {
+            verified: false,
+            license: Some("LicenseRef-proprietary".to_string()),
+            ..app(
+                "Tunes",
+                "Tunes",
+                "Listen to millions of songs",
+                Category::Media
+            )
+        },
+        app("Mail", "Mail", "Write to people", Category::Internet),
+    ];
+    let remote = |installation| Remote {
+        name: "flathub".to_string(),
+        title: "Flathub".to_string(),
+        url: "https://dl.flathub.org/repo/".to_string(),
+        installation,
+        enabled: true,
+        hidden: false,
+        signed: true,
+        oci: false
+    };
+    let both = [Installation::User, Installation::System];
+    let runtime = Ref::parse("runtime/org.gnome.Platform/x86_64/51");
+    let details = |app: &Component| {
+        let reference = Ref::parse(app.flatpak.as_deref()?)?;
+        let ended = app.title == "Mail";
+        Some((
+            reference,
+            Details {
+                commit: "01eacaf5a764".to_string(),
+                download: Some(48_300_000),
+                size: Some(131_000_000),
+                runtime: runtime.clone(),
+                end_of_life: ended.then(|| EndOfLife {
+                    reason: "Nobody works on it any more.".to_string(),
+                    successor: None
+                })
+            }
+        ))
+    };
+    let known: std::collections::HashMap<_, _> =
+        apps.iter().filter_map(details).collect();
+    let on_disk = |id: &str, title: &str, from: Option<&str>, version: &str| {
+        let about = app(id, title, "Installed from a file", Category::System);
+        let reference = about.flatpak.as_deref().and_then(Ref::parse)?;
+        Some(OnDisk {
+            launch: Some(Launch::Flatpak {
+                program: PathBuf::from("/usr/bin/flatpak"),
+                installation: Installation::User,
+                reference: reference.clone()
+            }),
+            installed: crate::flatpak::Installed {
+                reference,
+                installation: Installation::User,
+                origin: from.unwrap_or("local-origin").to_string(),
+                commit: "7d0c1f0a2b3c".to_string(),
+                size: 131_000_000,
+                runtime: runtime.clone(),
+                end_of_life: None
+            },
+            from: from.map(|_| "Flathub".to_string()),
+            version: Some(version.to_string()),
+            about
+        })
+    };
+    let on_disk: Vec<OnDisk> = [
+        on_disk("gimp", "GIMP", Some("flathub"), "3.2.6"),
+        on_disk("Mail", "Mail", Some("flathub"), "2.4"),
+        on_disk("Local", "Local", None, "0.9")
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let apps = std::sync::Arc::new(apps);
+    Known {
+        state: Has {
+            remotes: both.iter().cloned().map(remote).collect(),
+            installed: on_disk.iter().map(|o| o.installed.clone()).collect(),
+            unread: Vec::new()
+        },
+        offerings: both
+            .iter()
+            .map(|installation| Offering {
+                remote: "flathub".to_string(),
+                installation: installation.clone(),
+                apps: std::sync::Arc::clone(&apps)
+            })
+            .collect(),
+        details: both
+            .into_iter()
+            .map(|one| ((one, "flathub".to_string()), known.clone()))
+            .collect(),
+        on_disk,
+        ..Known::default()
+    }
+}
+
+/// A Flatpak with as many applications on offer as `count`, each with as
+/// much to say as those on Flathub.
+#[must_use]
+pub fn many_flatpaks(count: usize) -> Known {
+    let apps: Vec<Component> = (0..count)
+        .map(|n| Component {
+            id: format!("org.example.App{n}"),
+            title: format!("Application {n}"),
+            summary: "Does one of the many things there are to do".to_string(),
+            description: "It does what it says, and does it well. ".repeat(16),
+            categories: Category::ALL
+                .get(n % Category::ALL.len())
+                .copied()
+                .into_iter()
+                .collect(),
+            keywords: ["one", "thing", "well"].map(String::from).to_vec(),
+            translated: (0..12).map(|t| format!("Anwendung {t}")).collect(),
+            flatpak: Some(format!("app/org.example.App{n}/x86_64/stable")),
+            graphical: true,
+            ..Component::default()
+        })
+        .collect();
+    Known {
+        offerings: vec![Offering {
+            remote: "flathub".to_string(),
+            installation: Installation::User,
+            apps: apps.into()
+        }],
+        ..Known::default()
+    }
+}
+
+/// The software with what the made-up Flatpak has, without pictures.
+#[must_use]
+pub fn merged() -> Catalogue {
+    Catalogue::new(same::merge(software(None), &flatpaks(None)))
+}
+
+/// Gives `center` the made-up Flatpak, its pictures in `pictures`.
+pub fn add_flatpak(center: &mut SoftwareCenter, pictures: Option<&Path>) {
+    center.learn_flatpak(std::sync::Arc::new(flatpaks(pictures)));
 }
 
 /// What installing something comes to: with others, a choice, optional

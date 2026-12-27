@@ -177,6 +177,74 @@ fn software_is_found_opened_and_left_again(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_list_is_of_every_source_until_one_is_chosen(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-apps");
+    let is_there = |cx: &mut TestAppContext, id: &'static str| {
+        opened.window(cx, |window, _| window.try_find(id).is_some())
+    };
+    // Without a Flatpak it is as it always was.
+    assert!(!is_there(cx, "from-flatpak"));
+    opened.update(cx, |c, _, cx| {
+        testing::add_flatpak(c, None);
+        cx.notify();
+    });
+    assert!(is_there(cx, "card-org.example.Blanket"));
+    assert!(is_there(cx, "card-main/kate"));
+    opened.click(cx, "from-flatpak");
+    assert!(!is_there(cx, "card-main/kate"));
+    // Both have this one, and it is there once.
+    assert!(is_there(cx, "card-main/inkscape"));
+    assert!(!is_there(cx, "card-org.example.inkscape"));
+    opened.click(cx, "from-zoi");
+    assert!(!is_there(cx, "card-org.example.Blanket"));
+    assert!(is_there(cx, "card-main/inkscape"));
+}
+
+#[gpui_kit::test]
+fn a_flatpak_has_a_page_and_zoi_is_not_asked_for_it(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| testing::add_flatpak(c, None));
+    opened.press(cx, "ctrl-k");
+    // Its name in another language.
+    opened.window(cx, |window, cx| {
+        window.input("hintergrundgeräusche", cx);
+    });
+    opened.click(cx, "row-org.example.Blanket");
+    let blanket = "flatpak:org.example.Blanket".to_string();
+    assert_eq!(opened.view(cx), View::Details(blanket.clone()));
+    opened.update(cx, |c, window, cx| c.press_get(&blanket, window, cx));
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
+/// The limit is generous: it is there for work that is done again for each
+/// of them with every frame.
+#[gpui_kit::test]
+fn thousands_of_flatpaks_do_not_slow_the_window(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| {
+        c.learn_flatpak(testing::many_flatpaks(3500).into());
+    });
+    let start = std::time::Instant::now();
+    opened.press(cx, "ctrl-k");
+    for key in ["a", "p", "p", "l", "i", "c", "a", "t", "i", "o", "n"] {
+        opened.window(cx, |window, cx| window.input(key, cx));
+    }
+    assert_eq!(opened.view(cx), View::Search);
+    opened.click(cx, "place-apps");
+    for step in 0..40_u8 {
+        opened.update(cx, |c, _, cx| {
+            let down = px(-40. * f32::from(step));
+            c.scroll.set_offset(point(px(0.), down));
+            cx.notify();
+        });
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs() < 20, "{took:?} for 11 keys and 40 frames");
+}
+
+#[gpui_kit::test]
 fn installing_asks_where_first(cx: &mut TestAppContext) {
     let opened = open(cx);
     opened.update(cx, |c, _, cx| {

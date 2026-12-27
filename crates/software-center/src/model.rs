@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
+use crate::flatpak::{Installation, Offer, OnDisk, Ref, same};
 use crate::form::Target;
 
 /// Where a picture is.
@@ -141,7 +142,16 @@ pub enum Launch {
     /// Its bundle (`/Applications/Krita.app`), on macOS.
     Bundle(PathBuf),
     /// Its program, found on `PATH`.
-    Program(String)
+    Program(String),
+    /// Flatpak, on Linux.
+    Flatpak {
+        /// The `flatpak` command.
+        program: PathBuf,
+        /// Where it is installed.
+        installation: Installation,
+        /// What it is.
+        reference: Ref
+    }
 }
 
 /// How something is installed.
@@ -210,7 +220,18 @@ pub struct Software {
     pub installed: Vec<Installed>,
     /// Whether none of the sources in use offers it: it is only listed
     /// because it is installed.
-    pub orphan: bool
+    pub orphan: bool,
+    /// Its names and the words to find it by in other languages.
+    pub translated: Vec<String>,
+    /// The ID applications have everywhere (`org.gimp.GIMP`).
+    pub app_id: Option<String>,
+    /// The other IDs it goes by.
+    pub provides: Vec<String>,
+    /// Who offers it as a Flatpak, the best first. Nothing Zoi does is about
+    /// these.
+    pub flatpaks: Vec<Offer>,
+    /// The copies Flatpak installed, which are not among `installed`.
+    pub copies: Vec<OnDisk>
 }
 
 impl Software {
@@ -235,9 +256,52 @@ impl Software {
         !self.installed.is_empty()
     }
 
-    /// The package as Zoi's documentation writes it (`main/btop`).
+    /// Whether only Flatpak has it, not Zoi.
+    #[must_use]
+    pub fn is_flatpak(&self) -> bool {
+        self.source.starts_with(same::PREFIX)
+    }
+
+    /// Whether it is installed, by Zoi or by Flatpak.
+    #[must_use]
+    pub fn is_here(&self) -> bool {
+        self.is_installed() || !self.copies.is_empty()
+    }
+
+    /// Whether it is, or can be, installed in `scope`, by whichever of the
+    /// two.
+    #[must_use]
+    pub fn goes_to(&self, scope: Scope) -> bool {
+        if self.is_here() {
+            self.installed.iter().any(|copy| copy.scope == scope)
+                || self
+                    .copies
+                    .iter()
+                    .any(|c| c.installed.installation.scope() == scope)
+        } else {
+            self.allows(scope)
+                || self
+                    .flatpaks
+                    .iter()
+                    .any(|offer| offer.installation.scope() == scope)
+        }
+    }
+
+    /// What starts it: Zoi's copy, else Flatpak's.
+    #[must_use]
+    pub fn starts(&self) -> Option<&Launch> {
+        self.launch
+            .as_ref()
+            .or_else(|| self.copies.iter().find_map(|c| c.launch.as_ref()))
+    }
+
+    /// The package as Zoi's documentation writes it (`main/btop`), or the ID
+    /// of what only Flatpak has.
     #[must_use]
     pub fn short_source(&self) -> String {
+        if self.is_flatpak() {
+            return self.name.clone();
+        }
         let sub = self
             .source
             .rsplit_once('/')
@@ -444,6 +508,27 @@ pub enum Action {
     },
     /// Anything else Zoi can do.
     Run(Task)
+}
+
+impl Action {
+    /// Whether it names something that only Flatpak has, which Zoi must not
+    /// be asked for.
+    #[must_use]
+    pub fn names_flatpak(&self) -> bool {
+        let is_one = |source: &String| source.starts_with(same::PREFIX);
+        match self {
+            Self::Install { source, .. } | Self::Remove { source, .. } => {
+                is_one(source)
+            }
+            Self::Several { sources, .. } | Self::Update { sources, .. } => {
+                sources.iter().any(is_one)
+            }
+            Self::Run(task) => task.args.iter().any(is_one),
+            Self::Undo { .. } | Self::GoBack { .. } | Self::Refresh { .. } => {
+                false
+            }
+        }
+    }
 }
 
 /// How an action is carried out: what the person chose besides it.

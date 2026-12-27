@@ -24,7 +24,7 @@ use zoi_software_center::app::{
     Dialog, Job, Load, Progress, SoftwareCenter, View
 };
 use zoi_software_center::asks::Asked;
-use zoi_software_center::catalogue::{Catalogue, Filter};
+use zoi_software_center::catalogue::{Catalogue, Filter, Origin};
 use zoi_software_center::config::{Config, Section};
 use zoi_software_center::failure::{Failure, Tried};
 use zoi_software_center::form::Target;
@@ -447,6 +447,48 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     });
     shots.shot("03-apps", wide, |c, window, cx| {
         c.go_top(View::Browse(Kind::App), window, cx);
+    });
+    let pictures = shots.pictures.clone();
+    shots.shot("03b-apps-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go_top(View::Browse(Kind::App), window, cx);
+        c.scroll.scroll_to_bottom();
+    });
+    let pictures = shots.pictures.clone();
+    shots.shot("03c-apps-only-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go_top(View::Browse(Kind::App), window, cx);
+        c.filter.from = Some(Origin::Flatpak);
+    });
+    for (name, source) in [
+        ("02g-details-flatpak", "flatpak:org.example.Blanket"),
+        ("02h-details-flatpak-installed", "flatpak:org.example.Local"),
+        (
+            "02i-details-flatpak-unverified",
+            "flatpak:org.example.Tunes"
+        ),
+        ("02j-details-both", "#zoidberg@main/inkscape"),
+        ("02k-details-both-installed", "#zoidberg@main/gimp")
+    ] {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, _, cx| {
+            testing::add_flatpak(c, pictures.as_deref());
+            c.go(View::Details(source.to_string()), cx);
+        });
+    }
+    let pictures = shots.pictures.clone();
+    shots.shot("05b-search-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.search.update(cx, |search, cx| {
+            search.set_value("listen", window, cx);
+        });
+        c.query = "listen".to_string();
+        c.go(View::Search, cx);
+    });
+    let pictures = shots.pictures.clone();
+    shots.shot("06b-installed-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go_top(View::Installed, window, cx);
     });
     shots.shot("04-category", wide, |c, _, cx| {
         c.go(View::Category(Category::Media), cx);

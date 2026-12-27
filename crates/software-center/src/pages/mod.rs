@@ -5,6 +5,7 @@ pub mod chores;
 pub mod details;
 pub mod dialogs;
 pub mod discover;
+pub mod flatpak;
 pub mod history;
 pub mod home;
 pub mod maintenance;
@@ -35,6 +36,7 @@ use zoi_core::progress::Phase;
 use crate::app::{Closing, Load, SoftwareCenter, View};
 use crate::form::Target;
 use crate::model::{Kind, Software};
+use crate::pages::flatpak::remote_of;
 use crate::theme;
 use crate::widgets::{
     self, Look, button, column, heading, icon, icon_button, row, short_link,
@@ -577,8 +579,8 @@ impl SoftwareCenter {
                 }))
                 .into_any_element();
         }
-        if software.is_installed() {
-            return match software.launch.clone() {
+        if software.is_here() {
+            return match software.starts().cloned() {
                 Some(launch) => button(id, "Open", Look::Open)
                     .aria_label(format!("Open {}", software.title))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -592,6 +594,15 @@ impl SoftwareCenter {
                     .child(text("Installed", 13.5, theme::muted_foreground()))
                     .into_any_element()
             };
+        }
+        // Its page says how.
+        if software.is_flatpak() {
+            return button(id, "View", Look::Open)
+                .aria_label(format!("View {}", software.title))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.go(View::Details(source.clone()), cx);
+                }))
+                .into_any_element();
         }
         button(id, "Get", Look::Get)
             .aria_label(format!("Get {}", software.title))
@@ -651,9 +662,29 @@ impl SoftwareCenter {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        text(software.title.clone(), 15.5, theme::strong())
-                            .font_weight(theme::medium())
-                            .truncate()
+                        row()
+                            .gap(px(8.))
+                            .items_baseline()
+                            .child(
+                                text(
+                                    software.title.clone(),
+                                    15.5,
+                                    theme::strong()
+                                )
+                                .font_weight(theme::medium())
+                                .min_w_0()
+                                .truncate()
+                            )
+                            .when(software.is_flatpak(), |r| {
+                                r.child(
+                                    text(
+                                        remote_of(software),
+                                        12.5,
+                                        theme::muted_foreground()
+                                    )
+                                    .flex_shrink_0()
+                                )
+                            })
                     )
                     .child(
                         text(

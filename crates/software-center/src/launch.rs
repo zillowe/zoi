@@ -97,7 +97,7 @@ pub fn command(text: &str) -> Option<Vec<String>> {
 
 /// Whether a desktop entry is not one to open: hidden from menus, or for a
 /// program that needs a terminal.
-fn is_hidden(text: &str) -> bool {
+pub(crate) fn is_hidden(text: &str) -> bool {
     text.lines()
         .map(str::trim)
         .take_while(|l| !l.starts_with("[Desktop Action"))
@@ -106,6 +106,19 @@ fn is_hidden(text: &str) -> bool {
             matches!(key.trim(), "Terminal" | "NoDisplay" | "Hidden")
                 && value.trim() == "true"
         })
+}
+
+/// What a desktop entry has for `key`, not translated.
+pub(crate) fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .find(|(name, _)| name.trim() == key)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
 }
 
 /// The program `name` on `PATH`.
@@ -126,7 +139,8 @@ pub fn is_ready(launch: &Launch) -> bool {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .is_some_and(|text| !is_hidden(&text)),
         Launch::Bundle(path) => path.is_dir(),
-        Launch::Program(name) => program(name).is_some()
+        Launch::Program(name) => program(name).is_some(),
+        Launch::Flatpak { program, .. } => program.is_file()
     }
 }
 
@@ -150,6 +164,18 @@ fn words(launch: &Launch) -> Result<Vec<OsString>> {
             };
             vec![path.into()]
         }
+        Launch::Flatpak {
+            program,
+            installation,
+            reference
+        } => vec![
+            program.into(),
+            "run".into(),
+            installation.option().into(),
+            format!("--arch={}", reference.arch).into(),
+            format!("--branch={}", reference.branch).into(),
+            reference.id.clone().into(),
+        ]
     })
 }
 
@@ -213,6 +239,40 @@ mod tests {
             ["/usr/bin/open", "/Applications/Draw.app"].map(OsString::from)
         );
         assert!(words(&Launch::Program("../draw".into())).is_err());
+    }
+
+    #[test]
+    fn a_flatpak_is_started_as_the_copy_it_is() {
+        let flatpak = Launch::Flatpak {
+            program: "/usr/bin/flatpak".into(),
+            installation: crate::flatpak::Installation::User,
+            reference: crate::flatpak::Ref::parse(
+                "app/org.example.Draw/x86_64/beta"
+            )
+            .expect("a ref")
+        };
+        assert_eq!(
+            words(&flatpak).expect("words"),
+            [
+                "/usr/bin/flatpak",
+                "run",
+                "--user",
+                "--arch=x86_64",
+                "--branch=beta",
+                "org.example.Draw"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn an_entry_says_its_name() {
+        let entry = "[Desktop Entry]\nName[de]=Malen\nName = \
+                     Draw\nIcon=\n[Desktop Action new]\nName=New\nComment=No\n";
+        assert_eq!(value(entry, "Name"), Some("Draw"));
+        assert_eq!(value(entry, "Icon"), None);
+        assert_eq!(value(entry, "Comment"), None);
+        assert_eq!(value("", "Name"), None);
     }
 
     #[test]

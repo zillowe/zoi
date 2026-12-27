@@ -12,9 +12,10 @@ use napled::prelude::{Button, Checkbox, Spinner, Toggle};
 use zoi_core::types::Scope;
 
 use crate::app::{Load, PAGE, SoftwareCenter, View};
-use crate::catalogue::{Filter, List, Order};
+use crate::catalogue::{Filter, List, Order, Origin};
 use crate::look::{Holder, Holders};
 use crate::model::{Kind, Software};
+use crate::pages::flatpak::remote_of;
 use crate::pages::{empty, loading, page_title, sources};
 use crate::theme;
 use crate::widgets::{
@@ -25,16 +26,11 @@ use crate::zoi::whole_package;
 
 /// Where `software` can go, or is.
 fn place_of(software: &Software) -> (IconName, &'static str) {
-    let scopes: Vec<Scope> = if software.is_installed() {
-        software.installed.iter().map(|i| i.scope).collect()
-    } else {
-        software.offered_scopes()
-    };
     match (
-        scopes.contains(&Scope::User),
-        scopes.contains(&Scope::System)
+        software.goes_to(Scope::User),
+        software.goes_to(Scope::System)
     ) {
-        (true, true) if software.is_installed() => {
+        (true, true) if software.is_here() => {
             (IconName::Users, "System and user")
         }
         (true, true) => (IconName::User, "System or user"),
@@ -44,7 +40,7 @@ fn place_of(software: &Software) -> (IconName, &'static str) {
 }
 
 /// `scope` with its icon, small.
-pub fn scope_tag(name: IconName, label: &'static str) -> AnyElement {
+pub fn scope_tag(name: IconName, label: impl Into<SharedString>) -> AnyElement {
     row()
         .gap(px(6.))
         .flex_shrink_0()
@@ -141,6 +137,9 @@ impl SoftwareCenter {
             .when(software.orphan, |r| {
                 r.child(scope_tag(IconName::Unlink, "From no source"))
             })
+            .when(software.is_flatpak(), |r| {
+                r.child(scope_tag(IconName::Blocks, remote_of(software)))
+            })
             .child(scope_tag(place, label))
             // While some are chosen, only that is done here.
             .when(ticked.is_none(), |r| {
@@ -203,6 +202,37 @@ impl SoftwareCenter {
                 }))
                 .into_any_element(),
         ]
+    }
+
+    /// The choice of where software is from, once Flatpak has any.
+    fn render_origins(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.catalogue.ready()?.has_flatpaks() {
+            return None;
+        }
+        let of = |from| Filter {
+            from,
+            ..self.filter
+        };
+        Some(
+            row()
+                .mb(px(16.))
+                .child(pills([
+                    self.filter_pill("from-all", "Every source", of(None), cx),
+                    self.filter_pill(
+                        "from-zoi",
+                        "Zoi",
+                        of(Some(Origin::Zoi)),
+                        cx
+                    ),
+                    self.filter_pill(
+                        "from-flatpak",
+                        "Flatpak",
+                        of(Some(Origin::Flatpak)),
+                        cx
+                    )
+                ]))
+                .into_any_element()
+        )
     }
 
     /// The choices above a list.
@@ -355,6 +385,7 @@ impl SoftwareCenter {
         };
         column()
             .children(title)
+            .children(self.render_origins(cx))
             .child(self.render_filters(cx))
             .children(self.render_terminal_hint(cx))
             .child(content)

@@ -6,17 +6,60 @@ use std::collections::{HashMap, VecDeque};
 
 use zoi_system::edit::same_package;
 
+use crate::flatpak::same;
 use crate::model::{Category, Kind, Software};
 
 /// How many lists a catalogue remembers: the front page has two, and one is
 /// what the user looks at next.
 const LISTS: usize = 4;
 
+/// What a search looks at of one piece of software, in lower case: made once,
+/// as thousands are searched with every key that is pressed.
+#[derive(Debug, Clone, Default)]
+struct Words {
+    /// The name people see.
+    title: String,
+    /// The package's name.
+    name: String,
+    /// One line about it.
+    summary: String,
+    /// The applications in it.
+    apps: Vec<String>,
+    /// Words to find it by.
+    tags: Vec<String>,
+    /// Those and its names in other languages.
+    translated: Vec<String>,
+    /// All about it.
+    description: String
+}
+
+impl Words {
+    /// Those of `software`.
+    fn of(software: &Software) -> Self {
+        let all = |words: &[String]| {
+            words.iter().map(|word| word.to_lowercase()).collect()
+        };
+        Self {
+            title: software.title.to_lowercase(),
+            name: software.name.to_lowercase(),
+            summary: software.summary.to_lowercase(),
+            apps: all(&software.apps),
+            tags: all(&software.tags),
+            translated: all(&software.translated),
+            description: software.description.to_lowercase()
+        }
+    }
+}
+
 /// Everything on offer.
 #[derive(Debug, Clone, Default)]
 pub struct Catalogue {
     /// The software, by title.
     software: Vec<Software>,
+    /// What a search looks at of each, in the same order.
+    words: Vec<Words>,
+    /// Whether Flatpak has any of it.
+    flatpaks: bool,
     /// Where each source is in `software`.
     by_source: HashMap<String, usize>,
     /// The lists made last, as places in `software`. They stay right for as
@@ -86,6 +129,15 @@ const POPULAR: [&str; 27] = [
     "htop"
 ];
 
+/// Which of the two software is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Zoi's registries.
+    Zoi,
+    /// Flatpak's remotes.
+    Flatpak
+}
+
 /// What a search is limited to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Filter {
@@ -96,7 +148,9 @@ pub struct Filter {
     /// Only what can go in the user's own home.
     pub user_scope: bool,
     /// Only what is installed.
-    pub installed: bool
+    pub installed: bool,
+    /// Only what this one has.
+    pub from: Option<Origin>
 }
 
 impl Filter {
@@ -107,8 +161,19 @@ impl Filter {
                 .category
                 .is_none_or(|c| software.categories.contains(&c))
             && (!self.user_scope
-                || software.allows(zoi_core::types::Scope::User))
-            && (!self.installed || software.is_installed())
+                || software.goes_to(zoi_core::types::Scope::User))
+            && (!self.installed || software.is_here())
+            && self.from.is_none_or(|from| match from {
+                // What is installed is from where that is from.
+                Origin::Zoi if self.installed => software.is_installed(),
+                Origin::Zoi => !software.is_flatpak(),
+                Origin::Flatpak if self.installed => {
+                    !software.copies.is_empty()
+                }
+                Origin::Flatpak => {
+                    !software.flatpaks.is_empty() || !software.copies.is_empty()
+                }
+            })
     }
 }
 
@@ -131,6 +196,18 @@ impl Catalogue {
                     .or_insert(i);
             }
         }
+        // What is a Flatpak too is found by that as well.
+        for (i, one) in software.iter().enumerate() {
+            let ids =
+                one.flatpaks.iter().map(|offer| &offer.reference.id).chain(
+                    one.copies.iter().map(|c| &c.installed.reference.id)
+                );
+            for id in ids {
+                by_source
+                    .entry(format!("{}{id}", same::PREFIX))
+                    .or_insert(i);
+            }
+        }
         let categories = Category::ALL
             .into_iter()
             .filter(|category| {
@@ -138,12 +215,22 @@ impl Catalogue {
             })
             .collect();
         Self {
+            words: software.iter().map(Words::of).collect(),
+            flatpaks: software
+                .iter()
+                .any(|s| !s.flatpaks.is_empty() || !s.copies.is_empty()),
             software,
             by_source,
             lists: RefCell::default(),
             categories,
             today: RefCell::default()
         }
+    }
+
+    /// Whether Flatpak has any of it.
+    #[must_use]
+    pub fn has_flatpaks(&self) -> bool {
+        self.flatpaks
     }
 
     /// Everything, by title.
@@ -165,9 +252,12 @@ impl Catalogue {
     /// part (`zoi:main`), as application catalogues name it.
     #[must_use]
     pub fn named(&self, name: &str) -> Option<&Software> {
-        self.software
-            .iter()
-            .find(|s| s.name == name || s.short_source() == name)
+        self.get(name)
+            .or_else(|| {
+                self.software
+                    .iter()
+                    .find(|s| s.name == name || s.short_source() == name)
+            })
             .or_else(|| {
                 self.software.iter().find(|s| same_package(name, &s.source))
             })
@@ -180,12 +270,13 @@ impl Catalogue {
             })
     }
 
-    /// What passes `filter`, those with an icon first.
+    /// What passes `filter`: what Zoi has first, and there those with an
+    /// icon.
     #[must_use]
     pub fn browse(&self, filter: Filter) -> Vec<&Software> {
         let mut found: Vec<_> =
             self.software.iter().filter(|s| filter.allows(s)).collect();
-        found.sort_by_key(|s| s.icon.is_none());
+        found.sort_by_key(|s| (s.is_flatpak(), s.icon.is_none()));
         found
     }
 
@@ -201,8 +292,9 @@ impl Catalogue {
         let mut found: Vec<(u32, &Software)> = self
             .software
             .iter()
-            .filter(|s| filter.allows(s))
-            .filter_map(|s| score(s, &query, &words).map(|n| (n, s)))
+            .zip(&self.words)
+            .filter(|(s, _)| filter.allows(s))
+            .filter_map(|(s, w)| score(s, w, &query, &words).map(|n| (n, s)))
             .collect();
         found.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
         found.into_iter().map(|(_, s)| s).collect()
@@ -223,14 +315,20 @@ impl Catalogue {
         let mut found = self.search(&list.query, list.filter);
         match list.order {
             Order::Best => {}
-            Order::Kind => found.sort_by_key(|s| s.kind),
+            Order::Kind => found.sort_by_key(|s| (s.is_flatpak(), s.kind)),
             Order::Asked => found.sort_by_key(|s| {
-                (!s.installed.iter().any(|i| i.direct), s.kind)
+                let asked = s.installed.iter().any(|i| i.direct)
+                    || !s.copies.is_empty();
+                (!asked, s.kind)
             }),
             // What says what it is for is more likely to be looked for.
             Order::Popular => found.sort_by_key(|s| {
                 let known = POPULAR.iter().position(|t| *t == s.name);
-                (known.unwrap_or(POPULAR.len()), s.categories.is_empty())
+                (
+                    s.is_flatpak(),
+                    known.unwrap_or(POPULAR.len()),
+                    s.categories.is_empty()
+                )
             })
         }
         let places = found
@@ -275,21 +373,23 @@ impl Catalogue {
     /// changes every round. The same day gives everyone the same one.
     ///
     /// `only` limits it to the packages it names, when it names any that are
-    /// on offer with a screenshot.
+    /// on offer with a screenshot. What only Flatpak has is featured when it
+    /// is named (`flatpak:org.gimp.GIMP`).
     #[must_use]
     pub fn featured(&self, day: u64, only: &[String]) -> Option<&Software> {
+        let is_named = |s: &Software| {
+            only.iter().any(|n| {
+                *n == s.name || *n == s.short_source() || *n == s.source
+            })
+        };
         let shown: Vec<_> = self
             .software
             .iter()
             .filter(|s| !s.screenshots.is_empty())
+            .filter(|s| !s.is_flatpak() || is_named(s))
             .collect();
-        let named: Vec<_> = shown
-            .iter()
-            .copied()
-            .filter(|s| {
-                only.iter().any(|n| *n == s.name || *n == s.short_source())
-            })
-            .collect();
+        let named: Vec<_> =
+            shown.iter().copied().filter(|s| is_named(s)).collect();
         let mut candidates = if named.is_empty() { shown } else { named };
         let count = u64::try_from(candidates.len()).ok().filter(|n| *n > 0)?;
         // Two simply take turns.
@@ -320,17 +420,26 @@ fn mix(text: &str, seed: u64) -> u64 {
     hash ^ (hash >> 33)
 }
 
-/// How well `software` fits the search, or `None` when a word is nowhere
-/// in it.
-fn score(software: &Software, query: &str, words: &[&str]) -> Option<u32> {
-    let title = software.title.to_lowercase();
-    let name = software.name.to_lowercase();
-    let summary = software.summary.to_lowercase();
-    let apps: Vec<String> =
-        software.apps.iter().map(|app| app.to_lowercase()).collect();
+/// How well `software`, with its `words`, fits the search, or `None` when a
+/// word is nowhere in it.
+fn score(
+    software: &Software,
+    words: &Words,
+    query: &str,
+    wanted: &[&str]
+) -> Option<u32> {
+    let Words {
+        title,
+        name,
+        summary,
+        apps,
+        tags,
+        translated,
+        description
+    } = words;
     let mut total = 0;
-    for word in words {
-        total += if name == *word || title == *word {
+    for word in wanted {
+        total += if name == word || title == word {
             60
         } else if name.starts_with(word)
             || title.starts_with(word)
@@ -339,22 +448,20 @@ fn score(software: &Software, query: &str, words: &[&str]) -> Option<u32> {
                 .any(|a| a.split_whitespace().any(|w| w == *word))
         {
             40
+        } else if translated.iter().any(|t| t == word) {
+            30
         } else if name.contains(word)
             || title.contains(word)
             || apps.iter().any(|app| app.contains(word))
         {
             25
-        } else if software.tags.iter().any(|t| t.eq_ignore_ascii_case(word)) {
+        } else if tags.iter().any(|t| t == word) {
             18
         } else if summary.contains(word) {
             14
-        } else if software
-            .tags
-            .iter()
-            .any(|t| t.to_lowercase().contains(word))
-        {
+        } else if tags.iter().chain(translated).any(|t| t.contains(word)) {
             10
-        } else if software.description.to_lowercase().contains(word) {
+        } else if description.contains(word) {
             4
         } else {
             return None;
@@ -362,6 +469,8 @@ fn score(software: &Software, query: &str, words: &[&str]) -> Option<u32> {
     }
     if name == query || title == query || apps.iter().any(|a| a == query) {
         total += 100;
+    } else if translated.iter().any(|t| t == query) {
+        total += 50;
     } else if summary.contains(query) {
         total += 12;
     }
@@ -370,8 +479,12 @@ fn score(software: &Software, query: &str, words: &[&str]) -> Option<u32> {
         Kind::Tool => 7,
         Kind::Library => 0
     };
-    if software.is_installed() {
+    if software.is_here() {
         total += 2;
+    }
+    // Of two that fit as well, the one Zoi has.
+    if !software.is_flatpak() {
+        total += 1;
     }
     Some(total)
 }
@@ -561,5 +674,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The titles of what `list` gives.
+    fn listed(filter: Filter, order: Order) -> Vec<String> {
+        titles(&testing::merged().list(&List {
+            query: String::new(),
+            filter,
+            order
+        }))
+    }
+
+    #[test]
+    fn what_only_flatpak_has_comes_after_what_zoi_has() {
+        for order in [Order::Best, Order::Kind, Order::Popular] {
+            let catalogue = testing::merged();
+            let found = catalogue.list(&List {
+                query: String::new(),
+                filter: Filter::default(),
+                order
+            });
+            let first = found
+                .iter()
+                .position(|s| s.is_flatpak())
+                .expect("a Flatpak");
+            assert!(found.iter().skip(first).all(|s| s.is_flatpak()));
+        }
+        assert!(!testing::catalogue().has_flatpaks());
+        assert!(testing::merged().has_flatpaks());
+    }
+
+    #[test]
+    fn a_list_can_be_of_one_source() {
+        let of = |from, installed| {
+            let filter = Filter {
+                from: Some(from),
+                installed,
+                ..Filter::default()
+            };
+            listed(filter, Order::Best)
+        };
+        let zoi = of(Origin::Zoi, false);
+        let flatpak = of(Origin::Flatpak, false);
+        // One that both have is in both lists.
+        assert!(zoi.contains(&"Inkscape".to_string()));
+        assert!(flatpak.contains(&"Inkscape".to_string()));
+        assert!(!zoi.contains(&"Blanket".to_string()));
+        assert!(!flatpak.contains(&"Kate".to_string()));
+        let installed = of(Origin::Flatpak, true);
+        assert!(installed.contains(&"Local".to_string()));
+        assert!(!installed.contains(&"Inkscape".to_string()));
+    }
+
+    #[test]
+    fn a_flatpak_is_found_by_its_id_and_in_other_languages() {
+        let catalogue = testing::merged();
+        for query in
+            ["org.example.Blanket", "geräusche", "Hintergrundgeräusche"]
+        {
+            let found = catalogue.search(query, Filter::default());
+            let first = found.first().map(|s| s.title.as_str());
+            assert_eq!(first, Some("Blanket"), "{query}");
+        }
+        // One that Zoi has too is one entry, by either name.
+        let both = catalogue.get("flatpak:org.example.inkscape");
+        assert_eq!(both.map(|s| s.name.as_str()), Some("inkscape"));
+        assert_eq!(catalogue.search("inkscape", Filter::default()).len(), 1);
+    }
+
+    #[test]
+    fn a_flatpak_is_only_featured_when_it_is_named() {
+        let catalogue = testing::merged();
+        for day in 0..60 {
+            let featured = catalogue.featured(day, &[]).expect("one");
+            assert!(!featured.is_flatpak(), "{}", featured.title);
+        }
+        let only = ["flatpak:org.example.Blanket".to_string()];
+        let featured = catalogue.featured(3, &only).expect("one");
+        assert_eq!(featured.title, "Blanket");
+    }
+
+    /// The limit is generous: what it is there for is a search that does
+    /// work for each of them again and again.
+    #[test]
+    fn thousands_of_flatpaks_do_not_slow_a_search() {
+        let known = testing::many_flatpaks(3500);
+        let software = same::merge(testing::software(None), &known);
+        assert!(software.len() > 3500);
+        let catalogue = Catalogue::new(software);
+        let start = std::time::Instant::now();
+        for key in 1..="application 34".len() {
+            let query = "application 34".get(..key).unwrap_or_default();
+            let found = catalogue.search(query, Filter::default());
+            assert!(found.len() > 30, "{query}");
+        }
+        let took = start.elapsed();
+        assert!(took.as_secs() < 5, "{took:?} for 14 keys");
     }
 }

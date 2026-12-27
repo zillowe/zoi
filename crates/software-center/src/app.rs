@@ -21,6 +21,7 @@ use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
+use crate::flatpak::{Known, same};
 use crate::form::{self, Drafts, Field, Takes, Target};
 use crate::inside::{self, Inside};
 use crate::look::{Holders, Manual};
@@ -382,6 +383,12 @@ pub struct SoftwareCenter {
     pub settings: Settings,
     /// What is on offer.
     pub catalogue: Load<Catalogue>,
+    /// What of it Zoi has. Everything Zoi is asked is about this.
+    own: Arc<Vec<Software>>,
+    /// What Flatpak has, as far as it is known yet.
+    pub flatpak: Arc<Known>,
+    /// Whether Flatpak has been looked at.
+    flatpak_read: bool,
     /// Where it comes from.
     pub sources: Vec<Source>,
     /// The extensions of Zoi on offer.
@@ -406,6 +413,8 @@ pub struct SoftwareCenter {
     pub checking: bool,
     /// How often everything was read, to tell the last time apart.
     round: usize,
+    /// How often Flatpak was looked at.
+    flatpak_round: usize,
     /// What was changed.
     pub history: Load<Vec<Change>>,
     /// The pictures.
@@ -524,6 +533,9 @@ impl SoftwareCenter {
             options,
             settings,
             catalogue: Load::Loading,
+            own: Arc::default(),
+            flatpak: Arc::default(),
+            flatpak_read: false,
             sources: Vec::new(),
             extensions: Vec::new(),
             updates: Load::Loading,
@@ -536,6 +548,7 @@ impl SoftwareCenter {
             zoi_checked: false,
             checking: false,
             round: 0,
+            flatpak_round: 0,
             history: Load::Loading,
             pictures,
             view: View::Discover,
@@ -659,13 +672,22 @@ impl SoftwareCenter {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(WATCH).await;
-                let now = cx
-                    .background_spawn(async move { zoi::last_changes() })
+                let Ok(flatpak) =
+                    this.update(cx, |this, _| Arc::clone(&this.flatpak))
+                else {
+                    return;
+                };
+                let (now, is_old) = cx
+                    .background_spawn(async move {
+                        (zoi::last_changes(), flatpak.is_old())
+                    })
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     // After a job of its own it reads everything anyway.
                     if this.jobs.is_empty() && this.seen != now {
                         this.reload(cx);
+                    } else if this.jobs.is_empty() && is_old {
+                        this.look_at_flatpak(cx);
                     }
                 });
                 if alive.is_err() {
@@ -719,6 +741,7 @@ impl SoftwareCenter {
         self.pictures.update(cx, |pictures, _| pictures.retry());
         self.look_for_zoi(cx);
         self.look_after(cx);
+        self.look_at_flatpak(cx);
         let cache = self.options.cache.clone();
         cx.spawn(async move |this, cx| {
             let (read, personal, reads) = cx
@@ -745,13 +768,11 @@ impl SoftwareCenter {
                 // Not before: the packages can be shown without them.
                 this.fetch_catalogues(cx);
                 cx.notify();
-                let known = this.catalogue.ready();
-                Some(known.map(|c| c.all().to_vec()).unwrap_or_default())
+                Some(Arc::clone(&this.own))
             });
             let Ok(Some(software)) = software else {
                 return;
             };
-            let software = Arc::new(software);
             let named = Arc::clone(&software);
             let history = cx
                 .background_spawn(async move { zoi::history(&named) })
@@ -811,18 +832,81 @@ impl SoftwareCenter {
         .detach();
     }
 
+    /// Reads what Flatpak has, apart from everything of Zoi's: neither waits
+    /// for the other. What is on this computer comes first; what only the
+    /// remotes know can take a while.
+    fn look_at_flatpak(&mut self, cx: &mut Context<Self>) {
+        self.flatpak_round += 1;
+        let round = self.flatpak_round;
+        let cache = self.options.cache.join("flatpak");
+        cx.spawn(async move |this, cx| {
+            let from = cache.clone();
+            let known =
+                cx.background_spawn(async move { Known::read(&from) }).await;
+            let first = this.update(cx, |this, cx| {
+                if this.flatpak_round != round {
+                    return None;
+                }
+                // The sizes known before are better than none.
+                let details = this.flatpak.details.clone();
+                let known = Arc::new(Known { details, ..known });
+                this.learn_flatpak(Arc::clone(&known));
+                cx.notify();
+                Some(known)
+            });
+            let Ok(Some(first)) = first else {
+                return;
+            };
+            if first.found.ready().is_none() {
+                return;
+            }
+            let known = Known::clone(&first);
+            let known = cx
+                .background_spawn(async move { known.asked(&cache) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.flatpak_round == round && known != *first {
+                    this.learn_flatpak(Arc::new(known));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Takes in what Zoi knows.
     pub fn learn(&mut self, knowledge: Knowledge) {
         self.sources = knowledge.sources;
         self.extensions = knowledge.extensions;
-        let catalogue = Catalogue::new(knowledge.software);
-        if let Some(source) = self
+        self.own = Arc::new(knowledge.software);
+        self.list_all();
+    }
+
+    /// Takes in what Flatpak has.
+    pub fn learn_flatpak(&mut self, known: Arc<Known>) {
+        self.flatpak = known;
+        self.flatpak_read = true;
+        // What Zoi has is not known yet otherwise.
+        if self.catalogue.ready().is_some() {
+            self.list_all();
+        }
+    }
+
+    /// Makes one catalogue of what Zoi and Flatpak have.
+    fn list_all(&mut self) {
+        let software = same::merge(self.own.to_vec(), &self.flatpak);
+        let catalogue = Catalogue::new(software);
+        let found = self
             .wanted
-            .take()
-            .and_then(|name| catalogue.named(&name).map(|s| s.source.clone()))
-        {
+            .as_ref()
+            .and_then(|name| catalogue.named(name).map(|s| s.source.clone()));
+        if let Some(source) = found {
+            self.wanted = None;
             let from = std::mem::replace(&mut self.view, View::Details(source));
             self.back.push(from);
+        } else if self.flatpak_read {
+            // Neither has it.
+            self.wanted = None;
         }
         self.catalogue = Load::Ready(catalogue);
     }
@@ -950,8 +1034,9 @@ impl SoftwareCenter {
         let View::Details(source) = &self.view else {
             return;
         };
-        let Some(software) =
-            self.software(source).filter(|_| self.options.live)
+        let Some(software) = self
+            .software(source)
+            .filter(|s| self.options.live && !s.is_flatpak())
         else {
             return;
         };

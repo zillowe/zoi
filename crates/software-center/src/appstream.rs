@@ -115,9 +115,36 @@ pub fn read_flatpaks(path: &Path, icons: &Path) -> Result<Vec<Component>> {
         .with_context(|| format!("reading {}", path.display()))
 }
 
+/// Reads what the application `id` says of itself in the compressed `path`
+/// among its own files, with its icons in `icons`; `None` when it is not
+/// there.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or is not a catalogue.
+pub fn read_installed(
+    path: &Path,
+    icons: &Path,
+    id: &str
+) -> Result<Option<Component>> {
+    let unpacked = GzDecoder::new(fs::File::open(path)?).take(4 * MAX_PIECE);
+    let all = components(std::io::BufReader::new(unpacked), icons)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(all
+        .into_iter()
+        .find(|one| one.id.strip_suffix(".desktop").unwrap_or(&one.id) == id))
+}
+
+/// Those of [`components`] that Flatpak installs.
+fn flatpaks(catalogue: impl BufRead, icons: &Path) -> Result<Vec<Component>> {
+    let mut found = components(catalogue, icons)?;
+    found.retain(|component| component.flatpak.is_some());
+    Ok(found)
+}
+
 /// Reads a catalogue piece by piece: Flathub's has 54 MB, of which only one
 /// component at a time is kept. One that cannot be read is left out.
-fn flatpaks(
+fn components(
     mut catalogue: impl BufRead,
     icons: &Path
 ) -> Result<Vec<Component>> {
@@ -142,7 +169,7 @@ fn flatpaks(
             piece.clear();
         } else if piece.ends_with(END) {
             if !std::mem::take(&mut too_large) {
-                found.extend(one_flatpak(&piece, icons, base.as_deref()));
+                found.extend(one_component(&piece, icons, base.as_deref()));
             }
             piece.clear();
         } else if piece.len() as u64 > MAX_PIECE {
@@ -163,9 +190,8 @@ fn header(piece: &[u8]) -> Option<&str> {
         .filter(|tag| tag.starts_with("<components") && tag.ends_with('>'))
 }
 
-/// Reads the component that `piece` ends with; `None` when Flatpak does not
-/// install it.
-fn one_flatpak(
+/// Reads the component that `piece` ends with.
+fn one_component(
     piece: &[u8],
     icons: &Path,
     media: Option<&str>
@@ -174,7 +200,6 @@ fn one_flatpak(
     let document =
         Document::parse(text.get(text.find("<component")?..)?).ok()?;
     component(document.root_element(), icons, media)
-        .filter(|component| component.flatpak.is_some())
 }
 
 /// Where the pictures of the catalogue `root` are that it names without an

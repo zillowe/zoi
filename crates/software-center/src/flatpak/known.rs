@@ -1,0 +1,446 @@
+//! Everything the window knows of Flatpak, by application.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::SystemTime;
+
+use super::index::{Details, Offering};
+use super::{Flatpak, Found, Installation, Installed, Ref, Remote, State};
+use crate::appstream::{self, Component};
+use crate::launch::{is_hidden, value};
+use crate::model::{Launch, Picture};
+
+/// Where the real Flathub is. What it says of who makes an application counts
+/// only from there: anyone can call a remote `flathub`.
+const FLATHUB: &str = "https://dl.flathub.org/repo";
+
+/// An application as a remote offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// What it is installed by.
+    pub reference: Ref,
+    /// The remote.
+    pub remote: String,
+    /// The remote's name for people.
+    pub title: String,
+    /// The installation the remote is set up for.
+    pub installation: Installation,
+    /// Its version.
+    pub version: Option<String>,
+    /// Its SPDX licence expression.
+    pub license: Option<String>,
+    /// Whether Flathub checked that it comes from who makes it; `None` for
+    /// other remotes.
+    pub verified: Option<bool>,
+    /// Its size, runtime and whether it has ended, once that is known.
+    pub details: Option<Details>
+}
+
+/// An installed application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnDisk {
+    /// What it is and where.
+    pub installed: Installed,
+    /// The name for people of the remote it is from; `None` when that is
+    /// gone, or was only set up for a file.
+    pub from: Option<String>,
+    /// Its version, as its own files say.
+    pub version: Option<String>,
+    /// What its own files say of it, for one that no remote offers.
+    pub about: Component,
+    /// What starts it, when it is in the menu.
+    pub launch: Option<Launch>
+}
+
+/// An application, wherever it is from.
+#[derive(Debug, Clone)]
+pub struct App<'a> {
+    /// Its ID.
+    pub id: &'a str,
+    /// What it says of itself.
+    pub about: Cow<'a, Component>,
+    /// Who offers it, the best first.
+    pub offers: Vec<Offer>,
+    /// Where it is installed.
+    pub copies: Vec<OnDisk>
+}
+
+/// All of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Known {
+    /// Flatpak itself.
+    pub found: Found,
+    /// Its remotes and what is installed.
+    pub state: State,
+    /// What the remotes offer.
+    pub offerings: Vec<Offering>,
+    /// What each remote says of what it offers besides.
+    pub details: HashMap<(Installation, String), HashMap<Ref, Details>>,
+    /// The installed applications.
+    pub on_disk: Vec<OnDisk>,
+    /// What could not be read, with the reason.
+    pub unread: Vec<String>,
+    /// When something had last been changed as it was read.
+    pub changed: Vec<Option<SystemTime>>
+}
+
+impl Remote {
+    /// Whether it is Flathub itself.
+    #[must_use]
+    pub fn is_flathub(&self) -> bool {
+        self.signed && self.url.trim_end_matches('/') == FLATHUB
+    }
+}
+
+impl Flatpak {
+    /// When something was last changed in each installation.
+    #[must_use]
+    pub fn last_changes(&self) -> Vec<Option<SystemTime>> {
+        self.installations()
+            .map(|one| {
+                let file = self.dir(one)?.join(".changed");
+                fs::metadata(file).ok()?.modified().ok()
+            })
+            .collect()
+    }
+
+    /// Everything that is on this computer, with the catalogues that Flatpak
+    /// has already. Nothing is fetched for it.
+    #[must_use]
+    pub fn known(self, cache: &Path) -> Known {
+        let changed = self.last_changes();
+        let state = self.read();
+        let (offerings, mut unread) = self.offerings(&state.remotes, cache);
+        unread.extend(state.unread.iter().cloned());
+        let on_disk = state
+            .installed
+            .iter()
+            .filter(|one| one.reference.app)
+            .map(|one| self.on_disk(one, &state.remotes))
+            .collect();
+        Known {
+            found: Found::Ready(self),
+            state,
+            offerings,
+            details: HashMap::new(),
+            on_disk,
+            unread,
+            changed
+        }
+    }
+
+    /// What the files of `installed` say.
+    fn on_disk(&self, installed: &Installed, remotes: &[Remote]) -> OnDisk {
+        let reference = &installed.reference;
+        let id = &reference.id;
+        let from = remotes
+            .iter()
+            .find(|r| {
+                r.installation == installed.installation
+                    && r.name == installed.origin
+                    && !r.hidden
+            })
+            .map(|r| r.title.clone());
+        let files = self.dir(&installed.installation).map(|dir| {
+            dir.join("app")
+                .join(id)
+                .join(&reference.arch)
+                .join(&reference.branch)
+                .join("active")
+        });
+        let mut about = None;
+        let mut entry = None;
+        if let Some(files) = files {
+            let info = files.join("files/share/app-info");
+            about = appstream::read_installed(
+                &info.join(format!("xmls/{id}.xml.gz")),
+                &info.join("icons/flatpak"),
+                id
+            )
+            .ok()
+            .flatten();
+            let shared = files.join("export/share");
+            entry = fs::read_to_string(
+                shared.join(format!("applications/{id}.desktop"))
+            )
+            .ok();
+            let about = about.get_or_insert_with(|| {
+                described_by(id, entry.as_deref().unwrap_or_default())
+            });
+            if about.icon.is_none() {
+                about.icon = ["128x128", "256x256", "512x512", "64x64"]
+                    .iter()
+                    .map(|size| {
+                        shared
+                            .join(format!("icons/hicolor/{size}/apps/{id}.png"))
+                    })
+                    .find(|path| path.is_file())
+                    .map(Picture::File);
+            }
+        }
+        let about = about.unwrap_or_else(|| described_by(id, ""));
+        OnDisk {
+            installed: installed.clone(),
+            from,
+            version: about.version.clone(),
+            about,
+            launch: entry.filter(|text| !is_hidden(text)).map(|_| {
+                Launch::Flatpak {
+                    program: self.program().to_path_buf(),
+                    installation: installed.installation.clone(),
+                    reference: reference.clone()
+                }
+            })
+        }
+    }
+}
+
+/// What a desktop entry says of the application `id`, which may have none.
+fn described_by(id: &str, entry: &str) -> Component {
+    let last = id.rsplit('.').next().unwrap_or(id);
+    Component {
+        id: id.to_string(),
+        title: value(entry, "Name").unwrap_or(last).to_string(),
+        summary: value(entry, "Comment").unwrap_or_default().to_string(),
+        graphical: value(entry, "Terminal") != Some("true"),
+        ..Component::default()
+    }
+}
+
+impl Known {
+    /// Reads what is on this computer: see [`Flatpak::known`].
+    #[must_use]
+    pub fn read(cache: &Path) -> Self {
+        match super::find() {
+            Found::Ready(flatpak) => flatpak.known(cache),
+            found => Self {
+                found,
+                ..Self::default()
+            }
+        }
+    }
+
+    /// Whether something was changed since, such as in a terminal.
+    #[must_use]
+    pub fn is_old(&self) -> bool {
+        self.found
+            .ready()
+            .is_some_and(|flatpak| flatpak.last_changes() != self.changed)
+    }
+
+    /// It, with newer catalogues and what only the remotes know. That can
+    /// take minutes on a bad network.
+    #[must_use]
+    pub fn asked(mut self, cache: &Path) -> Self {
+        let Found::Ready(flatpak) = &self.found else {
+            return self;
+        };
+        let remotes = &self.state.remotes;
+        let failed = flatpak.refresh(remotes, cache, SystemTime::now());
+        let (offerings, mut unread) = flatpak.offerings(remotes, cache);
+        unread.extend(self.state.unread.iter().cloned());
+        unread.extend(failed);
+        for remote in remotes.iter().filter(|r| r.enabled && !r.hidden) {
+            match flatpak.details(remote) {
+                Ok(details) => {
+                    let key =
+                        (remote.installation.clone(), remote.name.clone());
+                    self.details.insert(key, details);
+                }
+                Err(e) => unread.push(format!("{}: {e:#}", remote.title))
+            }
+        }
+        self.offerings = offerings;
+        self.unread = unread;
+        self
+    }
+
+    /// The applications on offer and those installed, by ID.
+    #[must_use]
+    pub fn apps(&self) -> Vec<App<'_>> {
+        let mut apps: Vec<App<'_>> = Vec::new();
+        let mut by_id: HashMap<&str, usize> = HashMap::new();
+        let mut offerings: Vec<(&Offering, Option<&Remote>)> = self
+            .offerings
+            .iter()
+            .map(|one| {
+                let remote = self.state.remotes.iter().find(|r| {
+                    r.name == one.remote && r.installation == one.installation
+                });
+                (one, remote)
+            })
+            .collect();
+        offerings.sort_by_key(|(_, r)| !r.is_some_and(Remote::is_flathub));
+        for (offering, remote) in offerings {
+            let key = (offering.installation.clone(), offering.remote.clone());
+            let details = self.details.get(&key);
+            for about in offering.apps.iter() {
+                let Some(reference) = about
+                    .flatpak
+                    .as_deref()
+                    .and_then(Ref::parse)
+                    .filter(|r| r.app)
+                else {
+                    continue;
+                };
+                let offer = Offer {
+                    details: details
+                        .and_then(|all| all.get(&reference))
+                        .cloned(),
+                    remote: offering.remote.clone(),
+                    title: remote.map_or_else(
+                        || offering.remote.clone(),
+                        |r| r.title.clone()
+                    ),
+                    installation: offering.installation.clone(),
+                    version: about.version.clone(),
+                    license: about.license.clone(),
+                    verified: remote
+                        .is_some_and(Remote::is_flathub)
+                        .then_some(about.verified),
+                    reference
+                };
+                let id = about
+                    .flatpak
+                    .as_deref()
+                    .and_then(|r| r.split('/').nth(1))
+                    .unwrap_or_default();
+                if let Some(app) =
+                    by_id.get(id).and_then(|index| apps.get_mut(*index))
+                {
+                    app.offers.push(offer);
+                    continue;
+                }
+                by_id.insert(id, apps.len());
+                apps.push(App {
+                    id,
+                    about: Cow::Borrowed(about),
+                    offers: vec![offer],
+                    copies: Vec::new()
+                });
+            }
+        }
+        for copy in &self.on_disk {
+            let id = copy.installed.reference.id.as_str();
+            let index = *by_id.entry(id).or_insert_with(|| {
+                apps.push(App {
+                    id,
+                    about: Cow::Borrowed(&copy.about),
+                    offers: Vec::new(),
+                    copies: Vec::new()
+                });
+                apps.len() - 1
+            });
+            if let Some(app) = apps.get_mut(index) {
+                app.copies.push(copy.clone());
+            }
+        }
+        for app in &mut apps {
+            // Previews after what is meant for everyone.
+            app.offers.sort_by_key(|o| o.reference.branch != "stable");
+        }
+        apps
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::testing::fake::Fake;
+
+    /// The directory with the files of Builder, which is for everyone.
+    fn builder(fake: &Fake) -> std::path::PathBuf {
+        fake.system()
+            .join("app/org.gnome.Builder/x86_64/stable/active")
+    }
+
+    #[test]
+    fn an_app_that_no_remote_offers_says_what_it_is_itself() {
+        let fake = Fake::new();
+        let shared = builder(&fake).join("export/share");
+        fs::create_dir_all(shared.join("applications")).expect("a directory");
+        fs::create_dir_all(shared.join("icons/hicolor/128x128/apps"))
+            .expect("a directory");
+        fs::write(
+            shared.join("applications/org.gnome.Builder.desktop"),
+            "[Desktop Entry]\nName=Builder\nName[de]=Bauer\nComment=Make \
+             applications\nExec=flatpak run org.gnome.Builder\n"
+        )
+        .expect("an entry");
+        let icon =
+            shared.join("icons/hicolor/128x128/apps/org.gnome.Builder.png");
+        fs::write(&icon, "").expect("an icon");
+        let known = fake.flatpak().known(&fake.path().join("cache"));
+        let apps = known.apps();
+        let ids: Vec<&str> = apps.iter().map(|app| app.id).collect();
+        assert_eq!(
+            ids,
+            ["org.example.Local", "org.gimp.GIMP", "org.gnome.Builder"]
+        );
+        let builder = apps.get(2).expect("builder");
+        assert_eq!(builder.about.title, "Builder");
+        assert_eq!(builder.about.summary, "Make applications");
+        assert_eq!(builder.about.icon, Some(Picture::File(icon)));
+        let copy = builder.copies.first().expect("a copy");
+        assert_eq!(copy.from.as_deref(), Some("Flathub"));
+        assert!(matches!(copy.launch, Some(Launch::Flatpak { .. })));
+        // Nothing at all is known of this one.
+        let local = apps.first().expect("local");
+        assert_eq!(local.about.title, "Local");
+        let copy = local.copies.first().expect("a copy");
+        assert_eq!((&copy.from, &copy.launch), (&None, &None));
+    }
+
+    #[test]
+    fn an_app_of_two_remotes_is_one_with_flathub_first() {
+        let fake = Fake::new();
+        let app = |title: &str, more: &str| {
+            format!(
+                "<component \
+                 type=\"desktop-application\"><id>org.gimp.GIMP</\
+                 id><name>{title}</name>{more}<bundle \
+                 type=\"flatpak\">app/org.gimp.GIMP/x86_64/stable</bundle></\
+                 component>"
+            )
+        };
+        let verified = "<custom><value \
+                        key=\"flathub::verification::verified\">true</value></\
+                        custom>";
+        fake.catalogue("fedora", "one", &app("Fedora's", verified));
+        fake.catalogue("flathub", "two", &app("GIMP", verified));
+        let known = fake
+            .flatpak()
+            .known(&fake.path().join("cache"))
+            .asked(&fake.path().join("cache"));
+        let apps = known.apps();
+        let gimp = apps
+            .iter()
+            .find(|app| app.id == "org.gimp.GIMP")
+            .expect("gimp");
+        assert_eq!(gimp.about.title, "GIMP");
+        let offers: Vec<_> = gimp
+            .offers
+            .iter()
+            .map(|o| (o.title.as_str(), o.verified))
+            .collect();
+        // Only Flathub itself is believed.
+        assert_eq!(
+            offers,
+            [("Flathub", Some(true)), ("Fedora Flatpaks", None)]
+        );
+        assert_eq!(gimp.copies.len(), 1);
+    }
+
+    #[test]
+    fn a_change_from_elsewhere_is_noticed() {
+        let fake = Fake::new();
+        let known = fake.flatpak().known(&fake.path().join("cache"));
+        assert!(!known.is_old());
+        fs::create_dir_all(fake.system()).expect("a directory");
+        fs::write(fake.system().join(".changed"), "").expect("a file");
+        assert!(known.is_old());
+        assert!(!Known::default().is_old());
+    }
+}

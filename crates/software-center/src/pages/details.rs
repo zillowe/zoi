@@ -16,6 +16,7 @@ use zoi_core::utils::shell_quote;
 
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::model::{Action, Kind, Purpose, Software, Task};
+use crate::pages::flatpak::{flatpak_facts, flatpak_origin};
 use crate::pages::terminal::Topic;
 use crate::pages::{empty, loading};
 use crate::theme;
@@ -71,6 +72,9 @@ impl SoftwareCenter {
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
+        if software.is_flatpak() {
+            return Self::flatpak_actions(software, cx);
+        }
         let source = software.source.clone();
         if self.is_busy(&source) {
             return button("working", "Working…", Look::Plain)
@@ -201,7 +205,9 @@ impl SoftwareCenter {
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        let (mark, color, from) = if software.orphan {
+        let (mark, color, from) = if software.is_flatpak() {
+            flatpak_origin(software)
+        } else if software.orphan {
             (
                 IconName::Unlink,
                 theme::muted_foreground(),
@@ -392,6 +398,11 @@ impl SoftwareCenter {
                 ));
             }
         }
+        facts.extend(
+            flatpak_facts(software)
+                .into_iter()
+                .map(|(label, value)| Self::fact(label, plain(value)))
+        );
         if let Some(bytes) = software.download_size {
             facts.push(Self::fact("Download", plain(size(bytes))));
         }
@@ -399,7 +410,12 @@ impl SoftwareCenter {
             facts.push(Self::fact("Size on disk", plain(size(bytes))));
         }
         facts.push(Self::fact("License", plain(license(&software.license))));
-        facts.push(Self::fact("Package", plain(software.short_source())));
+        let named = if software.is_flatpak() {
+            "App ID"
+        } else {
+            "Package"
+        };
+        facts.push(Self::fact(named, plain(software.short_source())));
         if let Some(url) = software.website.clone() {
             facts.push(Self::fact("Website", web("website", "Open", url)));
         }
@@ -419,7 +435,7 @@ impl SoftwareCenter {
             facts.push(Self::fact("Built from", web("recipe", "Recipe", url)));
         }
         // Mostly tools have one; of what is installed it is known.
-        let has_manual = software.kind == Kind::Tool
+        let has_manual = software.kind == Kind::Tool && !software.is_flatpak()
             || self.inside.as_ref().is_some_and(|(source, inside)| {
                 *source == software.source
                     && inside.ready().is_some_and(|inside| {
@@ -450,7 +466,10 @@ impl SoftwareCenter {
 
     /// How to use a tool in a terminal once, without installing it.
     fn try_note(&self, software: &Software) -> Option<AnyElement> {
-        if software.kind != Kind::Tool || software.is_installed() {
+        if software.kind != Kind::Tool
+            || software.is_installed()
+            || software.is_flatpak()
+        {
             return None;
         }
         // Zoi looks for a name in its main registry first.
@@ -477,7 +496,7 @@ impl SoftwareCenter {
         software: &Software,
         cx: &mut Context<Self>
     ) -> Option<AnyElement> {
-        if software.is_installed() {
+        if software.is_installed() || software.is_flatpak() {
             return None;
         }
         let task = tree(&software.title, &software.source);
@@ -587,6 +606,7 @@ impl SoftwareCenter {
                     ))
                     .child(facts)
             )
+            .children(Self::render_flatpaks(&software, cx))
             .children(self.render_installed(&software, cx))
             .into_any_element()
     }
