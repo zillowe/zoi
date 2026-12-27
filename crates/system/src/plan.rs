@@ -17,6 +17,7 @@ use zoi_project::config::PackageSpec;
 use crate::config::{SystemConfig, UserConfig};
 use crate::home::HomeConfig;
 use crate::home::dotfile::Dotfile;
+use crate::home::services::HomeService;
 
 /// The title of the section for packages.
 pub const PACKAGES: &str = "Packages";
@@ -223,6 +224,10 @@ impl Plan {
         );
         plan.push(FILES, declared_dotfiles(&old.dotfiles, &new.dotfiles));
         plan.push(VARIABLES, declared_env(&old.env, &new.env));
+        plan.push(
+            SERVICES,
+            declared_home_services(&old.services, &new.services)
+        );
         plan
     }
 
@@ -412,6 +417,54 @@ pub fn declared_env<S: BuildHasher>(
             .map(|key| Change::update(&format!("{key}: another secret")))
     );
     changes
+}
+
+/// The entries of `services({...})` of two `home.lua` that differ. Secrets
+/// are only named.
+fn declared_home_services(
+    old: &HashMap<String, HomeService>,
+    new: &HashMap<String, HomeService>
+) -> Vec<Change> {
+    let settings = |service: &HomeService| {
+        let enable = Some(service.is_enabled());
+        json(&HomeService {
+            enable,
+            env: BTreeMap::new(),
+            ..service.clone()
+        })
+    };
+    let env = |service: &HomeService| -> HashMap<String, String> {
+        service.env.clone().into_iter().collect()
+    };
+    let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    names
+        .into_iter()
+        .flat_map(|name| match (old.get(name), new.get(name)) {
+            (Some(before), Some(after)) => {
+                let mut changes =
+                    value_changes(name, &settings(before), &settings(after));
+                changes.extend(
+                    declared_env(&env(before), &env(after)).into_iter().map(
+                        |change| Change {
+                            text: format!("{name}.env.{}", change.text),
+                            ..change
+                        }
+                    )
+                );
+                changes
+            }
+            (None, Some(after)) => {
+                let what = match (&after.run, after.is_enabled()) {
+                    (Some(run), true) => run.clone(),
+                    (Some(run), false) => format!("{run} (disabled)"),
+                    (None, true) => "enabled".to_string(),
+                    (None, false) => "disabled".to_string()
+                };
+                vec![Change::add(&format!("{name}: {what}"))]
+            }
+            _ => vec![Change::remove(name)]
+        })
+        .collect()
 }
 
 /// The entries of `packages({...})` that differ.
@@ -791,11 +844,19 @@ mod tests {
         };
         let old = home(
             "packages({ 'a' }) dotfiles({ a = 'x' })
-            env({ A = '1', KEY = 'ZOISEC:v1:one' })"
+            env({ A = '1', KEY = 'ZOISEC:v1:one' })
+            services({
+                a = { run = 'x', env = { K = 'ZOISEC:v1:one' } },
+                b = { enable = true }
+            })"
         );
         let new = home(
             "packages({ 'b' }) dotfiles({ a = 'y' })
-            env({ B = '1', KEY = 'ZOISEC:v1:two' })"
+            env({ B = '1', KEY = 'ZOISEC:v1:two' })
+            services({
+                a = { run = 'y', env = { K = 'ZOISEC:v1:two' } },
+                c = { run = 'z' }
+            })"
         );
         let plan = Plan::between_homes(&old, &new);
         assert_eq!(lines(&plan, PACKAGES), ["- a", "+ b"]);
@@ -803,6 +864,15 @@ mod tests {
         assert_eq!(
             lines(&plan, VARIABLES),
             ["- A: 1", "+ B: 1", "~ KEY: another secret"]
+        );
+        assert_eq!(
+            lines(&plan, SERVICES),
+            [
+                "~ a.run: x -> y",
+                "~ a.env.K: another secret",
+                "- b",
+                "+ c: z"
+            ]
         );
         assert!(Plan::between_homes(&old, &old).is_empty());
         let json = serde_json::to_value(&plan).expect("JSON");

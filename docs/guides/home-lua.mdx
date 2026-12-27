@@ -1,9 +1,9 @@
 ---
 title: home.lua Reference
-description: Guide to declaring your own packages, dotfiles and environment.
+description: Guide to declaring your own packages, dotfiles, environment and services.
 ---
 
-The `~/.config/zoi/home.lua` file declares your personal environment: your user-scoped packages, dotfiles and environment variables. It works on every system Zoi runs on since Zoi 1.39.0; before, only on ZoiOS.
+The `~/.config/zoi/home.lua` file declares your personal environment: your user-scoped packages, dotfiles, environment variables and background services. It works on every system Zoi runs on since Zoi 1.39.0; before, only on ZoiOS.
 
 ## Core Functions
 
@@ -124,6 +124,46 @@ env({
 
 ---
 
+### `services(table)`
+
+Since Zoi 1.41.0: background services of yours, which run while you are logged in. The key is the name of the service.
+
+```lua
+services({
+    -- One that a package brought
+    ["syncthing.service"] = { enable = true },
+
+    -- One Zoi writes
+    ["notes-sync"] = {
+        run = "~/.local/bin/notes-sync --watch",
+        env = { LOG = "info", TOKEN = "ZOISEC:v1:..." },
+    },
+})
+```
+
+| Field                        | Type    | Meaning                                                                                                    |
+| :--------------------------- | :------ | :--------------------------------------------------------------------------------------------------------- |
+| `enable`                     | boolean | Start it at login, and now; `false` stops it. `true` by default with `run`, and needed without             |
+| `run`                        | string  | The command. With it Zoi writes the service, which is called `zoi-home-NAME`                               |
+| `working_dir`                | string  | The folder it runs in                                                                                      |
+| `env`                        | table   | Its variables. `ZOISEC` values are decrypted, and only you can read the file of the service then           |
+| `log_path`, `error_log_path` | string  | Files for what it prints and for its errors, in a folder that exists. Without them, `zoi service logs` has both |
+
+`~/` works in `run`, `working_dir` and the log paths. `run` is not a shell command: for `|`, `>` or `$NAME`, write `sh -c '...'`. A program without a path is looked up among your own packages first. The variables of `env({...})` that are secrets are not given to services.
+
+Without `run`, the name is that of a service that is there, as `zoi service list --user` shows it. For a timer or another kind of unit, write its file with `dotfiles`, and enable it here:
+
+```lua
+dotfiles({ [".config/systemd/user/backup.timer"] = HERE .. "/backup.timer" })
+services({ ["backup.timer"] = { enable = true } })
+```
+
+A service whose file changes is restarted if it runs, and one that failed is started again by an apply. When an entry goes, a service Zoi wrote is stopped and deleted. Another one goes back to what it was: it is disabled if Zoi had enabled it, unless you changed that since.
+
+This works with systemd and launchd. With OpenRC and on Windows, Zoi says that it leaves the services out, and does the rest. Without a running session of yours, such as in a container, services stay as they are, which is reported.
+
+---
+
 ### `SYSTEM` and `HERE`
 
 Since Zoi 1.41.0, one file can serve several computers and be kept in a repository:
@@ -164,7 +204,8 @@ Zoi will:
 1. **Resolve and install** the listed packages to your user store.
 2. **Create symlinks** for your dotfiles.
 3. **Write your environment variables** and have your shells load them.
-4. **Remove** what an earlier apply put there and the file no longer has.
+4. **Start your services**, and stop those that are gone.
+5. **Remove** what an earlier apply put there and the file no longer has.
 
 A mistake in the file, such as wrong syntax, stops everything before anything is changed. After that, one part that fails does not stop the others: Zoi lists what went wrong at the end and exits with 1 (since Zoi 1.41.0; before, a package that failed stopped the rest).
 
@@ -180,7 +221,7 @@ zoi home apply --dry-run --json  # the same for programs
 zoi home diff                    # what the file says differently from the last apply
 ```
 
-A dry run changes nothing. It names the packages, files and variables that would come (`+`), go (`-`) or change (`~`). The content of private files and secrets are not shown. With `--json`, `sections` has the changes (`kind` is `add`, `remove`, `change` or `note`), `warnings` what should be known, and `problems` what cannot be done; the exit status is 0 then even with problems.
+A dry run changes nothing. It names the packages, files, variables and services that would come (`+`), go (`-`) or change (`~`). The content of private files and secrets are not shown. With `--json`, `sections` has the changes (`kind` is `add`, `remove`, `change` or `note`), `warnings` what should be known, and `problems` what cannot be done; the exit status is 0 then even with problems.
 
 An apply does not update packages that are installed: use `zoi update`.
 
@@ -190,6 +231,7 @@ Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/
 
 - **Packages**, unless another package needs them. A package you had installed yourself and then listed counts as one of `home.lua`. Those you never listed stay.
 - **Links**, when they still lead where Zoi pointed them, and folders Zoi made for them, when they are empty. If Zoi had moved a file of yours to `.zoi-bak`, or replaced a link, that comes back.
+- **Services**: see [`services`](#servicestable).
 - **The files with the variables**, and the lines that load them, with the last variable.
 - **Packages of other managers**, such as `cargo:ripgrep`, stay, as something else may need them. Zoi names the command that removes them.
 
@@ -213,7 +255,7 @@ zoi home rollback             # back to the one before
 zoi home rollback 3           # back to generation 3
 ```
 
-A rollback brings back links, files Zoi wrote, variables, and which packages are installed. It does not bring back older versions of packages (use `zoi rollback <package>`, or pin a version), or what a link leads to: that is yours, for example in Git. Of files that `source` was copied from, Zoi keeps the content, up to 1 MB each.
+A rollback brings back links, files Zoi wrote, variables, services, and which packages are installed. It does not bring back older versions of packages (use `zoi rollback <package>`, or pin a version), or what a link leads to: that is yours, for example in Git. Of files that `source` was copied from, Zoi keeps the content, up to 1 MB each.
 
 A rollback is a generation of its own, so another `zoi home rollback` takes it back. It does not change `home.lua`: the next apply brings the newer state back.
 
@@ -226,6 +268,7 @@ zoi home add @main/bat                # list it in packages(), and install it
 zoi home remove @main/bat             # take it out, and uninstall it
 zoi home set env.EDITOR nvim          # a block, and the key in it
 zoi home set 'dotfiles.".zshrc"' '~/code/dotfiles/zshrc'
+zoi home set services.syncthing.enable true
 zoi home unset env.EDITOR
 zoi home show                         # what the file declares, as JSON
 ```

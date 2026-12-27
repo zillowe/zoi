@@ -577,6 +577,30 @@ impl FilePlan {
         record.dirs.extend(self.dirs.iter().cloned());
     }
 
+    /// Whether something is put in the place `key`.
+    #[must_use]
+    pub fn writes(&self, key: &str) -> bool {
+        self.steps.iter().any(|step| {
+            step.key == key && matches!(step.action, Action::Write { .. })
+        })
+    }
+
+    /// Whether something is put or removed in the folder `dir`, or in the
+    /// place of one it is in.
+    #[must_use]
+    pub fn changes_in(&self, dir: &Path) -> bool {
+        self.steps.iter().any(|step| {
+            let place = Path::new(&step.key);
+            matches!(step.action, Action::Write { .. } | Action::Remove)
+                && (place.starts_with(dir) || dir.starts_with(place))
+        })
+    }
+
+    /// Leaves the place `key` as it is, also in the record.
+    pub fn hold(&mut self, key: &str) {
+        self.steps.retain(|step| step.key != key);
+    }
+
     /// What it does, for a person. The content of private files is left out.
     #[must_use]
     pub fn changes(&self) -> Vec<Change> {

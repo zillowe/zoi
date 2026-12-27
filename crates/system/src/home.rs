@@ -14,10 +14,12 @@ pub mod env;
 pub mod files;
 pub mod generations;
 pub mod record;
+pub mod services;
 
 use self::dotfile::Dotfile;
 use self::files::Want;
 use self::record::{Entry, Record, State};
+use self::services::HomeService;
 
 /// A fully parsed `home.lua`.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -30,7 +32,9 @@ pub struct HomeConfig {
     /// The `dotfiles({...})` block: links and files in the home directory.
     pub dotfiles: HashMap<String, Dotfile>,
     /// The `env({...})` block: variables written to the user's `env` file.
-    pub env: HashMap<String, String>
+    pub env: HashMap<String, String>,
+    /// The `services({...})` block: background services of the user.
+    pub services: HashMap<String, HomeService>
 }
 
 /// `~/.config/zoi/home.lua`.
@@ -171,6 +175,8 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
             HashMap::<String, Dotfile>::new()
         ));
     let env_data = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let services_data =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     // Define 'packages' function
     let p_clone = packages_data.clone();
@@ -290,6 +296,36 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
         .set("env", env_fn)
         .map_err(|e| anyhow!(e.to_string()))?;
 
+    // Define 'services' function
+    let s_clone = services_data.clone();
+    let services_fn = lua
+        .create_function(move |lua, table: Table| {
+            let mut data = s_clone.lock().map_err(|_| {
+                mlua::Error::runtime("home.lua configuration state is poisoned")
+            })?;
+            for pair in table.pairs::<String, mlua::Value>() {
+                let (k, v) = pair?;
+                let wrong = |e: &dyn std::fmt::Display| {
+                    mlua::Error::runtime(format!("services: '{k}': {e}"))
+                };
+                if !v.is_table() {
+                    return Err(wrong(
+                        &"it has to be a table, as in { enable = true }"
+                    ));
+                }
+                let service: HomeService =
+                    lua.from_value(v).map_err(|e| wrong(&e))?;
+                service.check(&k).map_err(|e| wrong(&e))?;
+                services::check_new(&data, &k).map_err(|e| wrong(&e))?;
+                data.insert(k, service);
+            }
+            Ok(())
+        })
+        .map_err(|e| anyhow!(e.to_string()))?;
+    lua.globals()
+        .set("services", services_fn)
+        .map_err(|e| anyhow!(e.to_string()))?;
+
     // The name is what `require` starts from.
     lua.load(content)
         .set_name(format!("@{}", path.display()))
@@ -310,6 +346,10 @@ pub fn parse_home_lua_at(content: &str, path: &Path) -> Result<HomeConfig> {
             .map_err(|_| anyhow!("home.lua configuration state is poisoned"))?
             .clone(),
         env: env_data
+            .lock()
+            .map_err(|_| anyhow!("home.lua configuration state is poisoned"))?
+            .clone(),
+        services: services_data
             .lock()
             .map_err(|_| anyhow!("home.lua configuration state is poisoned"))?
             .clone()

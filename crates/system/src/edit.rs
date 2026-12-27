@@ -77,7 +77,7 @@ impl File {
                 "services",
                 "filesystems"
             ],
-            Self::Home => &["packages", "dotfiles", "env"]
+            Self::Home => &["packages", "dotfiles", "env", "services"]
         }
     }
 

@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::HomeConfig;
+use super::services::ServiceEntry;
 
 /// The version of the record this Zoi writes, and the newest it reads.
 const VERSION: u32 = 1;
@@ -113,7 +114,10 @@ pub struct Record {
     pub dirs: BTreeSet<String>,
     /// The lines in the startup files of shells.
     #[serde(default)]
-    pub shell_lines: BTreeMap<PathBuf, ShellLine>
+    pub shell_lines: BTreeMap<PathBuf, ShellLine>,
+    /// The services Zoi enabled or disabled, by their names for the manager.
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceEntry>
 }
 
 /// Whether what the file `by` declared belongs to `file` now: it is the same
@@ -129,6 +133,11 @@ impl Record {
     /// Gives `file` what files declared that are not there any more.
     pub fn take_over(&mut self, file: &Path) {
         for entry in self.files.values_mut() {
+            if entry.by != file && is_taken_over(&entry.by, file) {
+                entry.by = file.to_path_buf();
+            }
+        }
+        for entry in self.services.values_mut() {
             if entry.by != file && is_taken_over(&entry.by, file) {
                 entry.by = file.to_path_buf();
             }

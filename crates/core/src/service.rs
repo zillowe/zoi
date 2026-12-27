@@ -381,8 +381,12 @@ pub fn validate(service: &Service) -> Result<()> {
     Ok(())
 }
 
-/// Checks a service name from `units`: no path, no option.
-fn check_unit_name(name: &str) -> Result<()> {
+/// Checks the name of a service: no path, no option.
+///
+/// # Errors
+///
+/// Returns an error if it is not one.
+pub fn check_unit_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && !name.starts_with(['-', '.'])
         && name
@@ -1649,7 +1653,11 @@ fn output(cmd: &mut Command) -> Option<(bool, String)> {
 }
 
 /// Makes the manager see changed service files.
-fn reload(target: &Target) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if the manager reports a failure.
+pub fn reload(target: &Target) -> Result<()> {
     match target.manager {
         Manager::Systemd => systemd::reload(target),
         Manager::OpenRc | Manager::Launchd | Manager::Windows => Ok(())
@@ -1680,7 +1688,11 @@ fn set_enabled(
 
 /// Restarts those units that are running (after an upgrade); what was
 /// stopped stays so.
-fn try_restart(target: &Target, units: &[Unit]) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if the manager reports a failure.
+pub fn try_restart(target: &Target, units: &[Unit]) -> Result<()> {
     if !target.live {
         return Ok(());
     }
@@ -1694,7 +1706,11 @@ fn try_restart(target: &Target, units: &[Unit]) -> Result<()> {
 
 /// Where Zoi writes a generated service file (`None` on Windows, where
 /// services are registered instead).
-fn generated_path(target: &Target, name: &str) -> Result<PathBuf> {
+///
+/// # Errors
+///
+/// Returns an error if the user has no home directory.
+pub fn generated_path(target: &Target, name: &str) -> Result<PathBuf> {
     let home = || {
         utils::get_user_home()
             .ok_or_else(|| anyhow!("Could not find the home directory"))
@@ -1717,24 +1733,46 @@ fn generated_path(target: &Target, name: &str) -> Result<PathBuf> {
     Ok(sysroot::apply_sysroot(path))
 }
 
+/// The text of the file Zoi generates for `service`.
+///
+/// # Errors
+///
+/// Returns an error if it has no command, or if the manager has no such
+/// files.
+pub fn generated_text(
+    target: &Target,
+    name: &str,
+    service: &Service
+) -> Result<String> {
+    let run_cmd = command_of(service)?;
+    Ok(match target.manager {
+        Manager::Systemd => {
+            systemd::systemd_unit(name, run_cmd, service, target.user)
+        }
+        Manager::Launchd => launchd::plist_xml(name, run_cmd, service),
+        Manager::OpenRc => bail!("OpenRC services cannot be generated"),
+        Manager::Windows => bail!("Windows has no files for services")
+    })
+}
+
+/// The command of a service Zoi generates.
+fn command_of(service: &Service) -> Result<&str> {
+    service
+        .run
+        .as_deref()
+        .ok_or_else(|| anyhow!("service{{}} has no `run` command"))
+}
+
 /// Writes (or registers, on Windows) the service Zoi generates.
 fn write_generated(
     target: &Target,
     name: &str,
     service: &Service
 ) -> Result<()> {
-    let run_cmd = service
-        .run
-        .as_deref()
-        .ok_or_else(|| anyhow!("service{{}} has no `run` command"))?;
-    let content = match target.manager {
-        Manager::Systemd => {
-            systemd::systemd_unit(name, run_cmd, service, target.user)
-        }
-        Manager::Launchd => launchd::plist_xml(name, run_cmd, service),
-        Manager::Windows => return windows::register(name, run_cmd, service),
-        Manager::OpenRc => bail!("OpenRC services cannot be generated")
-    };
+    if target.manager == Manager::Windows {
+        return windows::register(name, command_of(service)?, service);
+    }
+    let content = generated_text(target, name, service)?;
     let path = generated_path(target, name)?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)

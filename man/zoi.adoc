@@ -1064,7 +1064,8 @@ input).
   .zoi-bak._N_), never deleted. A part that fails does not stop the
   others; the exit status is 1 then. The variables of *env* are loaded by
   a line Zoi adds to the startup files of your shells, unless those are
-  dotfiles of yours. What an earlier apply put there and
+  dotfiles of yours. The services of *services* are started, now and at
+  login. What an earlier apply put there and
   the file no longer has is removed, if it is still as Zoi left it. Files
   you changed since stay, unless *--replace* is given or you agree; yours
   are kept as _TARGET_.zoi-bak then. *--dry-run* only shows what would

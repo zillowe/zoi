@@ -5,7 +5,7 @@
 //! was decided, and first writes down everything that may be Zoi's then, so
 //! that an interrupted apply can be finished or undone.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,8 +16,9 @@ use zoi_system::home::env::Places;
 use zoi_system::home::files::{self, FilePlan, Replace, Request, Want};
 use zoi_system::home::generations::Generations;
 use zoi_system::home::record::{Record, State, Store, joined};
+use zoi_system::home::services::{self, ServicePlan};
 use zoi_system::home::{self, HomeConfig};
-use zoi_system::plan::{self as changes, FILES, Plan, VARIABLES};
+use zoi_system::plan::{self as changes, FILES, Plan, SERVICES, VARIABLES};
 use zoi_uninstall::plan::{self, asked_for};
 
 use crate::cmd::home_shells::{self, LinePlan};
@@ -60,26 +61,35 @@ impl Touched {
     /// The entries `edit` is about, which led to `after`: those that differ,
     /// and those it names although they were so already.
     fn by(edit: &Edit, after: &HomeConfig) -> Self {
-        let mut only = BTreeSet::new();
+        /// The keys at which two blocks differ.
+        fn differing<T: PartialEq>(
+            old: &HashMap<String, T>,
+            new: &HashMap<String, T>
+        ) -> Vec<String> {
+            old.keys()
+                .chain(new.keys())
+                .filter(|key| old.get(*key) != new.get(*key))
+                .cloned()
+                .collect()
+        }
         let before = edit.before;
-        for key in before.dotfiles.keys().chain(after.dotfiles.keys()) {
-            if before.dotfiles.get(key) != after.dotfiles.get(key) {
-                only.insert(("dotfiles", key.clone()));
-            }
-        }
-        for key in before.env.keys().chain(after.env.keys()) {
-            if before.env.get(key) != after.env.get(key) {
-                only.insert(("env", key.clone()));
-            }
-        }
+        let mut only: BTreeSet<_> = [
+            ("dotfiles", differing(&before.dotfiles, &after.dotfiles)),
+            ("env", differing(&before.env, &after.env)),
+            ("services", differing(&before.services, &after.services))
+        ]
+        .into_iter()
+        .flat_map(|(block, keys)| keys.into_iter().map(move |k| (block, k)))
+        .collect();
         for change in edit.changes {
             let (Change::Set { path, .. } | Change::Unset { path }) = change
             else {
                 continue;
             };
             if let [block, key, ..] = path.as_slice()
-                && let Some(block) =
-                    ["dotfiles", "env"].into_iter().find(|b| b == block)
+                && let Some(block) = ["dotfiles", "env", "services"]
+                    .into_iter()
+                    .find(|b| b == block)
             {
                 only.insert((block, key.clone()));
             }
@@ -92,6 +102,16 @@ impl Touched {
         match self {
             Self::All => true,
             Self::Only(only) => only.iter().any(|(b, _)| *b == block)
+        }
+    }
+
+    /// Whether the entry `key` of `block` is carried out.
+    fn has(&self, block: &str, key: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(only) => {
+                only.iter().any(|(b, k)| *b == block && k == key)
+            }
         }
     }
 
@@ -139,6 +159,12 @@ fn merged(
             None => config.env.remove(key)
         };
     }
+    for key in touched.only("services") {
+        match after.services.get(key) {
+            Some(value) => config.services.insert(key.clone(), value.clone()),
+            None => config.services.remove(key)
+        };
+    }
     config.packages = packages;
     config.packages_v2.extend(after.packages_v2.clone());
     config
@@ -168,6 +194,8 @@ pub struct Prepared {
     files: FilePlan,
     /// What is done with the startup files of shells.
     lines: LinePlan,
+    /// What is done with services.
+    services: ServicePlan,
     /// What is told, and what cannot be done.
     pub plan: Plan,
     /// Whether this is about an edit, which is taken back when nothing of it
@@ -234,12 +262,7 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
                 &home,
                 &file,
                 edit.before,
-                |block, key| match &touched {
-                    Touched::All => true,
-                    Touched::Only(only) => {
-                        only.iter().any(|(b, k)| *b == block && k == key)
-                    }
-                }
+                |block, key| touched.has(block, key)
             )?;
             (touched, config, install, dropped)
         }
@@ -253,10 +276,27 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
             .filter_map(|entry| left_installed(entry))
     );
 
-    let (wanted, problems) =
+    let (mut wanted, problems) =
         home::wanted_files(&config, record.others(&file), &home)?;
     if touched.any("env") {
         plan.problems.extend(problems);
+    }
+    let services = services::plan(&services::Request {
+        home: &home,
+        record: &record,
+        file: &file,
+        services: &config.services,
+        touches: &|name| touched.has("services", name)
+    });
+    for (key, want) in &services.files {
+        if wanted.contains_key(key) {
+            plan.problems.push(format!(
+                "'{key}' is where Zoi writes one of `services`: it cannot be \
+                 in `dotfiles` too"
+            ));
+        } else {
+            wanted.insert(key.clone(), want.clone());
+        }
     }
     let env = Places::new(&home)?.keys(&home);
     let own_files: BTreeSet<String> = touched
@@ -264,8 +304,10 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         .filter_map(|key| files::normal_key(key).ok())
         .collect();
     let concerns = |key: &str| match &touched {
+        _ if services.held.contains(key) => false,
         Touched::All => true,
         Touched::Only(_) if env.contains(key) => touched.any("env"),
+        Touched::Only(_) if services.has_file(key) => true,
         Touched::Only(_) => own_files.contains(key)
     };
     let mut replace = if job.replace {
@@ -326,6 +368,16 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         VARIABLES,
         changes::declared_env(&before.unwrap_or_default(), &config.env)
     );
+    plan.push(SERVICES, services.changes(&files));
+    plan.warnings.extend(services.warnings.iter().cloned());
+    plan.warnings
+        .extend(services.missing(&files).into_iter().map(|name| {
+            format!(
+                "There is no service '{name}' yet: a package or a file in \
+                 `dotfiles` has to bring it"
+            )
+        }));
+    plan.problems.extend(services.problems.iter().cloned());
     plan.problems.extend(files.problems.iter().cloned());
     plan.problems.extend(files.changed.iter().map(|key| {
         format!(
@@ -345,6 +397,7 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         gone,
         files,
         lines,
+        services,
         plan,
         is_edit: job.edit.is_some(),
         back_to: job.back_to
@@ -477,6 +530,7 @@ impl Prepared {
         // Everything that may be Zoi's, old and new, before anything is.
         self.files.announce(&mut self.record);
         self.lines.announce(&mut self.record.shell_lines);
+        self.services.announce(&mut self.record);
         let all = joined(&self.config.packages, &self.listed);
         self.save(all.clone())
             .context("What Zoi does cannot be recorded, so nothing was done")?;
@@ -491,9 +545,19 @@ impl Prepared {
             problems.push(format!("{e:#}"));
         }
 
+        problems.extend(self.services.stop(
+            &self.home,
+            &mut self.files,
+            &mut self.record
+        ));
         problems.extend(self.files.write(&mut self.record));
         problems.extend(self.files.remove(&self.home, &mut self.record));
         problems.extend(self.lines.carry_out(&mut self.record.shell_lines));
+        problems.extend(self.services.start(
+            &self.home,
+            &self.files,
+            &mut self.record
+        ));
 
         let mut all_removed = true;
         if !self.gone.is_empty() && !all_installed {

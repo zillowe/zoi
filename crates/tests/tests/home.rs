@@ -640,6 +640,235 @@ fn a_rollback_goes_back_and_forward() {
     assert!(!kept.iter().any(|file| file.contains("hunter2")));
 }
 
+/// What `systemctl` does in these tests: units are files in the home
+/// directory or in `$STATE/brought`, and what is enabled, runs or failed is
+/// a file in such a folder.
+const SYSTEMCTL: &str = r#"#!/bin/sh
+own="$HOME/.config/systemd/user"
+[ -e "$STATE/no-session" ] && { echo "Failed to connect to bus" >&2; exit 1; }
+verb=
+units=
+for arg; do
+    case $arg in
+    -*) ;;
+    *) if [ -z "$verb" ]; then verb=$arg; else units="$units $arg"; fi ;;
+    esac
+done
+[ "$verb" = show ] || echo "$verb$units" >> "$STATE/log"
+[ "$verb" = daemon-reload ] && exit 0
+for unit in $units; do
+    is_there=
+    { [ -e "$own/$unit" ] || [ -e "$STATE/brought/$unit" ]; } && is_there=1
+    case $verb in
+    show)
+        echo "Id=$unit"
+        if [ -z "$is_there" ]; then
+            printf 'LoadState=not-found\nActiveState=inactive\n\n'
+            continue
+        fi
+        echo LoadState=loaded
+        if [ -e "$STATE/failed/$unit" ]; then echo ActiveState=failed
+        elif [ -e "$STATE/runs/$unit" ]; then echo ActiveState=active
+        else echo ActiveState=inactive; fi
+        if [ -e "$STATE/enabled/$unit" ]; then echo UnitFileState=enabled
+        else echo UnitFileState=disabled; fi
+        echo ;;
+    enable) [ -n "$is_there" ] && touch "$STATE/enabled/$unit" || exit 1 ;;
+    disable)
+        rm -f "$STATE/enabled/$unit"
+        [ -L "$own/$unit" ] && rm "$own/$unit" ;;
+    start)
+        rm -f "$STATE/failed/$unit"
+        [ -n "$is_there" ] && touch "$STATE/runs/$unit" || exit 1 ;;
+    stop) rm -f "$STATE/runs/$unit" "$STATE/failed/$unit" ;;
+    esac
+done
+exit 0
+"#;
+
+impl Home {
+    /// Has a made-up systemd run the services of the user.
+    fn with_systemd(mut self) -> Self {
+        let state = self.path("state");
+        for name in ["brought", "enabled", "runs", "failed", "bin"] {
+            fs::create_dir_all(state.join(name)).expect("mkdir");
+        }
+        let program = self.write("state/bin/systemctl", SYSTEMCTL);
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let old = std::env::var("PATH").unwrap_or_default();
+        self.ctx.set_env_var(
+            "PATH",
+            format!("{}:{old}", state.join("bin").display())
+        );
+        self.ctx.set_env_var("STATE", &state);
+        self.ctx.set_env_var("ZOI_SERVICE_MANAGER", "systemd");
+        self.ctx.set_env_var("ZOI_TEST_SERVICE_MANAGER_RUNS", "1");
+        self.ctx.remove_env_var("ZOI_TEST_SKIP_SERVICE_COMMANDS");
+        self
+    }
+
+    /// What `systemctl` was told since the last time this was asked.
+    fn told(&self) -> Vec<String> {
+        let log = self.path("state/log");
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(log);
+        text.lines().map(ToString::to_string).collect()
+    }
+}
+
+/// A service Zoi writes comes, changes and goes with its entry.
+#[test]
+fn a_written_service_lives_as_long_as_its_entry() {
+    const UNIT: &str = "zoi-home-notes.service";
+    let home = Home::new().with_systemd();
+    let file = format!(".config/systemd/user/{UNIT}");
+    let secret =
+        zoi_system::secret::encrypt_secret("hunter2").expect("encrypt");
+    let declare = |level: &str| {
+        home.declare(&format!(
+            "services({{ notes = {{
+                run = '~/bin/notes --watch ~/n', env = {{ L = '{level}' }}
+            }} }})"
+        ));
+    };
+    declare("info");
+    zoi_home(&["apply", "--dry-run"]).expect("preview");
+    assert!(!home.path(&file).exists() && home.told().is_empty());
+    zoi_home(&["apply"]).expect("apply");
+    let enable = format!("enable {UNIT}");
+    let start = format!("start {UNIT}");
+    let told = home.told();
+    assert!(told.contains(&enable) && told.contains(&start), "{told:?}");
+    let dir = home.dir.display();
+    let text = home.read(&file);
+    assert!(
+        text.contains(&format!("ExecStart={dir}/bin/notes --watch {dir}/n\n")),
+        "{text}"
+    );
+    assert!(text.contains("L=info"), "{text}");
+    zoi_home(&["apply"]).expect("again");
+    assert_eq!(home.told(), [] as [&str; 0]);
+
+    // Another one is run at once, and only its owner reads a secret.
+    declare(&secret);
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(
+        home.told(),
+        ["daemon-reload".to_string(), format!("try-restart {UNIT}")]
+    );
+    assert!(home.read(&file).contains("L=hunter2"));
+    let meta = fs::metadata(home.path(&file)).expect("stat");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let kept = everything(&home.path(".local/state/zoi/home"));
+    assert!(!kept.iter().any(|file| file.contains("hunter2")));
+
+    // One that ended with an error is tried again.
+    home.write(&format!("state/failed/{UNIT}"), "");
+    zoi_home(&["apply"]).expect("apply");
+    assert!(home.told().contains(&start));
+
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    let told = home.told();
+    assert!(told.contains(&format!("disable {UNIT}")), "{told:?}");
+    assert!(told.contains(&format!("stop {UNIT}")), "{told:?}");
+    assert!(!home.path(".config/systemd").exists());
+    zoi_home(&["rollback"]).expect("rollback");
+    assert!(home.path(&file).exists() && home.told().contains(&start));
+}
+
+/// A service that was there goes back to what it was, and only that.
+#[test]
+fn a_service_that_was_there_is_as_before() {
+    let home = Home::new().with_systemd();
+    for name in ["zt-on", "zt-off", "zt-mine"] {
+        home.write(&format!("state/brought/{name}.service"), "");
+    }
+    home.write("state/enabled/zt-on.service", "");
+    home.declare(
+        "services({
+            ['zt-on'] = { enable = true }, ['zt-off'] = { enable = true }
+        })"
+    );
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(
+        home.told(),
+        ["enable zt-off.service", "start zt-off.service"]
+    );
+    // An edit is about its own entry only.
+    zoi_home(&["set", "services.zt-mine.enable", "true"]).expect("set");
+    assert_eq!(
+        home.told(),
+        ["enable zt-mine.service", "start zt-mine.service"]
+    );
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert!(home.path("state/enabled/zt-on.service").exists());
+    for name in ["zt-off", "zt-mine"] {
+        let path = format!("state/enabled/{name}.service");
+        assert!(!home.path(&path).exists(), "{name}");
+    }
+}
+
+/// A timer is a dotfile and an entry; systemd deletes a unit that is a link
+/// when it is disabled, which is not what that says.
+#[test]
+fn a_timer_from_the_repository_can_be_turned_off() {
+    let home = Home::new().with_systemd();
+    let timer = ".config/systemd/user/zt-backup.timer";
+    home.write("dots/zt-backup.timer", "[Timer]\n");
+    let declare = |enable: bool| {
+        home.declare(&format!(
+            "dotfiles({{ ['{timer}'] = '~/dots/zt-backup.timer' }})
+            services({{ ['zt-backup.timer'] = {{ enable = {enable} }} }})"
+        ));
+    };
+    declare(true);
+    zoi_home(&["apply"]).expect("apply");
+    assert!(home.path("state/runs/zt-backup.timer").exists());
+    declare(false);
+    zoi_home(&["apply"]).expect("apply");
+    assert!(!home.path("state/enabled/zt-backup.timer").exists());
+    assert_eq!(home.read(timer), "[Timer]\n");
+    declare(true);
+    zoi_home(&["apply"]).expect("apply");
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert!(!home.path("state/enabled/zt-backup.timer").exists());
+    assert!(!home.path(timer).exists());
+}
+
+/// Without a session, services wait for the next apply; one that nothing
+/// brings is named.
+#[test]
+fn services_that_cannot_be_managed_stop_nothing_else() {
+    let home = Home::new().with_systemd();
+    let file = home.path(".config/systemd/user/zoi-home-notes.service");
+    home.declare("services({ notes = { run = '/bin/true' } })");
+    zoi_home(&["apply"]).expect("apply");
+    home.write("state/no-session", "");
+    home.declare("env({ A = '1' })");
+    let error = zoi_home(&["apply"]).expect_err("no session").to_string();
+    assert!(error.contains("connect to bus"), "{error}");
+    assert!(env_file("env").contains("A='1'") && file.exists());
+    fs::remove_file(home.path("state/no-session")).expect("rm");
+    zoi_home(&["apply"]).expect("apply");
+    assert!(
+        !file.exists()
+            && !home.path("state/runs/zoi-home-notes.service").exists()
+    );
+
+    home.declare("services({ ['zt-none'] = { enable = true } })");
+    let error = zoi_home(&["apply"]).expect_err("nowhere").to_string();
+    assert!(error.contains("zt-none"), "{error}");
+
+    // Nothing of the kind here, which is no mistake of the file.
+    let mut home = home;
+    home.ctx.set_env_var("ZOI_SERVICE_MANAGER", "openrc");
+    zoi_home(&["apply"]).expect("OpenRC");
+}
+
 /// `HERE` is where the repository is, also through a link to the file.
 #[test]
 fn a_repository_brings_its_files() {
