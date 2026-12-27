@@ -428,6 +428,22 @@ impl SoftwareCenter {
         }
         match &self.flatpak.found {
             Found::Absent => return self.render_no_flatpak(cx),
+            Found::Failing(why) => {
+                return empty(
+                    IconName::TriangleAlert,
+                    "Flatpak did not answer",
+                    &format!(
+                        "It is installed, but could not tell its version. \
+                         {why}"
+                    ),
+                    Some(
+                        button("flatpak-check", "Check again", Look::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_again(cx);
+                            }))
+                    )
+                );
+            }
             Found::TooOld(version) => {
                 return empty(
                     IconName::Blocks,

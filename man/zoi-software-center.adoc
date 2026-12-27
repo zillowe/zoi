@@ -56,7 +56,8 @@ does not sign what it offers can only be added in a terminal. Only Flathub
 itself gets the name _flathub_ and is shown as Flathub; another remote that
 calls itself that is shown by its address. Remotes are
 turned on and off there, and removed once nothing is installed from them.
-Without *flatpak*, the tab says how to install it.
+Without *flatpak*, the tab says how to install it. When *flatpak* is there but
+fails or takes too long, the tab says that instead, and can check again.
 
 Since Zoi 1.41.0 Maintenance lists, under Space, the runtimes of *flatpak* that
 nothing needs, and the data in *~/.var/app* of applications that are gone. Both

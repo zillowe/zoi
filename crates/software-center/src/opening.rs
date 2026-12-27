@@ -10,7 +10,7 @@ use crate::app::{Dialog, SoftwareCenter, View};
 use crate::failure::Failure;
 use crate::flatpak::links::{File, Link, Wish};
 use crate::flatpak::repo::Repo;
-use crate::flatpak::{Change, Installation, Remote};
+use crate::flatpak::{Change, Found, Installation, Remote};
 #[cfg(target_os = "linux")]
 use crate::handover::{self, Request};
 use crate::model::Action;
@@ -183,13 +183,21 @@ impl SoftwareCenter {
         let Some(opening) = self.opening.take() else {
             return;
         };
-        if self.flatpak.found.ready().is_none() {
-            self.go(View::Sources(sources::Tab::Flatpak), cx);
-            self.fail(
+        let missing = match &self.flatpak.found {
+            Found::Ready(_) => None,
+            Found::Failing(why) => Some((
+                "Flatpak did not answer",
+                format!("{why}\nCheck again, then open this once more.")
+            )),
+            Found::Absent | Found::TooOld(_) => Some((
                 "This needs Flatpak",
-                &"Flatpak is not here, or too old. Open this again once it is.",
-                cx
-            );
+                "Flatpak is not here, or too old. Open this again once it is."
+                    .to_string()
+            ))
+        };
+        if let Some((title, why)) = missing {
+            self.go(View::Sources(sources::Tab::Flatpak), cx);
+            self.fail(title, &why, cx);
             return;
         }
         match opening.file.clone() {

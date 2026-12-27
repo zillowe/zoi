@@ -2532,6 +2532,41 @@ fn a_source_that_is_not_wanted_ends_it(cx: &mut TestAppContext) {
     assert!(opened.read(cx, |c| c.opening.is_none()));
 }
 
+/// A Flatpak that is there but does not answer is asked again, not installed.
+#[gpui_kit::test]
+fn a_flatpak_that_does_not_answer_is_asked_again(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let slow = "There was no answer in time.";
+    opened.update(cx, |c, _, cx| {
+        let known = flatpak::Known {
+            found: flatpak::Found::Failing(slow.to_string()),
+            ..flatpak::Known::default()
+        };
+        c.learn_flatpak(known.into());
+        c.show_file(radio(""), cx);
+    });
+    let Some(Dialog::Failure(failure)) = dialog(&opened, cx) else {
+        panic!("nothing is said");
+    };
+    assert_eq!(failure.title, "Flatpak did not answer");
+    assert!(failure.error.contains(slow), "{}", failure.error);
+    assert_eq!(opened.view(cx), View::Sources(sources::Tab::Flatpak));
+    opened.update(cx, |c, _, cx| {
+        c.dialog = None;
+        cx.notify();
+    });
+    assert!(!shows(&opened, cx, "get-flatpak".into()));
+    opened.click(cx, "flatpak-check");
+    assert_eq!(opened.actions(cx), [Action::Refresh { scope: Scope::User }]);
+
+    // Without one there is nothing to ask.
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(flatpak::Known::default().into());
+        cx.notify();
+    });
+    assert!(!shows(&opened, cx, "flatpak-check".into()));
+}
+
 #[gpui_kit::test]
 fn the_source_of_a_runtime_is_asked_about_by_itself(cx: &mut TestAppContext) {
     let opened = open(cx);

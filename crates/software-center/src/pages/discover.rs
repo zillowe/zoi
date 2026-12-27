@@ -12,6 +12,7 @@ use napled::ThemeMode;
 
 use crate::app::{SoftwareCenter, View};
 use crate::catalogue::{Filter, List, Order};
+use crate::flatpak::{Found, Known};
 use crate::model::{Category, Kind, Software};
 use crate::pages::{empty, loading, sources};
 use crate::palette::Palette;
@@ -20,6 +21,32 @@ use crate::widgets::{
     Look, button, category_color, category_icon, column, grid, heading, link,
     panel, row, text, well
 };
+
+/// What to say when nothing is on offer, as a title and a line. When Flatpak
+/// itself failed, nobody knows whether it has sources.
+fn why_nothing(flatpak: &Known) -> (&'static str, String) {
+    let why = match &flatpak.found {
+        Found::Failing(why) => Some(why),
+        // The first is enough: the others mostly fail for the same reason.
+        Found::Ready(_) => flatpak.state.unread.first(),
+        Found::Absent | Found::TooOld(_) => None
+    };
+    match why {
+        Some(why) => (
+            "Flatpak failed or took too long",
+            format!(
+                "What it offers is not known, and nothing else is on offer. \
+                 {why}"
+            )
+        ),
+        None => (
+            "Nothing is on offer",
+            "Your sources could not be reached, or there are none yet. Look \
+             whether this computer is online, then check again."
+                .to_string()
+        )
+    }
+}
 
 /// How tall today's application is.
 const HERO: f32 = 256.;
@@ -285,12 +312,12 @@ impl SoftwareCenter {
         if self.checking || self.listing || !self.knows_flatpak() {
             return loading("Fetching what is on offer…");
         }
+        let (title, line) = why_nothing(&self.flatpak);
         column()
             .child(empty(
                 IconName::Compass,
-                "Nothing is on offer",
-                "Your sources could not be reached, or there are none yet. \
-                 Look whether this computer is online, then check again.",
+                title,
+                &line,
                 Some(
                     button("discover-check", "Check again", Look::Primary)
                         .on_click(
@@ -335,5 +362,34 @@ impl SoftwareCenter {
             .child(self.render_categories(window, cx))
             .children(rows)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flatpak_that_fails_is_not_taken_for_no_sources() {
+        let slow = "Flatpak could not be asked: There was no answer in time.";
+        let failing = Known {
+            found: Found::Failing(slow.to_string()),
+            ..Known::default()
+        };
+        let mut unlisted = crate::testing::flatpak_with(|_| false);
+        assert_eq!(why_nothing(&unlisted).0, "Nothing is on offer");
+        unlisted.state.unread = vec![slow.to_string(); 2];
+        for known in [failing, unlisted] {
+            let (title, line) = why_nothing(&known);
+            assert_eq!(title, "Flatpak failed or took too long");
+            assert_eq!(line.matches(slow).count(), 1, "{line}");
+            assert!(!line.contains("online"), "{line}");
+        }
+        // Without Flatpak it is about the other sources.
+        assert_eq!(why_nothing(&Known::default()).0, "Nothing is on offer");
+        // A remote that cannot be reached is no fault of Flatpak's.
+        let mut offline = crate::testing::flatpak_with(|_| true);
+        offline.unread = vec!["Flathub: no network".to_string()];
+        assert_eq!(why_nothing(&offline).0, "Nothing is on offer");
     }
 }

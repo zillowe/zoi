@@ -221,6 +221,9 @@ pub enum Found {
     /// There is none.
     #[default]
     Absent,
+    /// It is there, but failed or took too long when it was asked for its
+    /// version; this is why.
+    Failing(String),
     /// It is older than [`OLDEST`]; this is its version.
     TooOld(String),
     /// It is there.
@@ -233,7 +236,7 @@ impl Found {
     pub fn ready(&self) -> Option<&Flatpak> {
         match self {
             Self::Ready(flatpak) => Some(flatpak),
-            Self::Absent | Self::TooOld(_) => None
+            Self::Absent | Self::Failing(_) | Self::TooOld(_) => None
         }
     }
 }
@@ -244,7 +247,9 @@ pub struct Flatpak {
     /// The program.
     program: PathBuf,
     /// The installations and where each is, the user's first.
-    installations: Vec<(Installation, PathBuf)>
+    installations: Vec<(Installation, PathBuf)>,
+    /// How long it may take to read what is on this computer.
+    limit: Duration
 }
 
 /// The program `flatpak` on `PATH`.
@@ -268,6 +273,13 @@ pub fn find() -> Found {
         .map(PathBuf::from)
         .or_else(|| dirs::data_dir().map(|dir| dir.join("flatpak")));
     Flatpak::look(program, own, Path::new(INSTALLATIONS))
+}
+
+/// Whether `error` is that there is no such program to start.
+fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Reads `Flatpak 1.18.6`.
@@ -322,17 +334,33 @@ impl Flatpak {
     /// installations.
     #[must_use]
     pub fn look(program: PathBuf, own: Option<PathBuf>, more: &Path) -> Found {
+        Self::look_within(program, own, more, HERE)
+    }
+
+    /// [`Self::look`], where each answer may take `limit`.
+    fn look_within(
+        program: PathBuf,
+        own: Option<PathBuf>,
+        more: &Path,
+        limit: Duration
+    ) -> Found {
         let mut flatpak = Self {
             program,
             installations: own
                 .into_iter()
                 .map(|dir| (Installation::User, dir))
-                .collect()
+                .collect(),
+            limit
         };
-        let Ok(printed) = flatpak.ask(&["--version"]) else {
-            return Found::Absent;
+        let printed = match flatpak.ask(&["--version"]) {
+            Ok(printed) => printed,
+            Err(e) if is_missing(&e) => return Found::Absent,
+            Err(e) => return Found::Failing(format!("{e:#}"))
         };
-        if version(&printed).is_none_or(|version| version < OLDEST) {
+        let Some(version) = version(&printed) else {
+            return Found::Failing("It did not tell its version.".to_string());
+        };
+        if version < OLDEST {
             let words = printed.split_whitespace().last();
             return Found::TooOld(words.unwrap_or_default().to_string());
         }
@@ -357,7 +385,8 @@ impl Flatpak {
             installations: vec![
                 (Installation::User, PathBuf::new()),
                 (Installation::System, PathBuf::new()),
-            ]
+            ],
+            limit: HERE
         }
     }
 
@@ -388,7 +417,7 @@ impl Flatpak {
     ///
     /// Returns why it could not be told, in Flatpak's words when it has any.
     pub fn ask(&self, args: &[&str]) -> Result<String> {
-        self.ask_within(args, HERE)
+        self.ask_within(args, self.limit)
     }
 
     /// [`Self::ask`] for a command that may need the network, which can take
@@ -786,5 +815,40 @@ mod tests {
         assert_eq!(fake.found(), Found::TooOld("1.10.8".to_string()));
         let none = Path::new("/nonexistent/flatpak");
         assert_eq!(Flatpak::look(none.into(), None, none), Found::Absent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flatpak_that_fails_is_not_a_missing_one() {
+        let fake = crate::testing::fake::Fake::new();
+        fake.answer("--version", "error: Out of memory", 1);
+        assert_eq!(fake.found(), Found::Failing("Out of memory".to_string()));
+        fake.answer("--version", "", 0);
+        assert!(matches!(fake.found(), Found::Failing(_)));
+
+        fake.hang("--version");
+        let found = Flatpak::look_within(
+            fake.path().join("flatpak"),
+            None,
+            fake.path(),
+            Duration::from_millis(200)
+        );
+        let Found::Failing(why) = found else {
+            panic!("{found:?}");
+        };
+        assert!(why.contains("no answer in time"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sources_that_are_not_listed_in_time_are_told_of() {
+        let fake = crate::testing::fake::Fake::new();
+        let mut flatpak = fake.flatpak();
+        fake.hang("remotes");
+        flatpak.limit = Duration::from_millis(200);
+        let known = flatpak.known(fake.path());
+        assert_eq!(known.state.remotes, []);
+        let why = known.state.unread.first().expect("a reason");
+        assert!(why.contains("no answer in time"), "{why}");
     }
 }
