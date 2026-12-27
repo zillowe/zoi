@@ -82,6 +82,16 @@ pub struct Entry {
     pub by: PathBuf
 }
 
+/// A line Zoi added to a shell's startup file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellLine {
+    /// The line, which is below Zoi's mark.
+    pub line: String,
+    /// Whether Zoi made the file for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool
+}
+
 /// Everything `zoi home` put on this computer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -100,7 +110,10 @@ pub struct Record {
     pub files: BTreeMap<String, Entry>,
     /// The folders Zoi made, named like the files.
     #[serde(default)]
-    pub dirs: BTreeSet<String>
+    pub dirs: BTreeSet<String>,
+    /// The lines in the startup files of shells.
+    #[serde(default)]
+    pub shell_lines: BTreeMap<PathBuf, ShellLine>
 }
 
 /// Whether what the file `by` declared belongs to `file` now: it is the same

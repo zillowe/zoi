@@ -5,19 +5,21 @@
 //! was decided, and first writes down everything that may be Zoi's then, so
 //! that an interrupted apply can be finished or undone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 use zoi_core::types::{InstallManifest, InstallReason, Scope};
 use zoi_system::edit::{Change, same_package};
-use zoi_system::home::files::{self, FilePlan, Replace, Request};
-use zoi_system::home::record::{Record, Store, joined};
+use zoi_system::home::env::Places;
+use zoi_system::home::files::{self, FilePlan, Replace, Request, Want};
+use zoi_system::home::record::{Record, State, Store, joined};
 use zoi_system::home::{self, HomeConfig};
 use zoi_system::plan::{self as changes, FILES, Plan, VARIABLES};
 use zoi_uninstall::plan::{self, asked_for};
 
+use crate::cmd::home_shells::{self, LinePlan};
 use crate::cmd::system_plan;
 
 /// What is to be carried out.
@@ -161,6 +163,8 @@ pub struct Prepared {
     pub gone: Vec<InstallManifest>,
     /// What is done with files.
     files: FilePlan,
+    /// What is done with the startup files of shells.
+    lines: LinePlan,
     /// What is told, and what cannot be done.
     pub plan: Plan,
     /// Whether this is about an edit, which is taken back when nothing of it
@@ -249,14 +253,14 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
     if touched.any("env") {
         plan.problems.extend(problems);
     }
-    let env = home::env_key(&home)?;
+    let env = Places::new(&home)?.keys(&home);
     let own_files: BTreeSet<String> = touched
         .only("dotfiles")
         .filter_map(|key| files::normal_key(key).ok())
         .collect();
     let concerns = |key: &str| match &touched {
         Touched::All => true,
-        Touched::Only(_) if key == env => touched.any("env"),
+        Touched::Only(_) if env.contains(key) => touched.any("env"),
         Touched::Only(_) => own_files.contains(key)
     };
     let mut replace = if job.replace {
@@ -295,7 +299,23 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
             files = plan_files(&replace);
         }
     }
-    plan.push(FILES, files.changes());
+    let lines = if touched.any("env") {
+        let has_env = env.iter().any(|key| wanted.contains_key(key));
+        home_shells::plan(&home, has_env, &record.shell_lines, &|profile| {
+            text_of_dotfile(
+                &files::key_of(&home, profile),
+                &wanted,
+                &record,
+                &file
+            )
+        })?
+    } else {
+        LinePlan::default()
+    };
+    let mut file_changes = files.changes();
+    file_changes.extend(lines.changes(&home));
+    plan.push(FILES, file_changes);
+    plan.warnings.extend(lines.said.iter().cloned());
     let before = applied.as_ref().map(|c| c.env.clone());
     plan.push(
         VARIABLES,
@@ -319,8 +339,53 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
         install,
         gone,
         files,
+        lines,
         plan,
         is_edit: job.edit.is_some()
+    })
+}
+
+/// The text the file `key` will have when it is one of the dotfiles
+/// `wanted`, or in a folder that is; also when another file declared it.
+fn text_of_dotfile(
+    key: &str,
+    wanted: &BTreeMap<String, Result<Want, String>>,
+    record: &Record,
+    file: &Path
+) -> Option<String> {
+    let within = |place: &str| Path::new(key).strip_prefix(place).ok();
+    let read = |to: &Path, rest: &Path| {
+        // Joining nothing would add a `/`.
+        let path = if rest.as_os_str().is_empty() {
+            to.to_path_buf()
+        } else {
+            to.join(rest)
+        };
+        let bytes = std::fs::read(path).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    for (place, want) in wanted {
+        let Some(rest) = within(place) else {
+            continue;
+        };
+        return Some(match want {
+            Ok(Want::File { content, .. }) => {
+                String::from_utf8_lossy(content).into_owned()
+            }
+            Ok(Want::Link { to }) => read(to, rest),
+            Err(_) => String::new()
+        });
+    }
+    record.files.iter().find_map(|(place, entry)| {
+        let rest = within(place)?;
+        // One this file declared before goes now.
+        if entry.by == file {
+            return None;
+        }
+        Some(match &entry.state {
+            State::Link { to } => read(to, rest),
+            State::File { .. } => String::new()
+        })
     })
 }
 
@@ -392,6 +457,7 @@ impl Prepared {
 
         // Everything that may be Zoi's, old and new, before anything is.
         self.files.announce(&mut self.record);
+        self.lines.announce(&mut self.record.shell_lines);
         let all = joined(&self.config.packages, &self.listed);
         self.save(all.clone())
             .context("What Zoi does cannot be recorded, so nothing was done")?;
@@ -408,6 +474,7 @@ impl Prepared {
 
         problems.extend(self.files.write(&mut self.record));
         problems.extend(self.files.remove(&self.home, &mut self.record));
+        problems.extend(self.lines.carry_out(&mut self.record.shell_lines));
 
         let mut all_removed = true;
         if !self.gone.is_empty() && !all_installed {

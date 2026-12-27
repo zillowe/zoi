@@ -51,6 +51,8 @@ pub mod history;
 pub mod home;
 /// Carrying a `home.lua` out.
 pub mod home_apply;
+/// The line that has a shell load the variables of a `home.lua`.
+mod home_shells;
 /// The `info` command.
 pub mod info;
 /// The `init` command.

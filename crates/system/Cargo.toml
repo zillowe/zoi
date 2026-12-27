@@ -22,6 +22,7 @@ zoi-core.workspace = true
 zoi-project.workspace = true
 zoi-sandbox.workspace = true
 anyhow.workspace = true
+clap_complete.workspace = true
 colored.workspace = true
 jiff.workspace = true
 serde.workspace = true

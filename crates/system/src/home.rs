@@ -1,7 +1,7 @@
 //! `home.lua`: what it declares, and the parts of carrying it out that need
 //! no packages.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, btree_map};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,27 +9,12 @@ use anyhow::{Context, Result, anyhow};
 use mlua::{Lua, LuaSerdeExt, Table};
 use serde::{Deserialize, Serialize};
 
+pub mod env;
 pub mod files;
 pub mod record;
 
 use self::files::Want;
 use self::record::{Entry, Record, State};
-
-/// How the file with the variables starts, by which it is known as Zoi's.
-const ENV_HEADER: &str =
-    "# Zoi Environment Variables\n# Generated from home.lua\n";
-
-/// Appends formatted output to a `String` without an intermediate allocation.
-///
-/// `write!` is used rather than `push_str(&format!(..))` so each secret is
-/// formatted straight into the buffer. The result cannot fail, because the
-/// sink is a `String`.
-fn emit(content: &mut String, args: std::fmt::Arguments<'_>) {
-    use std::fmt::Write as _;
-    content
-        .write_fmt(args)
-        .expect("writing into a String cannot fail");
-}
 
 /// A fully parsed `home.lua`.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -386,16 +371,6 @@ pub fn dotfile_target(home: &Path, target: &str) -> Result<PathBuf> {
     })
 }
 
-/// The name of the file with the variables in the record.
-///
-/// # Errors
-///
-/// Returns an error if there is no configuration directory for the user.
-pub fn env_key(home: &Path) -> Result<String> {
-    let path = zoi_core::utils::get_user_config_dir()?.join("env");
-    Ok(files::key_of(home, &path))
-}
-
 /// Where the link for the dotfile `source` leads.
 fn link_source(source: &str) -> Result<PathBuf> {
     let source = crate::secret::decrypt_secret(source)?;
@@ -429,50 +404,20 @@ pub fn wanted_files<'a>(
     if env.is_empty() {
         return Ok((wanted, Vec::new()));
     }
-    let (content, mut problems) = env_content(&env);
-    let key = env_key(home)?;
-    if wanted.contains_key(&key) {
-        problems.push(format!(
-            "'{key}' is where Zoi writes the variables of `env`: it cannot be \
-             in `dotfiles` too"
-        ));
-    } else {
-        wanted.insert(
-            key,
-            Ok(Want::File {
-                content: content.into_bytes(),
-                // Only its owner may read it: the secrets in it are
-                // decrypted.
-                mode: 0o600,
-                private: true,
-                header: Some(ENV_HEADER)
-            })
-        );
-    }
-    Ok((wanted, problems))
-}
-
-/// The text of the file with the variables `env`, and which could not be
-/// decrypted.
-fn env_content(env: &BTreeMap<&String, &String>) -> (String, Vec<String>) {
-    let mut problems = Vec::new();
-    let mut content = format!("{ENV_HEADER}\n");
-    for (key, value) in env {
-        match crate::secret::decrypt_secret(value) {
-            // Escape single quotes for shell safety
-            Ok(value) => emit(
-                &mut content,
-                format_args!(
-                    "export {key}='{}'\n",
-                    value.replace('\'', "'\\''")
-                )
-            ),
-            Err(e) => {
-                problems.push(format!("The variable {key} is not set: {e:#}"));
+    let (files, mut problems) = env::wanted(&env, home)?;
+    for (key, want) in files {
+        match wanted.entry(key) {
+            btree_map::Entry::Occupied(taken) => problems.push(format!(
+                "'{}' is where Zoi writes the variables of `env`: it cannot \
+                 be in `dotfiles` too",
+                taken.key()
+            )),
+            btree_map::Entry::Vacant(free) => {
+                free.insert(Ok(want));
             }
         }
     }
-    (content, problems)
+    Ok((wanted, problems))
 }
 
 /// Takes what the entries of `before` that `touches` names put in `home`
@@ -510,10 +455,11 @@ pub fn adopt(
             add(key, State::Link { to });
         }
     }
-    let key = env_key(home)?;
+    // The only one there was.
+    let key = files::key_of(home, &env::Places::new(home)?.posix);
     if before.env.keys().any(|name| touches("env", name))
         && let Ok(content) = fs::read(home.join(&key))
-        && content.starts_with(ENV_HEADER.as_bytes())
+        && content.starts_with(env::HEADER.as_bytes())
     {
         add(
             key,

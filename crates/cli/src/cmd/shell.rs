@@ -157,7 +157,7 @@ fn install_completions(
 /// The user's PowerShell profiles. On Windows those of PowerShell and of
 /// Windows PowerShell, as each names it: the Documents folder they are in
 /// can be moved (`OneDrive`).
-fn powershell_profiles() -> Result<Vec<PathBuf>> {
+pub(crate) fn powershell_profiles() -> Result<Vec<PathBuf>> {
     let home =
         dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
     if !cfg!(windows) {

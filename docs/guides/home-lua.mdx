@@ -62,7 +62,19 @@ dotfiles({
 
 ### `env(table)`
 
-Defines personal environment variables. Zoi writes these to the user configuration directory under `zoi/env`, which you can source in your shell profile. Only you can read the file, since it holds your decrypted secrets.
+Defines personal environment variables. Since Zoi 1.41.0, they are active by themselves: open a new terminal after the first apply.
+
+| Where                         | How                                                                                                                                                    |
+| :---------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| bash, zsh                     | `zoi/env` in your configuration directory, which a line in `.bashrc` (`.bash_profile` on macOS) or `.zshrc` loads                                       |
+| fish                          | `zoi/env.fish`, which `~/.config/fish/conf.d/zoi-env.fish` loads                                                                                       |
+| PowerShell                    | `zoi/env.ps1`, which a line in your profile loads                                                                                                      |
+| Elvish                        | `zoi/env.elv`. Zoi shows the line to add to `rc.elv`                                                                                                   |
+| Programs the desktop starts   | `~/.config/environment.d/60-zoi.conf`, on Linux with systemd, from the next login on. It has no secrets: every background service of yours would get them |
+
+Zoi adds its line for your shell and for others that have a startup file, below the comment `# Added by Zoi`, and removes it with the last variable. It adds none where the file already names `zoi/env`. A startup file that is one of your `dotfiles` is not changed, as it may be in a repository: Zoi shows the line to add.
+
+A value is text, not shell code: `$HOME` in it is not replaced. Only you can read the files with the values, since they hold your decrypted secrets.
 
 A name can have letters, digits and `_`, and does not start with a digit. A secret that cannot be decrypted, because another computer's key encrypted it, leaves out that variable only and is reported (since Zoi 1.41.0; before, no variable was written).
 
@@ -116,7 +128,7 @@ Zoi will:
 
 1. **Resolve and install** the listed packages to your user store.
 2. **Create symlinks** for your dotfiles.
-3. **Generate the user configuration `zoi/env` file** with your decrypted environment variables.
+3. **Write your environment variables** and have your shells load them.
 4. **Remove** what an earlier apply put there and the file no longer has.
 
 A mistake in the file, such as wrong syntax, stops everything before anything is changed. After that, one part that fails does not stop the others: Zoi lists what went wrong at the end and exits with 1 (since Zoi 1.41.0; before, a package that failed stopped the rest).
@@ -143,7 +155,7 @@ Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/
 
 - **Packages**, unless another package needs them. A package you had installed yourself and then listed counts as one of `home.lua`. Those you never listed stay.
 - **Links**, when they still lead where Zoi pointed them, and folders Zoi made for them, when they are empty. If Zoi had moved a file of yours to `.zoi-bak`, or replaced a link, that comes back.
-- **The `zoi/env` file**, with the last variable.
+- **The files with the variables**, and the lines that load them, with the last variable.
 - **Packages of other managers**, such as `cargo:ripgrep`, stay, as something else may need them. Zoi names the command that removes them.
 
 If you changed a link or file Zoi had put there, it stays yours. While `home.lua` still has it, Zoi asks whether to replace it. Without a terminal, or with `-y`, it stays and is reported. `zoi home apply --replace` replaces all such files; yours are kept as `.zoi-bak`.
@@ -171,7 +183,7 @@ They carry out only their own change, not others you made to the file by hand si
 
 ### Shell Integration
 
-To ensure your environment variables are always active, add this to your `.bashrc` or `.zshrc`:
+Before Zoi 1.41.0, you had to add this to your `.bashrc` or `.zshrc` to have the variables. It still works, and Zoi adds no line of its own then:
 
 ```bash
 # Source Zoi user environment

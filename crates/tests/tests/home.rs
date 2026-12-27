@@ -28,7 +28,9 @@ impl Home {
         let mut ctx = TestContextGuard::acquire();
         // No shell of whoever runs the tests is looked at.
         ctx.set_env_var("SHELL", "/bin/sh");
-        ctx.remove_env_var("ZDOTDIR");
+        for name in ["ZDOTDIR", "XDG_CONFIG_HOME"] {
+            ctx.remove_env_var(name);
+        }
         let dir = get_user_home().expect("a home directory");
         Self { ctx, dir }
     }
@@ -457,6 +459,82 @@ fn a_dry_run_changes_nothing() {
     home.write(".local/state/zoi/home/applied.json", "{");
     zoi_home(&["apply", "--dry-run"]).expect("dry run");
     assert_eq!(home.read(".local/state/zoi/home/applied.json"), "{");
+}
+
+/// The shells load the variables by themselves, and no longer once there are
+/// none. What else is in their files stays.
+#[test]
+fn the_shells_load_the_variables() {
+    let mut home = Home::new();
+    home.ctx.set_env_var("SHELL", "/bin/zsh");
+    home.write(".bashrc", "alias a=b");
+    home.write(".config/fish/config.fish", "");
+    home.declare("env({ GREETING = \"it's $HOME\" })");
+    zoi_home(&["apply"]).expect("apply");
+    for (shell, file) in [("bash", ".bashrc"), ("zsh", ".zshrc")] {
+        let text = home.read(file);
+        assert!(text.contains("zoi/env"), "{file}: {text}");
+        if !zoi_core::utils::command_exists(shell) {
+            continue;
+        }
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(". ~/\"$0\"; printf %s \"$GREETING\"")
+            .arg(file)
+            .env_remove("GREETING")
+            .output()
+            .expect("the shell runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "it's $HOME");
+    }
+    assert!(home.path(".config/fish/conf.d/zoi-env.fish").exists());
+    assert!(home.path(".config/zoi/env.fish").exists());
+
+    // Once is enough.
+    let bashrc = home.read(".bashrc");
+    zoi_home(&["apply"]).expect("apply again");
+    assert_eq!(home.read(".bashrc"), bashrc);
+
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(
+        home.read(".bashrc"),
+        "alias a=b
+"
+    );
+    assert!(!home.path(".zshrc").exists(), "Zoi made it");
+    assert!(!home.path(".config/fish/conf.d").exists());
+    assert!(home.path(".config/fish/config.fish").exists());
+}
+
+/// A startup file that is a dotfile is the user's, as is a line they wrote.
+#[test]
+fn a_repository_is_not_edited() {
+    let mut home = Home::new();
+    home.ctx.set_env_var("SHELL", "/bin/zsh");
+    home.write(
+        "dots/zshrc",
+        "alias a=b
+"
+    );
+    let own = "[ -f ~/.config/zoi/env ] && source ~/.config/zoi/env
+";
+    home.write(".bashrc", own);
+    home.declare("dotfiles({ ['.zshrc'] = '~/dots/zshrc' }) env({ A = '1' })");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(
+        home.read("dots/zshrc"),
+        "alias a=b
+"
+    );
+    assert_eq!(home.read(".bashrc"), own);
+    home.declare("");
+    zoi_home(&["apply"]).expect("apply");
+    assert_eq!(
+        home.read("dots/zshrc"),
+        "alias a=b
+"
+    );
+    assert_eq!(home.read(".bashrc"), own);
 }
 
 /// `HERE` is where the repository is, also through a link to the file.

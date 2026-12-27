@@ -145,7 +145,8 @@ pub fn finds_commands(home: &Path, bin_dir: &Path) -> Option<Found> {
 }
 
 /// Whether a line of `profile` that is not a comment names `dir`.
-fn names(profile: &str, dir: &str) -> bool {
+#[must_use]
+pub fn names(profile: &str, dir: &str) -> bool {
     profile
         .lines()
         .any(|line| !line.trim_start().starts_with('#') && line.contains(dir))
