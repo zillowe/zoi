@@ -894,9 +894,26 @@ fn keep_as_configuration(
 }
 
 /// The installed build among `targets` (the packages an upgrade replaces)
-/// that `node` is the new build of, if any. For a package that was split since,
-/// that is the build of what a request for it installs first (`main`).
+/// that `node`, one of `nodes`, is the new build of, if any. A package that was
+/// split since has one, too: the first of what a request for it installs
+/// (`main_subs`) that is not installed yet.
 fn target_of<'a>(
+    node: &install::resolver::InstallNode,
+    nodes: &HashMap<String, install::resolver::InstallNode>,
+    targets: &'a [types::InstallManifest]
+) -> Option<&'a types::InstallManifest> {
+    own_target(node, targets).or_else(|| {
+        whole_target(node, targets).filter(|_| {
+            split::stands_for_whole(node, nodes.values(), |other| {
+                own_target(other, targets).is_some()
+            })
+        })
+    })
+}
+
+/// The installed build among `targets` of the very (sub-)package `node`
+/// installs, if there is one.
+fn own_target<'a>(
     node: &install::resolver::InstallNode,
     targets: &'a [types::InstallManifest]
 ) -> Option<&'a types::InstallManifest> {
@@ -911,12 +928,17 @@ fn target_of<'a>(
         .filter(matches)
         .find(|t| from_registry_of(node, t))
         .or_else(|| targets.iter().find(matches))
-        .or_else(|| {
-            // The package was split since: this stands for it.
-            whole_target(node, targets).filter(|_| {
-                split::is_first(&node.pkg, node.sub_package.as_deref())
-            })
-        })
+}
+
+/// Whether the update of `old` needs `node`: it is its new build or, for a
+/// package that was split since, one of what a request for it installs.
+fn is_build_of(
+    node: &install::resolver::InstallNode,
+    old: &types::InstallManifest
+) -> bool {
+    own_target(node, std::slice::from_ref(old)).is_some()
+        || (split::is_piece_of(node, old)
+            && split::is_main(&node.pkg, node.sub_package.as_deref()))
 }
 
 /// The installed build among `targets` that is the package in one piece, from
@@ -1262,7 +1284,7 @@ fn install_upgrade_graph(
         |_| Ok(()),
         |pkg_id, prepared| {
             let node = node(pkg_id)?;
-            let target = target_of(node, targets);
+            let target = target_of(node, &graph.nodes, targets);
             // Every sub-package of a package that was split replaces it.
             let whole = whole_target(node, targets);
             let replaced = target.or(whole);
@@ -1412,13 +1434,14 @@ pub fn finish_interrupted(transaction: &types::Transaction) -> Result<()> {
         else {
             continue;
         };
-        // Of the sub-packages a package was split into, one has the changes
-        // that are carried over.
+        // Of the sub-packages a package was split into, one that stands for
+        // it has the changes that are carried over.
         let is_piece = split::is_piece_of_installed(new_manifest, old_manifest);
         if is_piece
-            && packages.iter().flatten().any(|(old, _)| {
-                same_package(old, old_manifest) && old.sub_package.is_none()
-            })
+            && (!split::is_installed_main(new_manifest)
+                || packages.iter().flatten().any(|(old, _)| {
+                    same_package(old, old_manifest) && old.sub_package.is_none()
+                }))
         {
             continue;
         }
@@ -1579,7 +1602,7 @@ fn drop_installed_dependencies(
 ) -> Result<Vec<install::resolver::OutdatedDependency>> {
     let mut kept = Vec::new();
     for (pkg_id, node) in &graph.nodes {
-        if target_of(node, targets).is_some() {
+        if own_target(node, targets).is_some() {
             continue;
         }
         let request = zoi_resolver::resolve::PackageRequest {
@@ -1592,7 +1615,8 @@ fn drop_installed_dependencies(
         };
         let installed = match whole_target(node, targets) {
             // It is one of what the update puts in the place of its package.
-            // An earlier version of Zoi can have installed it already.
+            // An earlier version of Zoi, or an update that was interrupted,
+            // can have installed it already.
             Some(_) => {
                 local::find_installed_manifests_matching(&request, scope)?
             }
@@ -2215,7 +2239,7 @@ fn run_update_single_logic(
     let config = config::read_config().unwrap_or_default();
 
     for (pkg_id, node) in &graph.nodes {
-        let target = target_of(node, &targets);
+        let target = target_of(node, &graph.nodes, &targets);
         let is_requested = target.is_some();
 
         let request_source = local::package_source_string(
@@ -3033,25 +3057,17 @@ fn scan_updates(
     pb.set_message("Checking packages...");
 
     // Those an earlier version of Zoi lost when they were split are not
-    // installed, but are updated to what they should have become. Where they
-    // are that already, only some of the old build is left.
+    // installed, but are updated to what they should have become. Where all of
+    // that is installed already, only some of the old build is left.
     let mut replaced = Vec::new();
     for whole in split::lost(&installed_packages) {
         let Scanned::Update(candidate) = scan_for_update(whole) else {
             continue;
         };
-        let first = installed_packages.iter().find(|piece| {
-            split::is_piece_of_installed(piece, &candidate.old_manifest)
-                && split::is_first(
-                    &candidate.new_pkg,
-                    piece.sub_package.as_deref()
-                )
-        });
-        match first {
-            Some(first) => {
-                replaced.push((candidate.old_manifest, first.clone()));
-            }
-            None => candidates.push(*candidate)
+        if split::is_replaced(&candidate.old_manifest, &candidate.new_pkg) {
+            replaced.push((candidate.old_manifest, candidate.new_pkg));
+        } else {
+            candidates.push(*candidate);
         }
     }
 
@@ -3429,8 +3445,8 @@ struct LeftOut {
     up_to_date: usize,
     /// Packages in one piece that an earlier version of Zoi replaced with the
     /// sub-packages they were split into, leaving some of them behind, each
-    /// with the sub-package that stands for it.
-    replaced: Vec<Replaced>
+    /// with its new build.
+    replaced: Vec<(types::InstallManifest, types::Package)>
 }
 
 impl LeftOut {
@@ -3440,9 +3456,9 @@ impl LeftOut {
         if download_only() {
             return;
         }
-        for (whole, first) in &self.replaced {
+        for (whole, new) in &self.replaced {
             if !zoi_core::utils::system_scope_needs_escalation(whole.scope) {
-                split::finish_lost(whole, first);
+                split::finish_lost(whole, new);
             }
         }
     }
@@ -3512,7 +3528,7 @@ fn new_dependencies<'a>(
     let mut nodes: Vec<_> = graph
         .nodes
         .iter()
-        .filter(|(_, node)| target_of(node, targets).is_none())
+        .filter(|(_, node)| target_of(node, &graph.nodes, targets).is_none())
         .collect();
     nodes.sort_by_key(|(id, _)| *id);
     nodes.into_iter().map(|(_, node)| node).collect()
@@ -3968,9 +3984,7 @@ fn held_for(
     let mut nodes = graph
         .nodes
         .iter()
-        .filter(|(_, node)| {
-            target_of(node, std::slice::from_ref(old)).is_some()
-        })
+        .filter(|(_, node)| is_build_of(node, old))
         .map(|(id, _)| id);
     nodes.find_map(|id| {
         misfits.get(id).cloned().or_else(|| {
@@ -3995,7 +4009,7 @@ fn fit_candidates(
         let node = graph
             .nodes
             .values()
-            .filter(|node| target_of(node, std::slice::from_ref(old)).is_some())
+            .filter(|node| is_build_of(node, old))
             .max_by_key(|node| from_registry_of(node, old));
         let installed = zoi_core::version::FullVersion::new(
             old.epoch,
@@ -4723,12 +4737,15 @@ pub fn cleanup_old_versions(
             && fs::canonicalize(package_dir.join(dir)).ok() == active
     }));
     // The newest build of each sub-package is in use, but not the package in
-    // one piece once there are builds of what it was split into.
+    // one piece once there are builds of all it was split into.
     let mut seen_subs = HashSet::new();
     let mut is_split = false;
     for (dir, manifests) in &builds {
         for manifest in manifests {
-            if is_split && manifest.sub_package.is_none() {
+            if is_split
+                && manifest.sub_package.is_none()
+                && !split::is_unfinished(manifest)
+            {
                 continue;
             }
             if seen_subs.insert(manifest.sub_package.clone()) {

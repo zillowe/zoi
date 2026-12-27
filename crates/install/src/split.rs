@@ -13,6 +13,11 @@
 //! transaction and still have to know what they replace, for changed
 //! configuration files and services, so it is remembered here.
 //!
+//! The whole package stays on record, with the files no sub-package has taken
+//! yet, until all of `main_subs` are installed. Whatever interrupts that, the
+//! next update finds it (see [`lost`]) and installs the missing ones. After
+//! that it is off the record: one the user removes then does not come back.
+//!
 //! Zoi before 1.40.1 did not know any of this. It installed `acl:libs` over
 //! `acl` as a package of its own, for something that needed it, and the
 //! programs of `acl` stayed behind without a package. The records still have
@@ -99,21 +104,58 @@ pub fn is_piece_of_installed(
             .eq_ignore_ascii_case(&whole.registry_handle)
 }
 
-/// Whether `sub` is what a request for `pkg` without a sub-package installs
-/// first. It takes over what is left of a whole package.
-#[must_use]
-pub fn is_first(pkg: &Package, sub: Option<&str>) -> bool {
-    pkg.effective_sub_package(None) == sub
+/// The sub-packages a request for `pkg` without one installs, which together
+/// stand for the whole package. Empty when `pkg` is not split.
+fn mains(pkg: &Package) -> Vec<&str> {
+    let mut subs: Vec<&str> =
+        pkg.effective_sub_package(None).into_iter().collect();
+    if !subs.is_empty() {
+        for sub in pkg.main_subs.iter().flatten() {
+            if !subs.contains(&sub.as_str()) {
+                subs.push(sub);
+            }
+        }
+    }
+    subs
 }
 
 /// Whether a request for `pkg` without a sub-package installs `sub`, so that
 /// it is there for the reason the whole package was.
 #[must_use]
 pub fn is_main(pkg: &Package, sub: Option<&str>) -> bool {
-    is_first(pkg, sub)
-        || sub.is_some_and(|sub| {
-            pkg.main_subs.iter().flatten().any(|main| main == sub)
+    match sub {
+        Some(sub) => mains(pkg).contains(&sub),
+        None => mains(pkg).is_empty()
+    }
+}
+
+/// The installed ones of the sub-packages that stand for all of `pkg`, or
+/// `None` while one of them is missing.
+#[must_use]
+pub fn installed_mains(
+    pkg: &Package,
+    handle: &str
+) -> Option<Vec<InstallManifest>> {
+    let installed = pieces_before(pkg, handle);
+    let mains = mains(pkg);
+    let found: Vec<InstallManifest> = mains
+        .iter()
+        .filter_map(|main| {
+            installed
+                .iter()
+                .find(|piece| piece.sub_package.as_deref() == Some(*main))
+                .cloned()
         })
+        .collect();
+    (!mains.is_empty() && found.len() == mains.len()).then_some(found)
+}
+
+/// Whether the installed piece `installed` of `pkg` completes what stands for
+/// the whole package: it is one of those, and all of them are installed.
+fn completes(pkg: &Package, installed: &InstallManifest) -> bool {
+    is_piece(installed.sub_package.as_deref())
+        && is_main(pkg, installed.sub_package.as_deref())
+        && is_replaced(installed, pkg)
 }
 
 /// `node`, there for the reason `whole` is, if it stands for it.
@@ -158,7 +200,7 @@ pub fn whole_before(
         return installed;
     }
     let lost = lost_whole(pkg, handle).filter(|whole| {
-        whole.store_version() != by && !is_first_installed(pkg, handle)
+        whole.store_version() != by && installed_mains(pkg, handle).is_none()
     });
     if lost.is_some() {
         return lost;
@@ -186,24 +228,9 @@ pub fn whole_before_node(node: &InstallNode) -> Option<InstallManifest> {
     )
 }
 
-/// Whether what a request for `pkg` without a sub-package installs first is
-/// installed.
-#[must_use]
-pub fn is_first_installed(pkg: &Package, handle: &str) -> bool {
-    let request = PackageRequest {
-        handle: Some(handle.to_string()),
-        repo: Some(pkg.repo.clone()),
-        name: pkg.name.clone(),
-        sub_package: pkg.effective_sub_package(None).map(str::to_string),
-        version_spec: None
-    };
-    local::find_installed_manifests_matching(&request, pkg.scope)
-        .is_ok_and(|found| !found.is_empty())
-}
-
 /// The package `pkg` in one piece, if it is not installed any more but the
-/// records say that it is, because an earlier version of Zoi installed a
-/// piece of it as a package of its own.
+/// records say that it is: an earlier version of Zoi installed a piece of it
+/// as a package of its own, or its update did not get to all of them.
 fn lost_whole(pkg: &Package, handle: &str) -> Option<InstallManifest> {
     let dir =
         local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name).ok()?;
@@ -249,9 +276,10 @@ fn is_on_record(manifest: &InstallManifest) -> bool {
         })
 }
 
-/// The packages in one piece that an earlier version of Zoi replaced with
-/// only some of their pieces, which are among `installed`. The rest of their
-/// files is still there, and is theirs.
+/// The packages in one piece that were replaced with only some of their
+/// pieces, which are among `installed`: by an earlier version of Zoi, or by an
+/// update that was interrupted. The rest of their files is still there, and is
+/// theirs.
 #[must_use]
 pub fn lost(installed: &[InstallManifest]) -> Vec<InstallManifest> {
     let mut found: Vec<InstallManifest> = Vec::new();
@@ -367,12 +395,12 @@ pub fn disown(manifest: &InstallManifest) {
     }
 }
 
-/// [`disown`] for the whole package, once the piece `installed` of `pkg` that
-/// stands for all of it has its place: as the owner of its files it would keep
-/// the ones the pieces do not have. Until then the records are how it is found
-/// after an interruption (see [`lost`]).
+/// [`disown`] for the whole package, once the piece `installed` of `pkg` is
+/// the last of those that stand for all of it: as the owner of its files it
+/// would keep the ones the pieces do not have. Until then the records are how
+/// it is found after an interruption (see [`lost`]).
 pub fn disown_whole(pkg: &Package, installed: &InstallManifest) {
-    if is_first(pkg, installed.sub_package.as_deref())
+    if completes(pkg, installed)
         && let Some(whole) = record_of_whole(installed)
     {
         disown(&whole);
@@ -387,10 +415,9 @@ pub fn forget_piece(manifest: &InstallManifest) {
     unrecord(manifest);
 }
 
-/// Takes the whole package out of the lockfile, once the piece `installed` of
-/// `pkg` that stands for all of it has its place.
+/// [`disown_whole`] for the lockfile.
 pub(crate) fn unrecord_whole(pkg: &Package, installed: &InstallManifest) {
-    if is_first(pkg, installed.sub_package.as_deref())
+    if completes(pkg, installed)
         && let Some(whole) = record_of_whole(installed)
     {
         unrecord(&whole);
@@ -403,19 +430,48 @@ pub fn complete_records(installed: &InstallManifest) {
     if !is_piece(installed.sub_package.as_deref()) {
         return;
     }
-    let recipe = local::get_package_source_path(installed);
-    if let Ok(recipe) = recipe
-        && let Some(recipe) = recipe.to_str()
-        && let Ok(pkg) = zoi_lua::parser::parse_lua_package(
-            recipe,
-            None,
-            Some(installed.scope),
-            true
-        )
-    {
+    if let Some(pkg) = recipe_of(installed) {
         disown_whole(&pkg, installed);
         unrecord_whole(&pkg, installed);
     }
+}
+
+/// The recipe kept with the installed `manifest`.
+fn recipe_of(manifest: &InstallManifest) -> Option<Package> {
+    let recipe = local::get_package_source_path(manifest).ok()?;
+    let mut pkg = zoi_lua::parser::parse_lua_package(
+        recipe.to_str()?,
+        None,
+        Some(manifest.scope),
+        true
+    )
+    .ok()?;
+    pkg.scope = manifest.scope;
+    Some(pkg)
+}
+
+/// [`is_main`] for the installed `manifest`, by the recipe kept with it.
+#[must_use]
+pub fn is_installed_main(manifest: &InstallManifest) -> bool {
+    recipe_of(manifest)
+        .is_some_and(|pkg| is_main(&pkg, manifest.sub_package.as_deref()))
+}
+
+/// Whether the build `whole` of a package in one piece is still needed
+/// although pieces of the package are installed: one that stands for all of
+/// it is missing, and the next update installs it (see [`lost`]).
+#[must_use]
+pub fn is_unfinished(whole: &InstallManifest) -> bool {
+    let installed = local::get_installed_manifests_in_scope(whole.scope)
+        .unwrap_or_default();
+    installed
+        .iter()
+        .find(|piece| is_piece_of_installed(piece, whole))
+        .and_then(recipe_of)
+        .is_some_and(|pkg| {
+            installed_mains(&pkg, &whole.registry_handle).is_none()
+        })
+        && is_on_record(whole)
 }
 
 /// Takes the replaced (sub-)package of `manifest` out of the lockfile.
@@ -429,8 +485,9 @@ fn unrecord(manifest: &InstallManifest) {
 }
 
 /// The build whose files are gone once `node` is installed over it: `old`,
-/// which it replaces. For a whole package that is up to the piece that stands
-/// for all of it, as the others come before it and do not have its files.
+/// which it replaces. For a whole package that is up to the last of the pieces
+/// that stand for all of it: until then its files can be those of one that is
+/// not installed yet.
 #[must_use]
 pub fn to_clear<'a>(
     node: &InstallNode,
@@ -440,8 +497,9 @@ pub fn to_clear<'a>(
     if !is_piece_of(node, old) {
         return Some(Cow::Borrowed(old));
     }
-    is_first(&node.pkg, node.sub_package.as_deref())
-        .then(|| Cow::Owned(without_pieces(old)))
+    let is_last = is_main(&node.pkg, node.sub_package.as_deref())
+        && installed_mains(&node.pkg, &node.registry_handle).is_some();
+    is_last.then(|| Cow::Owned(without_pieces(old)))
 }
 
 /// `whole` without the files its installed pieces have. They are read from
@@ -467,10 +525,35 @@ fn without_pieces(whole: &InstallManifest) -> InstallManifest {
     left
 }
 
+/// Whether everything that stands for all of the package `whole` in its new
+/// build `pkg` is installed.
+#[must_use]
+pub fn is_replaced(whole: &InstallManifest, pkg: &Package) -> bool {
+    mains_of(whole, pkg).is_some()
+}
+
+/// [`installed_mains`] of `pkg`, the new build of `whole`, in its scope.
+fn mains_of(
+    whole: &InstallManifest,
+    pkg: &Package
+) -> Option<Vec<InstallManifest>> {
+    let pkg = Package {
+        scope: whole.scope,
+        ..pkg.clone()
+    };
+    installed_mains(&pkg, &whole.registry_handle)
+}
+
 /// Finishes what an earlier version of Zoi left of the package `whole` (see
-/// [`lost`]), whose pieces are all installed, `first` among them: files only
-/// it had, and the records of it.
-pub fn finish_lost(whole: &InstallManifest, first: &InstallManifest) {
+/// [`lost`]): files only it had, and the records of it.
+///
+/// Changes nothing unless [`is_replaced`]: the files can be those of a piece
+/// that is missing.
+pub fn finish_lost(whole: &InstallManifest, pkg: &Package) {
+    let mains = mains_of(whole, pkg).unwrap_or_default();
+    let Some(first) = mains.first() else {
+        return;
+    };
     // First: what has an owner on record is not removed.
     disown(whole);
     crate::stale_files::remove_dropped_after_install(
@@ -483,7 +566,7 @@ pub fn finish_lost(whole: &InstallManifest, first: &InstallManifest) {
 
 /// The installed whole package among `installed` that `node` installs a piece
 /// of, if it stays although `node` would be installed: `nodes` does not have
-/// what stands for all of it, so its programs would be gone.
+/// everything that stands for all of it, so some of it would be gone.
 #[must_use]
 pub fn staying_whole<'a, 'n>(
     node: &InstallNode,
@@ -491,9 +574,42 @@ pub fn staying_whole<'a, 'n>(
     installed: &'a [InstallManifest]
 ) -> Option<&'a InstallManifest> {
     let whole = installed.iter().find(|m| is_piece_of(node, m))?;
-    let is_replaced = nodes.into_iter().any(|other| {
-        is_piece_of(other, whole)
-            && is_first(&other.pkg, other.sub_package.as_deref())
-    });
+    let new: BTreeSet<&str> = nodes
+        .into_iter()
+        .filter(|other| is_piece_of(other, whole))
+        .filter_map(|other| other.sub_package.as_deref())
+        .collect();
+    let is_replaced = mains(&node.pkg).iter().all(|main| new.contains(main));
     (!is_replaced).then_some(whole)
+}
+
+/// Whether `node` is the one of `nodes` that stands for the package in one
+/// piece it was split off: the first of those a request for the package
+/// installs that is new here. `is_update` says of a node that it is the new
+/// build of a sub-package that is installed already.
+#[must_use]
+pub fn stands_for_whole<'n>(
+    node: &InstallNode,
+    nodes: impl IntoIterator<Item = &'n InstallNode>,
+    is_update: impl Fn(&InstallNode) -> bool
+) -> bool {
+    let new: BTreeSet<&str> = nodes
+        .into_iter()
+        .filter(|other| {
+            is_package_of(other, &node.pkg, &node.registry_handle)
+                && !is_update(other)
+        })
+        .filter_map(|other| other.sub_package.as_deref())
+        .collect();
+    let first = mains(&node.pkg).into_iter().find(|main| new.contains(main));
+    first.is_some() && first == node.sub_package.as_deref()
+}
+
+/// Whether `node` installs (a piece of) the package `pkg` of the registry
+/// `handle`.
+fn is_package_of(node: &InstallNode, pkg: &Package, handle: &str) -> bool {
+    node.pkg.scope == pkg.scope
+        && node.pkg.name.eq_ignore_ascii_case(&pkg.name)
+        && node.pkg.repo.eq_ignore_ascii_case(&pkg.repo)
+        && node.registry_handle.eq_ignore_ascii_case(handle)
 }

@@ -1490,19 +1490,8 @@ fn a_package_an_earlier_zoi_lost_is_found_again() {
             fs::write(place_of(CONF), edit).expect("edit");
         }
         fixture.publish_split();
-        let mut libs = build_of("acl");
-        libs.version = "2.0.0".to_string();
-        libs.sub_package = Some("libs".to_string());
-        libs.reason = types::InstallReason::Dependency {
-            parent: format!("#{REGISTRY}@core/app@2.0.0")
-        };
-        libs.backup = None;
-        libs.installed_files = vec![LIB.to_string()];
-        libs.file_digests = None;
-        fs::write(place_of(LIB), "libacl 2").expect("write");
-        local::write_manifest(&libs).expect("manifest");
-        let recipe = fixture.recipe_dir("core", "acl").join("acl.pkg.lua");
-        local::persist_package_source(&libs, &recipe).expect("recipe");
+        let whole = build_of("acl");
+        fixture.installed_by_earlier_zoi(&whole, "libs", LIB, "libacl 2");
         assert_eq!(installed(), ["acl:libs", "app"], "acl is lost");
 
         update_all();
@@ -1514,6 +1503,188 @@ fn a_package_an_earlier_zoi_lost_is_found_again() {
         uninstall("acl:main");
         update_all();
         assert_eq!(installed(), ["acl:libs", "app"]);
+    }
+}
+
+/// The rules of `audit`, which stand for the package like its programs do.
+const RULES: &str = "${usrhome}/share/audit/rules";
+
+impl Fixture {
+    /// Installs the sub-package `sub` of 2.0.0 of the installed package
+    /// `whole`, with one file, over it as Zoi before 1.40.1 did: for
+    /// something that needs it, and as if it were another package.
+    fn installed_by_earlier_zoi(
+        &self,
+        whole: &types::InstallManifest,
+        sub: &str,
+        file: &str,
+        content: &str
+    ) {
+        let mut piece = whole.clone();
+        piece.version = "2.0.0".to_string();
+        piece.sub_package = Some(sub.to_string());
+        piece.reason = types::InstallReason::Dependency {
+            parent: format!("#{REGISTRY}@core/app@2.0.0")
+        };
+        piece.backup = None;
+        piece.installed_files = vec![file.to_string()];
+        piece.file_digests = None;
+        fs::write(place_of(file), content).expect("write");
+        local::write_manifest(&piece).expect("manifest");
+        let name = &whole.name;
+        let recipe = self.recipe_dir("core", name);
+        let recipe = recipe.join(format!("{name}.pkg.lua"));
+        local::persist_package_source(&piece, &recipe).expect("recipe");
+    }
+
+    /// Publishes 1.0.0 of `audit`, in one piece, and installs it. Then
+    /// publishes 2.0.0, in which `main` and `rules` stand for it.
+    fn installed_audit(&self) {
+        let files = [
+            ("", TOOL, "1"),
+            ("", LIB, "1"),
+            ("", RULES, "1"),
+            ("", GONE, "1")
+        ];
+        self.publish("audit", "1.0.0", "", "", &files);
+        install("@core/audit");
+        let fields = "sub_packages = { \"main\", \"libs\", \"rules\" }, \
+                      main_subs = { \"main\", \"rules\" },";
+        let rest = "dependencies({ runtime = { sub_packages = { main = { \
+                    required = { \"zoi:@core/audit:libs\" } } } } })";
+        let files = [
+            ("main", TOOL, "2"),
+            ("libs", LIB, "2"),
+            ("rules", RULES, "2")
+        ];
+        self.publish("audit", "2.0.0", fields, rest, &files);
+    }
+}
+
+/// Asserts that all of `audit` is at 2.0.0, and that a part of it the user
+/// removes then does not come back.
+fn assert_audit_is_split() {
+    assert_eq!(installed(), ["audit:libs", "audit:main", "audit:rules"]);
+    for file in [TOOL, LIB, RULES] {
+        assert_eq!(read(file).as_deref(), Some("2"), "{file}");
+    }
+    assert_eq!(read(GONE), None, "only the old build has it");
+    uninstall("audit:rules");
+    update_all();
+    assert_eq!(installed(), ["audit:libs", "audit:main"]);
+    assert_eq!(read(RULES), None, "the user removed it");
+}
+
+/// Several sub-packages stand for the package, and Zoi before 1.40.1 did not
+/// install all of them: the files of the missing one are not deleted, and it
+/// is installed.
+#[test]
+fn a_main_part_an_earlier_zoi_did_not_install_is_not_deleted() {
+    for with_main in [false, true] {
+        let fixture = Fixture::new();
+        fixture.installed_audit();
+        let whole = build_of("audit");
+        fixture.installed_by_earlier_zoi(&whole, "libs", LIB, "2");
+        if with_main {
+            fixture.installed_by_earlier_zoi(&whole, "main", TOOL, "2");
+        }
+        let package = types::Package {
+            name: "audit".to_string(),
+            repo: "core".to_string(),
+            version: Some("2.0.0".to_string()),
+            sub_packages: Some(
+                ["main", "libs", "rules"].map(String::from).to_vec()
+            ),
+            main_subs: Some(["main", "rules"].map(String::from).to_vec()),
+            ..Default::default()
+        };
+        zoi_install::split::finish_lost(&whole, &package);
+        assert_eq!(read(RULES).as_deref(), Some("1"), "it is not installed");
+
+        update_all();
+
+        assert_audit_is_split();
+    }
+}
+
+/// Zoi is killed after the first of two sub-packages that stand for the
+/// package. The next command puts it back or, without its old build, keeps
+/// what there is; the next update installs the rest then.
+#[test]
+fn a_split_interrupted_between_two_main_parts_is_not_lost() {
+    for cached in [true, false] {
+        let fixture = Fixture::new();
+        fixture.installed_audit();
+        let whole = build_of("audit");
+        let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+            &["@core/audit".to_string()],
+            Some(Scope::User),
+            true,
+            true,
+            false,
+            None,
+            true,
+            None
+        )
+        .expect("resolves");
+        let plan =
+            zoi_install::plan::create_install_plan(&graph.nodes, None, false)
+                .expect("plan");
+        let mut tx = transaction::begin().expect("begin");
+        for sub in ["libs", "main"] {
+            let (id, node) = graph
+                .nodes
+                .iter()
+                .find(|(_, node)| node.sub_package.as_deref() == Some(sub))
+                .expect("the sub-package");
+            let action = plan.get(id).expect("its action");
+            let prepared = zoi_install::installer::prepare_node(
+                node, action, None, None, false, false
+            )
+            .expect("prepared");
+            let pending = node.pending("upgrade").expect("pending");
+            transaction::record_pending(&mut tx, pending).expect("record");
+            zoi_install::file_conflicts::check_prepared(
+                [(node, &prepared)],
+                true
+            )
+            .expect("the files are its package's");
+            let new = zoi_install::installer::install_prepared_node(
+                node, &prepared, None, true, true, true, false
+            )
+            .expect("installs");
+            transaction::record_operation(
+                &mut tx,
+                types::TransactionOperation::Upgrade {
+                    old_manifest: Box::new(whole.clone()),
+                    new_manifest: Box::new(new)
+                }
+            )
+            .expect("record");
+        }
+        assert_eq!(installed(), ["audit:libs", "audit:main"]);
+        assert_eq!(read(RULES).as_deref(), Some("1"), "it comes later");
+        if !cached {
+            let cache = zoi_core::cache::get_archive_cache_root();
+            let platform = zoi_core::utils::get_platform().expect("platform");
+            let archive = format!("audit-1.0.0-1-{platform}.zpa");
+            fs::remove_file(cache.expect("cache").join(archive))
+                .expect("the old build");
+        }
+
+        cmd::transaction::recover_interrupted();
+
+        if cached {
+            assert_eq!(installed(), ["audit"]);
+            for file in [TOOL, LIB, RULES, GONE] {
+                assert_eq!(read(file).as_deref(), Some("1"), "{file}");
+            }
+        } else {
+            assert_eq!(installed(), ["audit:libs", "audit:main"]);
+            assert_eq!(read(RULES).as_deref(), Some("1"));
+        }
+        update_all();
+        assert_audit_is_split();
     }
 }
 
