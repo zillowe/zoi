@@ -275,8 +275,12 @@ tests:windows-amd64:
     - source scripts/mingw-static.sh
     - cargo nextest archive $NOT_LINUX --exclude zoi-software-center --tests --all-features --target x86_64-pc-windows-gnu --archive-file windows-tests.tar.zst --zstd-level 9
     - no_mingw_dlls $(find target/x86_64-pc-windows-gnu/debug -name 'zoi*.exe')
-    # The stack that crates/zoi-rs/build.rs asks for, 8 MB.
-    - x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/zoi.exe | grep -E 'SizeOfStackReserve\s+0*800000$'
+    # Both programs must have the stack that their build.rs asks for, 8 MB.
+    - cargo build -p zoi-rs -p zoi-mini --profile test --target x86_64-pc-windows-gnu
+    - |
+      for program in zoi zoi-mini; do
+        x86_64-w64-mingw32-objdump -p "target/x86_64-pc-windows-gnu/debug/$program.exe" | grep -E 'SizeOfStackReserve\s+0*800000$'
+      done
     - ls -l windows-tests.tar.zst
   artifacts:
     paths:
