@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context as _, Result, anyhow};
 use colored::Colorize;
@@ -70,7 +70,7 @@ fn unshallow_with_git(db_path: &Path, quiet: bool) -> Result<()> {
     {
         return Ok(());
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = zoi_core::git::command();
     cmd.arg("-C").arg(db_path).arg("fetch").arg("--unshallow");
     if quiet {
         cmd.arg("--quiet");
@@ -1213,7 +1213,7 @@ fn sync_git_repos(verbose: bool, scope: types::Scope) -> Result<()> {
 
             println!("Pulling changes for '{}'...", repo_name.cyan());
 
-            let mut cmd = Command::new("git");
+            let mut cmd = zoi_core::git::command();
             cmd.arg("-C").arg(&path).arg("pull");
 
             if verbose {
@@ -1253,7 +1253,7 @@ fn update_with_git(
     check: Acceptance
 ) -> Result<()> {
     let git = |args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
+        let output = zoi_core::git::command()
             .arg("-C")
             .arg(db_path)
             .args(args)
@@ -1270,7 +1270,7 @@ fn update_with_git(
     if quiet {
         git(&["fetch", "--quiet", "origin"])?;
     } else {
-        let status = Command::new("git")
+        let status = zoi_core::git::command()
             .arg("-C")
             .arg(db_path)
             .args(["fetch", "--progress", "origin"])
@@ -1326,7 +1326,7 @@ fn run_verbose_at_path(
         unshallow_with_git(db_path, false)?;
         update_with_git(db_path, false, check)?;
     } else {
-        let mut clone = Command::new("git");
+        let mut clone = zoi_core::git::command();
         clone.arg("clone");
         if !full_history() {
             clone.arg("--depth=1");
@@ -1356,7 +1356,7 @@ fn run_quiet_git_at_path(
         unshallow_with_git(db_path, true)?;
         update_with_git(db_path, true, check)?;
     } else {
-        let mut clone = Command::new("git");
+        let mut clone = zoi_core::git::command();
         clone.arg("clone");
         if !full_history() {
             clone.arg("--depth=1");
@@ -1826,7 +1826,7 @@ fn fetch_handle_by_cloning(url: &str, verbose: bool) -> Result<String> {
     if verbose {
         println!("Cloning '{}' to fetch handle...", url.cyan());
     }
-    let status = std::process::Command::new("git")
+    let status = zoi_core::git::command()
         .arg("clone")
         .arg("--depth=1")
         .arg("--")
@@ -3258,7 +3258,7 @@ fn copy_local_registry(source: &Path, target: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     if source.join(".git").exists() {
-        let output = Command::new("git")
+        let output = zoi_core::git::command()
             .arg("clone")
             .arg("--quiet")
             .arg("--")
@@ -3294,7 +3294,7 @@ fn checkout_revision(
     verbose: bool
 ) -> Result<()> {
     let git = |args: &[&str]| -> Result<()> {
-        let mut cmd = Command::new("git");
+        let mut cmd = zoi_core::git::command();
         cmd.arg("-C").arg(dir).args(args);
         if verbose {
             cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
@@ -4194,7 +4194,6 @@ mod tests {
     //! Unit tests for the sync helpers.
 
     use std::path::Path;
-    use std::process::Command;
 
     use super::{
         Acceptance, IndexSource, Listed, advisory_repo, concerns,
@@ -4205,7 +4204,7 @@ mod tests {
 
     /// Runs git in `dir`, with a commit date of `date` seconds.
     fn git(dir: &Path, date: u32, args: &[&str]) {
-        let status = Command::new("git")
+        let status = zoi_core::git::command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])

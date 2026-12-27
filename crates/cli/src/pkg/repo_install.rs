@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -145,7 +144,7 @@ fn clone_repository(
         return Err(anyhow!("Cannot clone '{url}': Zoi is offline."));
     }
 
-    let output = Command::new("git")
+    let output = zoi_core::git::command()
         .arg("clone")
         .arg("--")
         .arg(url)
@@ -171,7 +170,7 @@ fn clone_repository(
 ///
 /// Returns an error when Git cannot read the repository revision.
 fn repository_revision(path: &Path) -> Result<String> {
-    let output = Command::new("git")
+    let output = zoi_core::git::command()
         .arg("-C")
         .arg(path)
         .arg("rev-parse")

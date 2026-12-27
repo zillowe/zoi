@@ -328,7 +328,7 @@ fn install_aur_dependency(dep: &Dependency, yes: bool) -> Result<()> {
     let repo_url = format!("https://aur.archlinux.org/{}.git", dep.package);
 
     println!("-> Cloning {}...", repo_url.cyan());
-    let clone_status = std::process::Command::new("git")
+    let clone_status = zoi_core::git::command()
         .arg("clone")
         .arg("--depth=1")
         .arg(&repo_url)
@@ -345,6 +345,8 @@ fn install_aur_dependency(dep: &Dependency, yes: bool) -> Result<()> {
     println!("-> Building and installing with makepkg...");
     let mut makepkg_cmd = std::process::Command::new("makepkg");
     makepkg_cmd.arg("-si").current_dir(temp_dir.path());
+    // It clones the sources of many packages with git.
+    zoi_core::git::leave_repository(&mut makepkg_cmd);
     if yes {
         makepkg_cmd.arg("--noconfirm");
     }

@@ -86,11 +86,11 @@ fn fetch_commit(url: &str, destination: &Path, revision: Option<&str>) -> bool {
     };
     if let Some(commit) = revision.filter(|r| is_commit_hash(r)) {
         return succeeds(
-            Command::new("git")
+            zoi_core::git::command()
                 .args(["init", "--quiet", "--"])
                 .arg(destination)
         ) && succeeds(
-            Command::new("git").arg("-C").arg(destination).args([
+            zoi_core::git::command().arg("-C").arg(destination).args([
                 "fetch",
                 "--quiet",
                 "--depth=1",
@@ -100,7 +100,7 @@ fn fetch_commit(url: &str, destination: &Path, revision: Option<&str>) -> bool {
             ])
         );
     }
-    let mut clone = Command::new("git");
+    let mut clone = zoi_core::git::command();
     clone.args(["clone", "--depth=1"]);
     if let Some(name) = revision {
         clone.arg(format!("--branch={name}"));
@@ -159,7 +159,7 @@ fn clone_repository(
         if fresh.exists() {
             std::fs::remove_dir_all(&fresh)?;
         }
-        let output = Command::new("git")
+        let output = zoi_core::git::command()
             .arg("clone")
             .arg("--")
             .arg(url)
@@ -219,7 +219,7 @@ fn find_commit(repository: &Path, revision: &str) -> Option<String> {
         ]
     };
     candidates.iter().find_map(|candidate| {
-        let output = Command::new("git")
+        let output = zoi_core::git::command()
             .arg("-C")
             .arg(repository)
             .args(["rev-parse", "--verify", "--quiet"])
@@ -247,7 +247,7 @@ pub fn checkout_revision(repository: &Path, revision: &str) -> Result<()> {
              check out"
         )
     })?;
-    let output = Command::new("git")
+    let output = zoi_core::git::command()
         .arg("-C")
         .arg(repository)
         .arg("checkout")
@@ -272,7 +272,7 @@ pub fn checkout_revision(repository: &Path, revision: &str) -> Result<()> {
 ///
 /// Returns an error if Git cannot determine the repository revision.
 fn repository_revision(repository: &Path) -> Result<String> {
-    let output = Command::new("git")
+    let output = zoi_core::git::command()
         .arg("-C")
         .arg(repository)
         .arg("rev-parse")

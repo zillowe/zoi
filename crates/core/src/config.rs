@@ -1354,7 +1354,7 @@ pub fn clone_git_repo(url: &str) -> Result<()> {
         ));
     }
     println!("Cloning '{}' into {}...", url.cyan(), target.display());
-    let status = std::process::Command::new("git")
+    let status = crate::git::command()
         .arg("clone")
         .arg("--depth=1")
         .arg("--")

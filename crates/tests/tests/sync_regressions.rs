@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use tempfile::{TempDir, tempdir};
 use zoi::pkg::{config, db, types};
@@ -22,7 +21,8 @@ struct Env {
     /// Holds the temporary directory for the test's lifetime.
     tmp: TempDir,
     /// Restores the environment on drop.
-    _ctx: common::TestContextGuard
+    #[cfg_attr(not(unix), allow(dead_code))]
+    ctx: common::TestContextGuard
 }
 
 impl Env {
@@ -48,7 +48,7 @@ impl Env {
         ctx.set_current_dir(&work);
         common::TestContextGuard::set_sysroot(tmp.path().join("root"));
         common::TestContextGuard::set_offline(false);
-        Self { tmp, _ctx: ctx }
+        Self { tmp, ctx }
     }
 
     /// The temporary directory everything lives in.
@@ -449,7 +449,7 @@ fn official_registry_set_by_url_keeps_its_authorities() {
 
 /// Runs git with `args` in `dir`, returning its trimmed standard output.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let output = zoi_core::git::command()
         .args(args)
         .current_dir(dir)
         .output()
@@ -524,7 +524,7 @@ fn git_registry(env: &Env, name: &str, version: &str) -> (PathBuf, String) {
 #[cfg(unix)]
 fn publish(origin: &Path, name: &str, version: &str) {
     make_registry(origin, name, &[("core", "tool", version)]);
-    let status = Command::new("git")
+    let status = zoi_core::git::command()
         .args(["commit", "-q", "-am", version])
         .current_dir(origin)
         .env("GIT_COMMITTER_DATE", "@4000000000 +0000")
@@ -589,6 +589,61 @@ fn an_older_registry_state_needs_force() {
 
     zoi_sync::run(false, false, true, true, None).expect("forced");
     assert_eq!(indexed_version(&env, "gitreg").as_deref(), Some("1.0.0"));
+}
+
+/// Git sets `GIT_DIR` and others for its hooks, and they win over `git -C`.
+#[cfg(unix)]
+#[test]
+fn a_sync_in_a_git_hook_leaves_the_users_repository_alone() {
+    // With its full history, a clone is updated by a plain fetch.
+    for full_history in [true, false] {
+        let mut env = Env::new(true);
+        let (origin, url) = git_registry(&env, "gitreg", "1.0.0");
+        write_user_default(types::Registry {
+            handle: "gitreg".to_string(),
+            url,
+            ..Default::default()
+        });
+        let (own, _) = git_registry(&env, "own", "1.0.0");
+        let unsaved = own.join("repo.yaml");
+        fs::write(&unsaved, "unsaved").expect("write");
+        fs::write(own.join("staged"), "staged").expect("write");
+        git(&own, &["add", "staged"]);
+        let state = || {
+            [
+                git(&own, &["status", "--porcelain"]),
+                git(&own, &["for-each-ref"]),
+                git(&own, &["rev-parse", "HEAD"]),
+                git(&own, &["diff"]),
+                fs::read_to_string(own.join(".git/config")).expect("config")
+            ]
+        };
+        let before = state();
+
+        let git_dir = own.join(".git");
+        env.ctx.set_env_var("GIT_INDEX_FILE", git_dir.join("index"));
+        env.ctx.set_env_var("GIT_DIR", &git_dir);
+        env.ctx.set_env_var("GIT_WORK_TREE", &own);
+        zoi_sync::set_full_history(full_history);
+        let first = sync();
+        publish(&origin, "gitreg", "2.0.0");
+        let second = sync();
+        zoi_sync::set_full_history(false);
+
+        first.expect("the first sync");
+        assert_eq!(state(), before, "full history: {full_history}");
+        second.expect("the second sync");
+        assert_eq!(indexed_version(&env, "gitreg").as_deref(), Some("2.0.0"));
+        let clone = env.path().join("db/gitreg");
+        assert_eq!(
+            git(&clone, &["rev-parse", "HEAD"]),
+            git(&origin, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            git(&clone, &["rev-parse", "--is-shallow-repository"]),
+            (!full_history).to_string()
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -38,6 +38,8 @@ pub mod download;
 pub mod elf_versions;
 /// Management of frozen/locked package states.
 pub mod frozen;
+/// Running git in a directory Zoi means, not the one a git hook names.
+pub mod git;
 /// Hash calculation and verification.
 pub mod hash;
 /// Lock file management.

@@ -75,7 +75,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         }
 
         let temp = tempfile::Builder::new().prefix("zoi-dev-").tempdir()?;
-        let status = Command::new("git")
+        let status = zoi_core::git::command()
             .arg("clone")
             .arg("--depth")
             .arg("1")

@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -287,17 +287,9 @@ fn is_tracked_by_git(root: &Path) -> bool {
     if !in_repository {
         return false;
     }
-    let mut git = Command::new("git");
-    // Set in a git hook, where they can name another repository or index, or
-    // turn off the pattern below.
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_LITERAL_PATHSPECS"
-    ] {
-        git.env_remove(name);
-    }
+    // In a git hook, the variables it sets could name another repository or
+    // index, or turn off the pattern below.
+    let mut git = crate::git::command();
     // In any case: `.ZOI` is the same directory on some systems. The
     // repository's own configuration must not start a program.
     let output = git

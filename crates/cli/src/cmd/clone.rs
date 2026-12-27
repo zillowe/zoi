@@ -1,8 +1,6 @@
 //! Implementation of the `clone` command for cloning a package's git
 //! repository.
 
-use std::process::Command;
-
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 
@@ -74,7 +72,7 @@ pub fn run(
         ));
     }
 
-    let mut git_cmd = Command::new("git");
+    let mut git_cmd = zoi_core::git::command();
     git_cmd
         .arg("clone")
         .arg("--")
