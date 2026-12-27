@@ -658,6 +658,20 @@ mod tests {
         }
 
         #[test]
+        fn a_remote_that_was_just_added_is_asked() {
+            let fake = Fake::new();
+            let error = "error: No cached summary for remote 'flathub'";
+            fake.answer("remote-ls --user --cached", error, 1);
+            fake.answer("remote-ls --system --cached", error, 1);
+            let cache = fake.path().join("cache");
+            let known = fake.flatpak().known(&cache).newest();
+            assert_eq!(known.unasked, [] as [String; 0]);
+            let key = (Installation::User, "flathub".to_string());
+            let details = known.details.get(&key).expect("details");
+            assert_eq!(details.len(), 3);
+        }
+
+        #[test]
         fn an_update_that_wants_nothing_new_is_done() {
             let fake = fake();
             carry_out(&fake, &order(Vec::new())).expect("it works");

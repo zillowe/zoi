@@ -217,11 +217,11 @@ impl Flatpak {
     }
 
     /// What `remote` says of everything it offers, from what Flatpak has of
-    /// it. What it does not have yet it fetches.
+    /// it. Nothing is fetched.
     ///
     /// # Errors
     ///
-    /// Returns why Flatpak could not tell.
+    /// Returns why Flatpak could not tell, such as that it has nothing yet.
     pub fn details(&self, remote: &Remote) -> Result<HashMap<Ref, Details>> {
         self.list(remote, &["--cached"])
     }

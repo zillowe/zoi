@@ -287,7 +287,10 @@ impl Known {
                     // What it said before is better than nothing.
                     flatpak.details(remote)
                 }
-                None => flatpak.details(remote)
+                // Flatpak has nothing yet of one that was just added.
+                None => {
+                    flatpak.details(remote).or_else(|_| flatpak.newest(remote))
+                }
             };
             match details {
                 Ok(details) => {
