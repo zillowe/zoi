@@ -239,7 +239,9 @@ At run time it needs:
 - a Vulkan driver and loader, fontconfig, freetype, and a Wayland or X11
   session, as the graphical installer does,
 - `pkexec` (polkit, with the desktop's agent) for changes for everyone,
-- recommended: the Zeno fonts (`@main/fonts/zeno`).
+- recommended: the Zeno fonts (`@main/fonts/zeno`),
+- optional, since Zoi 1.40.2: `flatpak` 1.12 or newer, for the applications of
+  Flatpak. Without it nothing of them is shown.
 
 ### The Media Writer
 
