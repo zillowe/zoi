@@ -54,6 +54,15 @@ profiles:
       - "@core/audit:rules"
       - "@main/tmux"
       - "@main/htop"
+      - "@core/git"
+      - "@core/rsync"
+      # What a process has open, and looking into network problems: dig and
+      # host, captured packets, the way to a host, network cards.
+      - "@core/lsof"
+      - "@core/bind:tools"
+      - "@core/tcpdump"
+      - "@core/mtr"
+      - "@core/ethtool"
     services:
       # As minimal.
       - firewalld.service
