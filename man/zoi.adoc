@@ -1189,7 +1189,7 @@ a sysroot chroot with automatic mounts.
   `.pkg.lua` recipe, `repo.yaml`, built-in registry, `packages.json`,
   `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. Hidden
   subcommands (*elevate-install-node*, *elevate-uninstall*,
-  *activate-services*, *post-transaction*, *finish-upgrade*, *finish-undo*,
+  *activate-services*, *post-transaction*, *finish-upgrade*, *hand-over*, *finish-undo*,
   *recover-installs*,
   *pre-upgrade-hooks*, *snapshot-pre*, *snapshot-record*) are what Zoi runs
   as root through *sudo* or

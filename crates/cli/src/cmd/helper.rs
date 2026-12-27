@@ -54,6 +54,11 @@ pub enum HelperCommands {
     #[command(hide = true)]
     FinishUpgrade(InputJsonCommand),
 
+    /// Internal: Give the dependents and the install reason of a system
+    /// package to the installed ones that replace it, as root
+    #[command(hide = true)]
+    HandOver(InputJsonCommand),
+
     /// Internal: Run a system package's pre-upgrade hooks as root
     #[command(hide = true)]
     PreUpgradeHooks(InputJsonCommand),
@@ -299,6 +304,12 @@ fn run_command(args: HelperCommand) -> Result<()> {
         HelperCommands::FinishUpgrade(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
             crate::cmd::update::finish_upgrades_in_store(&serde_json::from_str(
+                &input
+            )?)
+        }
+        HelperCommands::HandOver(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            crate::cmd::update::hand_over_in_store(&serde_json::from_str(
                 &input
             )?)
         }

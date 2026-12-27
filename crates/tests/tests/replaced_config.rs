@@ -2461,3 +2461,201 @@ fn an_archive_of_another_package_is_not_installed() {
     assert_eq!(read(TOOL).as_deref(), Some("core"));
     assert_eq!(read(MODULE).as_deref(), Some("core/python"));
 }
+
+/// The test `name` of this file, as the test program calls it: the files can
+/// be in one program (`scripts/one-test-program.sh`).
+#[cfg(unix)]
+fn full_name(name: &str) -> String {
+    module_path!()
+        .split_once("::")
+        .map_or_else(|| name.to_string(), |(_, file)| format!("{file}::{name}"))
+}
+
+/// Runs the test `name` again as a user without rights when this is root,
+/// which never needs `sudo`, and says so.
+#[cfg(unix)]
+fn ran_as_a_user(name: &str) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    if !zoi_core::utils::is_admin() {
+        return false;
+    }
+    let status = std::process::Command::new(
+        std::env::current_exe().expect("this program")
+    )
+    .args(["--exact", &full_name(name), "--nocapture"])
+    .current_dir("/")
+    .env("HOME", "/")
+    .uid(65534)
+    .gid(65534)
+    .status()
+    .expect("starts");
+    assert!(status.success(), "{name} as another user");
+    true
+}
+
+/// Has the arguments of a helper that [`Fixture::protect_system`]'s `sudo`
+/// starts, one on each line.
+#[cfg(unix)]
+const HELPER: &str = "ZOI_TEST_HELPER";
+
+/// Not a test, but what `zoi helper` is when a test needs root: `sudo` starts
+/// this program again for it.
+#[cfg(unix)]
+#[test]
+fn a_helper_started_by_sudo() {
+    use clap::Parser as _;
+    let Ok(args) = std::env::var(HELPER) else {
+        return;
+    };
+    let mut args = args.lines().skip_while(|arg| *arg != "--root").skip(1);
+    let root = args.next().expect("the root");
+    zoi_core::sysroot::set_sysroot(root.into());
+    let command = zoi::cmd::helper::HelperCommand::try_parse_from(
+        args.skip_while(|arg| *arg != "helper")
+    )
+    .expect("a helper command");
+    cmd::helper::run(command).expect("the helper");
+}
+
+#[cfg(unix)]
+impl Fixture {
+    /// Only lets `sudo` write the system's part of the target root from now
+    /// on. That is a script which opens it for as long as the helper runs.
+    fn protect_system(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = self.tmp.path().join("bin");
+        fs::create_dir_all(&bin).expect("mkdir");
+        let script = format!(
+            r#"#!/bin/sh
+root='{root}'
+system() {{
+    chmod u+w "$root"
+    for dir in var usr etc run Library; do
+        if [ -d "$root/$dir" ]; then chmod -R "$1" "$root/$dir"; fi
+    done
+}}
+program=$1
+shift
+echo "$*" >> "$root/bin/log"
+system u+w
+{HELPER}=$(printf '%s\n' "$@")
+export {HELPER}
+env -u ZOI_DB_DIR HOME="$root/bin" \
+    "$program" --exact {helper} --nocapture
+status=$?
+system u-w
+chmod u-w "$root"
+exit $status
+"#,
+            root = self.tmp.path().display(),
+            helper = full_name("a_helper_started_by_sudo")
+        );
+        let sudo = bin.join("sudo");
+        fs::write(&sudo, script).expect("write");
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        mode(&sudo, 0o755);
+        mode(self.tmp.path(), 0o555);
+        let path = std::env::var("PATH").unwrap_or_default();
+        self.ctx
+            .set_env_var("PATH", format!("{}:{path}", bin.display()));
+        assert!(zoi_core::utils::system_scope_needs_escalation(
+            Scope::System
+        ));
+    }
+
+    /// What `sudo` ran.
+    fn helpers(&self) -> String {
+        fs::read_to_string(self.tmp.path().join("bin/log")).unwrap_or_default()
+    }
+
+    /// Lets everyone delete the target root again.
+    fn unprotect_system(&self) {
+        let status = std::process::Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(self.tmp.path())
+            .status()
+            .expect("chmod");
+        assert!(status.success());
+    }
+}
+
+/// A user without rights in the store renames a system package: what needs it
+/// is handed over by root, too.
+#[cfg(unix)]
+#[test]
+fn a_system_package_is_renamed_by_a_user() {
+    if ran_as_a_user("a_system_package_is_renamed_by_a_user") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let scopes = "scopes = { \"system\" },";
+    let bin = "${usrroot}/usr/bin/tool";
+    fixture.publish("old", "1.0.0", scopes, "", &[("", bin, "1")]);
+    let app = [("", "${usrroot}/usr/bin/app", "1")];
+    let rest = needs(&["@core/old"]);
+    fixture.publish("app", "1.0.0", scopes, &rest, &app);
+    fixture.protect_system();
+    install_in("@core/app", InstallScope::System);
+    assert_eq!(installed(), ["app", "old"]);
+    assert!(!is_direct("old"));
+    fixture.retire("old");
+    let fields = format!("{scopes} {REPLACES}");
+    fixture.publish("new", "2.0.0", &fields, "", &[("", bin, "2")]);
+
+    update_all();
+
+    assert_eq!(installed(), ["app", "new"]);
+    assert_eq!(read(bin).as_deref(), Some("2"));
+    assert!(!is_direct("new"), "it is there for what needs it");
+    let new = build_of("new");
+    let dir = local::get_package_dir(
+        new.scope,
+        &new.registry_handle,
+        &new.repo,
+        &new.name
+    )
+    .expect("directory");
+    let dependents = local::get_dependents(&dir).expect("dependents");
+    assert!(
+        dependents.iter().any(|id| id.contains("@core/app")),
+        "{dependents:?}"
+    );
+    assert!(fixture.helpers().contains("helper hand-over"));
+    fixture.unprotect_system();
+}
+
+/// The root helper of a rename only takes packages the store has.
+#[test]
+fn a_hand_over_names_installed_packages() {
+    let fixture = Fixture::new();
+    for name in ["old", "new"] {
+        let file = format!("${{usrhome}}/bin/{name}");
+        fixture.publish(name, "1.0.0", "", "", &[("", &file, "1")]);
+        install(&format!("@core/{name}"));
+    }
+    let (old, new) = (build_of("old"), build_of("new"));
+    let hand_over = |from: &types::InstallManifest,
+                     to: &types::InstallManifest| {
+        cmd::update::hand_over_in_store(&cmd::update::HandOver {
+            from: from.clone(),
+            to: vec![(to.clone(), true)]
+        })
+    };
+    let mut other = new.clone();
+    other.version = "2.0.0".to_string();
+    hand_over(&other, &new).expect_err("not in the store");
+    hand_over(&old, &other).expect_err("not installed");
+    other.clone_from(&new);
+    other.scope = Scope::System;
+    hand_over(&old, &other).expect_err("in another scope");
+    // The reason is what the store says, not what is asked for.
+    let mut changed = old;
+    changed.reason = types::InstallReason::Dependency {
+        parent: "#x@core/y@1".to_string()
+    };
+    hand_over(&changed, &new).expect("both are installed");
+    assert!(is_direct("new"));
+}

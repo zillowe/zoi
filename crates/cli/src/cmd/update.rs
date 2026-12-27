@@ -572,58 +572,156 @@ pub fn finish_replacement(
     }
 
     // 2. Hand over its dependents and install reason.
-    let package_dir =
-        local::get_package_dir(m.scope, &m.registry_handle, &m.repo, &m.name)?;
-    let new_dir = local::get_package_dir(
-        m.scope,
-        &m.registry_handle,
-        &new_pkg.repo,
-        &new_pkg.name
-    )?;
-    for dependent in local::get_dependents(&package_dir)? {
-        local::add_dependent(&new_dir, &dependent)?;
-    }
     let is_direct = |m: &types::InstallManifest| {
         matches!(m.reason, types::InstallReason::Direct)
     };
-    for new_manifest in &replacement {
+    let takes_reason = |new_manifest: &types::InstallManifest| {
         let sub = new_manifest.sub_package.as_deref();
-        let takes_reason =
-            if before.iter().any(|new| new.sub_package.as_deref() == sub) {
-                // What the user asked for stays that under its new name.
-                is_direct(m)
-                    && !is_direct(new_manifest)
-                    && (new_sub.is_some() || split::is_main(new_pkg, sub))
-            } else {
-                !is_direct(m)
-            };
-        if takes_reason {
-            local::update_manifest_reason(new_manifest, m.reason.clone())?;
-            if let Ok(conn) = db::open_connection("local") {
-                let mut db_pkg = new_pkg.clone();
-                db_pkg.scope = m.scope;
-                db_pkg.sub_package.clone_from(&new_manifest.sub_package);
-                let _ = db::update_package(
-                    &conn,
-                    &db_pkg,
-                    &m.registry_handle,
-                    Some(m.scope),
-                    new_manifest.sub_package.as_deref(),
-                    Some(&m.reason)
-                );
-            }
-            let _ = crate::pkg::recorder::update_package_reason(
-                new_manifest,
-                &m.reason
-            );
+        if before.iter().any(|new| new.sub_package.as_deref() == sub) {
+            // What the user asked for stays that under its new name.
+            is_direct(m)
+                && !is_direct(new_manifest)
+                && (new_sub.is_some() || split::is_main(new_pkg, sub))
+        } else {
+            !is_direct(m)
         }
-    }
+    };
+    let to = replacement
+        .into_iter()
+        .map(|new| {
+            let takes_reason = takes_reason(&new);
+            (new, takes_reason)
+        })
+        .collect();
+    hand_over(m, to, new_pkg)?;
 
     // 3. Remove the old package; files the replacement owns are kept. They can
     //    be in any of its sub-packages.
     let successors = installed_replacement(m, new_pkg, None)?;
     remove_moved(m, successors, transaction, yes)?;
     Ok(true)
+}
+
+/// What the packages that take the place of another one get from it in the
+/// store. Run as root through `zoi helper hand-over` when that needs it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct HandOver {
+    /// The package that is replaced.
+    pub from: types::InstallManifest,
+    /// The installed ones that take its place, each with whether it is there
+    /// for the same reason from now on.
+    pub to: Vec<(types::InstallManifest, bool)>
+}
+
+/// Gives the dependents of `from` to the installed packages `to` that take its
+/// place, builds of `new_pkg`, and its install reason to those that say so.
+///
+/// # Errors
+///
+/// Returns an error if the store cannot be read or written, or the root helper
+/// fails.
+fn hand_over(
+    from: &types::InstallManifest,
+    to: Vec<(types::InstallManifest, bool)>,
+    new_pkg: &types::Package
+) -> Result<()> {
+    let work = HandOver {
+        from: from.clone(),
+        to
+    };
+    if zoi_core::utils::system_scope_needs_escalation(from.scope) {
+        crate::pkg::helper::run_helper_as_root("hand-over", &work)?;
+    } else {
+        hand_over_in_store(&work)?;
+    }
+    for (new, _) in work.to.iter().filter(|(_, takes_reason)| *takes_reason) {
+        if let Ok(conn) = db::open_connection("local") {
+            let mut db_pkg = new_pkg.clone();
+            db_pkg.scope = from.scope;
+            db_pkg.sub_package.clone_from(&new.sub_package);
+            let _ = db::update_package(
+                &conn,
+                &db_pkg,
+                &new.registry_handle,
+                Some(from.scope),
+                new.sub_package.as_deref(),
+                Some(&from.reason)
+            );
+        }
+        let _ = crate::pkg::recorder::update_package_reason(new, &from.reason);
+    }
+    Ok(())
+}
+
+/// The part of [`hand_over`] that writes the store. What is written is what
+/// the store says of the packages; `work` only names them.
+///
+/// # Errors
+///
+/// Returns an error, changing nothing, if one of them is not in the store at
+/// that build, or the new ones are of another scope or registry or not
+/// installed; or if the store cannot be read or written.
+pub fn hand_over_in_store(work: &HandOver) -> Result<()> {
+    let from = stored_build(&work.from)?;
+    let mut to = Vec::new();
+    for (new, takes_reason) in &work.to {
+        let installed = crate::pkg::uninstall::installed_build(new)
+            .filter(|build| {
+                build.scope == from.scope
+                    && build
+                        .registry_handle
+                        .eq_ignore_ascii_case(&from.registry_handle)
+                    && crate::pkg::uninstall::same_build(build, new)
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "'{}' {} is not installed and cannot take the place of \
+                     '{}'",
+                    manifest_label(new),
+                    new.store_version(),
+                    manifest_label(&from)
+                )
+            })?;
+        to.push((installed, *takes_reason));
+    }
+    let package_dir = |m: &types::InstallManifest| {
+        local::get_package_dir(m.scope, &m.registry_handle, &m.repo, &m.name)
+    };
+    let old_dir = package_dir(&from)?;
+    let dependents = local::get_dependents(&old_dir)?;
+    for (new, takes_reason) in to {
+        let new_dir = package_dir(&new)?;
+        if new_dir != old_dir {
+            for dependent in &dependents {
+                local::add_dependent(&new_dir, dependent)?;
+            }
+        }
+        if takes_reason {
+            local::update_manifest_reason(&new, from.reason.clone())?;
+        }
+    }
+    Ok(())
+}
+
+/// What the store says of the build `manifest` names.
+///
+/// # Errors
+///
+/// Returns an error if the store does not have it, or it cannot be read.
+fn stored_build(
+    manifest: &types::InstallManifest
+) -> Result<types::InstallManifest> {
+    let (dir, _) = version_dirs(manifest, manifest)?;
+    let path =
+        local::find_store_manifest(&dir, manifest.sub_package.as_deref())
+            .ok_or_else(|| {
+                anyhow!(
+                    "'{}' {} is not in the store",
+                    manifest_label(manifest),
+                    manifest.store_version()
+                )
+            })?;
+    local::read_store_manifest(&path)
 }
 
 /// Removes `m`, whose place `successors` have taken, after giving them its
