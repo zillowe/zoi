@@ -692,7 +692,8 @@ The sub-packages of a package are built together, so Zoi keeps the installed one
 
 A package can be split later, without a new name and without `replaces`: publish the next version (or revision) with `sub_packages`. Since Zoi 1.40.1, where the earlier build is installed in one piece:
 
-- It meets every dependency on one of the sub-packages (`acl` has what `acl:libs` has), so nothing has to be updated with it, and a pinned one can stay as it is.
+- It counts as every one of the sub-packages (`acl` has what `acl:libs` has), so a dependency on one of them does not need it to be updated, and a pinned one can stay as it is. Zoi cannot tell what a sub-package has that the package in one piece never had: a package that needs such an addition has to ask for the version it came with (`zoi:@core/acl:plugin@>=2.0.0`).
+- `zoi install acl:plugin` does not install the sub-package next to it. It says to run `zoi update acl` first.
 - `zoi update` replaces it with the sub-packages `main_subs` lists and the ones these need, in one step. Changed configuration files, the state of its services and the reason it is installed for are kept. Files that none of them has are removed.
 - `zoi transaction undo` puts it back in one piece.
 

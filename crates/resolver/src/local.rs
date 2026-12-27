@@ -820,7 +820,9 @@ pub fn find_installed_manifests_matching(
 /// The installed packages that meet a dependency on `request`: those it names
 /// (see [`find_installed_manifests_matching`]) or, when it names a sub-package
 /// that is not installed, the package installed in one piece, from before it
-/// was split. That one has the files of all of them.
+/// was split. That one has the files of all of them, except what is only new
+/// since: its build does not say, so it counts as having that too. A
+/// dependency that needs such a file has to ask for the version it came with.
 ///
 /// # Errors
 ///

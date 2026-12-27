@@ -1477,6 +1477,41 @@ fn an_install_that_needs_a_part_of_a_whole_package_leaves_it() {
     assert_eq!(installed(), ["acl:libs", "acl:main", "app", "tool"]);
 }
 
+/// The user asks for a sub-package that is new since the package was split:
+/// it is not said to be there, but how to get it.
+#[test]
+fn a_part_the_whole_package_never_had_needs_its_update_first() {
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/acl");
+    fixture.publish_split();
+    let manual = "${usrhome}/share/acl/manual";
+    let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+        &["@core/acl:docs".to_string()],
+        Some(Scope::User),
+        true,
+        true,
+        false,
+        None,
+        true,
+        None
+    )
+    .expect("resolves");
+    let node = graph.nodes.values().next().expect("its node");
+    let message = zoi_install::split::update_first(node, &build_of("acl"));
+    assert!(message.contains("(zoi update acl)"), "{message}");
+    assert!(message.contains("'acl:docs'"), "{message}");
+
+    install("@core/acl:docs");
+
+    assert_eq!(installed(), ["acl"], "it stays in one piece");
+    assert_eq!(read(manual), None);
+    update_all();
+    install("@core/acl:docs");
+    assert_eq!(installed(), ["acl:docs", "acl:libs", "acl:main"]);
+    assert_eq!(read(manual).as_deref(), Some("2"));
+}
+
 /// Zoi before 1.40.1 installed a part of the split package over the whole one
 /// and left the rest without a package. The next update finds it.
 #[test]

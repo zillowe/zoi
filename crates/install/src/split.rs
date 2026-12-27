@@ -583,6 +583,24 @@ pub fn staying_whole<'a, 'n>(
     (!is_replaced).then_some(whole)
 }
 
+/// What to do about `whole`, installed in one piece, where the user asks for
+/// `node`, one of the sub-packages it was split into: it counts as having that,
+/// but cannot have what was only added since.
+#[must_use]
+pub fn update_first(node: &InstallNode, whole: &InstallManifest) -> String {
+    let name = &whole.name;
+    let piece = node
+        .sub_package
+        .as_ref()
+        .map_or_else(|| name.clone(), |sub| format!("{name}:{sub}"));
+    format!(
+        "'{name}' {} is installed in one piece, from before it was split, and \
+         may not have everything '{piece}' has. Update it first, which splits \
+         it (zoi update {name}), then install '{piece}' if it is still missing",
+        whole.store_version()
+    )
+}
+
 /// Whether `node` is the one of `nodes` that stands for the package in one
 /// piece it was split off: the first of those a request for the package
 /// installs that is new here. `is_update` says of a node that it is the new

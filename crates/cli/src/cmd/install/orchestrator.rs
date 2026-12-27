@@ -143,6 +143,23 @@ fn satisfies_spec(
             .any(|v| zoi_install::pubgrub::version_in_range(v, Some(spec)))
 }
 
+/// Whether one of the packages `requested` is the sub-package `node` installs,
+/// by its name.
+fn names_sub_package(
+    requested: &[String],
+    node: &resolver::InstallNode
+) -> bool {
+    requested.iter().any(|source| {
+        zoi_resolver::resolve::parse_source_string(source).is_ok_and(
+            |request| {
+                request.name.eq_ignore_ascii_case(&node.pkg.name)
+                    && request.sub_package.is_some()
+                    && request.sub_package == node.sub_package
+            }
+        )
+    })
+}
+
 /// What the project asks for when none of the builds of `node` in
 /// `installed` satisfies it: the file that asks (`zoi.lua` before
 /// `zoi.lock`) and the version. `requested` are the packages of `zoi.lua`.
@@ -1287,14 +1304,7 @@ fn keep_whole_packages(graph: &mut resolver::DependencyGraph) -> Result<()> {
             continue;
         };
         if matches!(node.reason, types::InstallReason::Direct) {
-            return Err(anyhow!(
-                "'{}' {} is installed in one piece, with everything '{}' has. \
-                 Update it first, which splits it: zoi update {}",
-                whole.name,
-                whole.store_version(),
-                node.progress_name(),
-                whole.name
-            ));
+            return Err(anyhow!("{}.", split::update_first(node, whole)));
         }
         kept.push(id.clone());
     }
@@ -1875,9 +1885,24 @@ impl<'a> Orchestrator<'a> {
                         lock
                     )
                 });
+                // A sub-package the user named, of a package that is still in
+                // one piece.
+                let whole = installed.first().filter(|m| {
+                    is_direct
+                        && split::is_piece_of(node, m)
+                        && names_sub_package(&sources_to_process, node)
+                });
                 // Only the packages the user asked for are reported: an
                 // installed dependency being reused is the expected case.
-                if let Some((file, wanted)) = mismatch {
+                if let Some(whole) = whole {
+                    if !options.plan_json {
+                        eprintln!(
+                            "{} {}.",
+                            "Warning:".yellow().bold(),
+                            split::update_first(node, whole)
+                        );
+                    }
+                } else if let Some((file, wanted)) = mismatch {
                     let current = installed
                         .first()
                         .map(types::InstallManifest::store_version)
