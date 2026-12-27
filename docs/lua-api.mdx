@@ -116,7 +116,7 @@ Stages a license file for the package. The destination path is determined by the
 - **source**: Path relative to `BUILD_DIR` (for example inside the extracted tarball, `foo-1.0/COPYING`), or use `${pkgluadir}`.
 - **name** (optional): The file name to install it as. Defaults to the source's file name; use it when two licenses share a name (`zlicense("foo-1.0/lib/LICENSE", "LICENSE.lib")`).
 
-Since Zoi 1.40.2, the content of the file is installed when `source` is a symbolic link; one that leads nowhere, or out of the source directory, is an error. See [Links in the Source](./creating-packages#links-in-the-source).
+Since Zoi 1.41.0, the content of the file is installed when `source` is a symbolic link; one that leads nowhere, or out of the source directory, is an error. See [Links in the Source](./creating-packages#links-in-the-source).
 
 `<dir>` is the package name, or `<name>-<sub>` while packaging a sub-package other than `main` (for example `systemd-libs`), so sub-packages of one package never install the same file.
 

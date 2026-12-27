@@ -108,7 +108,7 @@ pub const ASSETS: napled::MoreAssets<CenterIcons> =
 #[derive(Parser, Debug, Clone)]
 #[command(name = "zoi-software-center", version, about, long_about = None)]
 pub struct Args {
-    /// What to show: a package, as repository/name or name; since Zoi 1.40.2
+    /// What to show: a package, as repository/name or name; since Zoi 1.41.0
     /// also a .flatpakref or .flatpakrepo file, the address of one, or a
     /// link to an application (appstream:ID)
     #[arg(value_name = "PACKAGE")]

@@ -237,7 +237,7 @@ erased does not come back. Commands of the configuration run again.
   the initramfs up to resume from it; not with *secure_boot*, _/_ on F2FS or
   thin LVM volumes), *network*, *profile* (one the distribution has; the
   error about another names them; Parlex Linux has *minimal*, *server*,
-  *plasma* and *gnome*, and since Zoi 1.40.2 no *development*), *firmware*
+  *plasma* and *gnome*, and since Zoi 1.41.0 no *development*), *firmware*
   (*detect*, the default, *all* or *none*), *users*, *root_ssh_keys* (SSH public keys that
   may log in as root, with or without a root password), *packages*, *services*
   (extra systemd units to enable; one that cannot be is a warning at the end

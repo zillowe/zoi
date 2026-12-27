@@ -365,7 +365,7 @@ immediately.
   _/usr/share/licenses/<pkg>_ in system scope (_<pkg>-<sub>_ for a
   sub-package other than _main_). _name_ renames the file. If _source_ is
   a symbolic link, the content of the file it leads to is installed (since
-  Zoi 1.40.2); a link that leads nowhere, or out of the source directory,
+  Zoi 1.41.0); a link that leads nowhere, or out of the source directory,
   fails the build. In a directory, links that work inside it are kept.
 
 *zdoc*(_source_, [_name_])::

@@ -18,7 +18,7 @@ logo_light: /usr/share/pixmaps/example-logo-dark-text.svg
 
 # The front page features one application a day. Without this list, every one
 # that has a screenshot gets its turn, but none that only Flatpak has: those
-# are named flatpak:org.example.App (since Zoi 1.40.2).
+# are named flatpak:org.example.App (since Zoi 1.41.0).
 featured:
   - inkscape
   - krita

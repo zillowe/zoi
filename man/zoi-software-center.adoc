@@ -18,7 +18,7 @@ the software of the configured registries, with the title, description,
 icon and screenshots their recipes give (see *zoi-lua*(5)), and installs,
 updates and removes it by running *zoi*.
 
-Since Zoi 1.40.2 it also shows, on Linux, what *flatpak*(1) has, in version 1.12
+Since Zoi 1.41.0 it also shows, on Linux, what *flatpak*(1) has, in version 1.12
 or newer: the applications of its remotes, such as Flathub, and those that are
 installed. An application that Zoi and Flatpak both have is one entry, whose
 page tells what each has. Zoi's come first, and the lists can be limited to
@@ -42,13 +42,13 @@ a runtime that was finished by then stays. Removing an application keeps its
 settings and files in *~/.var/app* unless they are ticked to go too. History
 does not list what *flatpak* did, and cannot undo it.
 
-Since Zoi 1.40.2 the page of an application that *flatpak* installed lists the
+Since Zoi 1.41.0 the page of an application that *flatpak* installed lists the
 add-ons that the remote it is from has for it, such as plugins, but only those
 that fit the installed version. They go where the application is, for the user
 or for everyone, and may do what the application may do. One that *flatpak*
 brings with the application by itself is not removed there.
 
-Since Zoi 1.40.2 Sources has a Flatpak tab with the remotes of *flatpak*. It
+Since Zoi 1.41.0 Sources has a Flatpak tab with the remotes of *flatpak*. It
 adds Flathub, whose key is part of this program, and others from their
 _.flatpakrepo_ file, telling the fingerprint of their key first. A remote that
 does not sign what it offers can only be added in a terminal. Only Flathub
@@ -57,7 +57,7 @@ calls itself that is shown by its address. Remotes are
 turned on and off there, and removed once nothing is installed from them.
 Without *flatpak*, the tab says how to install it.
 
-Since Zoi 1.40.2 Maintenance lists, under Space, the runtimes of *flatpak* that
+Since Zoi 1.41.0 Maintenance lists, under Space, the runtimes of *flatpak* that
 nothing needs, and the data in *~/.var/app* of applications that are gone. Both
 are only removed when asked. The page of an application forgets what it was
 allowed when it asked, such as the camera. The settings choose whether Zoi or
@@ -72,7 +72,7 @@ fixes, and can download them to be installed later. It lists the updates that
 wait for other software, with the reason, and the versions that are held,
 which it lets go. Where Zoi is no package itself, a newer Zoi is there too.
 
-Since Zoi 1.40.2 Updates also lists what *flatpak* can update, with all of its
+Since Zoi 1.41.0 Updates also lists what *flatpak* can update, with all of its
 runtimes and add-ons in one row for each of the user and everyone. What is held
 with *flatpak mask* is left out. An application whose new version may do more
 than the installed one, or that goes by another name now, is asked about before
@@ -187,7 +187,7 @@ _PACKAGE_::
   Show this package, given as _repository/name_ or _name_.
 
 _FILE_::
-  Since Zoi 1.40.2: ask about the application that a _.flatpakref_ file names,
+  Since Zoi 1.41.0: ask about the application that a _.flatpakref_ file names,
   or the remote that a _.flatpakrepo_ file names. It can also be an address
   that starts with _https://_ or _flatpak+https://_. A _.flatpakref_ file can
   name remotes that are not set up. Each is asked about by itself, with the
@@ -196,7 +196,7 @@ _FILE_::
   whole application in them, are for *flatpak install* in a terminal.
 
 _LINK_::
-  Since Zoi 1.40.2: show the application with this ID, given as
+  Since Zoi 1.41.0: show the application with this ID, given as
   _appstream:ID_.
 
 *--updates*::

@@ -229,7 +229,7 @@ user can still turn it off. Do not where something else tells of updates, as
 Discover and GNOME Software do.
 
 The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
-entry must keep that name. Since Zoi 1.40.2 the entry also opens `.flatpakref`
+entry must keep that name. Since Zoi 1.41.0 the entry also opens `.flatpakref`
 and `.flatpakrepo` files, and `flatpak+https:` and `appstream:` links. Where
 another program opens them too, such as Discover or GNOME Software, a
 distribution chooses the default in `mimeapps.list`. The window's name, its
@@ -245,7 +245,7 @@ At run time it needs:
   session, as the graphical installer does,
 - `pkexec` (polkit, with the desktop's agent) for changes for everyone,
 - recommended: the Zeno fonts (`@main/fonts/zeno`),
-- optional, since Zoi 1.40.2: `flatpak` 1.12 or newer, for the applications of
+- optional, since Zoi 1.41.0: `flatpak` 1.12 or newer, for the applications of
   Flatpak. Without it nothing of them is shown.
 
 ### The Media Writer
