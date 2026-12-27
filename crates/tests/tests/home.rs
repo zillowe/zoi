@@ -12,7 +12,7 @@ use anyhow::Result;
 use clap::Parser as _;
 use common::TestContextGuard;
 use zoi::cmd::home::HomeCommand;
-use zoi_core::utils::{get_user_config_dir, get_user_home};
+use zoi_core::utils::{get_user_config_dir, get_user_home, get_user_state_dir};
 
 /// A home directory with a `home.lua`, for as long as the test runs.
 struct Home {
@@ -113,11 +113,32 @@ fn installed() -> Vec<String> {
     names
 }
 
+/// Where Zoi's file `name` with the variables is.
+fn env_path(name: &str) -> PathBuf {
+    get_user_config_dir().expect("config directory").join(name)
+}
+
 /// The text of Zoi's file `name` with the variables.
 fn env_file(name: &str) -> String {
-    let path = get_user_config_dir().expect("config directory").join(name);
-    fs::read_to_string(path).expect("the variables")
+    fs::read_to_string(env_path(name)).expect("the variables")
 }
+
+/// Where Zoi keeps the record.
+fn state() -> PathBuf {
+    get_user_state_dir().expect("state directory").join("home")
+}
+
+/// The text of the record.
+fn record() -> String {
+    fs::read_to_string(state().join("applied.json")).expect("the record")
+}
+
+/// The startup file of bash.
+const BASHRC: &str = if cfg!(target_os = "macos") {
+    ".bash_profile"
+} else {
+    ".bashrc"
+};
 
 /// A `home.lua` as our documentation has shown since 1.39.0.
 #[test]
@@ -220,28 +241,30 @@ fn a_dotfile_that_is_its_own_source_stays() {
 #[test]
 fn the_variables_are_private_and_sorted() {
     let home = Home::new();
-    home.write(".config/zoi/env", "mine");
+    let env = env_path("env");
+    fs::create_dir_all(env.parent().expect("a folder")).expect("mkdir");
+    fs::write(&env, "mine").expect("write");
     let secret = zoi_system::secret::encrypt_secret("two").expect("encrypt");
     home.declare(&format!(
         "env({{ B = '{secret}', A = 'one', C = 'three' }})"
     ));
     zoi_home(&["apply"]).expect("apply");
-    let mode = |name: &str| {
-        let meta = fs::metadata(home.path(name)).expect("stat");
+    let mode = |path: &Path| {
+        let meta = fs::metadata(path).expect("stat");
         meta.permissions().mode() & 0o777
     };
-    assert_eq!(mode(".config/zoi/env"), 0o600);
+    assert_eq!(mode(&env), 0o600);
     assert!(
         env_file("env")
             .ends_with("export A='one'\nexport B='two'\nexport C='three'\n")
     );
-    assert_eq!(home.read(".config/zoi/env.zoi-bak"), "mine");
-    let record = home.read(".local/state/zoi/home/applied.json");
+    assert_eq!(env_file("env.zoi-bak"), "mine");
+    let record = record();
     assert!(
         record.contains(&secret) && !record.contains("two"),
         "{record}"
     );
-    assert_eq!(mode(".local/state/zoi/home/applied.json"), 0o600);
+    assert_eq!(mode(&state().join("applied.json")), 0o600);
 }
 
 /// Deleting a line by hand and applying removes what it had put there, and
@@ -267,7 +290,7 @@ fn what_is_deleted_by_hand_goes() {
     assert_eq!(installed(), ["other", "own"]);
     assert_eq!(home.read(".zshrc"), "mine");
     assert!(!home.path(".a").exists());
-    assert!(!home.path(".config/zoi/env").exists());
+    assert!(!env_path("env").exists());
     assert!(home.path("dots/zshrc").exists());
 }
 
@@ -298,11 +321,11 @@ fn a_damaged_record_removes_nothing() {
     home.write("dots/a", "a");
     home.declare("dotfiles({ a = '~/dots/a' })");
     zoi_home(&["apply"]).expect("apply");
-    home.write(".local/state/zoi/home/applied.json", "{");
+    fs::write(state().join("applied.json"), "{").expect("write");
     home.declare("");
     zoi_home(&["apply"]).expect("apply");
     assert!(home.path("a").exists());
-    assert!(home.path(".local/state/zoi/home/applied.json.old").exists());
+    assert!(state().join("applied.json.old").exists());
 }
 
 /// When a package cannot be installed, none is removed, until it can.
@@ -381,10 +404,10 @@ fn a_failed_command_is_taken_back() {
     let broken = home.recipe("broken", "exit 3");
     home.declare("env({ A = '1' })\n");
     zoi_home(&["apply"]).expect("apply");
-    let record = home.read(".local/state/zoi/home/applied.json");
+    let before = record();
     zoi_home(&["add", &broken]).expect_err("broken");
     assert_eq!(home.read(".config/zoi/home.lua"), "env({ A = '1' })\n");
-    assert_eq!(home.read(".local/state/zoi/home/applied.json"), record);
+    assert_eq!(record(), before);
 }
 
 /// A link the user pointed elsewhere stays, unless it is to be replaced.
@@ -456,9 +479,9 @@ fn a_dry_run_changes_nothing() {
     assert_eq!(installed(), ["tool"]);
 
     // Also with a record that cannot be read.
-    home.write(".local/state/zoi/home/applied.json", "{");
+    fs::write(state().join("applied.json"), "{").expect("write");
     zoi_home(&["apply", "--dry-run"]).expect("dry run");
-    assert_eq!(home.read(".local/state/zoi/home/applied.json"), "{");
+    assert_eq!(record(), "{");
 }
 
 /// The shells load the variables by themselves, and no longer once there are
@@ -467,11 +490,11 @@ fn a_dry_run_changes_nothing() {
 fn the_shells_load_the_variables() {
     let mut home = Home::new();
     home.ctx.set_env_var("SHELL", "/bin/zsh");
-    home.write(".bashrc", "alias a=b");
+    home.write(BASHRC, "alias a=b");
     home.write(".config/fish/config.fish", "");
     home.declare("env({ GREETING = \"it's $HOME\" })");
     zoi_home(&["apply"]).expect("apply");
-    for (shell, file) in [("bash", ".bashrc"), ("zsh", ".zshrc")] {
+    for (shell, file) in [("bash", BASHRC), ("zsh", ".zshrc")] {
         let text = home.read(file);
         assert!(text.contains("zoi/env"), "{file}: {text}");
         if !zoi_core::utils::command_exists(shell) {
@@ -487,17 +510,17 @@ fn the_shells_load_the_variables() {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "it's $HOME");
     }
     assert!(home.path(".config/fish/conf.d/zoi-env.fish").exists());
-    assert!(home.path(".config/zoi/env.fish").exists());
+    assert!(env_path("env.fish").exists());
 
     // Once is enough.
-    let bashrc = home.read(".bashrc");
+    let bashrc = home.read(BASHRC);
     zoi_home(&["apply"]).expect("apply again");
-    assert_eq!(home.read(".bashrc"), bashrc);
+    assert_eq!(home.read(BASHRC), bashrc);
 
     home.declare("");
     zoi_home(&["apply"]).expect("apply");
     assert_eq!(
-        home.read(".bashrc"),
+        home.read(BASHRC),
         "alias a=b
 "
     );
@@ -516,9 +539,9 @@ fn a_repository_is_not_edited() {
         "alias a=b
 "
     );
-    let own = "[ -f ~/.config/zoi/env ] && source ~/.config/zoi/env
-";
-    home.write(".bashrc", own);
+    let env = env_path("env");
+    let own = format!("source \"{}\"\n", env.display());
+    home.write(BASHRC, &own);
     home.declare("dotfiles({ ['.zshrc'] = '~/dots/zshrc' }) env({ A = '1' })");
     zoi_home(&["apply"]).expect("apply");
     assert_eq!(
@@ -526,7 +549,7 @@ fn a_repository_is_not_edited() {
         "alias a=b
 "
     );
-    assert_eq!(home.read(".bashrc"), own);
+    assert_eq!(home.read(BASHRC), own);
     home.declare("");
     zoi_home(&["apply"]).expect("apply");
     assert_eq!(
@@ -534,7 +557,7 @@ fn a_repository_is_not_edited() {
         "alias a=b
 "
     );
-    assert_eq!(home.read(".bashrc"), own);
+    assert_eq!(home.read(BASHRC), own);
 }
 
 /// Files are written with their secrets, which are nowhere else.
@@ -664,7 +687,7 @@ fn a_rollback_goes_back_and_forward() {
     zoi_home(&["generations"]).expect("list");
     zoi_home(&["diff", "1"]).expect("diff");
 
-    let kept = everything(&home.path(".local/state/zoi/home"));
+    let kept = everything(&state());
     assert!(kept.iter().any(|file| file.contains("one {{key}}")));
     assert!(!kept.iter().any(|file| file.contains("hunter2")));
 }
@@ -789,7 +812,7 @@ fn a_written_service_lives_as_long_as_its_entry() {
     assert!(home.read(&file).contains("L=hunter2"));
     let meta = fs::metadata(home.path(&file)).expect("stat");
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-    let kept = everything(&home.path(".local/state/zoi/home"));
+    let kept = everything(&state());
     assert!(!kept.iter().any(|file| file.contains("hunter2")));
 
     // One that ended with an error is tried again.
