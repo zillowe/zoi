@@ -192,6 +192,27 @@ fn get_user_config_path() -> Result<PathBuf> {
     Ok(get_user_config_dir()?.join("config.yaml"))
 }
 
+/// The `jobs` and `download_jobs` settings of the machine Zoi runs on,
+/// ignoring any sysroot. A file that is not valid counts as empty: the
+/// defaults do for it, and the target's own configuration was read.
+fn host_job_settings() -> (Option<usize>, Option<usize>) {
+    let read = |dir: PathBuf| {
+        read_config_from_path(&dir.join("config.yaml")).unwrap_or_default()
+    };
+    let system = read(crate::utils::get_host_system_config_dir());
+    let user = if system.policy.jobs_unoverridable {
+        Config::default()
+    } else {
+        crate::utils::get_host_user_config_dir()
+            .map(read)
+            .unwrap_or_default()
+    };
+    (
+        user.jobs.or(system.jobs),
+        user.download_jobs.or(system.download_jobs)
+    )
+}
+
 /// Returns the path to the project-local configuration file.
 ///
 /// # Errors
@@ -759,6 +780,15 @@ fn read_config_uncached() -> Result<Config> {
         merged_cfg.download_jobs = user_cfg.download_jobs;
     } else {
         merged_cfg.download_jobs = system_cfg.download_jobs;
+    }
+
+    // How much to do at once is about the machine that does it: a target
+    // root (`zoi system distro build`, `--root`) that does not say follows
+    // the host.
+    if crate::sysroot::get_sysroot().is_some() {
+        let (jobs, download_jobs) = host_job_settings();
+        merged_cfg.jobs = merged_cfg.jobs.or(jobs);
+        merged_cfg.download_jobs = merged_cfg.download_jobs.or(download_jobs);
     }
 
     if project_val.get("protect_db").is_some()

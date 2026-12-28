@@ -226,6 +226,31 @@ fn a_user_change_does_not_override_the_system() {
     assert!(!text.contains("cache_mirrors"), "{text}");
 }
 
+/// A target root that does not say how much to do at once follows the
+/// machine that builds it, and one that does keeps its own value.
+#[test]
+fn a_target_root_follows_the_jobs_of_the_host() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let host =
+        zoi_core::utils::get_host_user_config_dir().expect("host config dir");
+    std::fs::create_dir_all(&host).expect("dir");
+    std::fs::write(
+        host.join("config.yaml"),
+        "jobs: 1\ndownload_jobs: 2\noffline_mode: true\n"
+    )
+    .expect("host config");
+
+    common::TestContextGuard::set_sysroot(tmp.path().join("empty"));
+    let cfg = config::read_config().expect("config");
+    assert_eq!((cfg.jobs, cfg.download_jobs), (Some(1), Some(2)));
+    assert!(!cfg.offline_mode, "only these two come from the host");
+
+    write_system_config(&tmp.path().join("own"), "download_jobs: 5\n");
+    let cfg = config::read_config().expect("config");
+    assert_eq!((cfg.jobs, cfg.download_jobs), (Some(1), Some(5)));
+}
+
 /// A mistake in the system's configuration must not drop its policy.
 #[test]
 fn a_broken_system_config_is_an_error() {

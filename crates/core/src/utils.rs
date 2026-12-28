@@ -545,11 +545,21 @@ pub fn get_user_home() -> Option<PathBuf> {
 ///
 /// Returns an error if no suitable user configuration directory can be found.
 pub fn get_user_config_dir() -> Result<PathBuf> {
+    Ok(crate::sysroot::apply_sysroot(get_host_user_config_dir()?))
+}
+
+/// The user's configuration directory on the host, ignoring any sysroot:
+/// for the settings about the machine that builds a target root.
+///
+/// # Errors
+///
+/// Returns an error if no suitable user configuration directory can be found.
+pub fn get_host_user_config_dir() -> Result<PathBuf> {
     let root =
         xdg_or_platform_dir("XDG_CONFIG_HOME", dirs::config_dir, |home| {
             home.join(".config")
         })?;
-    Ok(crate::sysroot::apply_sysroot(root.join("zoi")))
+    Ok(root.join("zoi"))
 }
 
 /// Returns Zoi's user data directory according to the XDG Base Directory
@@ -1063,12 +1073,19 @@ pub fn get_system_config_dir() -> PathBuf {
     if cfg!(target_os = "windows") {
         return get_system_data_dir();
     }
-    let path = if cfg!(target_os = "macos") {
+    crate::sysroot::apply_sysroot(get_host_system_config_dir())
+}
+
+/// The host's system configuration directory, ignoring any sysroot.
+#[must_use]
+pub fn get_host_system_config_dir() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        get_host_system_data_dir()
+    } else if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Application Support/zoi")
     } else {
         PathBuf::from("/etc/zoi")
-    };
-    crate::sysroot::apply_sysroot(path)
+    }
 }
 
 /// Returns the platform-native directory for system-wide Zoi cache files.
