@@ -2,7 +2,6 @@
 //! and which of several branches starts.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
@@ -22,7 +21,9 @@ use crate::pages::dialogs::sheet;
 use crate::pages::setup::setting;
 use crate::pages::{empty, loading, page_title};
 use crate::theme;
-use crate::widgets::{Look, button, column, heading, list, notice, row, text};
+use crate::widgets::{
+    Look, button, column, heading, list, notice, row, scrolling, text
+};
 
 /// `name`, with the branch of `reference` when it is not the usual one.
 pub(super) fn with_branch(name: &str, reference: &Ref) -> String {
@@ -608,14 +609,7 @@ impl SoftwareCenter {
                         .mt(px(8.))
                         .mb(px(10.))
                 )
-                .child(
-                    column()
-                        .flex_shrink_0()
-                        .max_h(px(330.))
-                        .overflow_y_scrollbar()
-                        .id("review")
-                        .children(parts)
-                )
+                .child(scrolling("review", 330.).children(parts))
                 .child(Self::render_command(command(change, reference, at), cx))
                 .child(Self::render_go_on(
                     "Go to it and hold it",

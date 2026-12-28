@@ -6,10 +6,12 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Div, ElementId, Hsla, IntoElement, ObjectFit, ParentElement,
-    Pixels, SharedString, Styled, div, img, px
+    AnyElement, App, Div, ElementId, Hsla, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, img, px
 };
 use napled::prelude::{
     Alert, AlertVariant, Button, ButtonVariant, CommandSnippet, IconWell,
@@ -38,6 +40,63 @@ pub fn row() -> Div {
 /// A column.
 pub fn column() -> Div {
     div().flex().flex_col()
+}
+
+/// A column in a dialog that scrolls once it is too tall. Its scrollbar is
+/// always there then: what is asked about must not look like all there is.
+#[derive(IntoElement)]
+pub struct Scrolling {
+    /// Its element id.
+    id: ElementId,
+    /// How tall it can be, in pixels.
+    tallest: f32,
+    /// What is in it.
+    parts: Vec<AnyElement>
+}
+
+/// A [`Scrolling`] column that is at most `tallest` pixels tall.
+pub fn scrolling(id: impl Into<ElementId>, tallest: f32) -> Scrolling {
+    Scrolling {
+        id: id.into(),
+        tallest,
+        parts: Vec::new()
+    }
+}
+
+impl ParentElement for Scrolling {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.parts.extend(elements);
+    }
+}
+
+impl RenderOnce for Scrolling {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let bar = ElementId::from((self.id.clone(), "bar"));
+        let handle = window
+            .use_keyed_state(bar.clone(), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id(self.id)
+                    .max_h(px(self.tallest))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    // Beside the scrollbar.
+                    .child(column().pr(px(14.)).children(self.parts))
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&handle)
+                        .id(bar)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout()
+                )
+            )
+    }
 }
 
 /// Text of `size` pixels in `color`.

@@ -2,7 +2,6 @@
 //! from and goes to, how much it is, and what it may do.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement,
@@ -21,7 +20,8 @@ use crate::pages::dialogs::{buttons, line, sheet};
 use crate::pages::review::{asks, boxed, warning};
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, icon, link, pill, pills, row, size, text
+    Look, button, column, heading, icon, link, pill, pills, row, scrolling,
+    size, text
 };
 
 /// The size of an amount that is only known roughly.
@@ -453,14 +453,7 @@ impl SoftwareCenter {
             .aria_label(SharedString::from(title.clone()))
             .child(heading(title, 19.))
             .child(text(about, 14.5, theme::muted_foreground()).mt(px(8.)))
-            .child(
-                column()
-                    .flex_shrink_0()
-                    .max_h(px(300.))
-                    .overflow_y_scrollbar()
-                    .id("wants")
-                    .children(parts)
-            )
+            .child(scrolling("wants", 300.).children(parts))
             .child(
                 buttons()
                     .mt(px(20.))
@@ -553,11 +546,7 @@ impl SoftwareCenter {
                 .children(ways)
                 .child(Self::place_choices(offers, change, cx))
                 .child(
-                    column()
-                        .flex_shrink_0()
-                        .max_h(px(290.))
-                        .overflow_y_scrollbar()
-                        .id("review")
+                    scrolling("review", 290.)
                         .children(Self::render_offer(offer))
                         .children(Self::render_not_coming(
                             &offer.title,

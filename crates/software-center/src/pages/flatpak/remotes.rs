@@ -22,7 +22,8 @@ use crate::pages::setup::setting;
 use crate::pages::{empty, loading};
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, list, notice, row, terminal_note, text
+    Look, button, column, heading, list, notice, row, scrolling, terminal_note,
+    text
 };
 
 /// The command that installs `package` on a distribution of `family`.
@@ -276,11 +277,7 @@ impl SoftwareCenter {
             })
             .child(radios)
             .child(
-                column()
-                    .id("remote-facts")
-                    .flex_shrink_0()
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
+                scrolling("remote-facts", 220.)
                     .children(why)
                     .child(who)
                     .child(told(IconName::Globe, false, repo.url.clone()))

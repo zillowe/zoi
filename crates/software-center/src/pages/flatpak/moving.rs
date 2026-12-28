@@ -1,7 +1,6 @@
 //! Having an installed Flatpak for everyone, or only for oneself.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
@@ -17,7 +16,7 @@ use crate::model::Software;
 use crate::pages::dialogs::sheet;
 use crate::pages::setup::setting;
 use crate::theme;
-use crate::widgets::{Look, button, column, heading, row, text};
+use crate::widgets::{Look, button, heading, row, scrolling, text};
 
 /// The commands that do `change`, a [`Change::Move`], in a terminal.
 fn command(change: &Change) -> String {
@@ -246,14 +245,7 @@ impl SoftwareCenter {
                         .mt(px(8.))
                         .mb(px(10.))
                 )
-                .child(
-                    column()
-                        .flex_shrink_0()
-                        .max_h(px(330.))
-                        .overflow_y_scrollbar()
-                        .id("review")
-                        .children(parts)
-                )
+                .child(scrolling("review", 330.).children(parts))
                 .child(Self::render_command(command(change), cx))
                 .child(Self::render_go_on(
                     if is_mine {

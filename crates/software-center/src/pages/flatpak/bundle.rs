@@ -2,7 +2,6 @@
 //! nobody vouches for it, where its updates come from, and what it may do.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
@@ -18,7 +17,7 @@ use crate::flatpak::{Change, Installation};
 use crate::pages::dialogs::sheet;
 use crate::pages::review::warning;
 use crate::theme;
-use crate::widgets::{Look, column, heading, text};
+use crate::widgets::{Look, heading, scrolling, text};
 
 /// Something to know of a bundle.
 struct Fact {
@@ -239,11 +238,7 @@ impl SoftwareCenter {
             })
             .child(radios)
             .child(
-                column()
-                    .flex_shrink_0()
-                    .max_h(px(290.))
-                    .overflow_y_scrollbar()
-                    .id("review")
+                scrolling("review", 290.)
                     .children(facts)
                     .children(nowhere)
                     .children(Self::render_terms(

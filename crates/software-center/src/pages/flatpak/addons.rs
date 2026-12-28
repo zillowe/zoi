@@ -1,7 +1,6 @@
 //! The add-ons of a Flatpak on its page, and the questions about them.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
@@ -19,7 +18,7 @@ use crate::pages::review::{listed, warning};
 use crate::pages::setup::setting;
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, link, list, row, size, text
+    Look, button, column, heading, link, list, row, scrolling, size, text
 };
 
 /// How many are listed before all are asked for.
@@ -284,11 +283,7 @@ impl SoftwareCenter {
                     )
                 })
                 .child(
-                    column()
-                        .flex_shrink_0()
-                        .max_h(px(290.))
-                        .overflow_y_scrollbar()
-                        .id("review")
+                    scrolling("review", 290.)
                         .children(lines)
                         .children(Self::render_not_coming(from, coming, cx))
                 )
