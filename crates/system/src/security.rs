@@ -25,6 +25,7 @@
 //! none takes it back ([`lockdown_note`]); for others `lockdown=integrity`
 //! is put on the command line.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -308,7 +309,8 @@ pub fn label_snapshot_records(root: &Path) -> Result<()> {
     label_below(root, crate::snapshot::SNAPSHOTS_DIR)
 }
 
-/// Labels the files below `start`, a path inside the system under `root`.
+/// Labels the files below `start`, a path inside the system under `root`,
+/// also those on filesystems mounted there.
 fn label_below(root: &Path, start: &str) -> Result<()> {
     let contexts = selinux::file_contexts(root)
         .ok_or_else(|| anyhow!("no SELinux policy is installed"))?;
@@ -326,23 +328,39 @@ fn label_below(root: &Path, start: &str) -> Result<()> {
         command
     };
     command.args(["-F", "-T", "0"]);
-    for dir in unlabelled_mounts(root, &mounts)
+    let Mounts {
+        labelled,
+        unlabelled
+    } = mounts_in(root, &mounts);
+    let mut left_out: HashSet<PathBuf> = unlabelled
         .into_iter()
         .chain(crate::snapshot::subvolumes_in(root))
         .chain(listed.lines().map(|line| PathBuf::from(line.trim())))
-    {
         // setfiles refuses one that does not exist.
-        if dir.is_absolute()
-            && dir
-                .strip_prefix("/")
-                .is_ok_and(|below| root.join(below).is_dir())
-        {
-            command.arg("-e").arg(dir);
-        }
+        .filter(|dir| dir.is_absolute() && below(root, dir).is_dir())
+        .collect();
+    for dir in &left_out {
+        command.arg("-e").arg(dir);
+    }
+    // setfiles stays on the filesystem of each path it is given, and every
+    // btrfs subvolume is one of its own.
+    let place = |dir: &Path| Place::of(&below(root, dir));
+    let start = Path::new(start);
+    let mounted: Vec<PathBuf> = labelled
+        .into_iter()
+        .filter(|dir| dir != start && dir.starts_with(start))
+        .collect();
+    left_out.extend(mounted.iter().cloned());
+    let mut paths = once_each(start, mounted, |dir| Some(place(dir)?.device));
+    // Those of a system that runs can be a container's, which labels them.
+    if root != Path::new("/") {
+        let nested = subvolumes_below(root, start, &paths, &left_out, place);
+        paths.extend(nested);
     }
     let output = command
         .arg(contexts)
         .arg(start)
+        .args(paths)
         .output()
         .context("Failed to run setfiles")?;
     if output.status.success() {
@@ -358,33 +376,149 @@ fn label_below(root: &Path, start: &str) -> Result<()> {
     ))
 }
 
-/// The mount points in the system under `root`, as paths in it, whose
-/// filesystem keeps no labels (or gets them from the kernel), from a
-/// `/proc/mounts`: `setfiles` only tells them apart with `SELinux` running.
-fn unlabelled_mounts(root: &Path, mounts: &str) -> Vec<PathBuf> {
+/// What is mounted in a system, as paths in it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Mounts {
+    /// Where files keep a label each.
+    labelled: Vec<PathBuf>,
+    /// Where they have none of their own, or cannot be written:
+    /// `setfiles` only tells these apart with `SELinux` running.
+    unlabelled: Vec<PathBuf>
+}
+
+/// What is mounted in the system under `root`, but for its root itself, from
+/// a `/proc/mounts`.
+fn mounts_in(root: &Path, mounts: &str) -> Mounts {
     const LABELLED: &[&str] = &[
-        "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "overlay",
-        "xfs", "zfs"
+        "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "xfs",
+        "zfs"
     ];
-    mounts
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ').skip(1);
-            let (dir, kind) = (fields.next()?, fields.next()?);
-            let options = fields.next().unwrap_or_default();
-            let writable = options.split(',').any(|option| option == "rw");
-            if LABELLED.contains(&kind) && writable {
-                return None;
-            }
-            // As the kernel writes the characters it escapes.
-            let dir = dir
-                .replace("\\040", " ")
-                .replace("\\011", "\t")
-                .replace("\\012", "\n")
-                .replace("\\134", "\\");
-            let below = Path::new(&dir).strip_prefix(root).ok()?;
-            (!below.as_os_str().is_empty()).then(|| Path::new("/").join(below))
+    let mut found = Mounts::default();
+    for line in mounts.lines() {
+        let mut fields = line.split(' ').skip(1);
+        let (Some(dir), Some(kind)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let options = fields.next().unwrap_or_default();
+        // As the kernel writes the characters it escapes.
+        let dir = dir
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        let Ok(below) = Path::new(&dir).strip_prefix(root) else {
+            continue;
+        };
+        if below.as_os_str().is_empty() {
+            continue;
+        }
+        let dir = Path::new("/").join(below);
+        // An overlay below the root is a container's, which labels its own.
+        let is_labelled = LABELLED.contains(&kind)
+            && options.split(',').any(|option| option == "rw")
+            && !options.contains("context=");
+        if is_labelled {
+            found.labelled.push(dir);
+        } else {
+            found.unlabelled.push(dir);
+        }
+    }
+    found
+}
+
+/// Where `dir`, a path in the system under `root`, is from here.
+fn below(root: &Path, dir: &Path) -> PathBuf {
+    root.join(dir.strip_prefix("/").unwrap_or(dir))
+}
+
+/// What has to be known of a directory.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// The number of the filesystem, or btrfs subvolume, it is on.
+    device: u64,
+    /// Whether it has the inode number that the top of every btrfs subvolume
+    /// has.
+    is_top: bool,
+    /// Whether it can be written to: a subvolume can be read-only.
+    writable: bool
+}
+
+impl Place {
+    /// That of `dir`; `None` if it cannot be told.
+    #[cfg(unix)]
+    fn of(dir: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use nix::unistd::{AccessFlags, access};
+
+        let meta = fs::metadata(dir).ok()?;
+        Some(Self {
+            device: meta.dev(),
+            is_top: meta.ino() == 256,
+            writable: access(dir, AccessFlags::W_OK).is_ok()
         })
+    }
+
+    /// There is no `SELinux` here.
+    #[cfg(not(unix))]
+    fn of(_: &Path) -> Option<Self> {
+        None
+    }
+}
+
+/// The btrfs subvolumes that are mounted nowhere themselves, but are below
+/// `start` or one of `mounted`, as paths in the system under `root`: systemd
+/// makes such ones, as `/var/lib/portables`. Those in `left_out`, and what
+/// is in them, are not among them, nor are read-only ones.
+fn subvolumes_below(
+    root: &Path,
+    start: &Path,
+    mounted: &[PathBuf],
+    left_out: &HashSet<PathBuf>,
+    place: impl Fn(&Path) -> Option<Place>
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut open: Vec<(PathBuf, u64)> = std::iter::once(start)
+        .chain(mounted.iter().map(PathBuf::as_path))
+        .filter_map(|dir| Some((dir.to_path_buf(), place(dir)?.device)))
+        .collect();
+    while let Some((dir, device)) = open.pop() {
+        let entries = fs::read_dir(below(root, &dir));
+        for entry in entries.into_iter().flatten().flatten() {
+            // This does not follow links.
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = dir.join(entry.file_name());
+            if left_out.contains(&path) {
+                continue;
+            }
+            let Some(here) = place(&path) else {
+                continue;
+            };
+            if here.device != device {
+                if !here.is_top || !here.writable {
+                    continue;
+                }
+                found.push(path.clone());
+            }
+            open.push((path, here.device));
+        }
+    }
+    found
+}
+
+/// Those of `dirs` that are the first on their `device`, which that of
+/// `start` is taken from already: a directory mounted at a second place (a
+/// bind mount) has the labels of the first.
+fn once_each(
+    start: &Path,
+    dirs: Vec<PathBuf>,
+    device: impl Fn(&Path) -> Option<u64>
+) -> Vec<PathBuf> {
+    let mut seen: HashSet<u64> = device(start).into_iter().collect();
+    dirs.into_iter()
+        .filter(|dir| device(dir).is_some_and(|device| seen.insert(device)))
         .collect()
 }
 
@@ -617,22 +751,113 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
         );
     }
 
+    /// `paths` as text.
+    fn shown(paths: &[PathBuf]) -> Vec<String> {
+        paths.iter().map(|p| p.display().to_string()).collect()
+    }
+
     #[test]
-    fn mounts_without_labels_are_left_out() {
+    fn mounts_with_and_without_labels_are_told_apart() {
         let mounts = "/dev/sda2 /mnt btrfs rw,relatime 0 0\n/dev/sda2 \
                       /mnt/home btrfs rw 0 0\n/dev/sda1 /mnt/boot vfat rw 0 \
                       0\nproc /mnt/proc proc rw 0 0\n/dev/sr0 /mnt/a\\040disc \
-                      iso9660 ro 0 0\n/dev/sdb1 /mnt/old ext4 ro 0 0\nproc \
-                      /proc proc rw 0 0\n";
-        let found = |root: &str| {
-            unlabelled_mounts(Path::new(root), mounts)
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
+                      iso9660 ro 0 0\n/dev/sdb1 /mnt/old ext4 ro 0 \
+                      0\n/dev/sdc1 /mnt/one xfs rw,context=x:y:z:s0 0 \
+                      0\noverlay /mnt/box/merged overlay rw 0 0\n/dev/sda2 \
+                      /mnt/var/my\\040log btrfs rw 0 0\n/dev/sdd1 /mnt2 ext4 \
+                      rw 0 0\nproc /proc proc rw 0 0\n";
+        let found = mounts_in(Path::new("/mnt"), mounts);
+        assert_eq!(shown(&found.labelled), ["/home", "/var/my log"]);
+        assert_eq!(
+            shown(&found.unlabelled),
+            ["/boot", "/proc", "/a disc", "/old", "/one", "/box/merged"]
+        );
+        let host = mounts_in(Path::new("/"), mounts);
+        assert_eq!(
+            shown(&host.labelled),
+            ["/mnt", "/mnt/home", "/mnt/var/my log", "/mnt2"]
+        );
+        for dir in ["/mnt/proc", "/proc"] {
+            assert!(host.unlabelled.contains(&PathBuf::from(dir)), "{dir}");
+        }
+    }
+
+    #[test]
+    fn what_is_mounted_twice_is_labelled_once() {
+        let dirs: Vec<PathBuf> = [
+            "/home",
+            "/srv/same-as-root",
+            "/srv/same-as-home",
+            "/var",
+            "/x"
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let device = |dir: &Path| match dir.to_str()? {
+            "/" | "/srv/same-as-root" => Some(1),
+            "/home" | "/srv/same-as-home" => Some(2),
+            "/var" => Some(3),
+            // Gone, or not to be reached.
+            _ => None
         };
-        assert_eq!(found("/mnt"), ["/boot", "/proc", "/a disc", "/old"]);
-        assert!(found("/").contains(&"/mnt/proc".to_string()));
-        assert!(found("/").contains(&"/proc".to_string()));
+        let found = once_each(Path::new("/"), dirs, device);
+        assert_eq!(shown(&found), ["/home", "/var"]);
+    }
+
+    #[test]
+    fn subvolumes_that_are_not_mounted_are_found() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for dir in [
+            "etc",
+            "home/me/box/deep/inner",
+            "home/me/old/inner",
+            "var/lib/portables",
+            "var/lib/other-disk",
+            ".snapshots/1/snapshot/var"
+        ] {
+            fs::create_dir_all(root.path().join(dir)).expect("mkdir");
+        }
+        let place = |dir: &Path| {
+            // The filesystem of the nearest of these above it.
+            let tops: [(&str, u64, bool, bool); 8] = [
+                ("/home/me/box/deep/inner", 5, true, true),
+                ("/home/me/box", 4, true, true),
+                ("/home/me/old", 6, true, false),
+                ("/home", 2, true, true),
+                ("/var/lib/portables", 3, true, true),
+                ("/var/lib/other-disk", 8, false, true),
+                ("/.snapshots/1/snapshot", 7, true, true),
+                ("/", 1, true, true)
+            ];
+            let (top, device, is_subvolume, writable) =
+                tops.into_iter().find(|top| dir.starts_with(top.0))?;
+            Some(Place {
+                device,
+                is_top: is_subvolume && dir == Path::new(top),
+                writable
+            })
+        };
+        let left_out = ["/home", "/.snapshots/1/snapshot"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let mut found = subvolumes_below(
+            root.path(),
+            Path::new("/"),
+            &[PathBuf::from("/home")],
+            &left_out,
+            place
+        );
+        found.sort();
+        assert_eq!(
+            shown(&found),
+            [
+                "/home/me/box",
+                "/home/me/box/deep/inner",
+                "/var/lib/portables"
+            ]
+        );
     }
 
     #[test]
