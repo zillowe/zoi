@@ -130,12 +130,12 @@ at the next start; one for everyone needs the password, so Updates says so, has
 a button for it, and leaves the application out until then. A hold that can be
 for others too, such as _org.example.*_, is only let go in a terminal.
 
-Another branch, such as _beta_, is installed beside the one that is there, with
-the same settings and files. The page chooses which of them the menu starts, as
-*flatpak make-current* does. An application that goes by another name now has a
-button that moves to the new one, with its settings and files. Maintenance keeps
-runtimes that nothing needs, as *flatpak pin* does, and lists those that are
-kept.
+Also since Zoi 1.42.0, another branch, such as _beta_, is installed beside the
+one that is there, with the same settings and files. The page chooses which of
+them the menu starts, as *flatpak make-current* does. An application that goes
+by another name now has a button that moves to the new one, with its settings
+and files. Maintenance keeps runtimes that nothing needs, as *flatpak pin* does,
+and lists those that are kept.
 
 Since Zoi 1.42.0 the page of an installed application from *flatpak* tells how
 much it keeps in *~/.var/app*, opens that folder, and deletes it when asked.
@@ -148,21 +148,23 @@ which version it was made. It is unpacked and checked first, and only takes the
 place of the other when it is whole; until then nothing is changed. None of
 this is done while the application runs.
 
-An application that *flatpak* installed only for the user can be for everyone
-instead, and the other way round, where its source is set up for both and it is
-not held. The question says what changes with that. It is installed in the new
-place first, and only then removed from the old one; the settings and files are
-the same for both. Its add-ons stay where they are and go on working, but those
-that *flatpak* removes with an application have to be installed again.
+Since Zoi 1.42.0 an application that *flatpak* installed only for the user can
+be for everyone instead, and the other way round, where its source is set up for
+both and it is not held. The question says what changes with that. It is
+installed in the new place first, and only then removed from the old one; the
+settings and files are the same for both. Its add-ons stay where they are and go
+on working, but those that *flatpak* removes with an application have to be
+installed again.
 
-It can also be copied to a drive with the runtime it needs, for a computer
-without a network, as *flatpak create-usb* does. Its source needs a collection
-ID for that, which the page of Flathub in Sources sets, and its runtime has to
-be in the same place, for the user or for everyone. Afterwards the command
-is shown that installs it from the drive on the other computer, whose source
-needs the same ID. The window itself does not install from a drive.
+Since Zoi 1.42.0 an application from *flatpak* can also be copied to a drive
+with the runtime it needs, for a computer without a network, as *flatpak
+create-usb* does. Its source needs a collection ID for that, which the page of
+Flathub in Sources sets, and its runtime has to be in the same place, for the
+user or for everyone. Afterwards the command is shown that installs it from the
+drive on the other computer, whose source needs the same ID. The window itself
+does not install from a drive.
 
-*Details* there lists what *flatpak info* knows of it: its ID, build, source,
+*Details* on its page lists what *flatpak info* knows of it: its ID, build, source,
 place, runtime and SDK. Where *flatpak* refuses something because of parental
 controls, a list of what is allowed, or a source that wants a login, which the
 window does not offer, the window says so in words.
@@ -178,13 +180,14 @@ which it lets go. Where Zoi is no package itself, a newer Zoi is there too.
 
 Since Zoi 1.41.0 Updates also lists what *flatpak* can update, with all of its
 runtimes and add-ons in one row for each of the user and everyone. What is held
-with *flatpak mask* is left out. Since Zoi 1.42.0 one that was held after
-it was listed is named as not updated, instead of being passed over. An application whose new version may do more
-than the installed one, or that goes by another name now, is asked about before
-anything is updated. *flatpak* does not say which of them fix security problems.
-Since Zoi 1.42.0 its updates can be downloaded to be installed later too. What
-an update may do is asked about when it is installed, and one that brings a new
-runtime, or goes by another name now, still needs the network then.
+with *flatpak mask* is left out. Since Zoi 1.42.0 one that was held after it was
+listed is named as not updated, instead of being passed over. An application
+whose new version may do more than the installed one, or that goes by another
+name now, is asked about before anything is updated. *flatpak* does not say
+which of them fix security problems. Since Zoi 1.42.0 its updates can be
+downloaded to be installed later too. What an update may do is asked about when
+it is installed, and one that brings a new runtime, or goes by another name now,
+still needs the network then.
 
 Installed also lists what none of the sources in use offers any more. There,
 and in the lists of software, several packages can be selected and removed or
