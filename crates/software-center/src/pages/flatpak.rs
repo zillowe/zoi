@@ -23,6 +23,7 @@ use napled::menu::{DropdownMenu as _, PopupMenuItem};
 use napled::prelude::Button;
 use zoi_core::types::Scope;
 
+pub(super) use self::leftovers::{group, whose};
 use self::versions::with_branch;
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::flatpak::permissions::Sandbox;

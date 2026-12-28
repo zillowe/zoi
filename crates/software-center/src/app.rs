@@ -1844,6 +1844,12 @@ impl SoftwareCenter {
                     Err(e) => Err(e)
                 }
             }
+            Some(Dialog::Ask(Question::Language(scope))) => {
+                match self.add_language(only, scope, cx) {
+                    Ok(()) => return,
+                    Err(e) => Err(e)
+                }
+            }
             Some(Dialog::Ask(question)) => question.task(only).map(Some),
             _ => return
         };
@@ -2213,6 +2219,21 @@ impl SoftwareCenter {
                 return format!("Forgetting what you allowed {id}");
             }
             flatpak::Change::SetRemote { .. } => "Changing",
+            flatpak::Change::Stop { id } => {
+                return format!("Stopping {}", self.title_of_id(id));
+            }
+            flatpak::Change::Repair { at, mends } => {
+                let does = if *mends { "Mending" } else { "Checking" };
+                let whose = if *at == flatpak::Installation::User {
+                    "your Flatpaks"
+                } else {
+                    "the Flatpaks for everyone"
+                };
+                return format!("{does} {whose}");
+            }
+            flatpak::Change::SetLanguages { .. } => {
+                return "Changing the languages of Flatpak".to_string();
+            }
             flatpak::Change::TurnRemote { on: true, .. } => "Turning on",
             flatpak::Change::TurnRemote { on: false, .. } => "Turning off"
         };
@@ -2728,6 +2749,14 @@ impl SoftwareCenter {
                         if to.changes_offer()) =>
             {
                 self.fetch_lists = true;
+            }
+            Action::Flatpak(order)
+                if matches!(order.change, flatpak::Change::Repair { .. }) =>
+            {
+                self.over(Dialog::Output {
+                    title: job.title,
+                    log: printed
+                });
             }
             Action::Run(task) => match task.purpose {
                 Purpose::Change => {

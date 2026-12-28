@@ -1266,6 +1266,17 @@ fn run_flatpak(shots: &mut Shots) {
         }
     });
     for (name, width) in [
+        ("19e-flatpak-care", wide),
+        ("19e-flatpak-care-narrow", 880.)
+    ] {
+        shots.shot(name, width, |c, window, cx| {
+            c.learn_flatpak(testing::flatpak_with(|_| true).into());
+            c.upkeep.care = Some(testing::care());
+            let tab = maintenance::Tab::Flatpak;
+            c.go_top(View::Maintenance(tab), window, cx);
+        });
+    }
+    for (name, width) in [
         ("19d-maintenance-flatpak", wide),
         ("19d-maintenance-flatpak-narrow", 880.)
     ] {

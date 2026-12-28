@@ -7,6 +7,7 @@ use crate::app::SoftwareCenter;
 use crate::appstream::Component;
 use crate::catalogue::Catalogue;
 use crate::flatpak::bundle::Bundle;
+use crate::flatpak::care::{Care, Past, Tongues};
 use crate::flatpak::index::{Details, Offering};
 use crate::flatpak::leftovers::{Data, Leftovers};
 use crate::flatpak::permissions::Permissions;
@@ -226,6 +227,38 @@ pub fn flatpak_with(keep: impl Fn(&Remote) -> bool) -> Known {
         Looked::Ready(Flatpak::made_up(PathBuf::from("/usr/bin/flatpak")));
     known.state.remotes.retain(keep);
     known
+}
+
+/// What there is to look after: Mail runs twice, everyone gets German too, and
+/// there was an update.
+#[must_use]
+pub fn care() -> Care {
+    let past = |time: &str, did, what: &str, is_mine| Past {
+        time: time.to_string(),
+        did,
+        what: what.to_string(),
+        is_mine
+    };
+    let german = Tongues {
+        instead: None,
+        more: vec!["de".to_string()]
+    };
+    Care {
+        running: Ok([("org.example.Mail".to_string(), 2)].into()),
+        languages: vec![
+            (Installation::User, Ok(Tongues::default())),
+            (Installation::System, Ok(german)),
+        ],
+        past: Ok(vec![
+            past(
+                "Dec 28 09:14:02",
+                "Updated",
+                "org.example.Mail stable",
+                true
+            ),
+            past("Dec 21 18:40:51", "Added the source", "flathub", false),
+        ])
+    }
 }
 
 /// What Flatpak left: a runtime for everyone, and the data of a game.

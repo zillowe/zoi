@@ -1,6 +1,7 @@
 //! Looking after the computer and Zoi: a tab for each thing to look after,
 //! each in a file of its own.
 
+pub mod flatpak;
 pub mod health;
 pub mod services;
 pub mod snapshots;
@@ -29,17 +30,20 @@ pub enum Tab {
     /// Copies of the system to go back to.
     Snapshots,
     /// What the computer starts with.
-    Startup
+    Startup,
+    /// Flatpak and what it installed.
+    Flatpak
 }
 
 impl Tab {
     /// Every tab, in the order they are shown.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Health,
         Self::Space,
         Self::Services,
         Self::Snapshots,
-        Self::Startup
+        Self::Startup,
+        Self::Flatpak
     ];
 
     /// Its name.
@@ -50,7 +54,8 @@ impl Tab {
             Self::Space => "Space",
             Self::Services => "Services",
             Self::Snapshots => "Snapshots",
-            Self::Startup => "Startup"
+            Self::Startup => "Startup",
+            Self::Flatpak => "Flatpak"
         }
     }
 
@@ -60,7 +65,8 @@ impl Tab {
         match self {
             Self::Health | Self::Space | Self::Services => true,
             Self::Snapshots => center.options.snapshots,
-            Self::Startup => center.personal.managed
+            Self::Startup => center.personal.managed,
+            Self::Flatpak => center.flatpak.found.ready().is_some()
         }
     }
 }
@@ -87,7 +93,8 @@ impl SoftwareCenter {
             Tab::Space => self.render_space(cx),
             Tab::Services => self.render_services(cx),
             Tab::Snapshots => self.render_snapshots(cx),
-            Tab::Startup => self.render_startup(cx)
+            Tab::Startup => self.render_startup(cx),
+            Tab::Flatpak => self.render_flatpak_care(cx)
         };
         column()
             .child(page_title(

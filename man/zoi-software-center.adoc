@@ -69,6 +69,15 @@ those that are free software, or only those that are both can be used. For a
 remote for everyone Flatpak can ask for the password. The name, address and
 keys of a remote are not changed there: add it again to see what you trust.
 
+Since Zoi 1.42.0 Maintenance has a Flatpak tab where *flatpak* can be used. It
+lists the applications of *flatpak* that run, and ends one after a question.
+It checks the files of what is installed for the user or for everyone
+(*flatpak repair --dry-run*), and downloads again what is damaged; for everyone
+that asks for the administrator's password. It chooses the languages whose
+translations are downloaded, lists all runtimes and add-ons with the
+applications that use them, and what *flatpak* did in the last 30 days, which
+it reads from the system's journal.
+
 Since Zoi 1.42.0 the Software Center uses Flatpak's library, _libflatpak_, in a
 program of its own, *zoi-software-center-flatpak*. It is no command for people:
 the Software Center starts it, as the user, from beside itself or from

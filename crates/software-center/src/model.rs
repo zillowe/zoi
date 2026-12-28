@@ -711,6 +711,9 @@ impl Action {
                     | Purpose::Unlock
                     | Purpose::Extension,
                 ..
+            }) | Self::Flatpak(Order {
+                change: crate::flatpak::Change::Repair { mends: false, .. },
+                ..
             })
         )
     }

@@ -3,6 +3,7 @@
 //! is set, as in CI, and needs `flatpak`, `gpg` and `python3`.
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use libflatpak::glib;
 use zoi_software_center::flatpak::bundle::{Bundle, Room};
+use zoi_software_center::flatpak::care::{Languages, Tongues, WHOLE};
 use zoi_software_center::flatpak::change::Mark;
 use zoi_software_center::flatpak::data::{Label, kept, read_label};
 use zoi_software_center::flatpak::holding::Notes;
@@ -343,6 +345,15 @@ fn keep_to_a_language(flatpak: &Flatpak, dir: &Path) {
     assert_eq!(version().trim(), "2");
     assert!(!file("fr").exists());
     assert!(look(flatpak, dir).outdated().is_empty());
+
+    // One that is added comes with the next update.
+    flatpak
+        .ask(&["config", "--user", "--set", "languages", "de;fr"])
+        .expect("two languages");
+    make(dir, &["words", "3"]);
+    carry_out(flatpak, &self::update(flatpak, dir));
+    assert_eq!(version().trim(), "3");
+    assert!(file("fr").exists());
     remove(flatpak, &words, &user);
     remove_unused(flatpak, &user);
 }
@@ -720,6 +731,79 @@ fn set_up_a_source(flatpak: &Flatpak, dir: &Path) {
         from: at.clone()
     };
     carry_out(flatpak, &Order::from(remove));
+}
+
+/// The languages are set and read again, and the files are whole.
+fn look_after(flatpak: &Flatpak) {
+    for at in [Installation::User, Installation::System] {
+        let set = |to: Languages| {
+            let change = Change::SetLanguages { at: at.clone(), to };
+            carry_out(flatpak, &Order::from(change));
+            let care = flatpak.care();
+            assert_eq!(care.running, Ok(BTreeMap::new()));
+            let found = care.languages.into_iter().find(|(one, _)| *one == at);
+            found.expect("the place").1.expect("the languages")
+        };
+        let more = vec!["de".to_string(), "pt_BR".to_string()];
+        assert_eq!(set(Languages::More(more.clone())).more, more);
+        let all = set(Languages::All);
+        assert_eq!(all.instead.as_deref(), Some("*"));
+        assert_eq!(set(Languages::Ours).instead, None);
+        let none = set(Languages::More(Vec::new()));
+        assert_eq!(none, Tongues::default());
+    }
+    for (at, mends) in [
+        (Installation::User, false),
+        (Installation::User, true),
+        (Installation::System, false)
+    ] {
+        let repair = Order::from(Change::Repair { at, mends });
+        let told = flatpak
+            .carry_out(&repair, &Stopper::default(), &|_| {})
+            .expect("it is checked");
+        assert_eq!(told, [WHOLE]);
+    }
+}
+
+/// A file of Paint that is gone is told of, and is there again once it was
+/// mended.
+fn mend(flatpak: &Flatpak, dir: &Path) {
+    let paint = name("app", "Paint", "stable");
+    let at = Installation::User;
+    carry_out(flatpak, &order(flatpak, &paint, &at));
+    let objects = dir.join("user/repo/objects");
+    let lost = std::fs::read_dir(&objects)
+        .expect("the objects")
+        .flatten()
+        .flat_map(|one| std::fs::read_dir(one.path()).into_iter().flatten())
+        .flatten()
+        .map(|one| one.path())
+        .find(|path| path.extension().is_some_and(|end| end == "file"))
+        .expect("a file");
+    std::fs::remove_file(&lost).expect("it is gone");
+    let repair = |mends| {
+        let repair = Order::from(Change::Repair {
+            at: at.clone(),
+            mends
+        });
+        flatpak
+            .carry_out(&repair, &Stopper::default(), &|_| {})
+            .expect("it is checked")
+    };
+    let told = repair(false);
+    assert!(
+        told.iter().any(|one| one.contains("are missing")),
+        "{told:?}"
+    );
+    assert!(!lost.exists());
+    repair(true);
+    assert!(lost.exists());
+    assert!(is_there(flatpak, &paint, &at));
+    assert_eq!(repair(false), [WHOLE]);
+    remove(flatpak, &paint, &at);
+    if !flatpak.unused(&at).expect("what nothing needs").is_empty() {
+        remove_unused(flatpak, &at);
+    }
 }
 
 /// The name Flatpak gives the source of Paint's updates.
@@ -1301,6 +1385,8 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     take_files_back(&flatpak, dir);
     move_over(&flatpak);
     keep_the_data(&flatpak, dir);
+    look_after(&flatpak);
+    mend(&flatpak, dir);
     go_back(&flatpak, dir);
     use_branches(&flatpak, dir);
     keep_a_runtime(&flatpak);

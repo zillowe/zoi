@@ -103,14 +103,14 @@ fn hold(reference: &Ref, at: &Installation) -> Change {
 
 impl SoftwareCenter {
     /// The name of `reference` for people.
-    fn title_of_ref(&self, reference: &Ref) -> String {
+    pub(in crate::pages) fn title_of_ref(&self, reference: &Ref) -> String {
         self.of_ref(reference)
             .map_or_else(|| reference.id.clone(), |s| s.title.clone())
     }
 
     /// The button `label` that does `change` to `title` at once: it is taken
     /// back as easily.
-    pub(super) fn does_button(
+    pub(in crate::pages) fn does_button(
         &self,
         id: String,
         label: &'static str,

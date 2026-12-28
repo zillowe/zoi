@@ -15,6 +15,9 @@ pub enum Question {
     Address,
     /// The file of a remote for Flatpak.
     Remote,
+    /// A language whose translations Flatpak downloads, for the user or for
+    /// everyone.
+    Language(Scope),
     /// A key to trust.
     Key,
     /// An extension of Zoi to add.
@@ -58,6 +61,7 @@ impl Question {
             Self::Registry => "Use another registry",
             Self::Address => "Change the main registry",
             Self::Remote => "Use another source for Flatpak",
+            Self::Language(_) => "Add a language to Flatpak",
             Self::Key => "Trust a key",
             Self::AddExtension => "Add an extension",
             Self::Owner => "Which package has a file?",
@@ -89,6 +93,10 @@ impl Question {
             Self::Remote => {
                 "The address of its .flatpakrepo file, which has its key. You \
                  see what it says first."
+            }
+            Self::Language(_) => {
+                "Its translations are downloaded besides those of the \
+                 languages this PC is set to."
             }
             Self::Key => {
                 "Packages signed with it are accepted. Zoi fetches a \
@@ -127,6 +135,7 @@ impl Question {
         match self {
             Self::Repository => "Repository",
             Self::Registry | Self::Address | Self::Remote => "Address",
+            Self::Language(_) => "Code of the language",
             Self::Key => "Fingerprint or address",
             Self::AddExtension => "Extension",
             Self::Owner => "File",
@@ -146,6 +155,7 @@ impl Question {
                 "https://gitlab.com/someone/registry.git"
             }
             Self::Remote => "https://example.org/apps.flatpakrepo",
+            Self::Language(_) => "de or pt_BR",
             Self::Key => "40 letters and digits, or https://",
             Self::AddExtension => "@main/extension",
             Self::Owner => "/usr/bin/git",
@@ -161,6 +171,7 @@ impl Question {
     pub fn yes(self) -> &'static str {
         match self {
             Self::Repository | Self::Registry | Self::Address => "Use it",
+            Self::Language(_) => "Add it",
             Self::Key => "Trust it",
             Self::AddExtension | Self::Remote => "Look at it",
             Self::Owner | Self::Provider => "Look",
@@ -231,6 +242,8 @@ impl Question {
             }
             // Its file is looked at before there is anything to do.
             Self::Remote => Err("Look at its file first.".to_string()),
+            // What is set already is looked at for that.
+            Self::Language(_) => Err("Add it to the others.".to_string()),
             Self::Address => user(
                 "Changing the main registry".to_string(),
                 &["sync", "set", answer],

@@ -1549,3 +1549,40 @@ fn a_source_is_set_up_on_its_page(cx: &mut TestAppContext) {
     });
     assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
 }
+
+#[gpui_kit::test]
+fn flatpak_is_looked_after_in_maintenance(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Flatpak);
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.upkeep.care = Some(testing::care());
+        cx.notify();
+    });
+    // What is not saved in it is lost.
+    opened.click(cx, "flatpak-stop-org.example.Mail");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "confirm");
+    let added = opened.update(cx, |c, _, cx| {
+        let wrong = c.add_language("German", Scope::User, cx);
+        assert!(wrong.is_err());
+        let twice = c.add_language("de", Scope::System, cx);
+        assert!(twice.is_err());
+        c.add_language(" pt_BR ", Scope::System, cx)
+    });
+    assert_eq!(added, Ok(()));
+    let check = flatpak::Change::Repair {
+        at: Installation::User,
+        mends: false
+    };
+    opened.update(cx, |c, _, cx| {
+        c.start(Action::Flatpak(check.into()), cx);
+    });
+    assert_eq!(
+        commands(&opened, cx),
+        [
+            "flatpak kill org.example.Mail",
+            "flatpak config --system --set extra-languages 'de;pt_BR'",
+            "flatpak repair --user --dry-run"
+        ]
+    );
+}

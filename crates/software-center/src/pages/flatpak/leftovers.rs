@@ -65,7 +65,7 @@ fn names(unused: &[Installed]) -> String {
 }
 
 /// Whose the things in `place` are.
-fn whose(place: &Installation) -> String {
+pub(in crate::pages) fn whose(place: &Installation) -> String {
     match place {
         Installation::User => "Yours".to_string(),
         Installation::System => "For everyone".to_string(),
@@ -122,7 +122,7 @@ fn reset(title: &str, id: &str) -> Dialog {
 }
 
 /// `rows` under a heading and a line.
-pub(super) fn group(
+pub(in crate::pages) fn group(
     title: &str,
     about: &str,
     rows: Vec<AnyElement>

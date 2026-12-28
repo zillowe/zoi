@@ -6,8 +6,9 @@ use std::rc::Rc;
 use libflatpak::glib::translate::{ToGlibPtr as _, from_glib_full};
 use libflatpak::prelude::*;
 use libflatpak::{
-    Installation, Ref, Remote, Transaction, TransactionErrorDetails,
-    TransactionOperation, TransactionOperationType, TransactionResult, glib
+    Installation, InstalledRef, Ref, Remote, Transaction,
+    TransactionErrorDetails, TransactionOperation, TransactionOperationType,
+    TransactionResult, glib
 };
 
 use super::channel::Channel;
@@ -305,6 +306,32 @@ pub(super) fn install(
     })
 }
 
+/// The parts of `there` to have from now on; none is all of them. The crate
+/// has no way to say "as it is now".
+fn parts(
+    place: &Installation,
+    there: &InstalledRef
+) -> Result<Vec<String>, glib::Error> {
+    let mut parts: Vec<String> =
+        there.subpaths().iter().map(ToString::to_string).collect();
+    let is_locale = there.name().is_some_and(|id| id.ends_with(".Locale"));
+    if parts.is_empty() || !is_locale {
+        return Ok(parts);
+    }
+    // A language that was added since then comes too.
+    let languages = place.default_languages()?;
+    if languages.is_empty() {
+        return Ok(Vec::new());
+    }
+    for language in &languages {
+        let part = format!("/{}", language.trim_start_matches('/'));
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    Ok(parts)
+}
+
 /// Updates `references`, or has the only one be the build `commit`.
 pub(super) fn update(
     channel: &Rc<Channel>,
@@ -322,11 +349,8 @@ pub(super) fn update(
                 one.branch().as_deref(),
                 Some(channel.cancel())
             )?;
-            // The crate has no way to say "as it is now", and none at all
-            // would mean everything: every language of a translation.
-            let parts = there.subpaths();
-            let parts: Vec<&str> =
-                parts.iter().map(glib::GString::as_str).collect();
+            let parts = parts(place, &there)?;
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             work.add_update(reference, &parts, commit)?;
         }
         Ok(())

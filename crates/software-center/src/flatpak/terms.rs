@@ -345,6 +345,9 @@ impl Flatpak {
                 self.bring_data(label, &dir, from, stopper, say)
                     .map(|()| Vec::new())
             }
+            Change::Repair { at, mends } => {
+                self.repair(at, *mends, stopper, say)
+            }
             change => self
                 .run(change, stopper, say, &mut |_| false)
                 .map(|outcome| outcome.printed)

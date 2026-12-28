@@ -11,6 +11,7 @@ use zoi_core::utils::shell_quote;
 use super::answers::is_key;
 use super::asking::can_stop;
 use super::bundle::Bundle;
+use super::care::Languages;
 use super::data::Label;
 use super::protocol::{Message, Reply, Request};
 use super::repo::Repo;
@@ -150,6 +151,26 @@ pub enum Change {
         /// What, and how it is from then on.
         to: Setting
     },
+    /// End an application that runs.
+    Stop {
+        /// Its ID.
+        id: String
+    },
+    /// Check the files of everything somewhere.
+    Repair {
+        /// Where.
+        at: Installation,
+        /// Whether what is damaged is downloaded again. It is only told
+        /// otherwise.
+        mends: bool
+    },
+    /// Choose the languages whose translations are downloaded.
+    SetLanguages {
+        /// Where.
+        at: Installation,
+        /// Which, or which besides.
+        to: Languages
+    },
     /// Remove runtimes nothing needs.
     RemoveUnused {
         /// Which.
@@ -217,13 +238,16 @@ impl Change {
             | Self::KeepData { .. }
             | Self::BringData { .. }
             | Self::ResetPermissions { .. }
+            | Self::Stop { .. }
             | Self::Answer { .. } => &Installation::User,
             Self::Update { at, .. }
             | Self::Go { at, .. }
             | Self::Mark { at, .. }
             | Self::StartWith { at, .. }
             | Self::TurnRemote { at, .. }
-            | Self::SetRemote { at, .. } => at
+            | Self::SetRemote { at, .. }
+            | Self::Repair { at, .. }
+            | Self::SetLanguages { at, .. } => at
         }
     }
 
@@ -254,6 +278,9 @@ impl Change {
             | Self::RemoveRemote { .. }
             | Self::TurnRemote { .. }
             | Self::SetRemote { .. }
+            | Self::Stop { .. }
+            | Self::Repair { .. }
+            | Self::SetLanguages { .. }
             | Self::DeleteData { .. }
             | Self::ClearData { .. }
             | Self::KeepData { .. }
@@ -282,6 +309,7 @@ impl Change {
             Self::DeleteData { id }
             | Self::ClearData { id }
             | Self::ResetPermissions { id }
+            | Self::Stop { id }
             | Self::Answer { id, .. } => Some(id),
             Self::KeepData { label, .. } | Self::BringData { label, .. } => {
                 Some(&label.id)
@@ -322,6 +350,22 @@ impl Change {
                 return ["remote-modify", &place, how, name]
                     .map(ToString::to_string)
                     .to_vec();
+            }
+            Self::Stop { id } => {
+                return vec!["kill".to_string(), id.clone()];
+            }
+            Self::Repair { mends, .. } => {
+                let only = (!mends).then(|| "--dry-run".to_string());
+                return ["repair".to_string(), place]
+                    .into_iter()
+                    .chain(only)
+                    .collect();
+            }
+            Self::SetLanguages { to, .. } => {
+                return ["config".to_string(), place]
+                    .into_iter()
+                    .chain(to.arguments())
+                    .collect();
             }
             Self::SetRemote { name, to, .. } => {
                 return ["remote-modify", &place, &to.option(), name]
@@ -478,6 +522,9 @@ impl Change {
             | Self::BringData { .. }
             | Self::Move { .. }
             | Self::SetRemote { .. }
+            | Self::Stop { .. }
+            | Self::Repair { .. }
+            | Self::SetLanguages { .. }
             | Self::ResetPermissions { .. }
             | Self::Mark { .. }
             | Self::StartWith { .. }
@@ -516,6 +563,7 @@ impl Change {
             Self::Go { commit, .. } => is_commit(commit),
             Self::StartWith { reference, .. } => reference.app,
             Self::SetRemote { to, .. } => to.is_valid(),
+            Self::SetLanguages { to, .. } => to.is_valid(),
             _ => true
         };
         // Holding and keeping need no more than their patterns.
@@ -526,6 +574,8 @@ impl Change {
         let are_patterns = patterns.is_none_or(|all| {
             !all.is_empty() && all.iter().all(|one| is_pattern(one))
         });
+        let is_of_all =
+            matches!(self, Self::Repair { .. } | Self::SetLanguages { .. });
         // Without a name an update is one of everything.
         remote
             && version
@@ -534,6 +584,7 @@ impl Change {
             && id
             && are_patterns
             && (patterns.is_some()
+                || is_of_all
                 || self.remote().is_some()
                 || self.id().is_some()
                 || !self.references().is_empty())

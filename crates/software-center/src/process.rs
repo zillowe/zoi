@@ -293,6 +293,10 @@ pub(crate) fn run_command(
         .split_first()
         .ok_or_else(|| anyhow!("there is nothing to run"))?;
     let mut command = Command::new(program);
+    // What it says is read, also when root runs it.
+    if argv.iter().take(2).any(|one| one.ends_with("/flatpak")) {
+        in_english(&mut command);
+    }
     without_console(&mut command)
         .args(arguments)
         .env("NO_COLOR", "1")

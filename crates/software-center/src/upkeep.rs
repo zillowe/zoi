@@ -19,6 +19,8 @@ use zoi_system::secure_boot::{self, SecureBootState};
 use zoi_system::snapshot::{self, BtrfsLayout, SnapshotInfo};
 
 use crate::app::Load;
+use crate::flatpak::Flatpak;
+use crate::flatpak::care::Care;
 use crate::flatpak::leftovers::{Leftovers, data_dir};
 use crate::inside::{self, Linked};
 use crate::pages::maintenance::Tab;
@@ -31,6 +33,8 @@ pub struct Upkeep {
     pub space: Option<Space>,
     /// What Flatpak left, where there is one.
     pub leftovers: Option<Leftovers>,
+    /// What there is to look after of Flatpak.
+    pub care: Option<Care>,
     /// The services of installed packages.
     pub services: Option<Load<Vec<Service>>>,
     /// The copies of the system.
@@ -60,6 +64,8 @@ pub enum Found {
     Space(Space),
     /// What Flatpak left; `None` without Flatpak.
     Leftovers(Option<Leftovers>),
+    /// What there is to look after of Flatpak; `None` without it.
+    Care(Option<Care>),
     /// The services, or why they cannot be told.
     Services(Load<Vec<Service>>),
     /// The copies of the system.
@@ -76,6 +82,7 @@ impl Upkeep {
         match found {
             Found::Space(space) => self.space = Some(space),
             Found::Leftovers(leftovers) => self.leftovers = leftovers,
+            Found::Care(care) => self.care = care,
             Found::Services(services) => self.services = Some(services),
             Found::Snapshots(snapshots) => self.snapshots = Some(snapshots),
             Found::Startup(startup) => self.startup = Some(startup),
@@ -95,6 +102,9 @@ pub fn read(place: Place) -> Option<Found> {
                 .ready()
                 .map(|flatpak| flatpak.leftovers(data_dir().as_deref()))
         ),
+        Place::Tab(Tab::Flatpak) => {
+            Found::Care(flatpak::find().ready().map(Flatpak::care))
+        }
         Place::Tab(Tab::Services) => Found::Services(load(services())),
         Place::Tab(Tab::Snapshots) => Found::Snapshots(Snapshots {
             all: snapshots(Path::new(snapshot::SNAPSHOTS_DIR)),
