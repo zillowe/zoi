@@ -9,6 +9,7 @@ mod moving;
 mod remotes;
 mod review;
 pub mod rights;
+mod source;
 mod versions;
 
 use gpui_kit::assets::IconName;

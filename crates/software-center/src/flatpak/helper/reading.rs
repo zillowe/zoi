@@ -8,7 +8,7 @@ use libflatpak::{
 };
 
 use super::channel::Channel;
-use crate::protocol::{Message, Place, Remote, Thing};
+use crate::protocol::{Message, More, Place, Remote, Thing};
 
 /// The runtime that `metadata` names for an application.
 fn runtime_in(metadata: &glib::Bytes) -> Option<String> {
@@ -65,7 +65,16 @@ pub(super) fn remotes(
             enabled: !remote.is_disabled(),
             hidden: remote.is_noenumerate(),
             signed: remote.is_gpg_verify(),
-            main_ref: text(remote.main_ref())
+            main_ref: text(remote.main_ref()),
+            more: More {
+                order: remote.prio(),
+                about: text(remote.description().or_else(|| remote.comment())),
+                website: text(remote.homepage()),
+                allow: text(remote.filter()).filter(|file| !file.is_empty()),
+                branch: text(remote.default_branch()),
+                collection: text(remote.collection_id()),
+                no_runtimes: remote.is_nodeps()
+            }
         }));
     }
     Ok(())

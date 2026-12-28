@@ -10,6 +10,7 @@ use crate::flatpak::bundle::Bundle;
 use crate::flatpak::index::{Details, Offering};
 use crate::flatpak::leftovers::{Data, Leftovers};
 use crate::flatpak::permissions::Permissions;
+use crate::flatpak::protocol::More;
 use crate::flatpak::updates::Want;
 use crate::flatpak::{
     Coming, EndOfLife, Flatpak, Found as Looked, Installation, Known, OnDisk,
@@ -80,7 +81,13 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         hidden: false,
         signed: true,
         oci: false,
-        main_ref: None
+        main_ref: None,
+        more: More {
+            order: 1,
+            about: Some("Central repository of Flatpak applications".into()),
+            website: Some("https://flathub.org/".to_string()),
+            ..More::default()
+        }
     };
     let both = [Installation::User, Installation::System];
     let runtime = Ref::parse("runtime/org.gnome.Platform/x86_64/51");
@@ -488,7 +495,8 @@ pub fn radio_remote() -> Remote {
         hidden: false,
         signed: true,
         oci: false,
-        main_ref: None
+        main_ref: None,
+        more: More::default()
     }
 }
 

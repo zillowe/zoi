@@ -84,6 +84,7 @@ impl SoftwareCenter {
                     | View::Manual(_)
                     | View::Rights(_)
                     | View::Versions(_)
+                    | View::Source { .. }
                     | View::Category(_)
                     | View::Terminal
             )
@@ -477,6 +478,7 @@ impl SoftwareCenter {
                 self.view,
                 View::Settings
                     | View::Sources(_)
+                    | View::Source { .. }
                     | View::System
                     | View::Home
                     | View::Maintenance(_)
@@ -506,6 +508,7 @@ impl SoftwareCenter {
             View::Manual(_) => self.render_manual(cx),
             View::Rights(_) => self.render_rights(cx),
             View::Versions(copy) => self.render_versions(&copy, cx),
+            View::Source { name, at } => self.render_source(&name, &at, cx),
             View::Updates => self.render_updates(cx),
             View::History => self.render_history(cx),
             View::Sources(tab) => self.render_sources(tab, cx),

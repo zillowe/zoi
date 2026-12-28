@@ -25,6 +25,7 @@ use crate::flatpak::change::Mark;
 use crate::flatpak::links::{Link, Wish};
 use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::repo::Repo;
+use crate::flatpak::source::Facts;
 use crate::flatpak::updates::{Want, Wanted};
 use crate::flatpak::versions::Build;
 use crate::flatpak::{
@@ -98,6 +99,13 @@ pub enum View {
     Rights(Option<Box<flatpak::Installed>>),
     /// The versions there are of something that Flatpak has installed.
     Versions(Box<flatpak::Installed>),
+    /// One of Flatpak's sources.
+    Source {
+        /// Its name.
+        name: String,
+        /// Where it is set up.
+        at: flatpak::Installation
+    },
     /// What is installed.
     Installed,
     /// What is outdated.
@@ -501,6 +509,8 @@ pub struct SoftwareCenter {
     pub data: Option<(String, Load<Option<u64>>)>,
     /// The versions the open page lists.
     pub builds: Load<Vec<Build>>,
+    /// What else there is to know of the source whose page is open.
+    pub facts: Load<Facts>,
     /// What the open page tells an application may do.
     pub rights: Load<rights::Shown>,
     /// Whether that is what holds for everyone.
@@ -666,6 +676,7 @@ impl SoftwareCenter {
             fetch_lists: false,
             data: None,
             builds: Load::Loading,
+            facts: Load::Loading,
             rights: Load::Loading,
             rights_everyone: false,
             right_drafts: BTreeMap::new(),
@@ -982,6 +993,7 @@ impl SoftwareCenter {
                 this.learn_flatpak(Arc::clone(&known));
                 this.go_on_after_reading(cx);
                 this.look_at_data(cx);
+                this.look_at_source(cx);
                 this.asking = known.found.ready().is_some();
                 this.listing = this.asking;
                 cx.notify();
@@ -1205,6 +1217,8 @@ impl SoftwareCenter {
             self.look_at_rights(cx);
         }
         self.look_at_builds(cx);
+        self.facts = Load::Loading;
+        self.look_at_source(cx);
         self.look_at_data(cx);
         self.look_inside(cx);
         self.look_after(cx);
@@ -2198,6 +2212,7 @@ impl SoftwareCenter {
             flatpak::Change::ResetPermissions { id } => {
                 return format!("Forgetting what you allowed {id}");
             }
+            flatpak::Change::SetRemote { .. } => "Changing",
             flatpak::Change::TurnRemote { on: true, .. } => "Turning on",
             flatpak::Change::TurnRemote { on: false, .. } => "Turning off"
         };
@@ -2706,6 +2721,14 @@ impl SoftwareCenter {
     fn done(&mut self, job: Job, printed: Vec<String>) {
         self.tell_of_terminal(&job.action);
         match job.action {
+            // Its list is another one.
+            Action::Flatpak(order)
+                if matches!(&order.change,
+                    flatpak::Change::SetRemote { to, .. }
+                        if to.changes_offer()) =>
+            {
+                self.fetch_lists = true;
+            }
             Action::Run(task) => match task.purpose {
                 Purpose::Change => {
                     if task.args.first().is_some_and(|arg| arg == "upgrade") {

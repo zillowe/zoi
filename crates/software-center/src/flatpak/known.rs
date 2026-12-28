@@ -377,7 +377,11 @@ impl Known {
                 (one, remote)
             })
             .collect();
-        offerings.sort_by_key(|(_, r)| !r.is_some_and(Remote::is_flathub));
+        // As Flatpak goes about it, and Flathub first of those that are alike.
+        offerings.sort_by_key(|(_, r)| {
+            let order = r.map_or(0, |remote| remote.more.order);
+            (std::cmp::Reverse(order), !r.is_some_and(Remote::is_flathub))
+        });
         for (offering, remote) in offerings {
             let key = (offering.installation.clone(), offering.remote.clone());
             let details = self.details.get(&key);

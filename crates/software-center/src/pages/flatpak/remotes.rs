@@ -74,7 +74,7 @@ fn library_help(family: Option<&str>) -> (String, Option<String>) {
 }
 
 /// A fingerprint in groups of four, as people compare it.
-fn grouped(fingerprint: &str) -> String {
+pub(super) fn grouped(fingerprint: &str) -> String {
     let letters: Vec<char> = fingerprint.chars().collect();
     let groups: Vec<String> = letters
         .chunks(4)
@@ -361,6 +361,19 @@ impl SoftwareCenter {
         .on_click(
             cx.listener(move |this, _, _, cx| this.start(turn.clone(), cx))
         );
+        let of = View::Source {
+            name: remote.name.clone(),
+            at: remote.installation.clone()
+        };
+        let more = button(
+            SharedString::from(format!("remote-more-{key}")),
+            "Settings",
+            Look::Open
+        )
+        .aria_label(format!("Settings of {}", remote.title))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.go(of.clone(), cx);
+        }));
         // Flatpak would take away what is from it too.
         let take_away = (installed == 0).then(|| {
             let dialog = Dialog::Confirm {
@@ -392,6 +405,7 @@ impl SoftwareCenter {
             row()
                 .gap(px(8.))
                 .flex_shrink_0()
+                .child(more)
                 .child(turn)
                 .children(take_away)
                 .into_any_element()

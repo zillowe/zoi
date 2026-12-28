@@ -188,6 +188,26 @@ pub enum Reply {
     Cancel
 }
 
+/// What else is set up of a remote, and what it says of itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct More {
+    /// Its place in the order: the highest comes first.
+    pub order: i32,
+    /// What it says it is.
+    pub about: Option<String>,
+    /// Its website.
+    pub website: Option<String>,
+    /// The file that says what of it is on offer.
+    pub allow: Option<String>,
+    /// The branch that is installed from it when none is named.
+    pub branch: Option<String>,
+    /// What it is called on a drive.
+    pub collection: Option<String>,
+    /// Whether no runtime that an application needs comes from it.
+    pub no_runtimes: bool
+}
+
 /// A remote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remote {
@@ -206,7 +226,10 @@ pub struct Remote {
     /// The one thing it is there for, if it is one that Flatpak set up for a
     /// file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub main_ref: Option<String>
+    pub main_ref: Option<String>,
+    /// What else there is to know of it.
+    #[serde(default)]
+    pub more: More
 }
 
 /// Something that is installed or on offer.

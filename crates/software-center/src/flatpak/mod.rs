@@ -27,6 +27,7 @@ pub mod permissions;
 pub mod protocol;
 pub mod repo;
 pub mod same;
+pub mod source;
 pub mod terms;
 pub mod updates;
 pub mod versions;
@@ -41,7 +42,7 @@ use zoi_core::types::Scope;
 pub use self::change::Change;
 pub use self::index::Offering;
 pub use self::known::{Known, Offer, OnDisk};
-use self::protocol::{Message, Request, Thing};
+use self::protocol::{Message, More, Request, Thing};
 pub use self::terms::{Coming, Order, Terms};
 pub use self::updates::{Newer, Outdated};
 use crate::process::{flatpak_error, in_english, output_within};
@@ -187,7 +188,9 @@ pub struct Remote {
     pub oci: bool,
     /// The one thing it is there for, if it is one that Flatpak set up for a
     /// file.
-    pub main_ref: Option<Ref>
+    pub main_ref: Option<Ref>,
+    /// What else there is to know of it.
+    pub more: More
 }
 
 /// Why nobody looks after something any more.
@@ -545,12 +548,32 @@ fn read_remote(
         // Flatpak does not check signatures of container images.
         signed: !oci && told.signed,
         oci,
-        main_ref: told.main_ref.as_deref().and_then(Ref::parse)
+        main_ref: told.main_ref.as_deref().and_then(Ref::parse),
+        more: read_more(told.more)
     };
     // It can be set up elsewhere, and change its title later.
     remote.title =
         repo::shown_title(&remote.title, &remote.url, remote.is_flathub());
     Some(remote)
+}
+
+/// What the helper told of a remote besides, as it can be shown.
+fn read_more(told: More) -> More {
+    let shown = |text: Option<String>| {
+        text.map(|text| crate::process::plain(&text))
+            .filter(|text| !text.trim().is_empty())
+    };
+    More {
+        about: shown(told.about),
+        // It is opened in the browser.
+        website: shown(told.website).filter(|url| {
+            url.starts_with("https://") || url.starts_with("http://")
+        }),
+        allow: shown(told.allow),
+        branch: shown(told.branch),
+        collection: shown(told.collection),
+        ..told
+    }
 }
 
 /// Something the helper told of that is installed in `installation`.
@@ -686,7 +709,8 @@ mod tests {
                 enabled: true,
                 hidden: false,
                 signed: true,
-                main_ref: None
+                main_ref: None,
+                more: More::default()
             };
             let remote = read_remote(told, &Installation::User);
             remote.expect("a remote").title

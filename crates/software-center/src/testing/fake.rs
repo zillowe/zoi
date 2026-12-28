@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::flatpak::protocol::{
-    Bundle, Document, Doing, Message, Place, Remote, Step, Thing
+    Bundle, Document, Doing, Message, More, Place, Remote, Step, Thing
 };
 use crate::flatpak::{Flatpak, Found, Ref};
 
@@ -81,7 +81,8 @@ fn remotes(rows: &str) -> Vec<Message> {
                 enabled: !has("disabled"),
                 hidden: has("no-enumerate"),
                 signed: !has("no-gpg-verify"),
-                main_ref: None
+                main_ref: None,
+                more: More::default()
             })
         })
         .collect()

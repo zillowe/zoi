@@ -9,6 +9,7 @@ use zoi_software_center::flatpak::data::Label;
 use zoi_software_center::flatpak::holding::Loose;
 use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::permissions::Sandbox;
+use zoi_software_center::flatpak::source::Facts;
 use zoi_software_center::flatpak::terms::Changed;
 use zoi_software_center::flatpak::updates::{Wanted, runtimes};
 use zoi_software_center::flatpak::versions::Build;
@@ -1513,4 +1514,38 @@ fn a_flatpak_moves_to_everyone_after_a_question(cx: &mut TestAppContext) {
     // What is held stays.
     let opened = open_mail(cx, held_by("org.example.Mail"));
     assert!(!shows(&opened, cx, "flatpak-move--user-stable".into()));
+}
+
+#[gpui_kit::test]
+fn a_source_is_set_up_on_its_page(cx: &mut TestAppContext) {
+    let opened = open_sources(cx, "3");
+    opened.update(cx, |c, _, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        cx.notify();
+    });
+    opened.click(cx, "remote-more-flathub--user");
+    opened.update(cx, |c, _, cx| {
+        assert_eq!(c.facts, Load::Loading);
+        c.facts = Load::Ready(Facts::default());
+        cx.notify();
+    });
+    opened.click(cx, "source-higher");
+    opened.click(cx, "source-runtimes");
+    opened.update(cx, |c, _, cx| {
+        let file = Ok("/etc/flathub list".into());
+        c.use_list("flathub".to_string(), Installation::User, file, cx);
+    });
+    assert_eq!(
+        commands(&opened, cx),
+        [
+            "flatpak remote-modify --user --prio=2 flathub",
+            "flatpak remote-modify --user --no-use-for-deps flathub",
+            "flatpak remote-modify --user '--filter=/etc/flathub list' flathub"
+        ]
+    );
+    opened.update(cx, |c, _, cx| {
+        let broken = Err("Line 1".to_string());
+        c.use_list("flathub".to_string(), Installation::User, broken, cx);
+    });
+    assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
 }

@@ -14,6 +14,7 @@ use super::bundle::Bundle;
 use super::data::Label;
 use super::protocol::{Message, Reply, Request};
 use super::repo::Repo;
+use super::source::Setting;
 use super::versions::{is_commit, is_pattern};
 use super::{Flatpak, Installation, Ref, is_id, is_name};
 use crate::process::{Said, Stopper, plain};
@@ -140,6 +141,15 @@ pub enum Change {
         /// Whether it is used from then on.
         on: bool
     },
+    /// Set up something else of a remote.
+    SetRemote {
+        /// Its name.
+        name: String,
+        /// Where.
+        at: Installation,
+        /// What, and how it is from then on.
+        to: Setting
+    },
     /// Remove runtimes nothing needs.
     RemoveUnused {
         /// Which.
@@ -212,7 +222,8 @@ impl Change {
             | Self::Go { at, .. }
             | Self::Mark { at, .. }
             | Self::StartWith { at, .. }
-            | Self::TurnRemote { at, .. } => at
+            | Self::TurnRemote { at, .. }
+            | Self::SetRemote { at, .. } => at
         }
     }
 
@@ -242,6 +253,7 @@ impl Change {
             Self::AddRemote { .. }
             | Self::RemoveRemote { .. }
             | Self::TurnRemote { .. }
+            | Self::SetRemote { .. }
             | Self::DeleteData { .. }
             | Self::ClearData { .. }
             | Self::KeepData { .. }
@@ -257,7 +269,8 @@ impl Change {
         match self {
             Self::AddRemote { name, .. }
             | Self::RemoveRemote { name, .. }
-            | Self::TurnRemote { name, .. } => Some(name),
+            | Self::TurnRemote { name, .. }
+            | Self::SetRemote { name, .. } => Some(name),
             _ => None
         }
     }
@@ -307,6 +320,11 @@ impl Change {
             Self::TurnRemote { name, on, .. } => {
                 let how = if *on { "--enable" } else { "--disable" };
                 return ["remote-modify", &place, how, name]
+                    .map(ToString::to_string)
+                    .to_vec();
+            }
+            Self::SetRemote { name, to, .. } => {
+                return ["remote-modify", &place, &to.option(), name]
                     .map(ToString::to_string)
                     .to_vec();
             }
@@ -459,6 +477,7 @@ impl Change {
             | Self::KeepData { .. }
             | Self::BringData { .. }
             | Self::Move { .. }
+            | Self::SetRemote { .. }
             | Self::ResetPermissions { .. }
             | Self::Mark { .. }
             | Self::StartWith { .. }
@@ -496,6 +515,7 @@ impl Change {
         let version = match self {
             Self::Go { commit, .. } => is_commit(commit),
             Self::StartWith { reference, .. } => reference.app,
+            Self::SetRemote { to, .. } => to.is_valid(),
             _ => true
         };
         // Holding and keeping need no more than their patterns.
@@ -723,6 +743,17 @@ mod tests {
             off.arguments().join(" "),
             "remote-modify --system --disable flathub"
         );
+        let order = |order| Change::SetRemote {
+            name: "flathub".to_string(),
+            at: Installation::System,
+            to: Setting::Order(order)
+        };
+        assert_eq!(
+            order(2).arguments().join(" "),
+            "remote-modify --system --prio=2 flathub"
+        );
+        assert!(order(2).is_valid() && order(2).request().is_none());
+        assert!(!order(-1).is_valid());
         let remove = Change::RemoveRemote {
             name,
             from: Installation::System

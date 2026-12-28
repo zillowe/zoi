@@ -60,6 +60,15 @@ turned on and off there, and removed once nothing is installed from them.
 Without *flatpak*, the tab says how to install it. When *flatpak* is there but
 fails or takes too long, the tab says that instead, and can check again.
 
+Since Zoi 1.42.0 each remote has a page there, with its address, keys and
+website. It sets the place of the remote in the order, which decides whose
+offer comes first where several have the same application; a file that says
+what is on offer, as *flatpak remote-modify --filter* takes it; and whether
+runtimes can come from it. Of Flathub, only the verified applications, only
+those that are free software, or only those that are both can be used. For a
+remote for everyone Flatpak can ask for the password. The name, address and
+keys of a remote are not changed there: add it again to see what you trust.
+
 Since Zoi 1.42.0 the Software Center uses Flatpak's library, _libflatpak_, in a
 program of its own, *zoi-software-center-flatpak*. It is no command for people:
 the Software Center starts it, as the user, from beside itself or from

@@ -973,6 +973,25 @@ fn run_flatpak(shots: &mut Shots) {
         c.learn_flatpak(known.into());
         c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
     });
+    for (name, width) in [("09j-source", wide), ("09j-source-narrow", 880.)] {
+        shots.shot(name, width, |c, window, cx| {
+            let known = testing::flatpak_with(|_| true);
+            c.learn_flatpak(known.into());
+            let tab = sources::Tab::Flatpak;
+            c.go_top(View::Sources(tab), window, cx);
+            let view = View::Source {
+                name: "flathub".to_string(),
+                at: flatpak::Installation::User
+            };
+            c.go(view, cx);
+            c.facts = Load::Ready(flatpak::source::Facts {
+                part: "verified".to_string(),
+                keys: flatpak::repo::Repo::flathub()
+                    .map(|repo| repo.keys)
+                    .unwrap_or_default()
+            });
+        });
+    }
     shots.shot("09e-sources-no-flatpak", wide, |c, window, cx| {
         c.learn_flatpak(flatpak::Known::default().into());
         c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);

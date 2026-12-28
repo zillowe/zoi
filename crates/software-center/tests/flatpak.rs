@@ -21,6 +21,7 @@ use zoi_software_center::flatpak::protocol::{
     Message, Place, Reply, Request, receive, send
 };
 use zoi_software_center::flatpak::repo::Repo;
+use zoi_software_center::flatpak::source::{Part, Setting};
 use zoi_software_center::flatpak::updates::{Want, Wanted};
 use zoi_software_center::flatpak::{
     Change, Flatpak, Found, Installation, Installed, Known, Order, Ref
@@ -678,6 +679,49 @@ fn use_flathub(flatpak: &Flatpak) {
     }
 }
 
+/// Everything that can be set up of a source is, and is read again.
+fn set_up_a_source(flatpak: &Flatpak, dir: &Path) {
+    let name = "flathub".to_string();
+    let at = Installation::User;
+    let add = Change::AddRemote {
+        name: name.clone(),
+        repo: Box::new(Repo::flathub().expect("flathub")),
+        to: at.clone()
+    };
+    carry_out(flatpak, &Order::from(add));
+    let set = |to: Setting| {
+        let change = Change::SetRemote {
+            name: name.clone(),
+            at: at.clone(),
+            to
+        };
+        carry_out(flatpak, &Order::from(change));
+        let remotes = flatpak.read().remotes;
+        let found = remotes.into_iter().find(|one| one.name == "flathub");
+        let more = found.expect("flathub").more;
+        (more, flatpak.facts("flathub", &at).expect("facts"))
+    };
+    let (more, facts) = set(Setting::Order(7));
+    assert_eq!((more.order, facts.part.as_str()), (7, ""));
+    assert_eq!(facts.keys, Repo::flathub().expect("flathub").keys);
+    for part in Part::EVERY.into_iter().rev() {
+        assert_eq!(set(Setting::Only(part)).1.part, part.name());
+    }
+    let list = dir.join("a list");
+    std::fs::write(&list, "deny *\nallow org.gimp.GIMP\n").expect("a file");
+    let allow = Setting::Allow(Some(list.clone()));
+    assert_eq!(set(allow).0.allow.as_deref(), list.to_str());
+    assert_eq!(set(Setting::Allow(None)).0.allow, None);
+    for on in [false, true] {
+        assert_eq!(set(Setting::Runtimes(on)).0.no_runtimes, !on);
+    }
+    let remove = Change::RemoveRemote {
+        name: name.clone(),
+        from: at.clone()
+    };
+    carry_out(flatpak, &Order::from(remove));
+}
+
 /// The name Flatpak gives the source of Paint's updates.
 const FIRST: &str = "paint-origin";
 
@@ -1234,6 +1278,7 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     };
     assert_eq!(flatpak.dir(&Installation::User), Some(&*dir.join("user")));
     use_flathub(&flatpak);
+    set_up_a_source(&flatpak, dir);
     let key = format!("--gpg-import={}", dir.join("key.gpg").display());
     let address = format!("http://127.0.0.1:{port}/");
     for at in [Installation::User, Installation::System] {
