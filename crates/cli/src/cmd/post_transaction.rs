@@ -571,7 +571,9 @@ fn run_escalated(targets: Vec<HookTargets>) -> anyhow::Result<Vec<String>> {
         .arg("post-transaction")
         .arg("--input-json")
         .arg(temp_file.path());
-    let succeeded = zoi_core::process::helper_succeeded(cmd.status()?);
+    let succeeded = zoi_core::process::helper_succeeded(
+        zoi_core::screen::status(&mut cmd)?
+    );
     let reported: Vec<String> = std::fs::read_to_string(output.path())
         .ok()
         .and_then(|content| serde_json::from_str(&content).ok())

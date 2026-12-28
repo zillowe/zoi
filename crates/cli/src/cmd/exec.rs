@@ -11,8 +11,8 @@ use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::MultiProgress;
 use rayon::prelude::*;
+use zoi_core::screen::{Live, Stage};
 
 use crate::pkg::{install, local};
 
@@ -116,10 +116,7 @@ pub fn run(
         if verbose {
             println!("\n{} Preparing packages...", "::".bold().blue());
         }
-        let m_prep = MultiProgress::new();
-        if !verbose {
-            m_prep.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-        }
+        let live = Live::packages(install_plan.len(), verbose);
         let prepared_nodes = Mutex::new(HashMap::new());
 
         stages
@@ -141,7 +138,7 @@ pub fn run(
                 let prepared = install::installer::prepare_node(
                     node,
                     action,
-                    Some(&m_prep),
+                    Some(&live),
                     None,
                     verbose,
                     false
@@ -156,6 +153,7 @@ pub fn run(
                 Ok(())
             })?;
 
+        live.enter(Stage::Check);
         // The libraries this system would load must define the symbol
         // versions the downloaded programs need.
         {
@@ -181,10 +179,6 @@ pub fn run(
                 "::".bold().blue(),
                 install_plan.len()
             );
-        }
-        let m = indicatif::MultiProgress::new();
-        if !verbose {
-            m.set_draw_target(indicatif::ProgressDrawTarget::hidden());
         }
         let session_installed_mutex = Mutex::new(Vec::new());
 
@@ -212,7 +206,7 @@ pub fn run(
                 let manifest = install::installer::install_prepared_node(
                     node,
                     &prepared,
-                    Some(&m),
+                    Some(&live),
                     true,
                     false,
                     false,

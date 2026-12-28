@@ -147,6 +147,7 @@ fn uninstall(packages: &[&str], keep_deps: bool) -> anyhow::Result<()> {
         scope: Some(InstallScope::User),
         local: false,
         global: false,
+        verbose: false,
         save: false,
         recursive: false,
         keep_deps,

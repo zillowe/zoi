@@ -227,7 +227,6 @@ impl Registry {
             &self.root(),
             database.path(),
             &IndexSource::Scratch,
-            None,
             false,
             None
         )

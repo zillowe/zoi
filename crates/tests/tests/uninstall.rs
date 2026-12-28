@@ -571,6 +571,7 @@ fn uninstall_pkg2_beside_pkg1(keep_deps: bool) {
         scope: Some(InstallScope::User),
         local: false,
         global: false,
+        verbose: false,
         save: false,
         recursive: false,
         keep_deps,

@@ -1923,6 +1923,17 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// `duration` as people read it: `42s`, `6m 4s`, `1h 2m`.
+#[must_use]
+pub fn human_duration(duration: std::time::Duration) -> String {
+    let secs = duration.as_secs();
+    match (secs / 3600, secs % 3600 / 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, _) => format!("{h}h {m}m")
+    }
+}
+
 /// Formats a size difference into a signed human-readable string (e.g. "+50
 /// B").
 pub fn format_size_diff(diff: i64) -> String {
@@ -2617,15 +2628,13 @@ pub fn validate_registry_handle(handle: &str) -> Result<()> {
 /// status.
 pub fn run_shell_command(command_str: &str) -> anyhow::Result<()> {
     let status = if cfg!(target_os = "windows") {
-        Command::new("pwsh")
-            .arg("-Command")
-            .arg(command_str)
-            .status()?
+        crate::screen::status(
+            Command::new("pwsh").arg("-Command").arg(command_str)
+        )?
     } else {
-        crate::process::outlive_hangup(
+        crate::screen::status(crate::process::outlive_hangup(
             Command::new("bash").arg("-c").arg(command_str)
-        )
-        .status()?
+        ))?
     };
     if !status.success() {
         return Err(anyhow!("Command failed: {command_str}"));
@@ -2675,16 +2684,18 @@ pub fn ask_for_confirmation(prompt: &str, yes: bool) -> bool {
     if std::env::var("ZOI_TEST").is_ok() || !stdin().is_tty() {
         return false;
     }
-    print!("{prompt} [y/N]: ");
-    let _ = stdout().flush();
-    let mut input = String::new();
-    // Ctrl+C is a no.
-    if !crate::process::wait_for_answer()
-        || stdin().read_line(&mut input).is_err()
-    {
-        return false;
-    }
-    is_yes(&input)
+    crate::screen::suspend(|| {
+        print!("{prompt} [y/N]: ");
+        let _ = stdout().flush();
+        let mut input = String::new();
+        // Ctrl+C is a no.
+        if !crate::process::wait_for_answer()
+            || stdin().read_line(&mut input).is_err()
+        {
+            return false;
+        }
+        is_yes(&input)
+    })
 }
 
 /// Whether what the user typed at a `[y/N]` question means yes.
@@ -3364,6 +3375,17 @@ mod tests {
         assert_eq!(trusted_shell_name(Some("/usr/bin/zsh")), "zsh");
         assert_eq!(trusted_shell_name(Some("/usr/local/bin/fish")), "fish");
         assert_eq!(trusted_shell_name(Some("bash")), "bash");
+    }
+
+    #[test]
+    fn durations_read_as_people_say_them() {
+        use std::time::Duration;
+
+        use super::human_duration;
+
+        assert_eq!(human_duration(Duration::from_secs(42)), "42s");
+        assert_eq!(human_duration(Duration::from_secs(364)), "6m 4s");
+        assert_eq!(human_duration(Duration::from_mins(62)), "1h 2m");
     }
 
     #[test]

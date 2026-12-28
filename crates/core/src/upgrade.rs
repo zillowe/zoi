@@ -7,7 +7,6 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use dirs;
 use hex;
-use indicatif::{ProgressBar, ProgressStyle};
 use self_replace;
 use semver::Version;
 use serde::Deserialize;
@@ -186,7 +185,7 @@ pub fn latest(
     Ok((latest, newer))
 }
 
-/// Downloads a file from a URL to a local path with a progress bar.
+/// Downloads a file from a URL to a local path, shown in the live line.
 fn download_file(url: &str, path: &Path) -> Result<()> {
     let mut response = reqwest::blocking::get(url)?;
     if !response.status().is_success() {
@@ -197,15 +196,11 @@ fn download_file(url: &str, path: &Path) -> Result<()> {
     }
 
     let total_size = response.content_length().unwrap_or(0);
-    let pb = ProgressBar::new(total_size);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] \
-                 {bytes}/{total_bytes} ({bytes_per_sec})"
-            )?
-            .progress_chars("#>- ")
-    );
+    let live = crate::screen::Live::new("Downloading", 0);
+    let step = live.step("Zoi");
+    step.count_bytes(true);
+    step.set_length(total_size);
+    step.set_row(true);
 
     let mut dest = File::create(path)?;
     let mut buffer = [0; 8192];
@@ -220,10 +215,8 @@ fn download_file(url: &str, path: &Path) -> Result<()> {
                 .get(..bytes_read)
                 .ok_or_else(|| anyhow!("Buffer overflow during write"))?
         )?;
-        pb.inc(bytes_read as u64);
+        step.inc(bytes_read as u64);
     }
-
-    pb.finish_with_message("Download complete.");
     Ok(())
 }
 

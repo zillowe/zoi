@@ -12,6 +12,10 @@
 // covers only the Unix targets where libgit2 uses OpenSSL.)
 use openssl as _;
 
+// First: the other modules print with its macros.
+#[macro_use]
+pub mod screen;
+
 /// The known security problems that are accepted.
 pub mod advisories;
 /// Built-in package definitions and resources.

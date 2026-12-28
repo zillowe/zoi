@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use zoi_core::progress::{self, Code, Phase, State};
+use zoi_core::screen::{Live, Stage, Step};
 use zoi_core::{cache, config, pgp, pkgdir, recorder, types, utils};
 use zoi_db as db;
 use zoi_hooks as hooks;
@@ -116,13 +116,13 @@ fn package_lock(package_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 pub fn download_and_cache_archive(
     node: &InstallNode,
     details: &plan::PrebuiltDetails,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool,
     force_redownload: bool
 ) -> Result<(PathBuf, bool)> {
     let package = node.progress_name();
     let _working = progress::Working::on_package(&package);
-    fetch_archive(node, details, pb, verbose, force_redownload)
+    fetch_archive(node, details, step, verbose, force_redownload)
         .or_else(|error| {
             // The synced index can be older than what the registry has.
             let info = crate::published::after_failed_download(
@@ -134,7 +134,7 @@ pub fn download_and_cache_archive(
                 info,
                 ..details.clone()
             };
-            fetch_archive(node, &details, pb, verbose, force_redownload)
+            fetch_archive(node, &details, step, verbose, force_redownload)
         })
         .map_err(|e| Code::Verification.mark(e))
 }
@@ -147,7 +147,7 @@ pub fn download_and_cache_archive(
 fn fetch_archive(
     node: &InstallNode,
     details: &plan::PrebuiltDetails,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool,
     force_redownload: bool
 ) -> Result<(PathBuf, bool)> {
@@ -223,7 +223,7 @@ fn fetch_archive(
             archive_cache_root.join(format!("{archive_filename}.part"))
         )
         .ok();
-        if pb.is_none() {
+        if step.is_none() {
             println!(
                 "Re-downloading archive (--force): {}",
                 archive_filename.cyan()
@@ -231,11 +231,18 @@ fn fetch_archive(
         }
     }
 
-    // Prints a status line above the progress bars (or plainly without
-    // them).
+    // Prints what is worth keeping.
     let report = |msg: String| {
-        if let Some(p) = pb {
-            p.println(msg);
+        if let Some(step) = step {
+            step.note(msg);
+        } else {
+            println!("{msg}");
+        }
+    };
+    // Prints that something is as it should be.
+    let verified_line = |msg: String| {
+        if let Some(step) = step {
+            step.detail(msg);
         } else {
             println!("{msg}");
         }
@@ -248,7 +255,7 @@ fn fetch_archive(
         let part_path =
             archive_cache_root.join(format!("{archive_filename}.part"));
 
-        if part_path.exists() && pb.is_none() {
+        if part_path.exists() && step.is_none() {
             println!("Resuming partial download: {}", part_path.display());
         }
 
@@ -262,7 +269,7 @@ fn fetch_archive(
             match util::download_file_with_progress(
                 &candidate_url,
                 &part_path,
-                pb,
+                step,
                 Some(details.download_size)
             ) {
                 Ok(()) => {
@@ -296,12 +303,12 @@ fn fetch_archive(
         pkgdir::find_in_pkg_dirs(archive_filename)
     {
         pkg_dir_sig = Some(sidecar_signature(&path)).filter(|p| p.is_file());
-        if pb.is_none() {
+        if step.is_none() {
             println!("Found archive in pkg-dir: {}", path.display());
         }
         path
     } else if !force_redownload && cached_archive_path.exists() {
-        if pb.is_none() {
+        if step.is_none() {
             println!("Using cached archive: {}", cached_archive_path.display());
         }
         from_cache = true;
@@ -333,7 +340,7 @@ fn fetch_archive(
                 node,
                 &archive_cache_root,
                 &cached_archive_path,
-                pb,
+                step,
                 verbose,
                 pgp_identifiers.as_deref(),
                 config.max_delta_steps
@@ -423,7 +430,7 @@ fn fetch_archive(
             let ok = util::file_hash_matches(&archive_path, &hash)?
                 || is_rebuild_of(&archive_path, &hash);
             if ok && !is_quiet() {
-                report(format!(
+                verified_line(format!(
                     "{} Hash verified: {} ({})",
                     "::".bold().blue(),
                     archive_filename.cyan(),
@@ -436,7 +443,7 @@ fn fetch_archive(
             }
             ok
         } else {
-            util::verify_file_hash(&archive_path, &hash, pb)?
+            util::verify_file_hash(&archive_path, &hash, step)?
         };
         if !matches {
             // Cache names carry the version but not the revision, so a
@@ -504,7 +511,7 @@ fn fetch_archive(
                 )
                 .ok();
                 archive_path = download_full()?;
-                if util::verify_file_hash(&archive_path, &hash, pb)? {
+                if util::verify_file_hash(&archive_path, &hash, step)? {
                     verified = true;
                     break;
                 }
@@ -562,7 +569,7 @@ fn fetch_archive(
         match result {
             Ok(true) => {
                 if !is_quiet() {
-                    report(format!(
+                    verified_line(format!(
                         "{} Signature verified: {} ({})",
                         "::".bold().green(),
                         archive_filename.cyan(),
@@ -664,7 +671,7 @@ fn fetch_archive(
                 match util::download_file_with_progress(
                     &candidate_url,
                     &temp_sig_path,
-                    pb,
+                    step,
                     None
                 ) {
                     Ok(()) => {
@@ -701,7 +708,7 @@ fn fetch_archive(
             })?;
         signature_checked = true;
         if !is_quiet() {
-            report(format!(
+            verified_line(format!(
                 "{} Signature verified: {} (detached)",
                 "::".bold().green(),
                 archive_filename.cyan()
@@ -777,7 +784,7 @@ fn fetch_and_apply_delta(
     base_version: &str,
     to_version: &str,
     work_dir: &Path,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool,
     pgp_identifiers: Option<&[String]>
 ) -> Result<PathBuf> {
@@ -805,7 +812,7 @@ fn fetch_and_apply_delta(
         if util::download_file_with_progress(
             &candidate_url,
             &delta_path,
-            pb,
+            step,
             None
         )
         .is_ok()
@@ -862,7 +869,7 @@ fn fetch_and_apply_delta(
             if util::download_file_with_progress(
                 &candidate_url,
                 &temp_sig_path,
-                pb,
+                step,
                 None
             )
             .is_ok()
@@ -909,8 +916,8 @@ fn fetch_and_apply_delta(
         to_version.green(),
         zoi_core::utils::format_bytes(size)
     );
-    if let Some(p) = pb {
-        p.println(msg);
+    if let Some(step) = step {
+        step.detail(msg);
     } else {
         println!("{msg}");
     }
@@ -932,7 +939,7 @@ fn try_delta_upgrade_sequence(
     node: &InstallNode,
     archive_cache_root: &Path,
     target_path: &Path,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool,
     pgp_identifiers: Option<&[String]>,
     max_delta_steps: u32
@@ -1039,7 +1046,7 @@ fn try_delta_upgrade_sequence(
         &base_version,
         &node.version,
         work_dir.path(),
-        pb,
+        step,
         verbose,
         pgp_identifiers
     ) {
@@ -1458,19 +1465,22 @@ pub struct PreparedNode {
 ///
 /// Returns an error if:
 /// - The archive cannot be downloaded or built.
-/// - The progress bar style cannot be created.
 pub fn prepare_node(
     node: &InstallNode,
     action: &plan::InstallAction,
-    m: Option<&MultiProgress>,
+    live: Option<&Live>,
     build_type: Option<&str>,
     verbose: bool,
     force_redownload: bool
 ) -> Result<PreparedNode> {
     progress::phase(Phase::Download);
-    told(node, State::Download, State::Ready, || {
-        prepare(node, action, m, build_type, verbose, force_redownload)
-    })
+    let prepared = told(node, State::Download, State::Ready, || {
+        prepare(node, action, live, build_type, verbose, force_redownload)
+    })?;
+    if let Some(live) = live {
+        live.passed(Stage::Download);
+    }
+    Ok(prepared)
 }
 
 /// Runs `work` on `node`, telling [`zoi_core::progress`] that it is in the
@@ -1496,6 +1506,15 @@ fn told<T>(
     result
 }
 
+/// What the package of `node` is called where its repository is clear:
+/// `gcc:libgcc`, so sub-packages are told apart.
+fn package_label(node: &InstallNode) -> String {
+    match &node.sub_package {
+        Some(sub) => format!("{}:{sub}", node.pkg.name),
+        None => node.pkg.name.clone()
+    }
+}
+
 /// Does the work of [`prepare_node`].
 ///
 /// # Errors
@@ -1504,44 +1523,14 @@ fn told<T>(
 fn prepare(
     node: &InstallNode,
     action: &plan::InstallAction,
-    m: Option<&MultiProgress>,
+    live: Option<&Live>,
     build_type: Option<&str>,
     verbose: bool,
     force_redownload: bool
 ) -> Result<PreparedNode> {
     let pkg = &node.pkg;
-    let version = &node.version;
-
-    let pb_style = ProgressStyle::default_bar()
-        .template(
-            "{spinner:.green} {msg:30.cyan} [{bar:40.cyan/blue}] {percent}%"
-        )?
-        .progress_chars("#>-");
-
-    let spinner_style = ProgressStyle::default_spinner()
-        .template("{spinner:.green} {msg:30.cyan}")?
-        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ");
-
-    let display_name = if let Some(sub) = &node.sub_package {
-        format!("{}:{}", pkg.name, sub)
-    } else {
-        pkg.name.clone()
-    };
-    let version_display = if node.revision == "1" {
-        version.clone()
-    } else {
-        format!("{}-{}", version, node.revision)
-    };
-    let message = format!("zoi:{display_name}@{version_display}");
-
-    let pb = if let Some(m_inner) = m {
-        let pb = m_inner.add(ProgressBar::new(100));
-        pb.set_style(pb_style);
-        pb.set_message(message.clone());
-        Some(pb)
-    } else {
-        None
-    };
+    let label = package_label(node);
+    let step = live.map(|live| live.step(&label));
 
     // Only registry downloads and local archives carrying a trusted embedded
     // signature are recorded as verified; source builds never are.
@@ -1556,11 +1545,10 @@ fn prepare(
     }
     let (archive_path, install_method, is_build) = match action {
         plan::InstallAction::DownloadAndInstall(details) => {
-            // The bar keeps the package's name while it downloads.
             let (archive_path, verified) = download_and_cache_archive(
                 node,
                 details,
-                pb.as_ref(),
+                step.as_ref(),
                 verbose,
                 force_redownload
             )?;
@@ -1569,18 +1557,16 @@ fn prepare(
         }
         plan::InstallAction::InstallFromArchive(archive_path) => {
             if archive_path.to_string_lossy().ends_with(".zsa") {
-                verify_local_source_bundle(node, archive_path, pb.as_ref())?;
-                if let Some(p) = &pb {
-                    p.set_style(spinner_style);
-                    p.enable_steady_tick(std::time::Duration::from_millis(100));
-                    p.set_message(format!("Building {display_name}..."));
+                verify_local_source_bundle(node, archive_path, step.as_ref())?;
+                if let Some(step) = &step {
+                    step.set_message("building");
                 }
                 let archive_path = prebuilt::build_archive(
                     archive_path,
                     pkg,
                     node.sub_package.as_deref(),
                     build_type,
-                    pb.as_ref(),
+                    step.as_ref(),
                     !verbose
                 )?;
                 match archive_path {
@@ -1592,21 +1578,15 @@ fn prepare(
                     signature_verified = check_local_archive_signature(
                         node,
                         archive_path,
-                        pb.as_ref()
+                        step.as_ref()
                     )?;
-                }
-                if let Some(p) = &pb {
-                    p.set_message("Using local archive...");
-                    p.finish();
                 }
                 (archive_path.clone(), "pre-compiled".to_string(), false)
             }
         }
         plan::InstallAction::BuildAndInstall => {
-            if let Some(p) = &pb {
-                p.set_style(spinner_style);
-                p.enable_steady_tick(std::time::Duration::from_millis(100));
-                p.set_message(format!("Building {display_name}..."));
+            if let Some(step) = &step {
+                step.set_message("building");
             }
             let pkg_lua_path = Path::new(&node.source);
             let archive_path = prebuilt::build_archive(
@@ -1614,7 +1594,7 @@ fn prepare(
                 pkg,
                 node.sub_package.as_deref(),
                 build_type,
-                pb.as_ref(),
+                step.as_ref(),
                 !verbose
             )?;
 
@@ -1624,10 +1604,6 @@ fn prepare(
             }
         }
     };
-
-    if let Some(p) = pb {
-        p.finish_and_clear();
-    }
 
     Ok(PreparedNode {
         archive_path,
@@ -1738,7 +1714,7 @@ fn check_enforced_signature(
 fn check_local_archive_signature(
     node: &InstallNode,
     archive_path: &Path,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<bool> {
     let config = config::read_config()?;
     let refuse = |reason: String| {
@@ -1762,8 +1738,8 @@ fn check_local_archive_signature(
                      it unverified.",
                     archive_path.display()
                 );
-                if let Some(p) = pb {
-                    p.println(msg.yellow().to_string());
+                if let Some(step) = step {
+                    step.note(msg.yellow());
                 } else {
                     eprintln!("{}", msg.yellow());
                 }
@@ -1799,7 +1775,7 @@ fn check_local_archive_signature(
 fn verify_local_source_bundle(
     node: &InstallNode,
     bundle_path: &Path,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<()> {
     let config = config::read_config()?;
     let Some(identifiers) = trusted_identifiers(&config, &node.registry_handle)
@@ -1819,8 +1795,8 @@ fn verify_local_source_bundle(
                  building it unverified.",
                 bundle_path.display()
             );
-            if let Some(p) = pb {
-                p.println(msg.yellow().to_string());
+            if let Some(step) = step {
+                step.note(msg.yellow());
             } else {
                 println!("{}", msg.yellow());
             }
@@ -1992,16 +1968,23 @@ pub fn runs_install_hooks(
 pub fn install_prepared_node(
     node: &InstallNode,
     prepared: &PreparedNode,
-    m: Option<&MultiProgress>,
+    live: Option<&Live>,
     yes: bool,
     record: bool,
     link_bins: bool,
     _verbose: bool
 ) -> Result<types::InstallManifest> {
     progress::phase(Phase::Change);
-    told(node, State::Install, State::Done, || {
-        install_prepared(node, prepared, m, yes, record, link_bins)
-    })
+    if let Some(live) = live {
+        live.enter(Stage::Install);
+    }
+    let manifest = told(node, State::Install, State::Done, || {
+        install_prepared(node, prepared, live, yes, record, link_bins)
+    })?;
+    if let Some(live) = live {
+        live.passed(Stage::Install);
+    }
+    Ok(manifest)
 }
 
 /// Does the work of [`install_prepared_node`].
@@ -2012,15 +1995,13 @@ pub fn install_prepared_node(
 fn install_prepared(
     node: &InstallNode,
     prepared: &PreparedNode,
-    m: Option<&MultiProgress>,
+    live: Option<&Live>,
     yes: bool,
     record: bool,
     link_bins: bool
 ) -> Result<types::InstallManifest> {
     let pkg = &node.pkg;
-    let version = &node.version;
     let handle = &node.registry_handle;
-    let is_direct = matches!(node.reason, types::InstallReason::Direct);
 
     // One sub-package of a package at a time (see `package_lock`); other
     // packages go on installing in parallel.
@@ -2031,47 +2012,13 @@ fn install_prepared(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let pb_style = ProgressStyle::default_spinner()
-        .template("{spinner:.green} {msg:30.cyan}")?
-        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ");
-
-    let main_pb = if let Some(m_inner) = m {
-        if is_direct {
-            None
-        } else {
-            let pb = m_inner.add(ProgressBar::new_spinner());
-            pb.set_style(pb_style.clone());
-            let name = if let Some(sub) = &node.sub_package {
-                format!("{}:{}", pkg.name, sub)
-            } else {
-                pkg.name.clone()
-            };
-            let version_display = if node.revision == "1" {
-                version.clone()
-            } else {
-                format!("{}-{}", version, node.revision)
-            };
-            pb.set_message(format!("zoi:{name}@{version_display}"));
-            pb.enable_steady_tick(std::time::Duration::from_millis(100));
-            Some(pb)
+    let label = package_label(node);
+    let step = live.map(|live| live.step(&label));
+    let step = step.as_ref();
+    let show = |message: &str| {
+        if let Some(step) = step {
+            step.set_message(message);
         }
-    } else {
-        None
-    };
-
-    let step_pb = if is_direct && let Some(m_inner) = m {
-        let pb = m_inner.add(ProgressBar::new_spinner());
-        pb.set_style(pb_style);
-        pb.enable_steady_tick(std::time::Duration::from_millis(100));
-        Some(pb)
-    } else {
-        None
-    };
-
-    // `gcc:libgcc`, not just `gcc`, so sub-packages are told apart.
-    let label = match &node.sub_package {
-        Some(sub) => format!("{}:{sub}", pkg.name),
-        None => pkg.name.clone()
     };
 
     let sub_package_to_install = node.sub_package.clone();
@@ -2123,15 +2070,13 @@ fn install_prepared(
         !needs_escalation && runs_install_hooks(pkg, !fresh_install);
 
     if run_hooks_here && let Some(hooks) = &pkg.hooks {
-        if let Some(pb) = &step_pb {
-            pb.set_message("Running pre-install hooks...");
-        }
+        show("pre-install hook");
         hooks::run_hooks_for(
             hooks,
             hooks::HookType::PreInstall,
             pkg.scope,
             &label,
-            step_pb.as_ref().or(main_pb.as_ref())
+            step
         )?;
     }
 
@@ -2143,13 +2088,6 @@ fn install_prepared(
                      but neither 'sudo' nor 'doas' was found."
                 )
             })?;
-
-        if let Some(pb) = step_pb.as_ref().or(main_pb.as_ref()) {
-            pb.set_message(format!(
-                "Waiting for {escalator} privileges to install system \
-                 package..."
-            ));
-        }
 
         let node_json = serde_json::to_string(node)?;
         let mut temp_file = tempfile::NamedTempFile::new()?;
@@ -2201,14 +2139,15 @@ fn install_prepared(
             cmd.arg("--whole-json").arg(whole_file.path());
         }
 
-        // The progress bars stay hidden while it runs: their redraws would
-        // hide the escalator's password prompt and garble its output.
-        let mut run = || cmd.status();
-        let status = match step_pb.as_ref().or(main_pb.as_ref()) {
-            Some(pb) => pb.suspend(run),
-            None => run()
+        if live.is_some_and(Live::is_condensed) {
+            cmd.arg("--condensed");
+        } else if live.is_some_and(Live::is_shown) {
+            cmd.arg("--verbose");
         }
-        .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
+
+        // It has the terminal for itself: it may ask for the password.
+        let status = zoi_core::screen::status(&mut cmd)
+            .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
         if !zoi_core::process::helper_succeeded(status) {
             return Err(anyhow!("Escalated installation failed."));
         }
@@ -2232,10 +2171,7 @@ fn install_prepared(
         })?;
         local::read_store_manifest(&manifest_path)?
     } else {
-        if let Some(pb) = step_pb.as_ref().or(main_pb.as_ref()) {
-            pb.set_message(format!("Installing {}...", label.cyan()));
-        }
-
+        show("");
         let Placed {
             files: installed_files,
             digests: file_digests,
@@ -2252,7 +2188,7 @@ fn install_prepared(
                 yes,
                 sub_packages_vec,
                 link_bins,
-                step_pb.as_ref().or(main_pb.as_ref())
+                step
             )?;
             // Its programs find the scope's private libraries through
             // their store directory.
@@ -2328,7 +2264,7 @@ fn install_prepared(
             crate::stale_files::remove_dropped_after_install(
                 split::to_clear(node, replaced.as_ref()).as_deref(),
                 &install_manifest,
-                is_quiet() || step_pb.is_some() || main_pb.is_some()
+                is_quiet() || step.is_some()
             );
         }
 
@@ -2383,15 +2319,13 @@ fn install_prepared(
     }
 
     if run_hooks_here && let Some(hooks) = &pkg.hooks {
-        if let Some(pb) = &step_pb {
-            pb.set_message("Running post-install hooks...");
-        }
+        show("post-install hook");
         hooks::run_hooks_for(
             hooks,
             hooks::HookType::PostInstall,
             pkg.scope,
             &label,
-            step_pb.as_ref().or(main_pb.as_ref())
+            step
         )?;
     }
 
@@ -2402,9 +2336,7 @@ fn install_prepared(
             .chain(&pieces)
             .any(|old| old.service.is_some());
     if record && !pkg.install_private && has_service {
-        if let Some(pb) = &step_pb {
-            pb.set_message("Setting up services...");
-        }
+        show("setting up services");
         let before = crate::service::Before {
             replaced: if fresh_install {
                 crate::pkg_install::predecessors(
@@ -2435,19 +2367,16 @@ fn install_prepared(
                 );
             }
         };
-        match step_pb.as_ref().or(main_pb.as_ref()) {
-            Some(pb) => pb.suspend(setup),
-            None => setup()
-        }
+        zoi_core::screen::suspend(setup);
     }
 
-    // Condensed output leaves no line per installed package.
-    for pb in [main_pb, step_pb].into_iter().flatten() {
-        if is_quiet() {
-            pb.finish_and_clear();
-        } else {
-            pb.finish();
-        }
+    if let Some(step) = step {
+        step.detail(format!(
+            "{} Installed {} {}",
+            "::".bold().green(),
+            label.cyan(),
+            node.store_version()
+        ));
     }
 
     util::send_telemetry("install", pkg, handle, Some(install_method));
@@ -2484,7 +2413,8 @@ fn activate_services_escalated(
         if fresh {
             cmd.arg("--fresh");
         }
-        if zoi_core::process::helper_succeeded(cmd.status()?) {
+        let status = zoi_core::screen::status(&mut cmd)?;
+        if zoi_core::process::helper_succeeded(status) {
             Ok(())
         } else {
             Err(anyhow!("the helper failed"))
@@ -2509,7 +2439,7 @@ fn activate_services_escalated(
 pub fn install_node(
     node: &InstallNode,
     action: &plan::InstallAction,
-    m: Option<&MultiProgress>,
+    live: Option<&Live>,
     build_type: Option<&str>,
     yes: bool,
     record: bool,
@@ -2517,9 +2447,17 @@ pub fn install_node(
     verbose: bool,
     force_redownload: bool
 ) -> Result<types::InstallManifest> {
-    let prepared =
-        prepare_node(node, action, m, build_type, verbose, force_redownload)?;
-    install_prepared_node(node, &prepared, m, yes, record, link_bins, verbose)
+    let prepared = prepare_node(
+        node,
+        action,
+        live,
+        build_type,
+        verbose,
+        force_redownload
+    )?;
+    install_prepared_node(
+        node, &prepared, live, yes, record, link_bins, verbose
+    )
 }
 
 #[cfg(test)]

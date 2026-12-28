@@ -4,6 +4,9 @@
 //! package definitions (`.pkg.lua`) and plugins. It handles the execution
 //! of Lua scripts and provides a bridge between Lua and Zoi's Rust core.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Core Lua API implementations.
 pub mod api;
 /// Recipe evaluations kept across runs.

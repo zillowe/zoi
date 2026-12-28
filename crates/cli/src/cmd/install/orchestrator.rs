@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::MultiProgress;
 use mlua::LuaSerdeExt;
 use serde_json::json;
 use zoi_core::progress::{self, Code, Phase};
+use zoi_core::screen::{Live, Stage};
 use zoi_core::types;
 use zoi_install::pubgrub::{
     Offer, SolverOptions, offers, set_solver_options, solver_options
@@ -246,7 +246,7 @@ fn update_command(node: &resolver::InstallNode, scope: types::Scope) -> String {
 fn install_with_upgrade_hooks(
     node: &resolver::InstallNode,
     prepared: &installer::PreparedNode,
-    m: Option<&MultiProgress>,
+    live: Option<&Live>,
     yes: bool,
     verbose: bool,
     record: impl FnOnce(types::TransactionOperation) -> Result<()>
@@ -291,7 +291,7 @@ fn install_with_upgrade_hooks(
         previous => keeping_direct(node, previous.as_ref())
     };
     let manifest = match installer::install_prepared_node(
-        node, prepared, m, yes, true, true, verbose
+        node, prepared, live, yes, true, true, verbose
     ) {
         Ok(manifest) => manifest,
         Err(e) => {
@@ -569,11 +569,11 @@ fn check_archives_ahead(
         .zip(&downloads)
         .map(|((graph, _), actions)| (*graph, actions))
         .collect();
-    let prepared = crate::cmd::update::prepare_upgrades(
-        &groups,
-        options.verbose,
-        &MultiProgress::new()
-    )?;
+    let count = groups.iter().map(|(_, actions)| actions.len()).sum();
+    let live = Live::packages(count, options.verbose);
+    let prepared =
+        crate::cmd::update::prepare_upgrades(&groups, options.verbose, &live)?;
+    live.enter(Stage::Check);
     zoi_install::file_conflicts::check_ahead(
         groups
             .iter()
@@ -1071,7 +1071,7 @@ fn install_external_dependencies(
         "\n{} Installing external dependencies...",
         "::".bold().blue()
     );
-    let m = MultiProgress::new();
+    let live = Live::new("Installing", deps.len());
     let processed = Mutex::new(HashSet::new());
     let mut installed = Vec::new();
     for dep in deps {
@@ -1083,8 +1083,9 @@ fn install_external_dependencies(
             all_optional,
             &processed,
             &mut installed,
-            Some(&m)
+            Some(&live)
         )?;
+        live.advance();
     }
     Ok(())
 }
@@ -2997,7 +2998,7 @@ impl<'a> Orchestrator<'a> {
         progress::plan(plan::progress_sizes(tasks.iter().filter_map(|task| {
             Some((graph.nodes.get(&task.id)?, install_plan.get(&task.id)?))
         })));
-        let m = MultiProgress::new();
+        let live = Live::packages(tasks.len(), verbose);
         // Whether anything but downloads happened: the updates above, or a
         // build, which installs what it needs.
         let changed = AtomicBool::new(
@@ -3026,7 +3027,7 @@ impl<'a> Orchestrator<'a> {
             installer::prepare_node(
                 node,
                 action,
-                Some(&m),
+                Some(&live),
                 build_type,
                 verbose,
                 force_redownload
@@ -3038,6 +3039,7 @@ impl<'a> Orchestrator<'a> {
         let verify_all =
             |prepared: &[(&str, &installer::PreparedNode)]| -> Result<()> {
                 progress::phase(Phase::Verify);
+                live.enter(Stage::Check);
                 zoi_install::file_conflicts::check_prepared(
                     prepared.iter().filter_map(|(id, prepared)| {
                         Some((graph.nodes.get(*id)?, *prepared))
@@ -3095,7 +3097,7 @@ impl<'a> Orchestrator<'a> {
             let manifest = install_with_upgrade_hooks(
                 node,
                 &prepared,
-                Some(&m),
+                Some(&live),
                 yes,
                 verbose,
                 |operation| {
@@ -3136,6 +3138,11 @@ impl<'a> Orchestrator<'a> {
             install
         );
         drop(records);
+        if installed.is_ok() {
+            live.summarize("Installed", tasks.len());
+        } else {
+            drop(live);
+        }
         // Why the package failed, if it is the only one: the reason (and its
         // exit code) then is that of the whole install.
         let mut only_error: Option<anyhow::Error> = None;

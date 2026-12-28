@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::progress;
+use crate::screen::{Live, Step};
 use crate::utils::retry_backoff;
 
 /// The number of times to retry a download before giving up.
@@ -113,9 +113,10 @@ pub fn get_filename_from_url(url: &str) -> Option<&str> {
 /// A human-readable name for a download URL, for progress output only.
 ///
 /// Unlike the path-building callers this never fails: a URL whose last segment
-/// is not a usable file name falls back to the host, so the progress bar still
+/// is not a usable file name falls back to the host, so the live line still
 /// says something useful.
-fn download_label(url: &str) -> &str {
+#[must_use]
+pub fn download_label(url: &str) -> &str {
     get_filename_from_url(url).unwrap_or_else(|| {
         url.split("//")
             .nth(1)
@@ -304,23 +305,54 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-/// A download shown as a bar in the terminal and told to programs.
+/// A download shown as a bar in the terminal and told to programs. The bar
+/// is gone when it is dropped.
 struct Bar<'a> {
-    /// The bar.
-    bar: &'a ProgressBar,
+    /// What it is a step of.
+    step: &'a Step,
     /// Whether the size was known before the download.
     size_known: bool
 }
 
+impl<'a> Bar<'a> {
+    /// Gives `step` a bar for a download of `size` bytes, if that is known.
+    fn new(step: &'a Step, size: Option<u64>) -> Self {
+        step.set_message("");
+        step.count_bytes(true);
+        step.set_length(size.unwrap_or(0));
+        step.set_position(0);
+        step.set_row(true);
+        Self {
+            step,
+            size_known: size.is_some()
+        }
+    }
+}
+
+impl Drop for Bar<'_> {
+    fn drop(&mut self) {
+        self.step.set_row(false);
+        self.step.count_bytes(false);
+        self.step.unset_length();
+        self.step.set_position(0);
+        self.step.set_message("");
+    }
+}
+
 impl Observer for Bar<'_> {
     fn progress(&self, done: u64, total: u64) {
-        self.bar.set_length(total);
-        self.bar.set_position(done);
+        self.step.set_length(total);
+        self.step.set_position(done);
         progress::bytes(done, Some(total), self.size_known);
     }
 
     fn message(&self, text: String) {
-        self.bar.set_message(text);
+        // That it downloads is seen.
+        if text.starts_with("Downloading ") {
+            self.step.set_message("");
+        } else {
+            self.step.set_message(text);
+        }
     }
 }
 
@@ -496,55 +528,45 @@ fn download_attempt(
 /// # Errors
 ///
 /// Returns an error if the download fails after all retry attempts,
-/// if the destination file cannot be created, or if the progress bar fails.
+/// or if the destination file cannot be created.
 pub fn download_file_with_progress(
     url: &str,
     dest_path: &Path,
-    pb_override: Option<&ProgressBar>,
+    step: Option<&Step>,
     expected_size: Option<u64>
 ) -> Result<()> {
     if url.starts_with("http://") {
         let msg = format!("downloading over insecure HTTP: {url}");
-        if pb_override.is_none() {
+        if step.is_none() {
             println!("{}: {}", "Warning:".yellow(), msg);
         }
     }
-
-    let pb_style = ProgressStyle::default_bar()
-        .template(
-            "{spinner:.green} {msg:30.cyan.bold} [{bar:40.cyan/blue}] \
-             {bytes}/{total_bytes} ({bytes_per_sec}, {elapsed_precise})"
-        )?
-        .progress_chars("=>-");
-
-    let mut internal_pb = None;
-    let pb = if let Some(p) = pb_override {
-        p.set_style(pb_style.clone());
-        p.set_length(expected_size.unwrap_or(0));
-        p.set_message(format!("Downloading {}", download_label(url)));
-        p
-    } else {
-        let p = ProgressBar::new(expected_size.unwrap_or(0));
-        p.set_style(pb_style);
-        p.set_message(format!("Downloading {}", download_label(url)));
-        internal_pb = Some(p);
-        internal_pb.as_ref().ok_or_else(|| {
-            anyhow!("internal_pb should be set if not using pb_override")
-        })?
+    let Some(step) = step else {
+        let live = Live::new("Downloading", 0);
+        let step = live.step(download_label(url));
+        download_in(&step, url, dest_path, expected_size)?;
+        drop(live);
+        println!("Downloaded {}", download_label(url));
+        return Ok(());
     };
+    download_in(step, url, dest_path, expected_size)
+}
 
+/// Does the work of [`download_file_with_progress`], shown as `step`.
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+fn download_in(
+    step: &Step,
+    url: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>
+) -> Result<()> {
     let client = crate::utils::get_download_client()?;
     let _slot = HostSlot::acquire(url);
-    let observer = Bar {
-        bar: pb,
-        size_known: expected_size.is_some()
-    };
-    download_file_observed(client, url, dest_path, &observer, expected_size)?;
-    if let Some(p) = internal_pb {
-        p.finish_and_clear();
-        println!("Downloaded {}", download_label(url));
-    }
-    Ok(())
+    let observer = Bar::new(step, expected_size);
+    download_file_observed(client, url, dest_path, &observer, expected_size)
 }
 
 /// Like [`download_file_with_progress`], for programs with a window: tells

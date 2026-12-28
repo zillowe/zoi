@@ -881,7 +881,11 @@ enum Commands {
 
         /// Print what would be removed as JSON
         #[arg(long, requires = "dry_run")]
-        json: bool
+        json: bool,
+
+        /// Print what is done to each package, also on a terminal
+        #[arg(long)]
+        verbose: bool
     },
 
     /// Explains why a package is installed
@@ -2199,7 +2203,15 @@ fn run_command_line() -> anyhow::Result<()> {
                 scope, json: true, ..
             } => cmd::autoremove::plan(scope.map(Into::into))
                 .and_then(|plan| print_json(&plan)),
-            Commands::Autoremove { dry_run, scope, .. } => {
+            Commands::Autoremove {
+                dry_run,
+                scope,
+                verbose,
+                ..
+            } => {
+                if verbose {
+                    zoi_core::screen::show_details();
+                }
                 cmd::autoremove::run_scoped(
                     scope.map(Into::into),
                     cli.yes,

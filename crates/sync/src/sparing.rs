@@ -22,8 +22,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow};
 use git2::{Oid, Repository};
-use indicatif::ProgressBar;
 use zoi_core::progress;
+use zoi_core::screen::Step;
 
 use crate::guard::{self, Acceptance, RefusedState};
 
@@ -42,7 +42,7 @@ pub(crate) fn update(
     db_path: &Path,
     check: Acceptance,
     verbose: bool,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<bool> {
     let is_shallow =
         Repository::open(db_path).is_ok_and(|repo| repo.is_shallow());
@@ -50,11 +50,11 @@ pub(crate) fn update(
     if !is_shallow || crate::full_history() {
         return Ok(false);
     }
-    let before = pb.map(Shown::on);
-    let updated = try_update(db_path, check, verbose, pb);
+    let before = step.map(Shown::on);
+    let updated = try_update(db_path, check, verbose, step);
     // What this showed says nothing about what comes next.
-    if let (Some(pb), Some(before)) = (pb, before) {
-        before.restore(pb);
+    if let (Some(step), Some(before)) = (step, before) {
+        before.restore(step);
     }
     match updated {
         Ok(()) => Ok(true),
@@ -73,7 +73,7 @@ fn try_update(
     db_path: &Path,
     check: Acceptance,
     verbose: bool,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<()> {
     let clone = Repository::open(db_path)?;
     let current = clone.head()?.peel_to_commit()?.id();
@@ -109,7 +109,7 @@ fn try_update(
             &format!("+refs/heads/{branch}:{OFFERED}")
         ],
         verbose,
-        pb
+        step
     )?;
     // Without the mark of a partial repository, for libgit2.
     fs::write(
@@ -131,7 +131,7 @@ fn try_update(
             "origin"
         };
         // By its ID: exactly the commit that was accepted.
-        fetch(db_path, &["--depth=1", "--", from, &offered], verbose, pb)?;
+        fetch(db_path, &["--depth=1", "--", from, &offered], verbose, step)?;
     }
     git(db_path, &["update-ref", &remote, &offered])?;
     git(
@@ -185,7 +185,7 @@ fn fetch(
     dir: &Path,
     args: &[&str],
     verbose: bool,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<()> {
     let mut child = command(dir)
         .args(["-c", "gc.auto=0", "fetch", "--no-tags", "--progress"])
@@ -196,7 +196,7 @@ fn fetch(
     let said = child
         .stderr
         .take()
-        .map_or_else(|| Ok(String::new()), |out| follow(out, verbose, pb));
+        .map_or_else(|| Ok(String::new()), |out| follow(out, verbose, step));
     let said = match said {
         Ok(said) => said,
         Err(e) => {
@@ -221,7 +221,7 @@ fn fetch(
 fn follow(
     mut out: impl Read,
     verbose: bool,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<String> {
     let mut said = String::new();
     let mut line = Vec::new();
@@ -237,7 +237,7 @@ fn follow(
             let text = String::from_utf8_lossy(&line).trim().to_string();
             line.clear();
             if let Some(received) = Received::parse(&text) {
-                received.show(pb);
+                received.show(step);
             } else if text.starts_with("fatal:") || text.starts_with("error:") {
                 said.clone_from(&text);
             }
@@ -252,7 +252,7 @@ fn follow(
     Ok(said)
 }
 
-/// What a progress bar shows.
+/// What a step shows.
 struct Shown {
     /// Its message.
     message: String,
@@ -263,23 +263,23 @@ struct Shown {
 }
 
 impl Shown {
-    /// What `pb` shows now.
-    fn on(pb: &ProgressBar) -> Self {
+    /// What `step` shows now.
+    fn on(step: &Step) -> Self {
         Self {
-            message: pb.message(),
-            length: pb.length(),
-            position: pb.position()
+            message: step.message(),
+            length: step.length(),
+            position: step.position()
         }
     }
 
-    /// Has `pb` show it again.
-    fn restore(self, pb: &ProgressBar) {
+    /// Has `step` show it again.
+    fn restore(self, step: &Step) {
         match self.length {
-            Some(length) => pb.set_length(length),
-            None => pb.unset_length()
+            Some(length) => step.set_length(length),
+            None => step.unset_length()
         }
-        pb.set_position(self.position);
-        pb.set_message(self.message);
+        step.set_position(self.position);
+        step.set_message(self.message);
     }
 }
 
@@ -321,19 +321,19 @@ impl Received {
             .checked_div(self.objects)
     }
 
-    /// Shows it on `pb`.
-    fn show(&self, pb: Option<&ProgressBar>) {
+    /// Shows it on `step`.
+    fn show(&self, step: Option<&Step>) {
         if let Some(bytes) = self.bytes {
             progress::bytes(bytes, None, true);
         }
-        let Some(pb) = pb else {
+        let Some(step) = step else {
             return;
         };
-        pb.set_length(self.total);
-        pb.set_position(self.objects);
+        step.set_length(self.total);
+        step.set_position(self.objects);
         if let Some(left) = self.left() {
-            pb.set_message(format!(
-                "Fetching, about {} left",
+            step.set_message(format!(
+                "fetching, about {} left",
                 zoi_core::utils::format_bytes(left)
             ));
         }
@@ -551,23 +551,23 @@ mod tests {
     }
 
     #[test]
-    fn the_progress_bar_is_put_back() {
+    fn what_was_shown_is_put_back() {
         let served = Served::new(true);
         served.commit("2", "2026-01-02T00:00:00Z");
-        let pb = ProgressBar::hidden();
-        pb.set_length(7);
-        pb.set_position(3);
-        pb.set_message("before");
+        let step = Step::hidden();
+        step.set_length(7);
+        step.set_position(3);
+        step.set_message("before");
         let line = "Receiving objects:  50% (100/200), 3.50 MiB | 1.00 MiB/s";
-        let before = Shown::on(&pb);
-        Received::parse(line).expect("progress").show(Some(&pb));
-        assert_eq!(pb.length(), Some(200));
-        assert!(pb.message().contains("left"), "{}", pb.message());
-        before.restore(&pb);
-        update(&served.clone_dir(), NEWER, false, Some(&pb))
+        let before = Shown::on(&step);
+        Received::parse(line).expect("progress").show(Some(&step));
+        assert_eq!(step.length(), Some(200));
+        assert!(step.message().contains("left"), "{}", step.message());
+        before.restore(&step);
+        update(&served.clone_dir(), NEWER, false, Some(&step))
             .expect("a newer state");
-        assert_eq!((pb.length(), pb.position()), (Some(7), 3));
-        assert_eq!(pb.message(), "before");
+        assert_eq!((step.length(), step.position()), (Some(7), 3));
+        assert_eq!(step.message(), "before");
     }
 
     #[test]

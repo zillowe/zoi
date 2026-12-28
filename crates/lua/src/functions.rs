@@ -127,6 +127,30 @@ pub fn setup_lua_environment(
     )
 }
 
+/// Has `print` print as Zoi does. Lua's own writes to the terminal past
+/// [`zoi_core::screen`], which would draw the live line over it.
+///
+/// # Errors
+///
+/// Returns an error if the function cannot be created or set.
+pub fn set_print(lua: &Lua) -> Result<(), mlua::Error> {
+    let tostring: mlua::Function = lua.globals().get("tostring")?;
+    let print =
+        lua.create_function(move |_, values: mlua::Variadic<Value>| {
+            let mut line = String::new();
+            for (index, value) in values.into_iter().enumerate() {
+                if index > 0 {
+                    line.push('\t');
+                }
+                let text: mlua::LuaString = tostring.call(value)?;
+                line.push_str(&text.to_string_lossy());
+            }
+            println!("{line}");
+            Ok(())
+        })?;
+    lua.globals().set("print", print)
+}
+
 /// Bootstraps the Lua environment for a package definition in the given
 /// [`LuaEnvMode`].
 ///
@@ -166,6 +190,8 @@ pub fn setup_lua_environment_with_mode(
     if mode == LuaEnvMode::Index {
         lua.set_app_data(api::http::NoNetwork);
     }
+
+    set_print(lua)?;
 
     // Initialize the global PKG table for script use
     let pkg_table = if let Ok(table) = lua.globals().get::<mlua::Table>("PKG") {

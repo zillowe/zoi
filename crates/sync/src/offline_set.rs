@@ -385,7 +385,6 @@ fn rebuild_index(
         &work.join(handle),
         work,
         &crate::IndexSource::Recorded(&recorded),
-        None,
         verbose,
         None
     )?;

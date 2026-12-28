@@ -103,7 +103,8 @@ pub fn run_helper_as_root(
         .arg(subcommand)
         .arg("--input-json")
         .arg(temp_file.path());
-    if zoi_core::process::helper_succeeded(cmd.status()?) {
+    if zoi_core::process::helper_succeeded(zoi_core::screen::status(&mut cmd)?)
+    {
         Ok(())
     } else {
         Err(anyhow!("zoi helper {subcommand} failed (see above)"))
@@ -137,6 +138,12 @@ pub fn elevate_install_node(
         split::remember(&whole, &node.store_version());
     }
 
+    if cmd.verbose {
+        zoi_core::screen::show_details();
+    }
+    // The caller's live line comes back when this is over.
+    let step = cmd.condensed.then(zoi_core::screen::Step::unseen);
+    let step = step.as_ref();
     let pkg = &node.pkg;
     let handle = &node.registry_handle;
     let sub_packages_vec = node.sub_package.clone().map(|s| vec![s]);
@@ -178,7 +185,7 @@ pub fn elevate_install_node(
             crate::pkg::hooks::HookType::PreInstall,
             pkg.scope,
             &label,
-            None
+            step
         )?;
     }
 
@@ -203,7 +210,7 @@ pub fn elevate_install_node(
             cmd.yes,
             sub_packages_vec,
             cmd.link_bins,
-            None
+            step
         )?
     };
 
@@ -273,7 +280,7 @@ pub fn elevate_install_node(
             crate::pkg::hooks::HookType::PostInstall,
             pkg.scope,
             &label,
-            None
+            step
         )?;
     }
 
@@ -311,6 +318,9 @@ pub fn elevate_uninstall(
 ) -> Result<()> {
     let content = read_temp_input(&cmd.manifest_json)?;
     let manifest: types::InstallManifest = serde_json::from_str(&content)?;
+    if cmd.condensed {
+        zoi_core::screen::condense();
+    }
     crate::pkg::uninstall::remove_installed(
         &manifest,
         cmd.activate.as_deref(),

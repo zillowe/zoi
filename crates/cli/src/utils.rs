@@ -379,16 +379,18 @@ pub fn ask_for_confirmation(prompt: &str, yes: bool) -> bool {
         return false;
     }
 
-    print!("{prompt} [y/N]: ");
-    let _ = stdout().flush();
-    let mut input = String::new();
-    // Ctrl+C is a no.
-    if !zoi_core::process::wait_for_answer()
-        || stdin().read_line(&mut input).is_err()
-    {
-        return false;
-    }
-    zoi_core::utils::is_yes(&input)
+    zoi_core::screen::suspend(|| {
+        print!("{prompt} [y/N]: ");
+        let _ = stdout().flush();
+        let mut input = String::new();
+        // Ctrl+C is a no.
+        if !zoi_core::process::wait_for_answer()
+            || stdin().read_line(&mut input).is_err()
+        {
+            return false;
+        }
+        zoi_core::utils::is_yes(&input)
+    })
 }
 
 /// What Zoi appends to a startup file to add `line`.

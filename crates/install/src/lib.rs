@@ -3,6 +3,9 @@
 //! This crate contains the logic for installing packages, managing lockfiles,
 //! and resolving dependencies.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Installed packages a plan would break by dropping their libraries.
 pub mod abi_check;
 /// Shared rules for the trust-relevant entries of package archives.

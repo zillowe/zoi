@@ -8,10 +8,10 @@ use anyhow::{Context as _, Result, anyhow};
 use colored::Colorize;
 use dialoguer::MultiSelect;
 use dialoguer::theme::ColorfulTheme;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use serde_json::json;
 use zoi_core::progress::{self, Code, Phase, State};
+use zoi_core::screen::{Live, Stage};
 
 use crate::cmd::{utils as cmd_utils, ux};
 use crate::pkg::install::{pipeline, split};
@@ -1339,7 +1339,7 @@ fn install_upgrade_graph(
     prepared: &HashMap<String, install::installer::PreparedNode>,
     transaction: &Mutex<types::Transaction>,
     before: &(dyn Fn(&types::InstallManifest) -> Result<()> + Sync),
-    m: &MultiProgress,
+    live: &Live,
     yes: bool,
     verbose: bool
 ) -> Result<Vec<Replaced>> {
@@ -1406,7 +1406,7 @@ fn install_upgrade_graph(
             install::installer::prepare_node(
                 node(pkg_id)?,
                 action(pkg_id)?,
-                Some(m),
+                Some(live),
                 None,
                 verbose,
                 false
@@ -1443,7 +1443,7 @@ fn install_upgrade_graph(
             let mut installed = install::installer::install_prepared_node(
                 node,
                 &prepared,
-                Some(m),
+                Some(live),
                 yes,
                 true,
                 true,
@@ -2216,7 +2216,7 @@ pub(crate) fn update_together(
                 .unwrap_or("other packages do not work with its new version")
         ));
     }
-    apply_upgrades(resolved.groups, yes, 0, Some("zoi install"))?;
+    apply_upgrades(resolved.groups, yes, 0, Some("zoi install"), false)?;
     Ok(true)
 }
 
@@ -2696,18 +2696,20 @@ fn perform_transaction(
     new_pkg_ref: &types::Package,
     plan_json: bool
 ) -> Result<()> {
-    let m = MultiProgress::new();
-    if plan_json {
-        m.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-    }
+    let live = if plan_json {
+        Live::hidden()
+    } else {
+        Live::packages(install_plan.len(), verbose)
+    };
     // Everything is there and checked before the first change.
     let work = [(graph, install_plan)];
     let before = BeforeBuilds::note(install_plan.values())?;
-    let prepared = prepare_upgrades(&work, verbose, &m)
+    let prepared = prepare_upgrades(&work, verbose, &live)
         .map_err(|e| {
             Code::keep(&e, anyhow!("Update failed, nothing was changed: {e:#}"))
         })
         .and_then(|prepared| {
+            live.enter(Stage::Check);
             check_files(&work, &prepared, yes).map(|()| prepared)
         });
     if let (Err(_), Some(before)) = (&prepared, before) {
@@ -2759,7 +2761,7 @@ fn perform_transaction(
     install_external_dependencies(
         non_zoi_deps.iter().map(|dep| (dep.as_str(), scope)),
         yes,
-        &m
+        &live
     )?;
 
     // Written once, before the transaction is committed or rolled back.
@@ -2772,14 +2774,18 @@ fn perform_transaction(
         &transaction,
         // The hooks of the package ran above.
         &|_| Ok(()),
-        &m,
+        &live,
         yes,
         verbose
     );
     drop(records);
     let upgrades = match result {
-        Ok(upgrades) => upgrades,
+        Ok(upgrades) => {
+            live.summarize("Updated", install_plan.len());
+            upgrades
+        }
         Err(e) => {
+            drop(live);
             eprintln!("\nError: Update failed. Rolling back...");
             crate::cmd::post_transaction::rollback(&transaction_id)?;
             return Err(Code::keep(&e, anyhow!("Update failed: {e:#}")));
@@ -2835,7 +2841,7 @@ pub fn finish_upgraded(
 fn install_external_dependencies<'a>(
     dependencies: impl Iterator<Item = (&'a str, types::Scope)>,
     yes: bool,
-    m: &MultiProgress
+    live: &Live
 ) -> Result<()> {
     let processed = Mutex::new(HashSet::new());
     let mut installed = Vec::new();
@@ -2849,7 +2855,7 @@ fn install_external_dependencies<'a>(
             false,
             &processed,
             &mut installed,
-            Some(m)
+            Some(live)
         ) {
             if !zoi_core::offline::is_offline() {
                 return Err(e);
@@ -3227,19 +3233,8 @@ fn scan_updates(
     if !quiet {
         println!("{} Checking for upgrades...", "::".bold().blue());
     }
-    let pb = ProgressBar::new(installed_packages.len() as u64);
-    if quiet {
-        pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-    }
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] \
-                 {pos}/{len} ({msg})"
-            )?
-            .progress_chars("#>-")
-    );
-    pb.set_message("Checking packages...");
+    let live =
+        (!quiet).then(|| Live::new("Checking", installed_packages.len()));
 
     // Those an earlier version of Zoi lost when they were split are not
     // installed, but are updated to what they should have become. Where all of
@@ -3260,7 +3255,9 @@ fn scan_updates(
         .into_par_iter()
         .map(|manifest| {
             let result = scan_for_update(manifest);
-            pb.inc(1);
+            if let Some(live) = &live {
+                live.advance();
+            }
             result
         })
         .collect();
@@ -3272,7 +3269,7 @@ fn scan_updates(
             Scanned::Update(candidate) => candidates.push(*candidate)
         }
     }
-    pb.finish_and_clear();
+    drop(live);
 
     // A package that cannot be resolved was not checked at all; saying
     // everything is up to date would hide that (for example when the
@@ -3601,7 +3598,7 @@ fn run_update_all_logic(
         let interrupts = crate::interrupt::start();
         let itself = resolve_upgrades(itself, yes)?;
         itself.print_held_back();
-        apply_upgrades(itself.groups, yes, skipped, Some(UPDATE_ALL))?;
+        apply_upgrades(itself.groups, yes, skipped, Some(UPDATE_ALL), verbose)?;
         if zoi_core::process::stop_requested() {
             return Err(Code::Cancelled.mark(anyhow!(
                 "Interrupted: Zoi itself is updated, the rest is not. Run the \
@@ -3624,13 +3621,13 @@ fn run_update_all_logic(
         );
         let rest = resolve_upgrades(rest, yes)?;
         rest.print_held_back();
-        apply_upgrades(rest.groups, yes, skipped, None)?;
+        apply_upgrades(rest.groups, yes, skipped, None, verbose)?;
         crate::cmd::update_notice::clear();
         return Ok(());
     }
     // The run before the update of Zoi itself took the snapshot of `/`.
     let snapshot = approved.is_none().then_some(UPDATE_ALL);
-    apply_upgrades(resolved.groups, unasked, skipped, snapshot)?;
+    apply_upgrades(resolved.groups, unasked, skipped, snapshot, verbose)?;
     crate::cmd::update_notice::clear();
     left_out.finish_replaced();
     Ok(())
@@ -4612,7 +4609,7 @@ pub(crate) fn prepare_upgrades(
         &HashMap<String, install::plan::InstallAction>
     )],
     verbose: bool,
-    m: &MultiProgress
+    live: &Live
 ) -> Result<Vec<HashMap<String, install::installer::PreparedNode>>> {
     /// A package to prepare: its group, node ID, node and action.
     type Item<'a> = (
@@ -4660,7 +4657,7 @@ pub(crate) fn prepare_upgrades(
                 install::installer::prepare_node(
                     node,
                     action,
-                    Some(m),
+                    Some(live),
                     None,
                     verbose,
                     false
@@ -4753,7 +4750,8 @@ fn apply_upgrades(
     mut groups: Vec<UpgradeGroup>,
     yes: bool,
     skipped: usize,
-    snapshot: Option<&str>
+    snapshot: Option<&str>,
+    verbose: bool
 ) -> Result<()> {
     if groups.is_empty() {
         return Ok(());
@@ -4763,21 +4761,24 @@ fn apply_upgrades(
         group.plan_installs()?;
     }
 
-    let m = MultiProgress::new();
     check_upgrades(&groups, yes)?;
+    let count = groups.iter().map(|group| group.update.plan.len()).sum();
+    let live = Live::packages(count, verbose);
+    let condensed = live.is_condensed();
     let work: Vec<_> = groups
         .iter()
         .map(|group| (&group.update.graph, &group.update.plan))
         .collect();
     let before =
         BeforeBuilds::note(work.iter().flat_map(|(_, plan)| plan.values()))?;
-    let prepared = prepare_upgrades(&work, false, &m)
+    let prepared = prepare_upgrades(&work, verbose, &live)
         .map_err(|e| {
             e.context(
                 "Not every package could be prepared; nothing was changed"
             )
         })
         .and_then(|prepared| {
+            live.enter(Stage::Check);
             check_files(&work, &prepared, yes).map(|()| prepared)
         });
     if let (Err(_), Some(before)) = (&prepared, before) {
@@ -4822,7 +4823,7 @@ fn apply_upgrades(
                 .map(move |dep| (dep.as_str(), g.scope))
         }),
         yes,
-        &m
+        &live
     )?;
     // Ctrl+C from here on undoes what was upgraded.
     let _interrupts = crate::interrupt::start();
@@ -4835,14 +4836,19 @@ fn apply_upgrades(
         .iter()
         .zip(&prepared)
         .map(|(group, ready)| {
-            let upgrades = install_group(group, ready, &transaction, &m, yes)?;
+            let upgrades =
+                install_group(group, ready, &transaction, &live, yes)?;
             Ok(group.by_package(upgrades))
         })
         .collect::<Result<Vec<_>>>();
     drop(records);
     let upgraded: Vec<(Vec<Replaced>, types::Package)> = match upgraded {
-        Ok(upgraded) => upgraded.into_iter().flatten().collect(),
+        Ok(upgraded) => {
+            live.summarize("Updated", count);
+            upgraded.into_iter().flatten().collect()
+        }
         Err(e) => {
+            drop(live);
             eprintln!(
                 "\n{}: The upgrade failed. Rolling back all changes...",
                 "Error".red().bold()
@@ -4867,8 +4873,10 @@ fn apply_upgrades(
     crate::cmd::post_transaction::commit(&transaction_id)?;
 
     println!("\n{} The upgrade was committed.", "Success:".green());
+    let live = Live::new("Finishing", upgraded.len());
     for (upgrades, new_pkg) in &upgraded {
-        if let Err(e) = finish_upgrades(upgrades, new_pkg, false) {
+        let _step = live.step(&new_pkg.name);
+        if let Err(e) = finish_upgrades(upgrades, new_pkg, condensed) {
             let problem = format!(
                 "could not finish the upgrade of '{}': {e:#}",
                 new_pkg.name
@@ -4876,7 +4884,9 @@ fn apply_upgrades(
             eprintln!("{}: {problem}", "Error".red().bold());
             problems.push(problem);
         }
+        live.advance();
     }
+    drop(live);
 
     ux::print_transaction_summary(&ux::TransactionSummary {
         command: "update".to_string(),
@@ -4904,7 +4914,7 @@ fn install_group(
     group: &UpgradeGroup,
     ready: &HashMap<String, install::installer::PreparedNode>,
     transaction: &Mutex<types::Transaction>,
-    m: &MultiProgress,
+    live: &Live,
     yes: bool
 ) -> Result<Vec<Replaced>> {
     let hooks_ran: Mutex<Vec<types::InstallManifest>> = Mutex::new(Vec::new());
@@ -4912,12 +4922,14 @@ fn install_group(
         let Some(candidate) = group.candidate_for(old) else {
             return Ok(());
         };
-        println!(
-            "\n{} Upgrading {} to {}...",
-            "::".bold().blue(),
-            candidate.source.cyan(),
-            candidate.new_version.green()
-        );
+        if !live.is_condensed() {
+            println!(
+                "\n{} Upgrading {} to {}...",
+                "::".bold().blue(),
+                candidate.source.cyan(),
+                candidate.new_version.green()
+            );
+        }
         let Some(hooks) = &candidate.new_pkg.hooks else {
             return Ok(());
         };
@@ -4939,7 +4951,7 @@ fn install_group(
         ready,
         transaction,
         &before,
-        m,
+        live,
         yes,
         false
     )

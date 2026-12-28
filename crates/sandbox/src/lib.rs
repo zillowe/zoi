@@ -4,6 +4,9 @@
 //! on Linux, ensuring that packages can run with restricted access to the
 //! host system.
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

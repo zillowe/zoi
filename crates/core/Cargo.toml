@@ -40,7 +40,6 @@ dirs.workspace = true
 globset.workspace = true
 hex.workspace = true
 home.workspace = true
-indicatif.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 self-replace.workspace = true
@@ -53,6 +52,7 @@ sha2.workspace = true
 shlex.workspace = true
 tar.workspace = true
 tempfile.workspace = true
+unicode-width.workspace = true
 walkdir.workspace = true
 zip.workspace = true
 zstd.workspace = true
@@ -65,3 +65,6 @@ nix.workspace = true
 [target.'cfg(windows)'.dependencies]
 junction.workspace = true
 windows-sys.workspace = true
+
+[dev-dependencies]
+vt100.workspace = true

@@ -3,11 +3,11 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::ProgressBar;
 pub use zoi_core::download::{
     DEFAULT_DOWNLOAD_JOBS, download_file_with_progress, download_jobs,
     get_filename_from_url, set_download_retry_attempts
 };
+use zoi_core::screen::Step;
 use zoi_core::{cache, types, utils};
 use zoi_db as db;
 
@@ -134,7 +134,7 @@ pub fn file_hash_matches(
 pub fn verify_file_hash(
     file_path: &Path,
     expected_hash: &str,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<bool> {
     let expected_clean = expected_hash.trim().to_lowercase();
     let Some(algo) =
@@ -165,8 +165,8 @@ pub fn verify_file_hash(
                 name.cyan(),
                 expected_clean.get(..12).unwrap_or_default().dimmed()
             );
-            if let Some(p) = pb {
-                p.println(msg);
+            if let Some(step) = step {
+                step.detail(msg);
             } else {
                 println!("{msg}");
             }
@@ -186,8 +186,8 @@ pub fn verify_file_hash(
             actual_clean.len()
         );
 
-        if let Some(p) = pb {
-            p.println(msg);
+        if let Some(step) = step {
+            step.note(msg);
         } else {
             println!("{msg}");
         }

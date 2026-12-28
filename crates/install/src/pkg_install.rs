@@ -13,6 +13,7 @@ use zoi_core::capabilities::FileCapabilities;
 use zoi_core::hash::{
     HashAlgorithm, calculate_file_hash, calculate_reader_hash
 };
+use zoi_core::screen::Step;
 use zoi_core::utils::{self, copy_dir_all, real_location};
 use zoi_core::{selinux, types};
 use zoi_db as db;
@@ -81,7 +82,7 @@ fn link_completions(
     version_dir: &Path,
     scope: types::Scope,
     yes: bool,
-    pb: Option<&indicatif::ProgressBar>,
+    step: Option<&Step>,
     installed_files: &mut Vec<String>,
     changes: &mut Journal
 ) -> Result<()> {
@@ -144,11 +145,7 @@ fn link_completions(
                         yes
                     )
                 };
-                let replace = match pb {
-                    Some(p) => p.suspend(replace),
-                    None => replace()
-                };
-                if !replace {
+                if !zoi_core::screen::suspend(replace) {
                     eprintln!(
                         "Warning: not linking {shell_name} completion \
                          {filename}: {} is in the way.",
@@ -162,7 +159,7 @@ fn link_completions(
             if !installed_files.contains(&tracked) {
                 installed_files.push(tracked);
             }
-            if pb.is_none() {
+            if step.is_none() {
                 println!(
                     "Linked {} completion: {}",
                     shell_name.green(),
@@ -440,8 +437,7 @@ fn check_and_handle_file_conflicts(
     owned_files: &HashSet<String>,
     package: Option<&InstallingPackage<'_>>,
     yes: bool,
-    settled: bool,
-    pb: Option<&indicatif::ProgressBar>
+    settled: bool
 ) -> Result<Vec<PathBuf>> {
     let mut retained_markers: Vec<PathBuf> = Vec::new();
     let mut stray_files = Vec::new();
@@ -578,9 +574,8 @@ fn check_and_handle_file_conflicts(
         return Err(crate::file_conflicts::refusal(found));
     }
 
-    // The report and the question are printed with every progress bar
-    // paused: installs run in parallel and their spinners would otherwise
-    // redraw over both, leaving an invisible prompt waiting for an answer.
+    // In one piece: installs run in parallel, and what the others print
+    // waits for the answer.
     let report_and_confirm = || -> Result<()> {
         if !stray_files.is_empty() {
             println!();
@@ -635,10 +630,7 @@ fn check_and_handle_file_conflicts(
         }
         Ok(())
     };
-    match pb {
-        Some(pb) => pb.suspend(report_and_confirm)?,
-        None => report_and_confirm()?
-    }
+    zoi_core::screen::suspend(report_and_confirm)?;
     Ok(retained_markers)
 }
 
@@ -733,7 +725,7 @@ pub fn run(
     yes: bool,
     sub_packages: Option<Vec<String>>,
     link_bins: bool,
-    pb: Option<&indicatif::ProgressBar>
+    step: Option<&Step>
 ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
     let Placed {
         files,
@@ -748,7 +740,7 @@ pub fn run(
         yes,
         sub_packages,
         link_bins,
-        pb
+        step
     )?;
     journal.commit();
     Ok((files, digests))
@@ -784,7 +776,7 @@ pub fn place(
     yes: bool,
     sub_packages: Option<Vec<String>>,
     link_bins: bool,
-    pb: Option<&indicatif::ProgressBar>
+    step: Option<&Step>
 ) -> Result<Placed> {
     let scope = scope_override.unwrap_or(types::Scope::User);
     // The sub-packages whose install manifests this run produces: the
@@ -800,7 +792,7 @@ pub fn place(
 
     // Handle meta-packages with no archive
     if package_file.as_os_str().is_empty() {
-        if pb.is_none() {
+        if step.is_none() {
             println!("Initializing meta-package...");
         }
         return Ok(Placed {
@@ -812,7 +804,7 @@ pub fn place(
 
     let settled = crate::file_conflicts::take_settled(package_file);
 
-    if pb.is_none() {
+    if step.is_none() {
         println!(
             "Installing from package archive: {}",
             package_file.display()
@@ -823,7 +815,7 @@ pub fn place(
         .map_err(|e| anyhow!("Failed to get archive metadata: {e}"))?;
     let file_size = file_metadata.len();
 
-    if pb.is_none() {
+    if step.is_none() {
         println!("Archive size: {}", zoi_core::utils::format_bytes(file_size));
     }
 
@@ -881,7 +873,7 @@ pub fn place(
             sub_packages,
             &own_subs,
             link_bins,
-            pb,
+            step,
             yes,
             settled,
             registry_handle
@@ -899,7 +891,7 @@ pub fn place(
         sub_packages,
         &own_subs,
         link_bins,
-        pb
+        step
     )
 }
 
@@ -1040,7 +1032,7 @@ fn run_unpacked(
     sub_packages: Option<Vec<String>>,
     own_subs: &[Option<String>],
     link_bins: bool,
-    pb: Option<&indicatif::ProgressBar>
+    step: Option<&Step>
 ) -> Result<Placed> {
     let file = File::open(package_file)
         .map_err(|e| anyhow!("Failed to open package archive: {e}"))?;
@@ -1179,7 +1171,7 @@ fn run_unpacked(
             sub_packages,
             own_subs,
             link_bins,
-            pb,
+            step,
             yes,
             settled,
             registry_handle
@@ -1193,7 +1185,7 @@ fn run_unpacked(
         )
     })?;
 
-    if pb.is_none() {
+    if step.is_none() {
         println!(
             "Installing package: {} v{}",
             metadata.name.cyan(),
@@ -1232,9 +1224,7 @@ fn run_unpacked(
             [Some(sub)] => format!("{}:{sub}", metadata.name),
             _ => metadata.name.clone()
         };
-        if let Some(p) = pb {
-            p.set_message(format!("Installing {}...", label.cyan()));
-        } else {
+        if step.is_none() {
             println!("Installing {}...", label.cyan());
         }
 
@@ -1257,14 +1247,14 @@ fn run_unpacked(
                 data_dir.clone()
             } else {
                 utils::validate_path_component(&sub)?;
-                if pb.is_none() {
+                if step.is_none() {
                     println!("Installing sub-package: {}", sub.bold());
                 }
                 utils::safe_join(&data_dir, Path::new(&sub))?
             };
 
             if !sub_data_dir.exists() {
-                if pb.is_none() {
+                if step.is_none() {
                     eprintln!(
                         "Warning: sub-package '{sub}' not found in archive, \
                          skipping."
@@ -1323,8 +1313,7 @@ fn run_unpacked(
                     &owned_files,
                     Some(&installing),
                     yes,
-                    settled,
-                    pb
+                    settled
                 )?;
                 plan_tree(&usrroot_src, &root_dest, &mut changes)?;
                 place_tree(&usrroot_src, &root_dest, &mut changes)?;
@@ -1364,8 +1353,7 @@ fn run_unpacked(
                     &owned_files,
                     Some(&installing),
                     yes,
-                    settled,
-                    pb
+                    settled
                 )?;
                 plan_tree(&usrhome_src, &home_dest, &mut changes)?;
                 place_tree(&usrhome_src, &home_dest, &mut changes)?;
@@ -1389,10 +1377,6 @@ fn run_unpacked(
                 }
             }
         }
-    }
-
-    if let Some(p) = pb {
-        p.set_position(60);
     }
 
     for entry in WalkDir::new(staging_dir.path())
@@ -1429,14 +1413,12 @@ fn run_unpacked(
         scope,
         link_bins,
         yes,
-        pb,
+        step,
         &mut installed_files,
         &mut changes
     )?;
 
-    if let Some(p) = pb {
-        p.set_position(100);
-    } else {
+    if step.is_none() {
         println!("{} Installation complete.", "Success:".green());
     }
     Ok(Placed {
@@ -1454,7 +1436,7 @@ fn finalize_installation(
     scope: types::Scope,
     link_bins: bool,
     yes: bool,
-    pb: Option<&indicatif::ProgressBar>,
+    step: Option<&Step>,
     installed_files: &mut Vec<String>,
     changes: &mut Journal
 ) -> Result<()> {
@@ -1491,7 +1473,7 @@ fn finalize_installation(
                     .map_or(Ok(()), fs::create_dir_all)
                     .and_then(|()| fs::copy(&backup_src, &orig_path));
                 if let Err(e) = copied
-                    && pb.is_none()
+                    && step.is_none()
                 {
                     eprintln!(
                         "Warning: failed to create .zoiorig for {}: {}",
@@ -1540,7 +1522,7 @@ fn finalize_installation(
                     }
                     created_shims.push(link_path);
 
-                    if pb.is_none() {
+                    if step.is_none() {
                         println!("Created shim for: {}", bin_name.green());
                     }
                     found_bin = true;
@@ -1550,7 +1532,7 @@ fn finalize_installation(
             if link_error.is_some() {
                 break;
             }
-            if !found_bin && pb.is_none() {
+            if !found_bin && step.is_none() {
                 eprintln!(
                     "Warning: '{}' is in the `bins` of {}, but not among the \
                      programs installed with it.",
@@ -1568,7 +1550,7 @@ fn finalize_installation(
         }
     }
 
-    link_completions(version_dir, scope, yes, pb, installed_files, changes)?;
+    link_completions(version_dir, scope, yes, step, installed_files, changes)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -1634,7 +1616,7 @@ fn finalize_installation(
                             &app_name.to_string_lossy()
                         )
                     ));
-                    if pb.is_none() {
+                    if step.is_none() {
                         println!(
                             "Linked {} to {}",
                             app_name.to_string_lossy().green(),
@@ -1774,8 +1756,8 @@ struct PlaceContext<'a> {
     /// The package's staging directory, which holds the pristine copies of
     /// configuration files.
     staging: &'a Path,
-    /// The progress bar notes are printed above, if any.
-    pb: Option<&'a indicatif::ProgressBar>,
+    /// What the live line shows of the install, if there is one.
+    step: Option<&'a Step>,
     /// When this install started: the modification time of every file the
     /// archive records none for, and the latest any file is given.
     started: SystemTime,
@@ -1994,12 +1976,12 @@ fn write_target(
     {
         return Ok(placement.dest.clone());
     }
-    Ok(kept_beside(&placement.dest, ctx.pb))
+    Ok(kept_beside(&placement.dest, ctx.step))
 }
 
 /// Says that the changed configuration file `dest` is kept, and returns where
 /// the package's version goes.
-fn kept_beside(dest: &Path, pb: Option<&indicatif::ProgressBar>) -> PathBuf {
+fn kept_beside(dest: &Path, step: Option<&Step>) -> PathBuf {
     let kept = utils::zoinew_path(dest);
     let note = format!(
         "{} Kept {} as it was changed; the package's version is saved as {}",
@@ -2007,8 +1989,8 @@ fn kept_beside(dest: &Path, pb: Option<&indicatif::ProgressBar>) -> PathBuf {
         dest.display(),
         kept.display()
     );
-    match pb {
-        Some(p) => p.println(note),
+    match step {
+        Some(step) => step.note(note),
         None => println!("{note}")
     }
     kept
@@ -2241,7 +2223,7 @@ fn extract_pooled_zpa(
     sub_packages: Option<Vec<String>>,
     own_subs: &[Option<String>],
     link_bins: bool,
-    pb: Option<&indicatif::ProgressBar>,
+    step: Option<&Step>,
     yes: bool,
     settled: bool,
     registry_handle: &str
@@ -2253,7 +2235,7 @@ fn extract_pooled_zpa(
         )
     })?;
 
-    if pb.is_none() {
+    if step.is_none() {
         println!(
             "Installing pooled package: {} v{} [{:?}]",
             metadata.name.cyan(),
@@ -2451,8 +2433,7 @@ fn extract_pooled_zpa(
             scope
         }),
         yes,
-        settled,
-        pb
+        settled
     )?;
     crate::stale_files::claim_files(
         crate::stale_files::claimant(
@@ -2474,7 +2455,7 @@ fn extract_pooled_zpa(
     let mut mappings: Vec<&types::ScopeMapping> = Vec::new();
     for sub in subs_to_install {
         let Some(sub_mapping) = pooled_manifest.mappings.get(&sub) else {
-            if pb.is_none() {
+            if step.is_none() {
                 eprintln!(
                     "Warning: mapping for sub-package '{sub}' not found in \
                      archive, skipping."
@@ -2484,7 +2465,7 @@ fn extract_pooled_zpa(
         };
 
         let Some(scope_mapping) = sub_mapping.scopes.get(&scope) else {
-            if pb.is_none() {
+            if step.is_none() {
                 eprintln!(
                     "Warning: mapping for scope {scope:?} not found for \
                      sub-package '{sub}', skipping."
@@ -2644,7 +2625,7 @@ fn extract_pooled_zpa(
     {
         let mut ctx = PlaceContext {
             staging: staging_dir.path(),
-            pb,
+            step,
             started: SystemTime::now(),
             changes: &mut changes
         };
@@ -2671,7 +2652,7 @@ fn extract_pooled_zpa(
             && !dest_path.is_symlink()
             && keep_modified_config(&dest_path, "", &previous.digests)?
         {
-            dest_path = kept_beside(&dest_path, pb);
+            dest_path = kept_beside(&dest_path, step);
         }
         place_symlink(
             Path::new(&mapped_link.target),
@@ -2699,15 +2680,11 @@ fn extract_pooled_zpa(
         scope,
         link_bins,
         yes,
-        pb,
+        step,
         &mut installed_files,
         &mut changes
     )?;
     release_retained_trees(&retained);
-
-    if let Some(p) = pb {
-        p.set_position(100);
-    }
 
     Ok(Placed {
         files: installed_files,
@@ -3606,8 +3583,7 @@ mod tests {
             &HashSet::new(),
             None,
             false,
-            false,
-            None
+            false
         )
         .expect("not a conflict");
         assert_eq!(markers, vec![marker.clone()]);
@@ -3654,7 +3630,7 @@ mod tests {
     ) -> Result<()> {
         let mut ctx = PlaceContext {
             staging,
-            pb: None,
+            step: None,
             started: SystemTime::now(),
             changes
         };

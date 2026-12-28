@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::MultiProgress;
+use zoi_core::screen::{Live, Stage};
 use zoi_project::config as project_config;
 
 use crate::pkg::{install, resolve};
@@ -195,7 +195,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             "::".bold().blue()
         );
 
-        let m_prep = MultiProgress::new();
+        let live = Live::packages(install_plan.len(), false);
         let prepared_nodes = Mutex::new(HashMap::new());
 
         missing_nodes.par_iter().try_for_each(
@@ -207,7 +207,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
                 let prepared = install::installer::prepare_node(
                     node,
                     action,
-                    Some(&m_prep),
+                    Some(&live),
                     None,
                     false,
                     false
@@ -223,6 +223,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             }
         )?;
 
+        live.enter(Stage::Check);
         // The libraries this system would load must define the symbol
         // versions the downloaded programs need.
         {
@@ -242,7 +243,6 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             )?;
         }
 
-        let m = indicatif::MultiProgress::new();
         let stages = graph.toposort();
         for stage in stages {
             stage.into_par_iter().try_for_each(|pkg_id| -> Result<()> {
@@ -263,7 +263,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
                     install::installer::install_prepared_node(
                         node,
                         &prepared,
-                        Some(&m),
+                        Some(&live),
                         true,
                         true,
                         true,
@@ -273,6 +273,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
                 Ok(())
             })?;
         }
+        live.summarize("Installed", install_plan.len());
     }
 
     drop(install_lock);

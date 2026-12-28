@@ -13,6 +13,7 @@ use mlua::LuaSerdeExt;
 use serde_json::json;
 use walkdir::WalkDir;
 use zoi_core::progress::{self, Code, Phase, State};
+use zoi_core::screen::Live;
 use zoi_install::split;
 
 use crate::cmd::{utils, ux};
@@ -432,6 +433,7 @@ pub(crate) fn remove_all(
 
     let mut failed_packages = Vec::new();
     let mut successfully_uninstalled = Vec::new();
+    let live = Live::new("Removing", manifests_to_uninstall.len());
 
     // Written once, before the transaction is committed or rolled back.
     let records = pkg::recorder::Batch::open();
@@ -446,11 +448,14 @@ pub(crate) fn remove_all(
             break;
         }
 
-        println!(
-            "{} Uninstalling package '{}'...",
-            "::".bold().blue(),
-            source_str.blue().bold()
-        );
+        let _step = live.step(&source_str);
+        if !zoi_core::screen::is_condensed() {
+            println!(
+                "{} Uninstalling package '{}'...",
+                "::".bold().blue(),
+                source_str.blue().bold()
+            );
+        }
 
         // An older version kept in the store is not the installed package:
         // undoing its removal would install it over that one.
@@ -524,10 +529,13 @@ pub(crate) fn remove_all(
                             Some(value)
                         );
                     }
-                    println!(
-                        "\n{} Uninstallation complete.",
-                        "Success:".green()
-                    );
+                    if !zoi_core::screen::is_condensed() {
+                        println!(
+                            "\n{} Uninstallation complete.",
+                            "Success:".green()
+                        );
+                    }
+                    live.advance();
                 }
             }
             Err(e) => {
@@ -549,6 +557,11 @@ pub(crate) fn remove_all(
         }
     }
     drop(records);
+    if failed_packages.is_empty() {
+        live.summarize("Removed", successfully_uninstalled.len());
+    } else {
+        drop(live);
+    }
 
     if !failed_packages.is_empty() {
         eprintln!("\nError: Uninstallation failed for some packages.");

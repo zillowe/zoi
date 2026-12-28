@@ -15,7 +15,6 @@ use comfy_table::Table;
 use comfy_table::presets::UTF8_FULL;
 use dialoguer::Select;
 use dialoguer::theme::ColorfulTheme;
-use indicatif::{ProgressBar, ProgressStyle};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
@@ -1428,11 +1427,13 @@ fn find_package_in_db(
 
         let items: Vec<String> = found_packages.iter().map(plain_id).collect();
 
-        let selection = Select::with_theme(&ColorfulTheme::default())
-            .with_prompt("Select a provider")
-            .items(&items)
-            .default(0)
-            .interact()?;
+        let selection = zoi_core::screen::suspend(|| {
+            Select::with_theme(&ColorfulTheme::default())
+                .with_prompt("Select a provider")
+                .items(&items)
+                .default(0)
+                .interact()
+        })?;
 
         let chosen = found_packages
             .get(selection)
@@ -1552,15 +1553,11 @@ fn download_from_url(url: &str) -> Result<ResolvedSource> {
     }
 
     let total_size = response.content_length().unwrap_or(0);
-    let pb = ProgressBar::new(total_size);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] \
-                 {bytes}/{total_bytes} ({bytes_per_sec})"
-            )?
-            .progress_chars("#>-")
-    );
+    let live = zoi_core::screen::Live::new("Downloading", 0);
+    let step = live.step(zoi_core::download::download_label(base_url));
+    step.count_bytes(true);
+    step.set_length(total_size);
+    step.set_row(true);
 
     let mut downloaded_bytes = Vec::new();
     let mut buffer = [0; 8192];
@@ -1574,9 +1571,9 @@ fn download_from_url(url: &str) -> Result<ResolvedSource> {
                 .get(..bytes_read)
                 .ok_or_else(|| anyhow!("Buffer slice out of bounds"))?
         );
-        pb.inc(bytes_read as u64);
+        step.inc(bytes_read as u64);
     }
-    pb.finish_with_message("Download complete.");
+    drop(live);
 
     if let Some(hash) = expected_hash {
         if !verify_content_hash(&downloaded_bytes, hash)? {

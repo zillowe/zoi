@@ -3,6 +3,9 @@
 //! This crate provides the mechanism for recording and rolling back package
 //! operations (install, uninstall, upgrade) to ensure system consistency.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Rollback logic for Zoi transactions.
 pub mod rollback;
 /// Undoing the operations of a transaction.
@@ -752,7 +755,10 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
 
     let mut rollback_failed = false;
     let mut replaced = Vec::new();
+    let count = steps.len();
+    let live = zoi_core::screen::Live::new("Undoing", count);
     for step in steps {
+        let _shown = live.step(&manifest_label(step.manifest()));
         match step.run() {
             Ok(build) => replaced.extend(build),
             Err(e) => {
@@ -763,6 +769,7 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
                 rollback_failed = true;
             }
         }
+        live.advance();
     }
     // The packages are back either way.
     if let Err(e) = undo::finish(&replaced) {
@@ -773,6 +780,7 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
     }
 
     if rollback_failed {
+        drop(live);
         return Err(anyhow!(
             "Rollback for transaction '{transaction_id}' was incomplete; its \
              log was retained for recovery"
@@ -780,6 +788,7 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
     }
 
     sync_changes(&transaction);
+    live.summarize("Undid the changes to", count);
     println!("{}", ":: Rollback Complete".bold().blue());
     delete_log(transaction_id)?;
     Ok(())

@@ -4,6 +4,9 @@
 //! Lua plugins that extend Zoi's functionality. It also includes support for
 //! extensions that can modify registry configurations.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Registry extension management.
 pub mod extension;
 
@@ -68,6 +71,8 @@ impl PluginManager {
         // does not cover.
         lua.globals()
             .set("require", Value::Nil)
+            .map_err(|e| anyhow!(e.to_string()))?;
+        zoi_lua::functions::set_print(&lua)
             .map_err(|e| anyhow!(e.to_string()))?;
         let manager = Self { lua };
         manager.setup_api(project)?;
@@ -319,10 +324,12 @@ impl PluginManager {
         let ui_confirm = self
             .lua
             .create_function(|_, prompt: String| {
-                Ok(Confirm::with_theme(&ColorfulTheme::default())
-                    .with_prompt(prompt)
-                    .interact()
-                    .unwrap_or(false))
+                Ok(zoi_core::screen::suspend(|| {
+                    Confirm::with_theme(&ColorfulTheme::default())
+                        .with_prompt(prompt)
+                        .interact()
+                })
+                .unwrap_or(false))
             })
             .map_err(|e| anyhow!(e.to_string()))?;
         ui.set("confirm", ui_confirm)
@@ -331,12 +338,14 @@ impl PluginManager {
         let ui_select = self
             .lua
             .create_function(|_, (prompt, options): (String, Vec<String>)| {
-                let selection = Select::with_theme(&ColorfulTheme::default())
-                    .with_prompt(prompt)
-                    .items(&options)
-                    .default(0)
-                    .interact_opt()
-                    .unwrap_or(None);
+                let selection = zoi_core::screen::suspend(|| {
+                    Select::with_theme(&ColorfulTheme::default())
+                        .with_prompt(prompt)
+                        .items(&options)
+                        .default(0)
+                        .interact_opt()
+                })
+                .unwrap_or(None);
                 Ok(selection.map(|s| s + 1))
             })
             .map_err(|e| anyhow!(e.to_string()))?;
@@ -423,7 +432,7 @@ impl PluginManager {
                     command.env("ZOI_SCOPE", scope_str);
                 }
 
-                let status = command.status();
+                let status = zoi_core::screen::status(&mut command);
                 match status {
                     Ok(s) => Ok(s.code().unwrap_or(i32::from(!s.success()))),
                     Err(e) => Err(mlua::Error::RuntimeError(e.to_string()))

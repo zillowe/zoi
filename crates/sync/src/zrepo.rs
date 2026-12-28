@@ -31,10 +31,10 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
 use tempfile::Builder;
 use zbsdiff::zdelta::{self as delta};
 use zoi_core::progress::{self, Code};
+use zoi_core::screen::Step;
 use zoi_core::types::ZrepoLink;
 use zoi_core::{cache, pgp, types, utils as core_utils};
 use zoi_install::util as install_util;
@@ -414,13 +414,13 @@ pub(crate) fn hash_bytes(data: &[u8]) -> String {
     .unwrap_or_default()
 }
 
-/// Downloads `url` to `dest`, reporting progress on `pb`.
+/// Downloads `url` to `dest`, shown as `step`.
 ///
 /// # Errors
 ///
 /// Returns an error if the download fails.
-fn download(url: &str, dest: &Path, pb: Option<&ProgressBar>) -> Result<()> {
-    install_util::download_file_with_progress(url, dest, pb, None)
+fn download(url: &str, dest: &Path, step: Option<&Step>) -> Result<()> {
+    install_util::download_file_with_progress(url, dest, step, None)
 }
 
 /// Verifies the detached PGP signature of `artifact` against the configured
@@ -441,7 +441,7 @@ fn verify_signature(
     artifact: &Path,
     work_dir: &Path,
     authorities: &[String],
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool
 ) -> Result<()> {
     if authorities.is_empty() {
@@ -464,7 +464,7 @@ fn verify_signature(
     };
 
     let sig_path = work_dir.join("zrepo.sig");
-    if let Err(e) = download(pgp_url, &sig_path, pb) {
+    if let Err(e) = download(pgp_url, &sig_path, step) {
         return Err(anyhow!(
             "Could not fetch the signature of the registry snapshot from \
              {pgp_url}: {e}"
@@ -493,7 +493,7 @@ fn verify_signature(
 fn verify_hash(
     link: &ZrepoLink,
     artifact: &Path,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<()> {
     let Some(hash_url) = &link.hash else {
         return Ok(());
@@ -502,7 +502,7 @@ fn verify_hash(
     if expected.is_empty() {
         return Ok(());
     }
-    if !install_util::verify_file_hash(artifact, &expected, pb)? {
+    if !install_util::verify_file_hash(artifact, &expected, step)? {
         return Err(Code::Verification.mark(anyhow!(
             "Checksum verification failed for registry snapshot downloaded \
              from {}",
@@ -707,7 +707,7 @@ fn full_download(
     target_dir: &Path,
     work_dir: &Path,
     check: Acceptance,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool
 ) -> Result<String> {
     let download_path = work_dir.join("download.zrepo");
@@ -715,20 +715,19 @@ fn full_download(
         fs::remove_file(&download_path)?;
     }
 
-    if let Some(p) = pb {
-        p.set_message("Downloading registry snapshot");
-    } else if verbose {
+    crate::show(step, "downloading the snapshot", 0);
+    if verbose {
         println!("Downloading registry snapshot from {}...", link.url.cyan());
     }
 
-    download(&link.url, &download_path, pb)?;
-    verify_hash(link, &download_path, pb)?;
+    download(&link.url, &download_path, step)?;
+    verify_hash(link, &download_path, step)?;
     verify_signature(
         link,
         &download_path,
         work_dir,
         check.authorities,
-        pb,
+        step,
         verbose
     )?;
     refuse_older(&download_path, base_artifact, target_dir, work_dir, check)?;
@@ -773,14 +772,14 @@ pub fn sync_zrepo(
     handle: &str,
     target_dir: &Path,
     authorities: &[String],
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool
 ) -> Result<String> {
     let check = Acceptance {
         authorities,
         allow_older: false
     };
-    sync_zrepo_checked(links, db_root, handle, target_dir, check, pb, verbose)
+    sync_zrepo_checked(links, db_root, handle, target_dir, check, step, verbose)
         .map(|(hash, _)| hash)
 }
 
@@ -796,7 +795,7 @@ pub(crate) fn sync_zrepo_checked(
     handle: &str,
     target_dir: &Path,
     check: Acceptance,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool
 ) -> Result<(String, String)> {
     let base_artifact = base_artifact_path(db_root, handle);
@@ -816,7 +815,7 @@ pub(crate) fn sync_zrepo_checked(
             target_dir,
             &work_path,
             check,
-            pb,
+            step,
             verbose
         ) {
             Ok(hash) => {
@@ -826,11 +825,7 @@ pub(crate) fn sync_zrepo_checked(
             Err(e) => {
                 let msg =
                     format!("Sync with {} failed: {e}", link.url.yellow());
-                if let Some(p) = pb {
-                    p.println(&msg);
-                } else {
-                    eprintln!("{msg}");
-                }
+                eprintln!("{msg}");
                 last_error = Some(e);
             }
         }
@@ -944,14 +939,14 @@ fn zync_transfer(
     target_dir: &Path,
     work_dir: &Path,
     check: Acceptance,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool
 ) -> Result<String, TransferUnavailable> {
     let control_url = control_url(link);
 
     let control_path = work_dir.join("control.zsync");
     let unusable = |e: anyhow::Error| TransferUnavailable::Unusable(e);
-    download(&control_url, &control_path, pb)
+    download(&control_url, &control_path, step)
         .map_err(TransferUnavailable::NotFetched)?;
 
     let control_bytes = fs::read(&control_path).map_err(|e| {
@@ -980,15 +975,17 @@ fn zync_transfer(
         )));
     }
 
-    if let Some(p) = pb {
-        p.set_message("Updating registry snapshot");
-    } else if verbose {
+    crate::show(step, "updating the snapshot", 0);
+    if verbose {
         println!("Updating registry snapshot from {control_url}...");
     }
 
     let blocksize = control.blocksize;
     let control_length = control.length;
-    let progress_bar = pb.cloned();
+    let shown = step.cloned();
+    if let Some(shown) = &shown {
+        shown.count_bytes(true);
+    }
     let output = work_dir.join("assembled.zrepo");
 
     let transport = ZoiTransport {
@@ -1000,9 +997,9 @@ fn zync_transfer(
         .map_err(|e| unusable(anyhow!("Failed to start the transfer: {e}")))?;
 
     assembly.set_progress(move |done: usize, total: usize| {
-        if let Some(p) = progress_bar.as_ref() {
-            p.set_length((total * blocksize) as u64);
-            p.set_position((done * blocksize) as u64);
+        if let Some(shown) = &shown {
+            shown.set_length((total * blocksize) as u64);
+            shown.set_position((done * blocksize) as u64);
         }
         let done = ((done * blocksize) as u64).min(control_length);
         progress::bytes(done, Some(control_length), true);
@@ -1034,8 +1031,8 @@ fn zync_transfer(
     // From here on the snapshot is complete, so it is verified and installed
     // exactly as a full download would be. zsync only changes how the bytes
     // arrive; it is never the thing that decides whether they are trustworthy.
-    verify_hash(link, &output, pb).map_err(unusable)?;
-    verify_signature(link, &output, work_dir, check.authorities, pb, verbose)
+    verify_hash(link, &output, step).map_err(unusable)?;
+    verify_signature(link, &output, work_dir, check.authorities, step, verbose)
         .map_err(unusable)?;
     refuse_older(&output, base_artifact, target_dir, work_dir, check)
         .map_err(unusable)?;
@@ -1095,7 +1092,7 @@ fn try_link(
     target_dir: &Path,
     work_dir: &Path,
     check: Acceptance,
-    pb: Option<&ProgressBar>,
+    step: Option<&Step>,
     verbose: bool
 ) -> Result<String> {
     // An unsigned link cannot be used for a registry with authorities, so
@@ -1113,7 +1110,7 @@ fn try_link(
         target_dir,
         work_dir,
         check,
-        pb,
+        step,
         verbose
     ) {
         Ok(hash) => return Ok(hash),
@@ -1158,11 +1155,7 @@ fn try_link(
             };
 
             if let Some(msg) = msg {
-                if let Some(p) = pb {
-                    p.println(&msg);
-                } else {
-                    eprintln!("{msg}");
-                }
+                eprintln!("{msg}");
             }
         }
     }
@@ -1173,23 +1166,9 @@ fn try_link(
         target_dir,
         work_dir,
         check,
-        pb,
+        step,
         verbose
     )
-}
-
-/// Returns the progress-bar style used for registry snapshot downloads.
-///
-/// # Errors
-///
-/// Returns an error if the style template is malformed.
-pub fn snapshot_progress_style() -> Result<ProgressStyle> {
-    Ok(ProgressStyle::default_bar()
-        .template(
-            "{spinner:.green} {msg:30.cyan.bold} [{bar:40.cyan/blue}] \
-             {bytes}/{total_bytes} ({bytes_per_sec}, {elapsed_precise})"
-        )?
-        .progress_chars("=>-"))
 }
 
 #[cfg(test)]

@@ -501,11 +501,11 @@ impl Sandbox<'_> {
     /// Returns an error if the sandbox cannot be started, or what it ran
     /// failed.
     fn run(&self, stage: &Stage) -> Result<()> {
-        let status = match &self.root {
+        let mut command = match &self.root {
             Some(root) => self.command_in_sysroot(root, stage)?,
             None => self.command_on_host(stage)?
-        }
-        .status()?;
+        };
+        let status = zoi_core::screen::status(&mut command)?;
         if status.success() {
             return Ok(());
         }

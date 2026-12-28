@@ -317,6 +317,7 @@ Removes packages that were installed as dependencies but that no package you ins
 **Options:**
 
 - `--dry-run`: Do not actually remove packages, just show what would be done.
+- `--verbose`: Print what is done to each package, also on a terminal (since Zoi 1.42.0).
 - `--json`: With `--dry-run`, print one JSON document instead (since Zoi 1.40.0): `schema` is `zoi.autoremove.v1`, and each of the `packages` has its `source`, `version`, `scope` and, when it is known, its size in `bytes`.
 - `--scope <user|system|project>`: Only remove packages installed in this scope (default: every scope).
 
@@ -626,6 +627,10 @@ A build that an installed package does not accept, because that package declares
 Packages that need each other are installed together, in one transaction (since Zoi 1.40.0).
 If the package is installed in a different scope than requested, Zoi notes that but proceeds installing into the requested scope. `--force` bypasses these checks entirely and reinstalls. It downloads the archive again too; when that is not possible, the one in the archive cache is used.
 
+#### Output
+
+On a terminal, one line at the bottom shows how far Zoi is (`Installing [#####-----] 57/322 libxcb:main`), with the archives being downloaded below it. Everything else is printed above and stays: warnings, errors and the output of hooks that fail. At the end one line sums it up (`Installed 322 packages in 1m 12s`). `--verbose` also prints a line for each package, and what the hooks of packages print. Undoing an install that failed, `zoi update`, `zoi uninstall`, `zoi autoremove`, `zoi exec`, `zoi shell`, `zoi dev` and `zoi sync` work the same way (since Zoi 1.42.0). When the output is not a terminal, or with `NO_COLOR` set or `TERM=dumb`, there is no such line, and everything is printed as ordinary lines.
+
 Zoi asks before it installs. Without a terminal to ask on (a CI job, cron, a Dockerfile) and without `-y`, the command fails and changes nothing. The same goes for `zoi uninstall`, `zoi update`, `zoi autoremove` and `zoi transaction undo`.
 
 **Arguments:**
@@ -735,7 +740,7 @@ Build, create, and manage Zoi packages.
   - `--type <TYPE>`: The type of package to build (e.g. `source`, `pre-compiled`). If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type, once for both the bundling and the build.
   - `-p`, `--platform <PLATFORM>`: The platform to build for (default: `current`); can be repeated. `all` builds every platform the package declares in `platforms`.
   - `-o`, `--output-dir <DIR>`: Directory to output the built package to (created if missing).
-  - `--verbose`: Report every dependency installed for the build (with `--pure` or `--install-deps`) on its own lines instead of summary progress bars.
+  - `--verbose`: Report every dependency installed for the build (with `--pure` or `--install-deps`) on its own lines instead of in one live line.
   - `--no-zsa`: Skip creating the intermediate source bundle and build directly from the `.pkg.lua` file.
   - `--keep-zsa`: Keep the intermediate source bundle in the output directory instead of discarding it (one for each platform, named after it, when several are built).
   - `--sign <KEYS>`: Sign the package with one or more secret key files (comma-separated, or `env:VAR`), classical or post-quantum. Zoi signs by itself; `gpg` is not needed. Encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`; append `#VAR` to a key (`old.secret.asc#OLD_PASS`) to unlock it with the passphrase in the environment variable `VAR` instead.
@@ -1281,6 +1286,7 @@ With no scope flag, the scope is resolved the same way `zoi install` resolves it
 - `--explain`: Show uninstall reasoning and reverse-dependency impact.
 - `--dry-run`: Do not actually uninstall, just show what would be done.
 - `--plan-json`: Emit machine-readable uninstall plan JSON (requires `--dry-run`).
+- `--verbose`: Print what is done to each package, also on a terminal (since Zoi 1.42.0).
 
 ---
 

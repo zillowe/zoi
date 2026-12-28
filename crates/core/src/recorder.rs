@@ -369,7 +369,7 @@ fn write_system_lockfile_as_root(content: &str) -> Result<()> {
         .arg(WRITE_SYSTEM_LOCKFILE_HELPER)
         .arg("--input-json")
         .arg(input.path());
-    if cmd.status()?.success() {
+    if crate::screen::status(&mut cmd)?.success() {
         Ok(())
     } else {
         Err(anyhow!(

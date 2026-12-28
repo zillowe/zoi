@@ -20,7 +20,6 @@ ignored = [
     "git2",
     "glob",
     "home",
-    "indicatif",
     "rayon",
     "regex",
     "rusqlite",
@@ -57,7 +56,6 @@ git2.workspace = true
 glob.workspace = true
 hex.workspace = true
 home.workspace = true
-indicatif.workspace = true
 mlua.workspace = true
 rayon.workspace = true
 regex.workspace = true
@@ -100,3 +98,7 @@ zoi-sandbox.workspace = true
 [dev-dependencies]
 zoios-installer.workspace = true
 zoi.workspace = true
+vt100.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["term"] }

@@ -1633,8 +1633,7 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
     if skip_commands() {
         return Ok(());
     }
-    let status = cmd
-        .status()
+    let status = crate::screen::status(cmd)
         .with_context(|| format!("Failed to run {what}"))?;
     if status.success() {
         Ok(())

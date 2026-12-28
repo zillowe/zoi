@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use clap::CommandFactory;
 use clap_complete::{Shell, generate};
 use colored::Colorize;
+use zoi_core::screen::{Live, Stage};
 use zoi_core::shell_profile::{POWERSHELL_PROFILE, config_home, process_env};
 
 use crate::cli::{Cli, SetupScope};
@@ -947,10 +948,7 @@ pub fn enter_ephemeral_shell(
                 install_plan.len()
             );
         }
-        let m = indicatif::MultiProgress::new();
-        if !verbose {
-            m.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-        }
+        let live = Live::packages(install_plan.len(), verbose);
         let session_installed_mutex = Mutex::new(Vec::new());
 
         // Everything is downloaded and checked before anything is
@@ -969,7 +967,7 @@ pub fn enter_ephemeral_shell(
                     let prepared = install::installer::prepare_node(
                         node,
                         action,
-                        Some(&m),
+                        Some(&live),
                         None,
                         verbose,
                         false
@@ -985,6 +983,7 @@ pub fn enter_ephemeral_shell(
         let prepared_nodes = prepared_nodes
             .into_inner()
             .map_err(|e| anyhow!("Prepared nodes poisoned: {e}"))?;
+        live.enter(Stage::Check);
         install::compat::check_prepared(
             &graph.nodes,
             &prepared_nodes,
@@ -1012,7 +1011,7 @@ pub fn enter_ephemeral_shell(
                 let manifest = install::installer::install_prepared_node(
                     node,
                     prepared,
-                    Some(&m),
+                    Some(&live),
                     true,
                     false,
                     false,

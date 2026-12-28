@@ -152,10 +152,11 @@ pub fn run(
     super::source_date::from_environment()?;
 
     println!("Running docker command: {}", "docker".cyan());
-    let status = Command::new("docker")
-        .args(&docker_args)
-        .env_remove("GPG_PASSWORD")
-        .status()?;
+    let status = zoi_core::screen::status(
+        Command::new("docker")
+            .args(&docker_args)
+            .env_remove("GPG_PASSWORD")
+    )?;
 
     if !status.success() {
         return Err(super::bwrap::build_failed("Docker", status));

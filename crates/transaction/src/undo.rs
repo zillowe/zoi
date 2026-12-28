@@ -716,6 +716,16 @@ impl Step<'_> {
         }
     }
 
+    /// The build this step removes or puts back.
+    pub(crate) fn manifest(&self) -> &types::InstallManifest {
+        match self {
+            Self::Remove(manifest) => manifest,
+            Self::Keep { old, .. }
+            | Self::Activate { old, .. }
+            | Self::Reinstall { old, .. } => old
+        }
+    }
+
     /// Says what this step does, then does it. Returns the builds it
     /// replaced for [`finish`].
     ///
@@ -723,20 +733,20 @@ impl Step<'_> {
     ///
     /// Returns an error if the package cannot be removed or put back.
     pub(crate) fn run(self) -> Result<Vec<Replaced>> {
-        let (doing, manifest) = match &self {
-            Self::Remove(manifest) => ("Removing", *manifest),
-            Self::Keep { old, .. } => ("Keeping", *old),
-            Self::Activate { old, .. } | Self::Reinstall { old, .. } => {
-                ("Restoring", *old)
-            }
+        let doing = match &self {
+            Self::Remove(_) => "Removing",
+            Self::Keep { .. } => "Keeping",
+            Self::Activate { .. } | Self::Reinstall { .. } => "Restoring"
         };
-        println!(
-            "{doing} {} {}...",
-            manifest_label(manifest).cyan(),
-            manifest.store_version().yellow()
-        );
-        self.apply()
-            .with_context(|| format!("'{}'", manifest_label(manifest)))
+        let label = manifest_label(self.manifest());
+        if !zoi_core::screen::is_condensed() {
+            println!(
+                "{doing} {} {}...",
+                label.cyan(),
+                self.manifest().store_version().yellow()
+            );
+        }
+        self.apply().with_context(|| format!("'{label}'"))
     }
 
     /// Does this step.

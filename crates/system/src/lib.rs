@@ -12,6 +12,10 @@
 //! It only manages `ZoiOS`; it builds elsewhere because the `zoi` command
 //! shares its types. The tests that lay out a system in a directory therefore
 //! only run on Unix.
+
+#[macro_use]
+extern crate zoi_core;
+
 /// Declarative account reconciliation for `system.lua`.
 pub mod account;
 pub mod apply;

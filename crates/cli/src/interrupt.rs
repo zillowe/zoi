@@ -98,6 +98,7 @@ Press Ctrl+C again to end now.\n";
     /// Tells the user that the first Ctrl+C was noticed. Safe to call from a
     /// signal handler.
     pub(crate) fn tell() {
+        zoi_core::screen::tidy();
         let _ = nix::unistd::write(std::io::stderr(), NOTICE);
     }
 
@@ -107,6 +108,7 @@ Press Ctrl+C again to end now.\n";
         let Ok(signal) = Signal::try_from(signal) else {
             return;
         };
+        zoi_core::screen::end();
         let default = SigAction::new(
             SigHandler::SigDfl,
             SaFlags::empty(),
@@ -128,6 +130,9 @@ Press Ctrl+C again to end now.\n";
         signal: Signal,
         action: &SigAction
     ) -> Option<SigAction> {
+        // The live line only catches them to go away before Zoi ends, which
+        // `end_by` does too.
+        zoi_core::screen::release_signals();
         // SAFETY: As the caller promises.
         let previous = unsafe { sigaction(signal, action) }.ok()?;
         if matches!(previous.handler(), SigHandler::SigDfl) {

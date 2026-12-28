@@ -2189,3 +2189,101 @@ fn a_failed_finish_does_not_hide_other_problems() {
     finish(&quiet, &["the icon cache hook failed"]).expect_err("one failed");
     finish(&quiet, &[]).expect("nothing failed");
 }
+
+/// Set for this program when it runs as the one under test.
+#[cfg(target_os = "linux")]
+const ON_A_TERMINAL: &str = "ZOI_TEST_ON_A_TERMINAL";
+
+/// What is left in a terminal, 80 columns wide, after this program ran
+/// `test` alone in it, and all that was written.
+#[cfg(target_os = "linux")]
+fn run_on_a_terminal(test: &str) -> (Vec<String>, String) {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let size = nix::pty::Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0
+    };
+    let pty = nix::pty::openpty(Some(&size), None).expect("a terminal");
+    let output = || Stdio::from(pty.slave.try_clone().expect("its other end"));
+    let mut child =
+        Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(ON_A_TERMINAL, "1")
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::null())
+            .stdout(output())
+            .stderr(output())
+            .spawn()
+            .expect("the program starts");
+    drop(pty.slave);
+    let mut terminal = fs::File::from(pty.master);
+    let mut written = Vec::new();
+    let mut buffer = [0; 4096];
+    // It ends with an error once nobody has the other end.
+    while let Ok(count @ 1..) = terminal.read(&mut buffer) {
+        written.extend_from_slice(buffer.get(..count).unwrap_or_default());
+    }
+    let written_text = String::from_utf8_lossy(&written).into_owned();
+    let status = child.wait().expect("it ends");
+    assert!(status.success(), "{written_text}");
+    let mut parser = vt100::Parser::new(200, 80, 0);
+    parser.process(&written);
+    let rows = parser
+        .screen()
+        .rows(0, 80)
+        .map(|row| row.trim_end().to_string())
+        .collect();
+    (rows, written_text)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_install_on_a_terminal_leaves_whole_lines() {
+    let names = ["one", "two", "three", "four", "five"];
+    if std::env::var_os(ON_A_TERMINAL).is_some() {
+        // The test's name is in the first line.
+        println!();
+        let fixture = Fixture::new(true);
+        for name in names {
+            fixture.publish_with_deps(name, &[]);
+        }
+        install(
+            &names
+                .map(|name| format!("@core/{name}"))
+                .each_ref()
+                .map(String::as_str)
+        )
+        .expect("the install");
+        let done = transaction::get_last_transaction_id().expect("the logs");
+        transaction::rollback(&done.expect("the install")).expect("undone");
+        println!("the last line");
+        return;
+    }
+    let (rows, written) =
+        run_on_a_terminal("an_install_on_a_terminal_leaves_whole_lines");
+    // There was a live line, and it is gone.
+    // Only the live line turns wrapping off.
+    assert!(written.contains("\x1b[?7l"), "{written}");
+    assert!(written.contains("\x1b[J"), "{written}");
+    let all = rows.join("\n");
+    assert!(!all.contains("Installing ["), "{all}");
+    assert!(!all.contains("Downloading ["), "{all}");
+    let summary = rows
+        .iter()
+        .filter(|row| row.starts_with(":: Installed 5 packages in "))
+        .count();
+    assert_eq!(summary, 1, "{all}");
+    // Undoing it says as little.
+    assert!(
+        all.contains(":: Undid the changes to 5 packages in "),
+        "{all}"
+    );
+    assert!(!all.contains("Removing"), "{all}");
+    assert!(!all.contains("Uninstalling"), "{all}");
+    assert!(rows.iter().any(|row| row == "the last line"), "{all}");
+}

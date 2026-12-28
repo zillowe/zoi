@@ -3,6 +3,7 @@ use std::thread;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
+use zoi_core::screen::{Live, Step};
 use zoi_core::{types, utils};
 use zoi_deps as dependencies;
 
@@ -25,7 +26,7 @@ pub fn build_archive(
     pkg: &types::Package,
     sub_package: Option<&str>,
     build_type_override: Option<&str>,
-    pb: Option<&indicatif::ProgressBar>,
+    step: Option<&Step>,
     quiet: bool
 ) -> Result<Option<PathBuf>> {
     let Some(build_type) = zoi_package::build::resolve_build_type(
@@ -34,18 +35,15 @@ pub fn build_archive(
         &pkg.name
     )?
     else {
-        if let Some(p) = pb {
-            p.finish_with_message(format!(
-                "{} Skipping build for '{}': no build types supported.",
-                "::".bold().yellow(),
-                pkg.name
-            ));
+        let note = format!(
+            "{} Skipping build for '{}': no build types supported.",
+            "::".bold().yellow(),
+            pkg.name
+        );
+        if let Some(step) = step {
+            step.note(note);
         } else if !quiet {
-            println!(
-                "{} Skipping build for '{}': no build types supported.",
-                "::".bold().yellow(),
-                pkg.name
-            );
+            println!("{note}");
         }
         return Ok(None);
     };
@@ -65,10 +63,12 @@ pub fn build_archive(
         pkg.name.clone()
     };
 
-    if let Some(p) = pb {
-        p.set_message(format!("Building {}...", display_name.cyan()));
-        p.set_position(0);
-    }
+    let building = || {
+        if let Some(step) = step {
+            step.set_message("building");
+        }
+    };
+    building();
 
     if !quiet {
         println!("Building {}...", display_name.cyan());
@@ -87,11 +87,8 @@ pub fn build_archive(
     }
 
     if !all_build_deps.is_empty() {
-        if let Some(p) = pb {
-            p.set_message(format!(
-                "Installing build deps for {}...",
-                display_name.cyan()
-            ));
+        if let Some(step) = step {
+            step.set_message("installing what the build needs");
         } else if !quiet {
             println!(
                 "Installing build dependencies for {}...",
@@ -100,6 +97,12 @@ pub fn build_archive(
         }
         let processed = std::sync::Mutex::new(std::collections::HashSet::new());
         let mut installed = Vec::new();
+        // In front of the one the package is a step of, until they are there.
+        let live = (step.is_some() && quiet)
+            .then(|| {
+                Live::new("Installing build dependencies", all_build_deps.len())
+            })
+            .filter(Live::is_shown);
         crate::build_deps::with_steps(pkg.scope, || {
             for dep_str in &all_build_deps {
                 let dep = dependencies::parse_dependency_string(dep_str)?;
@@ -111,16 +114,17 @@ pub fn build_archive(
                     false,
                     &processed,
                     &mut installed,
-                    None
+                    live.as_ref()
                 )?;
+                if let Some(live) = &live {
+                    live.advance();
+                }
             }
             Ok(())
         })?;
     }
 
-    if let Some(p) = pb {
-        p.set_message(format!("Building {}...", display_name.cyan()));
-    }
+    building();
 
     // The archive is written to a private directory, never next to the
     // recipe: that directory may hold the user's own builds under the same
@@ -167,13 +171,6 @@ pub fn build_archive(
 
     if let Err(e) = build_result {
         remove_build_output(&output_dir);
-        if let Some(p) = pb {
-            p.finish_with_message(format!(
-                "{}: {}",
-                pkg.name.cyan(),
-                "Build failed".red()
-            ));
-        }
         return Err(anyhow!(
             "Build failed for package '{}': {}\nEnable verbose logging with \
              -v to see more details.",
@@ -198,9 +195,7 @@ pub fn build_archive(
         ));
     }
 
-    if let Some(p) = pb {
-        p.set_position(100);
-    } else if !quiet {
+    if step.is_none() && !quiet {
         println!("Finished building {}.", pkg.name.cyan());
     }
 

@@ -176,6 +176,13 @@ pub struct ElevateInstallNodeCommand {
     /// transaction
     #[arg(long)]
     pub files_checked: bool,
+    /// The caller shows one line for all packages: print only what is worth
+    /// keeping
+    #[arg(long)]
+    pub condensed: bool,
+    /// Print also what hooks say that succeed
+    #[arg(long, conflicts_with = "condensed")]
+    pub verbose: bool,
     /// Path to the JSON file with the files other packages of the caller's
     /// transaction install, which stay when the old build is removed
     #[arg(long)]
@@ -205,7 +212,11 @@ pub struct ElevateUninstallCommand {
     pub yes: bool,
     /// Print nothing but warnings and errors
     #[arg(long)]
-    pub quiet: bool
+    pub quiet: bool,
+    /// The caller shows one line for all packages: print only what is worth
+    /// keeping
+    #[arg(long)]
+    pub condensed: bool
 }
 
 /// Arguments for the get-hash command.

@@ -4,6 +4,9 @@
 //! various external package managers (e.g. apt, brew, cargo) to install and
 //! uninstall dependencies.
 
+#[macro_use]
+extern crate zoi_core;
+
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use dialoguer::Select;
@@ -354,14 +357,15 @@ pub fn prompt_for_options(
                     )
                 })
                 .collect();
-            let selections =
+            let selections = zoi_core::screen::suspend(|| {
                 dialoguer::MultiSelect::with_theme(&ColorfulTheme::default())
                     .with_prompt(
                         "Choose which to install (space to select, enter to \
                          confirm)"
                     )
                     .items(&items)
-                    .interact()?;
+                    .interact()
+            })?;
 
             for i in selections {
                 if let Some(dep) = group.depends.get(i) {
@@ -380,11 +384,13 @@ pub fn prompt_for_options(
                     )
                 })
                 .collect();
-            let selection = Select::with_theme(&ColorfulTheme::default())
-                .with_prompt("Choose one to install")
-                .items(&items)
-                .default(0)
-                .interact()?;
+            let selection = zoi_core::screen::suspend(|| {
+                Select::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Choose one to install")
+                    .items(&items)
+                    .default(0)
+                    .interact()
+            })?;
             if let Some(dep) = group.depends.get(selection) {
                 chosen.push(dep.clone());
             }
@@ -444,14 +450,15 @@ pub fn prompt_for_optionals(
         })
         .collect::<Result<_>>()?;
 
-    let selections =
+    let selections = zoi_core::screen::suspend(|| {
         dialoguer::MultiSelect::with_theme(&ColorfulTheme::default())
             .with_prompt(format!(
                 "Select optional {type_str}dependencies to install"
             ))
             .items(&items)
             .defaults(&vec![false; deps.len()])
-            .interact()?;
+            .interact()
+    })?;
 
     let mut chosen = Vec::new();
     for i in selections {

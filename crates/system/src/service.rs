@@ -38,16 +38,19 @@ pub fn apply_services_in_root(
             if *enable { "Enabling" } else { "Disabling" }
         );
         let ok = if live {
-            Command::new("systemctl")
-                .args([action, "--now", name.as_str()])
-                .status()
-                .is_ok_and(|s| s.success())
+            zoi_core::screen::status(Command::new("systemctl").args([
+                action,
+                "--now",
+                name.as_str()
+            ]))
+            .is_ok_and(|s| s.success())
         } else if host_systemctl {
-            Command::new("systemctl")
-                .arg(format!("--root={}", root.display()))
-                .args([action, name.as_str()])
-                .status()
-                .is_ok_and(|s| s.success())
+            zoi_core::screen::status(
+                Command::new("systemctl")
+                    .arg(format!("--root={}", root.display()))
+                    .args([action, name.as_str()])
+            )
+            .is_ok_and(|s| s.success())
         } else {
             let mut cmd = Command::new("systemctl");
             cmd.args([action, name.as_str()]);

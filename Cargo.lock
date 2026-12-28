@@ -4432,18 +4432,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "indicatif"
-version = "0.18.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9433806cd6b4ec1aba79c021c7e4c58fb4c3b9977c085062e611ac929998fb0c"
-dependencies = [
- "console",
- "portable-atomic",
- "unicode-width",
- "unit-prefix",
-]
-
-[[package]]
 name = "indoc"
 version = "2.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9310,12 +9298,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
-name = "unit-prefix"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81e544489bf3d8ef66c953931f56617f423cd4b5494be343d9b9d3dda037b9a3"
-
-[[package]]
 name = "universal-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9518,6 +9500,27 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "vt100"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
 ]
 
 [[package]]
@@ -11247,7 +11250,6 @@ dependencies = [
  "dotenvy",
  "flate2",
  "hex",
- "indicatif",
  "jiff 1.1.1",
  "json5",
  "mlua",
@@ -11311,7 +11313,6 @@ dependencies = [
  "goblin",
  "hex",
  "home",
- "indicatif",
  "jiff 1.1.1",
  "junction",
  "nix",
@@ -11329,6 +11330,8 @@ dependencies = [
  "spdx",
  "tar",
  "tempfile",
+ "unicode-width",
+ "vt100",
  "walkdir 3.1.1",
  "windows-sys 0.101.0",
  "yaml_serde",
@@ -11395,7 +11398,6 @@ dependencies = [
  "anyhow",
  "colored",
  "glob",
- "indicatif",
  "serde",
  "serde_json",
  "yaml_serde",
@@ -11413,7 +11415,6 @@ dependencies = [
  "dialoguer",
  "git2",
  "glob",
- "indicatif",
  "mlua",
  "pubgrub",
  "rayon",
@@ -11452,7 +11453,6 @@ dependencies = [
  "bzip2",
  "colored",
  "flate2",
- "indicatif",
  "liblzma",
  "mlua",
  "regex",
@@ -11605,7 +11605,6 @@ dependencies = [
  "dialoguer",
  "git2",
  "hex",
- "indicatif",
  "rayon",
  "regex",
  "rusqlite",
@@ -11690,7 +11689,6 @@ dependencies = [
  "colored",
  "flate2",
  "git2",
- "indicatif",
  "rayon",
  "reqwest 0.13.5",
  "serde",
@@ -11772,9 +11770,9 @@ dependencies = [
  "glob",
  "hex",
  "home",
- "indicatif",
  "jiff 1.1.1",
  "mlua",
+ "nix",
  "rayon",
  "regex",
  "rusqlite",
@@ -11785,6 +11783,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "vt100",
  "walkdir 3.1.1",
  "yaml_serde",
  "zip",

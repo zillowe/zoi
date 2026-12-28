@@ -21,6 +21,9 @@
 //!   they are written synchronously by the panic hook even under `panic =
 //!   "abort"`, where in-memory events may never be sent.
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::error::Error;
 use std::fs;
 

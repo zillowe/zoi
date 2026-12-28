@@ -35,7 +35,7 @@ pub struct BuildCommand {
     pub package_file: PathBuf,
 
     /// Report every dependency installed for the build on its own lines
-    /// (downloaded, verified, installed) instead of summary progress bars
+    /// (downloaded, verified, installed) instead of in one live line
     #[arg(long)]
     pub verbose: bool,
 

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use colored::Colorize;
-use indicatif::ProgressBar;
+use zoi_core::screen::Step;
 use zoi_core::utils;
 
 /// Downloads a file from the given URL to the destination path with a progress
@@ -24,7 +24,7 @@ pub fn download_with_progress(
     dest_path: &Path,
     quiet: bool
 ) -> Result<(), mlua::Error> {
-    let hidden = quiet.then(ProgressBar::hidden);
+    let hidden = quiet.then(Step::hidden);
     let download = || -> anyhow::Result<()> {
         // Next to the destination, in a directory of its own: resuming needs
         // a second file, and must not go on from an unrelated one.

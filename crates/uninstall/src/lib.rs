@@ -3,6 +3,9 @@
 //! This crate handles the safe removal of packages, including cleaning up
 //! binaries, completion scripts, service units, and dependency management.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Logic for automatically removing unused dependencies.
 pub mod autoremove;
 /// Rebuilding the database of installed packages.
@@ -279,6 +282,12 @@ pub fn replace_with_stored(
     Ok(())
 }
 
+/// Whether to print what is done to a package: not when `quiet`, and not where
+/// a live line shows it.
+fn tells(quiet: bool) -> bool {
+    !quiet && !zoi_core::screen::is_condensed()
+}
+
 /// Runs `zoi helper <subcommand> --input-json <file>` as root through sudo or
 /// doas, with `input` in the file, in the same root as this process.
 ///
@@ -300,7 +309,8 @@ pub fn run_helper_as_root(subcommand: &str, input: &str) -> anyhow::Result<()> {
         .arg(subcommand)
         .arg("--input-json")
         .arg(temp_file.path());
-    if zoi_core::process::helper_succeeded(cmd.status()?) {
+    if zoi_core::process::helper_succeeded(zoi_core::screen::status(&mut cmd)?)
+    {
         Ok(())
     } else {
         Err(anyhow!("zoi helper {subcommand} failed (see above)"))
@@ -548,7 +558,7 @@ fn remove_stored_version_dir(
         return Ok(manifest);
     }
     remove_store_files(&manifest, &version_dir);
-    if !quiet {
+    if tells(quiet) {
         println!(
             "Keeping {}: other sub-packages use it.",
             version_dir.display()
@@ -690,7 +700,7 @@ fn restore_version_shims(
                     e
                 );
             }
-        } else if !quiet {
+        } else if tells(quiet) {
             println!("Restored shim for {}...", bin.cyan());
         }
     }
@@ -778,7 +788,7 @@ fn remove_completion_links(
             if !points_here(&link) {
                 continue;
             }
-            if !quiet {
+            if tells(quiet) {
                 println!(
                     "Removing {} completion {}...",
                     shell.cyan(),
@@ -1552,7 +1562,7 @@ fn run_lua_uninstall(
         .map_err(|e| anyhow!(e.to_string()))?;
 
     if let Ok(uninstall_fn) = lua.globals().get::<mlua::Function>("uninstall") {
-        if !quiet {
+        if tells(quiet) {
             println!("Running uninstall() script...");
         }
         uninstall_fn
@@ -1576,7 +1586,7 @@ fn run_lua_uninstall(
                     scope
                 )?);
                 if path.exists() {
-                    if !quiet {
+                    if tells(quiet) {
                         println!("Removing {}...", path.display());
                     }
                     if path.is_dir() {
@@ -1737,7 +1747,7 @@ fn run_with_options(
         load_installed_package(&manifest, yes, quiet)?;
 
     let is_collection = pkg.package_type == types::PackageType::Collection;
-    if is_collection && !quiet {
+    if is_collection && tells(quiet) {
         println!("Uninstalling collection '{}'...", pkg.name.bold());
     }
 
@@ -1791,7 +1801,7 @@ fn run_with_options(
             env!("CARGO_PKG_VERSION"),
             &manifest.registry_handle,
             None
-        ) && !quiet
+        ) && tells(quiet)
         {
             println!("{} telemetry queued", "Info:".green());
         }
@@ -1821,7 +1831,7 @@ fn run_with_options(
         );
     }
 
-    if !quiet {
+    if tells(quiet) {
         println!("Removed manifest for '{}'.", pkg.name);
     }
 
@@ -1831,7 +1841,7 @@ fn run_with_options(
         env!("CARGO_PKG_VERSION"),
         &manifest.registry_handle,
         None
-    ) && !quiet
+    ) && tells(quiet)
     {
         println!("{} telemetry queued", "Info:".green());
     }
@@ -1973,7 +1983,7 @@ fn remove_escalated(
              'sudo' nor 'doas' was found."
         )
     })?;
-    if !quiet {
+    if tells(quiet) {
         println!(
             "{} Escalating to root via {} to remove system package...",
             "::".bold().blue(),
@@ -2003,8 +2013,10 @@ fn remove_escalated(
     if quiet {
         cmd.arg("--quiet");
     }
-    let status = cmd
-        .status()
+    if zoi_core::screen::is_condensed() {
+        cmd.arg("--condensed");
+    }
+    let status = zoi_core::screen::status(&mut cmd)
         .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
     if !zoi_core::process::helper_succeeded(status) {
         return Err(anyhow!("Escalated uninstallation failed."));
@@ -2167,7 +2179,7 @@ fn cleanup_package_dir(package_dir: &std::path::Path, quiet: bool) {
         .map(fs::DirEntry::path)
         .collect();
     if saved.is_empty() {
-        if !quiet {
+        if tells(quiet) {
             println!("Removing package store: {}", package_dir.display());
         }
         let _ = fs::remove_dir_all(package_dir);
@@ -2436,7 +2448,7 @@ fn remove_shims(
             )
         });
         if provided_by_others {
-            if !quiet {
+            if tells(quiet) {
                 println!(
                     "Keeping shim for {} as it is still provided by other \
                      packages.",
@@ -2445,7 +2457,7 @@ fn remove_shims(
             }
             continue;
         }
-        if !quiet {
+        if tells(quiet) {
             println!(
                 "Removing shim for {} from {}...",
                 bin.cyan(),
@@ -2579,7 +2591,7 @@ fn remove_active_version(
         quiet
     )?;
 
-    if !quiet {
+    if tells(quiet) {
         println!(
             "Uninstalling '{}'...",
             sub_package
@@ -2657,7 +2669,7 @@ fn remove_active_version(
                             .unwrap_or(false)
                 }));
         if shared {
-            if !quiet {
+            if tells(quiet) {
                 println!(
                     "Keeping {} as it is still owned by other packages.",
                     file_path.display().to_string().dimmed()
@@ -2698,7 +2710,7 @@ fn remove_active_version(
     // Another sub-package of the same build keeps the version directory,
     // with the package definition they share.
     if version_dir.exists() && !has_store_manifests(&version_dir) {
-        if !quiet {
+        if tells(quiet) {
             println!(
                 "Removing empty version directory: {}",
                 version_dir.display()

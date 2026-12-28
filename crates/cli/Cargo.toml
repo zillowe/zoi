@@ -34,7 +34,6 @@ crossterm.workspace = true
 dialoguer.workspace = true
 dirs.workspace = true
 hex.workspace = true
-indicatif.workspace = true
 mlua.workspace = true
 serde.workspace = true
 serde_json.workspace = true

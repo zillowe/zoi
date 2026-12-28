@@ -4,6 +4,9 @@
 //! packages and registries. It handles the lifecycle of a package from its
 //! `.pkg.lua` definition to a distributable `.zpa` or `.zsa` archive.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Shared-library compatibility between two builds of a package.
 pub mod abi;
 /// Writing archives without leaving a broken one behind.

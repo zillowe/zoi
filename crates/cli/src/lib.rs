@@ -3,6 +3,9 @@
 //! This crate provides the command-line interface logic for Zoi, including
 //! command parsing, execution, and utility functions for interacting with Zoi.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Holding off a shutdown while packages change.
 pub mod awake;
 /// Command-line argument parsing and definitions.

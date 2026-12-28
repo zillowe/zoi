@@ -1093,14 +1093,16 @@ fn run_with_stdin(
     use std::io::Write as _;
 
     command.stdin(std::process::Stdio::piped());
-    let mut child = zoi_core::process::outlive_terminal(command).spawn()?;
-    let stdin = child.stdin.take();
     let input = input.to_string();
-    std::thread::spawn(move || {
-        if let Some(mut stdin) = stdin {
-            // A hook that does not read its input closes the pipe early.
-            let _ = stdin.write_all(input.as_bytes());
-        }
-    });
-    Ok(child.wait()?)
+    zoi_core::screen::suspend(|| {
+        let mut child = zoi_core::process::outlive_terminal(command).spawn()?;
+        let stdin = child.stdin.take();
+        std::thread::spawn(move || {
+            if let Some(mut stdin) = stdin {
+                // A hook that does not read its input closes the pipe early.
+                let _ = stdin.write_all(input.as_bytes());
+            }
+        });
+        Ok(child.wait()?)
+    })
 }

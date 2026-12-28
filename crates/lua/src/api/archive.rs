@@ -293,23 +293,25 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 if let Err(e) =
                     zoi_core::utils::copy_dir_all(mount_path, &out_dir)
                 {
-                    let _ = std::process::Command::new("hdiutil")
-                        .arg("detach")
-                        .arg(&mount_point)
-                        .status();
+                    let _ = zoi_core::screen::status(
+                        std::process::Command::new("hdiutil")
+                            .arg("detach")
+                            .arg(&mount_point)
+                    );
                     return Err(mlua::Error::RuntimeError(format!(
                         "Failed to copy contents from dmg: {e}"
                     )));
                 }
-                let detach_status = std::process::Command::new("hdiutil")
-                    .arg("detach")
-                    .arg(&mount_point)
-                    .status()
-                    .map_err(|e| {
-                        mlua::Error::RuntimeError(format!(
-                            "Failed to execute hdiutil detach: {e}"
-                        ))
-                    })?;
+                let detach_status = zoi_core::screen::status(
+                    std::process::Command::new("hdiutil")
+                        .arg("detach")
+                        .arg(&mount_point)
+                )
+                .map_err(|e| {
+                    mlua::Error::RuntimeError(format!(
+                        "Failed to execute hdiutil detach: {e}"
+                    ))
+                })?;
                 if !detach_status.success() {
                     eprintln!(
                         "Warning: failed to detach dmg volume at {mount_point}"
@@ -327,16 +329,17 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                     ));
                 }
                 let temp_extract_dir = out_dir.join(".pkg_extract_tmp");
-                let status = std::process::Command::new("pkgutil")
-                    .arg("--expand-full")
-                    .arg(&archive_file)
-                    .arg(&temp_extract_dir)
-                    .status()
-                    .map_err(|e| {
-                        mlua::Error::RuntimeError(format!(
-                            "Failed to execute pkgutil: {e}"
-                        ))
-                    })?;
+                let status = zoi_core::screen::status(
+                    std::process::Command::new("pkgutil")
+                        .arg("--expand-full")
+                        .arg(&archive_file)
+                        .arg(&temp_extract_dir)
+                )
+                .map_err(|e| {
+                    mlua::Error::RuntimeError(format!(
+                        "Failed to execute pkgutil: {e}"
+                    ))
+                })?;
                 if !status.success() {
                     return Err(mlua::Error::RuntimeError(
                         "pkgutil failed to expand the package.".to_string()
@@ -354,15 +357,14 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rar"))
             {
                 if zoi_core::utils::command_exists("unrar") {
-                    let status = std::process::Command::new("unrar")
-                        .arg("x")
-                        .arg("-y")
-                        .arg(&archive_file)
-                        .arg(&out_dir)
-                        .status()
-                        .map_err(|e| {
-                            mlua::Error::RuntimeError(e.to_string())
-                        })?;
+                    let status = zoi_core::screen::status(
+                        std::process::Command::new("unrar")
+                            .arg("x")
+                            .arg("-y")
+                            .arg(&archive_file)
+                            .arg(&out_dir)
+                    )
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     if !status.success() {
                         return Err(mlua::Error::RuntimeError(
                             "unrar failed".to_string()

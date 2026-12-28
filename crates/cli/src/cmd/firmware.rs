@@ -72,9 +72,9 @@ mod linux {
 
     use anyhow::{Result, anyhow};
     use colored::Colorize;
-    use indicatif::{ProgressBar, ProgressStyle};
     use serde_json::{Value, json};
     use zoi_core::progress::Code;
+    use zoi_core::screen::{self, Live};
     use zoi_core::utils::format_bytes;
     use zoi_system::firmware::{
         Device, Finish, FirmwareError, Fwupd, Host, Observer, Outcome, Past,
@@ -735,16 +735,16 @@ mod linux {
     struct Progress {
         /// Whether the output is for a program, which gets none of this.
         quiet: bool,
-        /// The bar, while there is one.
-        bar: RefCell<Option<ProgressBar>>
+        /// The live line, while there is one.
+        shown: RefCell<Option<(Live, screen::Step)>>
     }
 
     impl Progress {
-        /// One without a bar yet.
+        /// One without a live line yet.
         fn new(quiet: bool) -> Self {
             Self {
                 quiet,
-                bar: RefCell::new(None)
+                shown: RefCell::new(None)
             }
         }
 
@@ -753,32 +753,22 @@ mod linux {
             if self.quiet {
                 return;
             }
-            let mut bar = self.bar.borrow_mut();
-            let bar = bar.get_or_insert_with(|| ProgressBar::new(0));
-            let template = match (total, bytes) {
-                (0, _) => "{spinner:.green} {msg}",
-                (_, true) => {
-                    "{spinner:.green} {msg:30.cyan.bold} [{bar:40.cyan/blue}] \
-                     {bytes}/{total_bytes}"
-                }
-                (_, false) => {
-                    "{spinner:.green} {msg:30.cyan.bold} [{bar:40.cyan/blue}] \
-                     {percent}%"
-                }
-            };
-            if let Ok(style) = ProgressStyle::with_template(template) {
-                bar.set_style(style.progress_chars("=>-"));
-            }
-            bar.set_length(total);
-            bar.set_position(done);
-            bar.set_message(text.to_string());
+            let mut shown = self.shown.borrow_mut();
+            let (live, step) = shown.get_or_insert_with(|| {
+                let live = Live::new(text, 0);
+                let step = live.step("");
+                step.set_row(true);
+                (live, step)
+            });
+            live.set_label(text);
+            step.count_bytes(bytes);
+            step.set_length(total);
+            step.set_position(done);
         }
 
-        /// Takes the bar away.
+        /// Takes the live line away.
         fn clear(&self) {
-            if let Some(bar) = self.bar.borrow_mut().take() {
-                bar.finish_and_clear();
-            }
+            self.shown.borrow_mut().take();
         }
     }
 

@@ -217,7 +217,8 @@ removed unless that one is named too.
   later.
 *--dry-run*:: Show what would be done. *--explain*:: Explain dependency
 impact and safety blocks. *--plan-json*:: Machine-readable plan (requires
-*--dry-run*).
+*--dry-run*). *--verbose*:: Print what is done to each package, also on a
+terminal.
 
 *update*, *up* (_PACKAGES_... | *--all*) [_OPTIONS_]::
   Update one or more packages to their latest versions. Either one or more
@@ -339,11 +340,11 @@ distribution (os-release's *VERSION_ID*, last seen in
   package is read and changed (its manifest, database record and lockfile
   entry), so packages no longer in any registry can be marked too.
 
-*autoremove* [*--dry-run* [*--json*]] [*--scope*=_SCOPE_]::
+*autoremove* [*--dry-run* [*--json*]] [*--scope*=_SCOPE_] [*--verbose*]::
   Remove packages that were installed as dependencies and that no package
   you installed needs any more, in every scope or only in _SCOPE_
   (*user*, *system* or *project*). *--json* prints what *--dry-run* finds as
-  JSON.
+  JSON. *--verbose* prints what is done to each package, also on a terminal.
 
 *download*, *dl* _PACKAGES_... [_OPTIONS_]::
   Download package archives or source bundles without installing them.
@@ -775,7 +776,7 @@ _PASSVAR_ instead. *--sign-mode*=_embed|file_ (default embed).
 *-o*, *--output-dir*=_DIR_:: Output directory (created if missing).
 *--install-deps*:: Install build dependencies first.
 *--verbose*:: Report every dependency installed for the build on its own
-lines instead of summary progress bars.
+lines instead of in one live line.
 *--version-override*=_V_:: Override the package version.
 *--method*=_M_:: Build method: `native` (default), `bwrap`, or `docker`.
 With `bwrap` and `docker`, the source bundle is made inside the sandbox,

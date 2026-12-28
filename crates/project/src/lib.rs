@@ -4,6 +4,9 @@
 //! configurations, managing environments, executing tasks, and handling
 //! lockfiles.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Project configuration loading and structures.
 pub mod config;
 /// Editing the packages declared in `zoi.lua`.

@@ -7,6 +7,9 @@
 //! `.zrepo` snapshot. See the [`zrepo`] module for the snapshot transport and
 //! its incremental `.zdelta` updates.
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,11 +19,11 @@ use anyhow::{Context as _, Result, anyhow};
 use colored::Colorize;
 use git2::build::{CheckoutBuilder, RepoBuilder};
 use git2::{FetchOptions, Oid, RemoteCallbacks, Repository, StatusOptions};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use tempfile::Builder;
 use walkdir::WalkDir;
 use zoi_core::progress::{self, Code, Phase, State};
+use zoi_core::screen::{Live, Step};
 use zoi_core::{
     config, offline, pgp, project_trust, types, utils as core_utils
 };
@@ -109,20 +112,15 @@ fn refresh_registry_db(
     registry_path: &Path,
     db_root: &Path,
     source: &IndexSource,
-    m: Option<&MultiProgress>,
     verbose: bool,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<i64> {
     if verbose {
         let msg = format!(
             "Refreshing metadata database for {}...",
             registry_handle.cyan()
         );
-        if let Some(m_ref) = m {
-            let _ = m_ref.println(&msg);
-        } else {
-            println!("{msg}");
-        }
+        println!("{msg}");
     }
 
     let mut conn = db::open_connection_in(db_root, registry_handle)?;
@@ -191,11 +189,7 @@ fn refresh_registry_db(
         None
     };
 
-    if let Some(p) = pb {
-        p.set_length(pkg_files.len() as u64);
-        p.set_position(0);
-        p.set_message(format!("Indexing {}", registry_handle.cyan()));
-    }
+    show(step, "indexing", pkg_files.len());
 
     // Recipes indexed by an earlier sync are reused while their content
     // (and the platform) is unchanged: a version or revision bump, or any
@@ -225,8 +219,8 @@ fn refresh_registry_db(
     let outcomes: Vec<Result<(db::IndexCacheEntry, bool)>> = pkg_files
         .par_iter()
         .map(|path| {
-            if let Some(p) = pb {
-                p.inc(1);
+            if let Some(step) = step {
+                step.inc(1);
             }
             index_recipe(&ctx, path, &cache, now)
                 .map_err(|e| anyhow!("{}: {e:#}", path.display()))
@@ -272,7 +266,7 @@ fn refresh_registry_db(
         ("package recipe(s)", &unread_recipes),
         ("security advisory file(s)", &unread_advisories)
     ] {
-        report_unread(registry_handle, what, errors, verbose, m, pb);
+        report_unread(registry_handle, what, errors, verbose);
     }
     let valid_until = if unread_recipes.is_empty()
         && unread_advisories.is_empty()
@@ -444,10 +438,6 @@ fn refresh_registry_db(
 
     tx.commit()?;
 
-    if let Some(p) = pb {
-        p.finish_and_clear();
-    }
-
     Ok(valid_until)
 }
 
@@ -489,9 +479,7 @@ fn report_unread(
     registry_handle: &str,
     what: &str,
     errors: &[String],
-    verbose: bool,
-    m: Option<&MultiProgress>,
-    pb: Option<&ProgressBar>
+    verbose: bool
 ) {
     if errors.is_empty() {
         return;
@@ -511,19 +499,18 @@ fn report_unread(
     } else {
         message.push_str(" (see 'zoi sync --verbose').");
     }
-    say(&message, m, pb);
+    eprintln!("{message}");
 }
 
-/// Prints `message` without disturbing the progress bars.
-fn say(message: &str, m: Option<&MultiProgress>, pb: Option<&ProgressBar>) {
-    // A bar that is not drawn (no terminal) drops what is printed through it.
-    if let Some(p) = pb.filter(|p| !p.is_hidden()) {
-        p.println(message);
-    } else if m
-        .filter(|m_ref| !m_ref.is_hidden())
-        .is_none_or(|m_ref| m_ref.println(message).is_err())
-    {
-        eprintln!("{message}");
+/// Has `step` show that a registry is `doing` something, which counts to
+/// `total`; 0 is unknown.
+fn show(step: Option<&Step>, doing: &str, total: usize) {
+    if let Some(step) = step {
+        step.set_message(doing);
+        step.count_bytes(false);
+        step.set_length(total as u64);
+        step.set_position(0);
+        step.set_row(true);
     }
 }
 
@@ -1458,44 +1445,19 @@ fn run_non_verbose_at_path(
     db_url: &str,
     db_path: &Path,
     check: Acceptance,
-    m: Option<&MultiProgress>,
-    pb: Option<&ProgressBar>
+    step: &Step
 ) -> Result<()> {
-    let internal_m;
-    let m_ref = if let Some(m_ptr) = m {
-        m_ptr
-    } else {
-        internal_m = MultiProgress::new();
-        &internal_m
-    };
-
-    let fetch_style = ProgressStyle::default_bar()
-        .template(
-            "{spinner:.green} [{elapsed_precise}] {msg:30.cyan} \
-             [{bar:40.cyan/blue}] {pos}/{len} ({percent}%)"
-        )?
-        .progress_chars("#>-");
-
-    let pb_internal;
-    let pb_to_use = if let Some(p) = pb {
-        p
-    } else {
-        pb_internal = m_ref.add(ProgressBar::new(0));
-        pb_internal.set_style(fetch_style);
-        &pb_internal
-    };
-
     if db_path.exists() {
         let repo = Repository::open(db_path)?;
         let mut remote = repo.find_remote("origin")?;
 
         let mut cb = RemoteCallbacks::new();
-        let pb_clone = pb_to_use.clone();
+        let shown = step.clone();
         cb.transfer_progress(move |stats| {
             progress::bytes(stats.received_bytes() as u64, None, true);
             if stats.total_deltas() > 0 {
-                pb_clone.set_length(stats.total_deltas() as u64);
-                pb_clone.set_position(stats.indexed_deltas() as u64);
+                shown.set_length(stats.total_deltas() as u64);
+                shown.set_position(stats.indexed_deltas() as u64);
             }
             true
         });
@@ -1517,7 +1479,7 @@ fn run_non_verbose_at_path(
         if full_history() && repo.is_shallow() {
             fo.depth(DEPTH_UNSHALLOW);
         }
-        pb_to_use.set_message(format!("Fetching {}", db_url.cyan()));
+        show(Some(step), "fetching", 0);
         remote.fetch(&[short_branch_name], Some(&mut fo), None)?;
 
         let fetch_head = repo.find_reference("FETCH_HEAD")?;
@@ -1530,15 +1492,15 @@ fn run_non_verbose_at_path(
             guard::accept_commit(&repo, current, fetched, check, false)?;
 
             let mut checkout_builder = CheckoutBuilder::new();
-            let pb_clone = pb_to_use.clone();
+            let shown = step.clone();
             checkout_builder.force().progress(move |_path, cur, total| {
                 if total > 0 {
-                    pb_clone.set_length(total as u64);
-                    pb_clone.set_position(cur as u64);
+                    shown.set_length(total as u64);
+                    shown.set_position(cur as u64);
                 }
             });
 
-            pb_to_use.set_message(format!("Checkout {}", db_url.cyan()));
+            show(Some(step), "checking out", 0);
             // The tree before HEAD: files gone since HEAD are removed.
             let commit = repo.find_commit(fetched)?;
             repo.checkout_tree(
@@ -1555,13 +1517,13 @@ fn run_non_verbose_at_path(
         }
 
         let mut cb = RemoteCallbacks::new();
-        let pb_clone = pb_to_use.clone();
+        let shown = step.clone();
         cb.transfer_progress(move |stats| {
             progress::bytes(stats.received_bytes() as u64, None, true);
             if stats.total_deltas() > 0 {
-                pb_clone.set_length(stats.total_deltas() as u64);
+                shown.set_length(stats.total_deltas() as u64);
             }
-            pb_clone.set_position(stats.indexed_deltas() as u64);
+            shown.set_position(stats.indexed_deltas() as u64);
             true
         });
 
@@ -1573,15 +1535,15 @@ fn run_non_verbose_at_path(
         }
 
         let mut checkout_builder = CheckoutBuilder::new();
-        let pb_clone = pb_to_use.clone();
+        let shown = step.clone();
         checkout_builder.progress(move |_path, cur, total| {
             if total > 0 {
-                pb_clone.set_length(total as u64);
+                shown.set_length(total as u64);
             }
-            pb_clone.set_position(cur as u64);
+            shown.set_position(cur as u64);
         });
 
-        pb_to_use.set_message(format!("Cloning {}", db_url.cyan()));
+        show(Some(step), "cloning", 0);
         RepoBuilder::new()
             .fetch_options(fo)
             .with_checkout(checkout_builder)
@@ -1599,19 +1561,13 @@ fn try_sync_at_path(
     db_path: &Path,
     check: Acceptance,
     verbose: bool,
-    m: Option<&MultiProgress>,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<()> {
     // Check if it's a local directory
     let local_path = Path::new(db_url);
     if local_path.is_dir() {
         if verbose {
-            let msg = format!("Syncing local registry: {}", db_url.cyan());
-            if let Some(m_ref) = m {
-                let _ = m_ref.println(&msg);
-            } else {
-                println!("{msg}");
-            }
+            println!("Syncing local registry: {}", db_url.cyan());
         }
 
         // For local registries, we ensure db_path is a symlink to the
@@ -1645,8 +1601,8 @@ fn try_sync_at_path(
                 "Zoi is offline. Skipping update for existing registry at {}",
                 db_path.display()
             );
-            if let Some(m_ref) = m {
-                let _ = m_ref.println(&msg);
+            if let Some(step) = step {
+                step.note(msg);
             } else {
                 println!("{msg}");
             }
@@ -1676,15 +1632,15 @@ fn try_sync_at_path(
             remote_url.yellow(),
             db_url.cyan()
         );
-        if let Some(m_ref) = m {
-            m_ref.println(&msg)?;
+        if let Some(step) = step {
+            step.note(msg);
         } else {
             println!("{msg}");
         }
         repo.remote_set_url("origin", db_url)?;
     }
 
-    if db_path.exists() && sparing::update(db_path, check, verbose, pb)? {
+    if db_path.exists() && sparing::update(db_path, check, verbose, step)? {
         return Ok(());
     }
     if verbose {
@@ -1695,7 +1651,9 @@ fn try_sync_at_path(
         // before.
         run_quiet_git_at_path(db_url, db_path, check)
     } else {
-        match run_non_verbose_at_path(db_url, db_path, check, m, pb) {
+        let unseen = Step::unseen();
+        let step = step.unwrap_or(&unseen);
+        match run_non_verbose_at_path(db_url, db_path, check, step) {
             Ok(()) => Ok(()),
             // System git would fetch the same state.
             Err(e) if e.is::<RefusedState>() => Err(e),
@@ -1706,13 +1664,7 @@ fn try_sync_at_path(
                     db_url.yellow(),
                     libgit_error
                 );
-                if let Some(p) = pb {
-                    p.println(msg);
-                } else if let Some(m_ref) = m {
-                    m_ref.println(msg)?;
-                } else {
-                    eprintln!("{msg}");
-                }
+                eprintln!("{msg}");
                 run_quiet_git_at_path(db_url, db_path, check)
             }
         }
@@ -1801,7 +1753,7 @@ fn is_fingerprint(text: &str) -> bool {
 fn sync_pgp_keys(
     repo_config: &types::RepoConfig,
     verbose: bool,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) {
     if verbose {
         println!("\n{}", "Syncing PGP keys from repository...".green());
@@ -1814,11 +1766,7 @@ fn sync_pgp_keys(
         return;
     }
 
-    if let Some(p) = pb {
-        p.set_length(repo_config.pgp.len() as u64);
-        p.set_position(0);
-        p.set_message(format!("PGP Keys {}", repo_config.name.cyan()));
-    }
+    show(step, "importing keys", repo_config.pgp.len());
 
     let _importing = KEY_IMPORT
         .lock()
@@ -1826,8 +1774,8 @@ fn sync_pgp_keys(
     for key_info in &repo_config.pgp {
         let key_name = stored_key_name(repo_config.handle(), key_info);
 
-        if let Some(p) = pb {
-            p.set_message(format!("PGP Key: {key_name}"));
+        if let Some(step) = step {
+            step.set_message(format!("importing key {key_name}"));
         }
 
         // A key checked recently is not downloaded again. Keys are still
@@ -1839,8 +1787,8 @@ fn sync_pgp_keys(
             if verbose {
                 println!("Key '{key_name}' is up to date, not fetching it.");
             }
-            if let Some(p) = pb {
-                p.inc(1);
+            if let Some(step) = step {
+                step.inc(1);
             }
             continue;
         }
@@ -1864,14 +1812,10 @@ fn sync_pgp_keys(
                 key_name,
                 e
             );
-            if let Some(p) = pb {
-                p.println(err_msg);
-            } else {
-                eprintln!("{err_msg}");
-            }
+            eprintln!("{err_msg}");
         }
-        if let Some(p) = pb {
-            p.inc(1);
+        if let Some(step) = step {
+            step.inc(1);
         }
     }
 }
@@ -1880,7 +1824,7 @@ fn sync_pgp_keys(
 fn sync_pgp_keys_at_path(
     db_path: &Path,
     verbose: bool,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<()> {
     if !db_path.join("repo.yaml").exists() {
         if verbose {
@@ -1893,7 +1837,7 @@ fn sync_pgp_keys_at_path(
     }
 
     let repo_config = config::read_repo_config(db_path)?;
-    sync_pgp_keys(&repo_config, verbose, pb);
+    sync_pgp_keys(&repo_config, verbose, step);
     Ok(())
 }
 
@@ -2212,8 +2156,7 @@ fn fetch_registry_content(
     verbose: bool,
     fallback: bool,
     force: bool,
-    m: Option<&MultiProgress>,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<RegistrySource> {
     let is_local = Path::new(&reg.url).is_dir();
 
@@ -2282,15 +2225,10 @@ fn fetch_registry_content(
             sync_pgp_keys(
                 &keys_importable_before_verification(repo_config, &authorities),
                 verbose,
-                pb
+                step
             );
 
-            if let Some(p) = pb {
-                p.set_message(format!(
-                    "Fetching snapshot for {}",
-                    reg.handle.cyan()
-                ));
-            }
+            show(step, "fetching the snapshot", 0);
 
             match zrepo::sync_zrepo_checked(
                 &zrepo_links,
@@ -2298,7 +2236,7 @@ fn fetch_registry_content(
                 &reg.handle,
                 target_dir,
                 check,
-                pb,
+                step,
                 verbose
             ) {
                 Ok((hash, url)) => {
@@ -2320,11 +2258,7 @@ fn fetch_registry_content(
                         "Warning:".yellow(),
                         e
                     );
-                    if let Some(p) = pb {
-                        p.println(&msg);
-                    } else {
-                        eprintln!("{msg}");
-                    }
+                    eprintln!("{msg}");
                 }
             }
         }
@@ -2374,8 +2308,7 @@ fn fetch_registry_content(
             target_dir,
             unchecked,
             verbose,
-            m,
-            pb
+            step
         )
         .map(|url| RegistrySource::Git { url });
     }
@@ -2398,8 +2331,7 @@ fn fetch_registry_content(
             target_dir,
             check,
             verbose,
-            m,
-            pb
+            step
         )
         .map(|url| RegistrySource::Git { url });
     }
@@ -2408,7 +2340,7 @@ fn fetch_registry_content(
         remove_path(&staging)?;
     }
     let installed =
-        sync_git_candidates(&candidate_urls, &staging, check, verbose, m, pb)
+        sync_git_candidates(&candidate_urls, &staging, check, verbose, step)
             .and_then(|url| {
                 let base = zrepo::base_artifact_path(db_root, &reg.handle);
                 guard::accept_clone(&staging, target_dir, &base, check)?;
@@ -2471,14 +2403,13 @@ fn sync_git_candidates(
     dir: &Path,
     check: Acceptance,
     verbose: bool,
-    m: Option<&MultiProgress>,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> Result<String> {
     let mut last_error = None;
     for url in urls {
         let existed = dir.exists() || dir.is_symlink();
-        let synced = try_sync_at_path(url, dir, check, verbose, m, pb)
-            .and_then(|()| {
+        let synced =
+            try_sync_at_path(url, dir, check, verbose, step).and_then(|()| {
                 if existed {
                     return Ok(());
                 }
@@ -2492,13 +2423,7 @@ fn sync_git_candidates(
                     let _ = remove_path(dir);
                 }
                 let msg = format!("Sync with {} failed: {}", url.yellow(), e);
-                if let Some(p) = pb {
-                    p.println(&msg);
-                } else if let Some(m_ref) = m {
-                    let _ = m_ref.println(&msg);
-                } else {
-                    eprintln!("{msg}");
-                }
+                eprintln!("{msg}");
                 last_error = Some(e);
             }
         }
@@ -2534,11 +2459,11 @@ fn sync_registry(
     verbose: bool,
     fallback: bool,
     force: bool,
-    m: Option<&MultiProgress>
+    live: Option<&Live>
 ) -> Result<SyncedRegistry> {
     let name = shown_name(&reg).to_string();
     tell_registry(&name, || {
-        fetch_and_index(reg, db_root, verbose, fallback, force, m)
+        fetch_and_index(reg, db_root, verbose, fallback, force, live)
     })
 }
 
@@ -2799,30 +2724,15 @@ fn fetch_and_index(
     verbose: bool,
     fallback: bool,
     force: bool,
-    m: Option<&MultiProgress>
+    live: Option<&Live>
 ) -> Result<SyncedRegistry> {
     let mut reg_changed = false;
 
-    let pb = if !verbose && let Some(m_ref) = m {
-        let p = m_ref.add(ProgressBar::new(0));
-        p.set_style(
-            ProgressStyle::default_bar()
-                .template(
-                    "{spinner:.green} [{elapsed_precise}] {msg:30.cyan} \
-                     [{bar:40.cyan/blue}] {percent}%"
-                )?
-                .progress_chars("#>-")
-        );
-        p.enable_steady_tick(std::time::Duration::from_millis(120));
-        Some(p)
-    } else {
-        None
-    };
+    let step = live.map(|live| live.step(shown_name(&reg)));
+    let step = step.as_ref();
 
     if reg.handle.is_empty() {
-        if let Some(p) = &pb {
-            p.set_message(format!("Fetching handle for {}", reg.url.cyan()));
-        }
+        show(step, "asking for its name", 0);
         let handle = fetch_handle_for_url(&reg.url, verbose)?;
         reg.handle = handle;
         reg_changed = true;
@@ -2831,33 +2741,20 @@ fn fetch_and_index(
     // Handles stored in the config may predate validation (or have been
     // edited by hand); never join an unvalidated handle onto the db root.
     if let Err(e) = core_utils::validate_registry_handle(&reg.handle) {
-        if let Some(p) = &pb {
-            p.abandon_with_message("Sync failed.".red().to_string());
-        }
         return Err(anyhow!("Cannot sync registry '{}': {e}", reg.url));
     }
 
     let target_dir = db_root.join(&reg.handle);
-    let pb_ref = pb.as_ref();
 
-    let source = match fetch_registry_content(
+    let source = fetch_registry_content(
         &reg,
         &target_dir,
         db_root,
         verbose,
         fallback,
         force,
-        m,
-        pb_ref
-    ) {
-        Ok(source) => source,
-        Err(e) => {
-            if let Some(p) = &pb {
-                p.abandon_with_message("Sync failed.".red().to_string());
-            }
-            return Err(e);
-        }
-    };
+        step
+    )?;
 
     let is_local = Path::new(&reg.url).is_dir();
 
@@ -2872,13 +2769,12 @@ fn fetch_and_index(
                 &target_dir,
                 db_root,
                 &IndexSource::Cache,
-                m,
                 verbose,
-                pb_ref
+                step
             )?;
         }
-        if let Some(p) = pb {
-            p.finish_with_message(format!("Cached {}", reg.handle.cyan()));
+        if live.is_some_and(Live::is_shown) {
+            println!("   Cached {}", reg.handle.cyan());
         }
         return Ok(SyncedRegistry {
             registry: reg,
@@ -2888,7 +2784,7 @@ fn fetch_and_index(
     }
 
     if !is_local {
-        sync_pgp_keys_at_path(&target_dir, verbose, pb_ref)?;
+        sync_pgp_keys_at_path(&target_dir, verbose, step)?;
     }
 
     // A tree that is the one the local index was built from cannot change any
@@ -2956,9 +2852,8 @@ fn fetch_and_index(
 
             let db_path = db_root.join(format!("{}.db", reg.handle));
             {
-                if let Some(p) = pb_ref {
-                    p.set_message("Downloading pre-indexed DB...");
-                } else if verbose {
+                show(step, "downloading its index", 0);
+                if verbose {
                     println!("Downloading pre-indexed DB from {db_url}...");
                 }
                 if let Some(parent) = db_path.parent() {
@@ -2969,7 +2864,7 @@ fn fetch_and_index(
                 if install_util::download_file_with_progress(
                     &db_url,
                     &temp_db_path,
-                    pb_ref,
+                    step,
                     None
                 )
                 .is_ok()
@@ -3011,9 +2906,8 @@ fn fetch_and_index(
                 &target_dir,
                 db_root,
                 from,
-                m,
                 verbose,
-                pb_ref
+                step
             )
         };
         let valid_until = if db_downloaded {
@@ -3050,7 +2944,7 @@ fn fetch_and_index(
     }
 
     if let Ok(repo_config) = config::read_repo_config(&target_dir) {
-        if !is_local && pin_registry_keys(&mut reg, &repo_config, pb.as_ref()) {
+        if !is_local && pin_registry_keys(&mut reg, &repo_config, step) {
             reg_changed = true;
         }
         if repo_config.advisory_prefix != reg.advisory_prefix {
@@ -3068,12 +2962,12 @@ fn fetch_and_index(
             made,
             now_secs()
         ) {
-            say(&warning, m, pb.as_ref());
+            eprintln!("{warning}");
         }
     }
 
-    if let Some(p) = pb {
-        p.finish_with_message(format!("Synced {}", reg.handle.cyan()));
+    if live.is_some_and(Live::is_shown) {
+        println!("   Synced {}", reg.handle.cyan());
     }
 
     let news = before.map(|before| before.news(db_root, &reg.handle, from));
@@ -3223,11 +3117,11 @@ fn now_secs() -> i64 {
 pub fn pin_registry_keys(
     reg: &mut types::Registry,
     repo_config: &types::RepoConfig,
-    pb: Option<&ProgressBar>
+    step: Option<&Step>
 ) -> bool {
     let say = |message: String| {
-        if let Some(p) = pb {
-            p.println(message);
+        if let Some(step) = step {
+            step.note(message);
         } else {
             println!("{message}");
         }
@@ -3495,11 +3389,7 @@ pub fn run_local(
         .map(|(handle, url, _)| (handle.clone(), url.clone()))
         .collect();
 
-    let m = if verbose {
-        None
-    } else {
-        Some(MultiProgress::new())
-    };
+    let live = (!verbose).then(|| Live::new("Syncing", registries.len()));
 
     let results: Vec<((String, String), String)> = registries
         .into_par_iter()
@@ -3526,6 +3416,8 @@ pub fn run_local(
                 let target_dir = local_db_root.join(&handle);
 
                 let local_source = Path::new(&url).is_dir();
+                let step = live.as_ref().map(|live| live.step(&handle));
+                let step = step.as_ref();
                 // Forced, the registry is cloned next to the copy there is,
                 // which stays until that worked.
                 let clone_dir =
@@ -3553,14 +3445,9 @@ pub fn run_local(
                     // checking out the project's revision must not move the
                     // user's own checkout.
                     copy_local_registry(Path::new(&url), &target_dir)?;
-                } else if let Err(primary_error) = try_sync_at_path(
-                    &url,
-                    &clone_dir,
-                    check,
-                    verbose,
-                    m.as_ref(),
-                    None
-                ) {
+                } else if let Err(primary_error) =
+                    try_sync_at_path(&url, &clone_dir, check, verbose, step)
+                {
                     if !fallback {
                         return Err(primary_error);
                     }
@@ -3578,12 +3465,7 @@ pub fn run_local(
                     let mut last_error = primary_error;
                     for mirror in mirrors {
                         match try_sync_at_path(
-                            &mirror,
-                            &clone_dir,
-                            check,
-                            verbose,
-                            m.as_ref(),
-                            None
+                            &mirror, &clone_dir, check, verbose, step
                         ) {
                             Ok(()) => {
                                 synced = true;
@@ -3650,9 +3532,8 @@ pub fn run_local(
                     } else {
                         &IndexSource::Cache
                     },
-                    m.as_ref(),
                     verbose,
-                    None
+                    step
                 )?;
 
                 let resolved_hash = if frozen {
@@ -3669,10 +3550,15 @@ pub fn run_local(
 
                 Ok(((handle, url), resolved_hash))
             };
-            tell_registry(&name, sync)
+            let synced = tell_registry(&name, sync);
+            if let Some(live) = &live {
+                live.advance();
+            }
+            synced
         })
         .collect::<Result<Vec<_>>>()?;
 
+    drop(live);
     if !frozen {
         let mut lockfile = zoi_project::lockfile::read_zoi_lock()?;
         for ((handle, url), revision) in results {
@@ -3999,11 +3885,7 @@ pub fn sync_to_dir(
         "::".bold().blue(),
         db_root.display()
     );
-    let m = if verbose {
-        None
-    } else {
-        Some(MultiProgress::new())
-    };
+    let live = (!verbose).then(|| Live::new("Syncing", registries.len()));
     for RegistryToSync {
         registry,
         is_default,
@@ -4016,9 +3898,12 @@ pub fn sync_to_dir(
             verbose,
             fallback,
             false,
-            m.as_ref()
+            live.as_ref()
         )?
         .registry;
+        if let Some(live) = &live {
+            live.advance();
+        }
         let handle = synced.handle.clone();
         let tree = db_root.join(&handle);
         if tree.is_symlink() {
@@ -4042,6 +3927,7 @@ pub fn sync_to_dir(
             snapshot_sha512
         });
     }
+    drop(live);
     // Their journals are folded into the indexes, so the set is whole.
     db::close_cached_connections();
     offline_set::write_manifest(dir, &manifest)?;
@@ -4131,11 +4017,8 @@ pub fn run(
 
     if !registries_to_sync.is_empty() {
         println!("{} Syncing registries...", "::".bold().blue());
-        let m = if verbose {
-            None
-        } else {
-            Some(MultiProgress::new())
-        };
+        let live =
+            (!verbose).then(|| Live::new("Syncing", registries_to_sync.len()));
 
         let results: Vec<(String, bool, Result<SyncedRegistry>)> =
             registries_to_sync
@@ -4148,15 +4031,19 @@ pub fn run(
                         verbose,
                         fallback,
                         force,
-                        m.as_ref()
+                        live.as_ref()
                     )
                     .map(|synced| SyncedRegistry {
                         changed: synced.changed || entry.resolved,
                         ..synced
                     });
+                    if let Some(live) = &live {
+                        live.advance();
+                    }
                     (handle, entry.is_default, synced)
                 })
                 .collect();
+        drop(live);
 
         for (handle, is_default, result) in results {
             let (reg, changed) = match result {
@@ -4273,6 +4160,8 @@ mod tests {
 
     use std::path::Path;
 
+    use zoi_core::screen::Step;
+
     use super::{
         Acceptance, IndexSource, Listed, advisory_repo, concerns,
         index_is_current, keys_importable_before_verification, parse_hash_file,
@@ -4298,7 +4187,7 @@ mod tests {
     fn a_rewritten_registry_is_followed_but_never_back_in_time() {
         type Sync = fn(&str, &Path, Acceptance) -> anyhow::Result<()>;
         let syncs: [Sync; 2] = [run_quiet_git_at_path, |url, path, check| {
-            run_non_verbose_at_path(url, path, check, None, None)
+            run_non_verbose_at_path(url, path, check, &Step::unseen())
         }];
         let check = Acceptance {
             authorities: &[],
@@ -4394,7 +4283,6 @@ mod tests {
                 &tree,
                 &dir.path().join("db"),
                 &IndexSource::Cache,
-                None,
                 false,
                 None
             )
@@ -4445,7 +4333,6 @@ mod tests {
                 &tree,
                 &db_root,
                 &IndexSource::Cache,
-                None,
                 false,
                 None
             )

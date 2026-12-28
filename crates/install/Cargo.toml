@@ -34,7 +34,6 @@ glob.workspace = true
 regex.workspace = true
 colored.workspace = true
 dialoguer.workspace = true
-indicatif.workspace = true
 pubgrub.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true

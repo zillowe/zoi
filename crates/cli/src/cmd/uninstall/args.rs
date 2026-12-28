@@ -52,7 +52,11 @@ pub struct UninstallArgs {
 
     /// Emit machine-readable uninstall plan JSON
     #[arg(long, requires = "dry_run")]
-    pub plan_json: bool
+    pub plan_json: bool,
+
+    /// Print what is done to each package, also on a terminal
+    #[arg(long)]
+    pub verbose: bool
 }
 
 impl Runnable for UninstallArgs {
@@ -96,6 +100,9 @@ impl UninstallArgs {
         yes: bool,
         plugin_manager: Option<&PluginManager>
     ) -> anyhow::Result<()> {
+        if self.verbose {
+            zoi_core::screen::show_details();
+        }
         super::run(
             &self.packages,
             self.scope,

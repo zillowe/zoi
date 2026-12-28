@@ -3,11 +3,15 @@
 //! This crate provides the logic for executing package-specific and global
 //! hooks.
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::process::Command;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use zoi_core::process::outlive_terminal;
+use zoi_core::screen::Step;
 use zoi_core::types::{self, Hooks, PlatformOrStringVec};
 use zoi_core::utils;
 
@@ -36,22 +40,71 @@ pub enum HookType {
 struct Reporter<'a> {
     /// The package the hooks belong to, e.g. `bash` or `systemd:libs`.
     label: Option<&'a str>,
-    /// The progress bar to print above, if one is active.
-    pb: Option<&'a indicatif::ProgressBar>
+    /// What the live line shows of it, if there is one.
+    step: Option<&'a Step>
 }
 
 impl Reporter<'_> {
-    /// Prints a line above the progress bars, or plainly without them.
-    fn line(self, msg: &str) {
-        match self.pb {
-            Some(pb) => pb.println(msg),
+    /// Prints that a hook runs. The live line shows it too.
+    fn running(self, msg: &str) {
+        match self.step {
+            Some(step) => step.detail(msg),
+            None => println!("{msg}")
+        }
+    }
+
+    /// Prints what a hook that succeeded said, with `--verbose` on a
+    /// terminal: most of it is routine (enabled services, rebuilt caches).
+    fn said(self, label: &str, output: &std::process::Output) {
+        let print = |line: String| match self.step {
+            Some(step) => step.detail(line),
+            None if zoi_core::screen::shows_details() => eprintln!("{line}"),
+            None => {}
+        };
+        let (lines, left_out) = last_lines(output);
+        if left_out > 0 {
+            print(format!(
+                "{} {}: ({left_out} earlier lines are not shown)",
+                "::".bold().blue(),
+                label.cyan()
+            ));
+        }
+        for line in lines {
+            print(format!("{} {}: {line}", "::".bold().blue(), label.cyan()));
+        }
+    }
+
+    /// Prints what went wrong.
+    fn failed(self, msg: &str) {
+        match self.step {
+            Some(step) => step.note(msg),
             None => println!("{msg}")
         }
     }
 }
 
-/// The longest tail of a failed hook's output that is shown.
-const FAILED_OUTPUT_LINES: usize = 20;
+/// The longest tail of a hook's output that is shown.
+const OUTPUT_LINES: usize = 20;
+
+/// The last lines a hook printed, without colors and what moves the cursor,
+/// and how many were before them.
+fn last_lines(output: &std::process::Output) -> (Vec<String>, usize) {
+    let mut lines: Vec<String> = [&output.stdout, &output.stderr]
+        .into_iter()
+        .flat_map(|text| {
+            String::from_utf8_lossy(text)
+                .lines()
+                // What a line that is written again and again ended as.
+                .filter_map(|line| line.trim_end().rsplit('\r').next())
+                .map(zoi_core::screen::clean)
+                .collect::<Vec<_>>()
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let left_out = lines.len().saturating_sub(OUTPUT_LINES);
+    lines.drain(..left_out);
+    (lines, left_out)
+}
 
 /// Executes a list of shell commands within a specific scope.
 ///
@@ -61,9 +114,10 @@ const FAILED_OUTPUT_LINES: usize = 20;
 /// `/etc/shells` and systemd's ran the host's `systemd-sysusers`.
 ///
 /// With a package label (installs), one short line is printed per command and
-/// the hook's own output is captured, then shown only if it fails, so it
-/// cannot tangle with the progress bars. Without one, the old behaviour is
-/// kept: the command is echoed and its output streams through.
+/// the hook's own output is captured, so that it cannot tangle with the live
+/// line, and shown when it is over if the hook failed, or with `--verbose`.
+/// Without a label the command is echoed and its output streams through,
+/// unless a live line stands for the package: then it is captured too.
 fn execute_commands(
     commands: &[String],
     scope: types::Scope,
@@ -71,51 +125,52 @@ fn execute_commands(
     reporter: Reporter<'_>
 ) -> Result<()> {
     let scope_str = format!("{scope:?}").to_lowercase();
+    let condensed =
+        reporter.label.is_none() && zoi_core::screen::is_condensed();
+    let label = reporter.label.or(condensed.then_some("this package"));
     for cmd_str in commands {
-        let Some(label) = reporter.label else {
+        let Some(label) = label else {
             println!("> {}", cmd_str.cyan());
             let Some(mut command) = hook_command(cmd_str, &scope_str)? else {
                 continue;
             };
-            if !command.status()?.success() {
+            if !zoi_core::screen::status(&mut command)?.success() {
                 return Err(anyhow!("Hook command failed: {cmd_str}"));
             }
             continue;
         };
 
-        reporter.line(&format!(
-            "  {} running {hook_name} hook for {}",
-            "->".dimmed(),
-            label.cyan()
-        ));
+        if !condensed {
+            reporter.running(&format!(
+                "  {} running {hook_name} hook for {}",
+                "->".dimmed(),
+                label.cyan()
+            ));
+        }
         let Some(mut command) = hook_command(cmd_str, &scope_str)? else {
             continue;
         };
         let output = command.output()?;
         if output.status.success() {
+            reporter.said(label, &output);
             continue;
         }
 
-        let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        let lines: Vec<&str> = combined.lines().collect();
-        let tail = lines
-            .get(lines.len().saturating_sub(FAILED_OUTPUT_LINES)..)
-            .unwrap_or_default();
+        let (tail, _) = last_lines(&output);
         let mut report = format!(
             "{} {hook_name} hook for {} failed ({}):",
             "Error:".red().bold(),
             label.cyan(),
             output.status
         );
-        for line in tail {
+        for line in &tail {
             report.push_str("\n    ");
             report.push_str(line);
         }
         if tail.is_empty() {
             report.push_str(" no output");
         }
-        reporter.line(&report);
+        reporter.failed(&report);
         return Err(anyhow!("{hook_name} hook for '{label}' failed"));
     }
     Ok(())
@@ -197,14 +252,14 @@ pub fn run_hooks(
         scope,
         Reporter {
             label: None,
-            pb: None
+            step: None
         }
     )
 }
 
 /// Runs the specified type of hooks for `label` (e.g. `systemd:libs`),
-/// printing one short line per hook above `pb` and showing a hook's output
-/// only when it fails.
+/// telling `step` (or printing one short line per hook without one) and showing
+/// a hook's output when it fails, or with `--verbose`.
 ///
 /// # Errors
 ///
@@ -215,7 +270,7 @@ pub fn run_hooks_for(
     hook_type: HookType,
     scope: types::Scope,
     label: &str,
-    pb: Option<&indicatif::ProgressBar>
+    step: Option<&Step>
 ) -> Result<()> {
     run_hooks_inner(
         hooks,
@@ -223,7 +278,7 @@ pub fn run_hooks_for(
         scope,
         Reporter {
             label: Some(label),
-            pb
+            step
         }
     )
 }
@@ -298,6 +353,28 @@ mod tests {
         super::run_hooks(&hooks, hook, scope).expect("streaming");
         super::run_hooks_for(&hooks, hook, scope, "pkg", None)
             .expect("captured");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_hook_prints_becomes_whole_lines() {
+        let print = |script: &str| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", script])
+                .output()
+                .expect("sh runs");
+            super::last_lines(&output)
+        };
+        let (lines, left_out) = print(
+            "printf '\\033[31mred\\033[0m\\n\\n10%%\\r99%%\\r\\nno end'; \
+             printf 'a warning\\n' >&2"
+        );
+        assert_eq!(lines, ["red", "99%", "no end", "a warning"]);
+        assert_eq!(left_out, 0);
+        let (lines, left_out) = print("seq 25");
+        assert_eq!(lines.len(), super::OUTPUT_LINES);
+        assert_eq!(lines.first().map(String::as_str), Some("6"));
+        assert_eq!(left_out, 5);
     }
 
     #[test]

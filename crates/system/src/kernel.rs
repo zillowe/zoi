@@ -1819,9 +1819,10 @@ pub(crate) fn exit_code_in_root(
     let is_live_root = root == Path::new("/");
 
     if is_live_root {
-        let status = outlive_terminal(cmd).status().with_context(|| {
-            format!("Failed to run {}", cmd.get_program().to_string_lossy())
-        })?;
+        let status = zoi_core::screen::status(outlive_terminal(cmd))
+            .with_context(|| {
+                format!("Failed to run {}", cmd.get_program().to_string_lossy())
+            })?;
         return Ok(status.code());
     }
 
@@ -1858,8 +1859,8 @@ pub(crate) fn exit_code_in_root(
     } else {
         zoi_sandbox::wrap_command_in_root(root, &exe, &args, &env, &[], false)?
     };
-    let status =
-        outlive_terminal(&mut wrapped).status().with_context(|| {
+    let status = zoi_core::screen::status(outlive_terminal(&mut wrapped))
+        .with_context(|| {
             format!("Failed to run {program} in {}", root.display())
         })?;
     Ok(status.code())

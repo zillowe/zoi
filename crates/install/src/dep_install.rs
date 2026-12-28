@@ -5,9 +5,9 @@ use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 pub use zoi_core::dependency::Dependency;
+use zoi_core::screen::{Live, Stage};
 use zoi_core::{types, utils};
 use zoi_deps::MANAGERS;
 use zoi_resolver::{local, resolve};
@@ -44,7 +44,7 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
     all_optional: bool,
     processed_deps: &Mutex<HashSet<String, S>>,
     installed_deps: &mut Vec<String>,
-    m: Option<&MultiProgress>
+    live: Option<&Live>
 ) -> Result<()> {
     if dep.manager != "zoi" && zoi_core::sysroot::host_managers_denied() {
         return Err(anyhow!(
@@ -68,54 +68,29 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
         }
     }
 
-    let pb_style = ProgressStyle::default_bar()
-        .template(
-            "{spinner:.green} {msg:30.cyan} [{bar:40.cyan/blue}] {percent}%"
-        )?
-        .progress_chars("#>-");
-
-    let pb = if let Some(m_inner) = m {
-        let pb = m_inner.add(ProgressBar::new(100));
-        pb.set_style(pb_style);
-        let version_info = dep
-            .version_str
-            .as_ref()
-            .map_or("any".to_string(), std::clone::Clone::clone);
-        pb.set_message(format!(
-            "{}: {}:{}",
-            dep.manager, dep.package, version_info
-        ));
-        Some(pb)
-    } else {
-        let version_info = dep
-            .version_str
-            .as_ref()
-            .map_or("any".to_string(), std::clone::Clone::clone);
+    let step =
+        live.map(|live| live.step(&format!("{}:{}", dep.manager, dep.package)));
+    if step.is_none() {
         println!(
             "-> Checking dependency: {} (version: {}) via {}",
             dep.package.cyan(),
-            version_info.yellow(),
+            dep.version_str.as_deref().unwrap_or("any").yellow(),
             dep.manager.yellow()
         );
-        None
-    };
+    }
 
     installed_deps.push(dep_id.clone());
 
     if dep.manager == "zoi" {
-        let res = install_zoi_dependency(
+        return install_zoi_dependency(
             dep,
             parent_id,
             scope,
             yes,
             all_optional,
             processed_deps,
-            m
+            live
         );
-        if let Some(p) = pb {
-            p.finish();
-        }
-        return res;
     }
 
     if let Some(pm_commands) = MANAGERS.get(dep.manager) {
@@ -149,8 +124,8 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
                     dep.manager, dep.package
                 )
             };
-            if let Some(p) = pb {
-                p.println(format!("{}: {}", "Warning".yellow(), msg));
+            if let Some(step) = step {
+                step.note(format!("{}: {}", "Warning".yellow(), msg));
             } else {
                 println!("{}: {}", "Warning".yellow(), msg);
             }
@@ -161,28 +136,15 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
             let check_cmd =
                 check_cmd_template.replace("{package}", dep.package);
             if utils::run_shell_command_quietly(&check_cmd).is_ok() {
-                if let Some(p) = pb {
-                    p.set_message(format!(
-                        "{} (already installed)",
-                        dep.package
-                    ));
-                    p.finish();
-                } else {
+                if step.is_none() {
                     println!("Already installed. Skipping.");
                 }
                 return Ok(());
             }
         }
 
-        if let Some(p) = &pb {
-            p.set_position(20);
-        }
-
         // Every external manager installs from the network.
         if zoi_core::offline::is_offline() {
-            if let Some(p) = pb {
-                p.abandon();
-            }
             return Err(anyhow!(
                 "Cannot install dependency '{}:{}': Zoi is offline.",
                 dep.manager,
@@ -191,11 +153,7 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
         }
 
         if dep.manager == "aur" {
-            let res = install_aur_dependency(dep, yes);
-            if let Some(p) = pb {
-                p.finish();
-            }
-            return res;
+            return install_aur_dependency(dep, yes);
         }
 
         let package_with_version = if let Some(v) = &dep.version_str {
@@ -238,15 +196,10 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
             }
         }
 
-        if pb.is_none() {
+        if step.is_none() {
             println!("Running install command: {}", install_cmd.italic());
         }
-        let res = utils::run_shell_command(&install_cmd);
-        if let Some(p) = pb {
-            p.set_position(100);
-            p.finish();
-        }
-        res
+        utils::run_shell_command(&install_cmd)
     } else if dep.manager == "native" {
         let is_available = utils::command_exists(dep.package)
             || match dep.package {
@@ -255,10 +208,7 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
             };
 
         if is_available {
-            if let Some(p) = pb {
-                p.set_message(format!("{} (already available)", dep.package));
-                p.finish();
-            } else {
+            if step.is_none() {
                 println!(
                     "-> '{}' is already available in PATH. Skipping.",
                     dep.package.cyan()
@@ -279,14 +229,12 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
                     dep.package
                 )
             })?;
-        if pb.is_none() {
+        if step.is_none() {
             println!("-> Using native package manager: {}", pm.cyan());
         }
         let native_dep_str = format!("{}:{}", pm, dep.package);
         let native_dep = zoi_deps::parse_dependency_string(&native_dep_str)?;
-        if let Some(p) = pb {
-            p.finish_and_clear();
-        }
+        drop(step);
         install_dependency(
             &native_dep,
             parent_id,
@@ -295,7 +243,7 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
             all_optional,
             processed_deps,
             installed_deps,
-            m
+            live
         )
     } else {
         Err(anyhow!(
@@ -328,12 +276,13 @@ fn install_aur_dependency(dep: &Dependency, yes: bool) -> Result<()> {
     let repo_url = format!("https://aur.archlinux.org/{}.git", dep.package);
 
     println!("-> Cloning {}...", repo_url.cyan());
-    let clone_status = zoi_core::git::command()
-        .arg("clone")
-        .arg("--depth=1")
-        .arg(&repo_url)
-        .arg(temp_dir.path())
-        .status()?;
+    let clone_status = zoi_core::screen::status(
+        zoi_core::git::command()
+            .arg("clone")
+            .arg("--depth=1")
+            .arg(&repo_url)
+            .arg(temp_dir.path())
+    )?;
 
     if !clone_status.success() {
         return Err(anyhow!(
@@ -351,8 +300,9 @@ fn install_aur_dependency(dep: &Dependency, yes: bool) -> Result<()> {
         makepkg_cmd.arg("--noconfirm");
     }
 
-    let install_status =
-        zoi_core::process::outlive_hangup(&mut makepkg_cmd).status()?;
+    let install_status = zoi_core::screen::status(
+        zoi_core::process::outlive_hangup(&mut makepkg_cmd)
+    )?;
     if !install_status.success() {
         return Err(anyhow!("makepkg failed for {}", dep.package));
     }
@@ -496,7 +446,7 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
     yes: bool,
     all_optional: bool,
     _processed_deps: &Mutex<HashSet<String, S>>,
-    m: Option<&MultiProgress>
+    live: Option<&Live>
 ) -> Result<()> {
     let zoi_dep_name = if let Some(v) = &dep.version_str {
         format!("{}@{}", dep.package, v)
@@ -510,10 +460,12 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
     } else {
         None
     } {
-        println!(
-            "Zoi package '{}' is already installed (version {}). Skipping.",
-            dep.package, manifest.version
-        );
+        if !live.is_some_and(Live::is_condensed) {
+            println!(
+                "Zoi package '{}' is already installed (version {}). Skipping.",
+                dep.package, manifest.version
+            );
+        }
         if parent_id == FOR_BUILD {
             return Ok(());
         }
@@ -527,7 +479,9 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
         return Ok(());
     }
 
-    println!("Not installed. Proceeding with zoi installation...");
+    if !live.is_some_and(Live::is_condensed) {
+        println!("Not installed. Proceeding with zoi installation...");
+    }
     let _installing = enter_installation(dep.package)?;
 
     let (mut graph, _) = match crate::resolver::resolve_dependency_graph(
@@ -566,7 +520,7 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
         };
 
     // The package's own cycle guard is held above.
-    install_graph(&graph, &install_plan, yes, m, false, false).map(|_| ())
+    install_graph(&graph, &install_plan, yes, live, false, false).map(|_| ())
 }
 
 /// Installs the Zoi packages `deps` names, and everything they need, as one
@@ -575,9 +529,8 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
 /// installed one by one, as [`install_dependency`] does. Packages already
 /// installed are linked to `parent_id` as before.
 ///
-/// On a terminal, unless `verbose`, progress is shown as summary bars (the
-/// archives being downloaded, how many are ready, how many are installed)
-/// instead of a few lines per package; warnings and errors still show.
+/// On a terminal, unless `verbose`, a live line shows how far it is instead
+/// of a few lines per package; warnings and errors still show.
 ///
 /// # Errors
 ///
@@ -671,47 +624,17 @@ pub fn install_zoi_dependencies(
             .map(|_| ());
     }
     let started = std::time::Instant::now();
-    let multi = MultiProgress::new();
     let _quiet = crate::installer::quiet_progress(true);
-    let count =
-        install_graph(&graph, &install_plan, yes, Some(&multi), true, true)?;
+    let count = install_graph(&graph, &install_plan, yes, None, true, true)?;
     if count > 0 {
         println!(
             "{} Installed {count} package{} in {}",
             "::".bold().green(),
             if count == 1 { "" } else { "s" },
-            human_duration(started.elapsed())
+            utils::human_duration(started.elapsed())
         );
     }
     Ok(())
-}
-
-/// `duration` as people read it: `42s`, `6m 4s`, `1h 2m`.
-fn human_duration(duration: std::time::Duration) -> String {
-    let secs = duration.as_secs();
-    match (secs / 3600, secs % 3600 / 60, secs % 60) {
-        (0, 0, s) => format!("{s}s"),
-        (0, m, s) => format!("{m}m {s}s"),
-        (h, m, _) => format!("{h}h {m}m")
-    }
-}
-
-/// A bar counting `len` items, labelled `label`, for the summary view.
-fn summary_bar(
-    multi: &MultiProgress,
-    len: usize,
-    label: &str
-) -> Result<ProgressBar> {
-    let bar = multi.add(ProgressBar::new(u64::try_from(len).unwrap_or(0)));
-    bar.set_style(
-        ProgressStyle::default_bar()
-            .template(&format!(
-                "   [{{bar:30.cyan/blue}}] {{pos}}/{{len}} {label} \
-                 {{msg:.dim}}"
-            ))?
-            .progress_chars("=>-")
-    );
-    Ok(bar)
 }
 
 /// The `@repo/name[:sub]` of `node`, as dependency strings name it (and so
@@ -724,16 +647,17 @@ fn dependency_name(node: &InstallNode) -> String {
 }
 
 /// Installs the packages of `graph` that are not installed yet, following
-/// `install_plan`, and returns how many it installed. With `summary` (and a
-/// `m` to draw on), prints a heading per phase and shows summary bars;
-/// otherwise every package reports itself as it goes. With `guard_builds`,
-/// each package built from source holds the cycle guard while it builds
-/// (callers installing a single package hold it for that package already).
+/// `install_plan`, and returns how many it installed. With `summary`, prints
+/// what is done and shows how far it is in a live line; otherwise every
+/// package reports itself as it goes, or is a step of `live`. With
+/// `guard_builds`, each package built from source holds the cycle guard while
+/// it builds (callers installing a single package hold it for that package
+/// already).
 fn install_graph(
     graph: &crate::resolver::DependencyGraph,
     install_plan: &HashMap<String, InstallAction>,
     yes: bool,
-    m: Option<&MultiProgress>,
+    live: Option<&Live>,
     summary: bool,
     guard_builds: bool
 ) -> Result<usize> {
@@ -809,8 +733,7 @@ fn install_graph(
             matches!(action, InstallAction::DownloadAndInstall(_))
         })
         .count();
-    let summary = summary.then_some(m).flatten();
-    if summary.is_some() && !resolved.is_empty() {
+    if summary && !resolved.is_empty() {
         println!(
             "{} Downloading, verifying and installing {} package{}",
             "::".bold().blue(),
@@ -818,18 +741,9 @@ fn install_graph(
             if resolved.len() == 1 { "" } else { "s" }
         );
     }
-    let ready_bar = match summary {
-        Some(multi) if downloads > 0 => {
-            Some(summary_bar(multi, downloads, "archives ready")?)
-        }
-        _ => None
-    };
-    let install_bar = match summary {
-        Some(multi) if !resolved.is_empty() => {
-            Some(summary_bar(multi, resolved.len(), "installed")?)
-        }
-        _ => None
-    };
+    let own = (summary && !resolved.is_empty())
+        .then(|| Live::packages(resolved.len(), false));
+    let live = own.as_ref().or(live);
     let signed = std::sync::atomic::AtomicUsize::new(0);
 
     let order = graph.install_order();
@@ -868,17 +782,17 @@ fn install_graph(
                 return Ok(None);
             }
             let prepared = crate::installer::prepare_node(
-                node, action, m, None, false, false
+                node, action, live, None, false, false
             )?;
             if prepared.signature_verified {
                 signed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            if let Some(bar) = &ready_bar {
-                bar.inc(1);
-            }
             Ok(Some(prepared))
         },
         |prepared| {
+            if let Some(live) = live {
+                live.enter(Stage::Check);
+            }
             let prepared = prepared.iter().filter_map(|(id, prepared)| {
                 let (node, _) = resolved.get(*id)?;
                 Some((node, prepared.as_ref()?))
@@ -887,12 +801,9 @@ fn install_graph(
         },
         |id, prepared| {
             let (node, action) = entry(id)?;
-            if let Some(bar) = &install_bar {
-                bar.set_message(node.pkg.name.clone());
-            }
             if let Some(prepared) = prepared {
                 crate::installer::install_prepared_node(
-                    node, &prepared, m, yes, true, true, false
+                    node, &prepared, live, yes, true, true, false
                 )?;
             } else {
                 // Building it may need it again: a cycle (see
@@ -903,11 +814,8 @@ fn install_graph(
                     None
                 };
                 crate::installer::install_node(
-                    node, action, m, None, yes, true, true, false, false
+                    node, action, live, None, yes, true, true, false, false
                 )?;
-            }
-            if let Some(bar) = &install_bar {
-                bar.inc(1);
             }
             done.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -921,12 +829,10 @@ fn install_graph(
             .into_iter(),
         &installed
     );
+    drop(own);
     let installed_count = result.map_err(crate::pipeline::failures_to_error)?;
 
-    for bar in [ready_bar, install_bar].into_iter().flatten() {
-        bar.finish_and_clear();
-    }
-    if summary.is_some() && downloads > 0 {
+    if summary && downloads > 0 {
         let signed = signed.into_inner();
         let checks = if signed == downloads {
             "hash and signature".to_string()
@@ -944,11 +850,9 @@ fn install_graph(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use zoi_core::types;
 
-    use super::{human_duration, mark_for_build};
+    use super::mark_for_build;
     use crate::resolver::{DependencyGraph, InstallNode};
 
     /// What is installed only for a build is not recorded as asked for, so
@@ -989,12 +893,5 @@ mod tests {
         };
         assert_eq!(parent("cmake"), Some(super::FOR_BUILD));
         assert_eq!(parent("zlib"), Some("cmake"));
-    }
-
-    #[test]
-    fn durations_read_as_people_say_them() {
-        assert_eq!(human_duration(Duration::from_secs(42)), "42s");
-        assert_eq!(human_duration(Duration::from_secs(364)), "6m 4s");
-        assert_eq!(human_duration(Duration::from_mins(62)), "1h 2m");
     }
 }
