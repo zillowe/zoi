@@ -1322,8 +1322,9 @@ fn run_flatpak(shots: &mut Shots) {
 /// Renders what is about snaps.
 #[cfg(target_os = "linux")]
 fn run_snap(shots: &mut Shots) {
+    use zoi_software_center::model::Action;
     use zoi_software_center::snap::{
-        Confinement, Found, Known, Order, Sandbox
+        Confinement, Found, Known, Order, Sandbox, Trouble
     };
     use zoi_software_center::testing::snapd;
 
@@ -1454,6 +1455,15 @@ fn run_snap(shots: &mut Shots) {
             }
         });
     }
+    shots.shot("14d-failure-snap-busy", wide, move |c, window, cx| {
+        search(c, window, cx, "edit");
+        c.start(
+            Action::Snap(install("swift-edit", Confinement::Classic)),
+            cx
+        );
+        let busy = Trouble::Busy("install-snap".to_string());
+        c.finish(Err(busy.into()), cx);
+    });
     shots.shot("06c-installed-snap", wide, |c, window, cx| {
         c.learn_snaps(snapd::known(Sandbox::Little));
         c.go_top(View::Installed, window, cx);

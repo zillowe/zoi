@@ -2691,6 +2691,14 @@ impl SoftwareCenter {
             }
             Step::Refresh => self.check_again(cx),
             Step::Review => {
+                if let Action::Snap(order) = action {
+                    // What was agreed to was something else.
+                    let order = order.agree(snap::Confinement::Strict);
+                    let source = snap::source_of(order.name());
+                    let dialog = Dialog::Snap { source, order };
+                    self.open_dialog(dialog, window, cx);
+                    return;
+                }
                 if let Action::Flatpak(Order {
                     change: flatpak::Change::InstallBundle { bundle, .. },
                     ..

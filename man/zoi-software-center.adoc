@@ -201,7 +201,8 @@ Installing, updating and removing a snap ask for the administrator's password,
 which *snapd* does itself. All of them can be cancelled, a removal until it
 starts to delete files. *snapd* then undoes what it did, which can need the
 password too; without it, the change goes on. A change that began goes on when
-the window is closed.
+the window is closed. When another program or *snapd* itself is changing the
+same snap, the window says so and tries nothing by itself.
 
 Removing a snap also deletes its settings and files, of everybody who uses the
 computer. *snapd* saves a copy of those first and usually keeps it for 31 days;

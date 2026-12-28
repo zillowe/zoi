@@ -6,6 +6,26 @@ use zoi_core::types::Scope;
 
 use crate::flatpak::terms::Changed;
 use crate::model::{Action, Choices, Purpose, Task};
+use crate::snap::{Order, Trouble};
+
+/// The kind of problem that `trouble` with snapd is, and whether what was
+/// agreed to has changed.
+fn kind_of(trouble: &Trouble) -> (Option<Code>, bool) {
+    let code = match trouble {
+        Trouble::Offline => Code::Download,
+        Trouble::NotFound | Trouble::NoVersion => Code::NotFound,
+        Trouble::Dismissed | Trouble::Refused => Code::Permission,
+        Trouble::Busy(_) => Code::Busy,
+        Trouble::NoSpace | Trouble::NoCopy => Code::NoSpace,
+        Trouble::NotHere | Trouble::Unsure | Trouble::Lost => {
+            Code::NotInstalled
+        }
+        _ => Code::Failed
+    };
+    // The question before a removal is where the copy can be left out.
+    let asks_again = matches!(trouble, Trouble::Changed | Trouble::NoCopy);
+    (Some(code), asks_again)
+}
 
 /// What was tried, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,15 +209,18 @@ impl Failure {
         log: Vec<String>,
         tried: Tried
     ) -> Self {
+        let (code, outdated) = error
+            .downcast_ref::<Trouble>()
+            .map_or_else(|| (Code::of(error), error.is::<Changed>()), kind_of);
         Self {
             log,
-            code: Code::of(error),
+            code,
             files: Details::of(error)
                 .files
                 .into_iter()
                 .map(|file| file.path)
                 .collect(),
-            outdated: error.is::<Changed>(),
+            outdated,
             tried: Some(tried),
             ..Self::new(title, format!("{error:#}"))
         }
@@ -212,6 +235,14 @@ impl Failure {
     /// say what it is.
     #[must_use]
     pub fn about(&self) -> Option<&'static str> {
+        // What is known of snapd's is in plain words already.
+        if self
+            .tried
+            .as_ref()
+            .is_some_and(|tried| matches!(tried.action, Action::Snap(_)))
+        {
+            return None;
+        }
         let is_flatpaks = self
             .tried
             .as_ref()
@@ -351,6 +382,23 @@ impl Failure {
                 _ if self.outdated => vec![Step::Review],
                 Some(Code::NoSpace) => vec![Step::Space, Step::Again],
                 Some(Code::NotInstalled) => vec![Step::Installed],
+                _ => vec![Step::Again]
+            };
+        }
+        if let Action::Snap(order) = &tried.action {
+            return match self.code {
+                Some(Code::NoSpace) if self.outdated => {
+                    vec![Step::Review, Step::Space]
+                }
+                _ if self.outdated => vec![Step::Review],
+                Some(Code::NoSpace) => vec![Step::Space, Step::Again],
+                // There, or not: it is not known, or not what was thought.
+                Some(Code::NotInstalled) => vec![Step::Installed],
+                Some(Code::NotFound)
+                    if matches!(order, Order::Install { .. }) =>
+                {
+                    Vec::new()
+                }
                 _ => vec![Step::Again]
             };
         }
@@ -536,6 +584,48 @@ mod tests {
             let about = failure.about().expect("words");
             assert!(about.contains(words), "{about}");
         }
+    }
+
+    #[test]
+    fn a_snap_s_failures_lead_where_they_can_be_mended() {
+        let install = crate::snap::Order::Install {
+            name: "krita".to_string(),
+            agreed: crate::snap::Confinement::Strict
+        };
+        let remove = crate::snap::Order::Remove {
+            name: "krita".to_string(),
+            purge: false
+        };
+        let failed = |order: &crate::snap::Order, trouble: Trouble| {
+            Failure::of(
+                "Installing Krita did not work",
+                &trouble.into(),
+                Vec::new(),
+                Tried {
+                    action: Action::Snap(order.clone()),
+                    choices: Choices::default()
+                }
+            )
+        };
+        let busy = || Trouble::Busy("auto-refresh".to_string());
+        for (order, trouble, steps) in [
+            // Only the person tries it again, never the window.
+            (&install, busy(), vec![Step::Again]),
+            (&install, Trouble::Dismissed, vec![Step::Again]),
+            (&install, Trouble::Changed, vec![Step::Review]),
+            (&install, Trouble::NoSpace, vec![Step::Space, Step::Again]),
+            (&install, Trouble::NoVersion, Vec::new()),
+            (&install, Trouble::Unsure, vec![Step::Installed]),
+            (&remove, Trouble::NoCopy, vec![Step::Review, Step::Space])
+        ] {
+            let failure = failed(order, trouble.clone());
+            assert_eq!(failure.steps(&Around::default()), steps, "{trouble:?}");
+            // The words are plain already.
+            assert_eq!(failure.about(), None);
+        }
+        let said = failed(&install, busy()).said();
+        assert!(said.contains("updated already"), "{said}");
+        assert!(said.contains("Another program"), "{said}");
     }
 
     #[test]

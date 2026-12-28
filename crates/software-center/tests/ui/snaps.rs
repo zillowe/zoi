@@ -7,7 +7,7 @@ use gpui_kit::{SharedString, TestAppContext};
 use zoi_core::progress::{Cancel, Event, Line, Phase};
 use zoi_software_center::app::{Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::catalogue::Origin;
-use zoi_software_center::model::Action;
+use zoi_software_center::model::{Action, Choices};
 use zoi_software_center::pages::snap::PAUSE;
 use zoi_software_center::pages::sources;
 use zoi_software_center::process::Said;
@@ -580,4 +580,31 @@ fn cancelling_a_snap_says_that_it_was_undone(cx: &mut TestAppContext) {
     };
     assert!(title.ends_with("was cancelled"), "{title}");
     assert!(log.concat().contains("not installed"), "{log:?}");
+}
+
+#[gpui_kit::test]
+fn a_snap_that_became_classic_is_asked_about_again(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    use_snapd(&opened, cx, &snapd);
+    search(&opened, cx, "krita");
+    wait(cx);
+    opened.update(cx, |c, _, cx| {
+        let action = install("swift-edit", Confinement::Strict);
+        c.start_with(action, Choices::default(), cx);
+        c.finish(Err(Trouble::Changed.into()), cx);
+    });
+    opened.click(cx, "step-review");
+    assert!(is_there(&opened, cx, "snap-agree"));
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    // Another program at work is told of, and nothing is tried by itself.
+    opened.update(cx, |c, _, cx| {
+        c.close_dialog(cx);
+        c.start(install("krita", Confinement::Strict), cx);
+        let busy = Trouble::Busy("auto-refresh".to_string());
+        c.finish(Err(busy.into()), cx);
+    });
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    assert!(is_there(&opened, cx, "step-again"));
 }
