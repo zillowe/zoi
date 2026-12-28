@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use super::change::Mark;
 use super::protocol::Message;
 use super::terms::{Changed, is_agreed};
-use super::updates::is_same_build;
-use super::versions::{for_root, hold_of, is_wide};
+use super::updates::{is_held_by, is_same_build};
+use super::versions::{for_root, hold_of, is_commit, is_pattern, is_wide};
 use super::{
-    Change, Flatpak, Found, Installation, Known, Order, Ref, State, Terms
+    Change, Flatpak, Found, Installation, Known, Order, Ref, State, Terms,
+    is_name
 };
 use crate::process::{Cancelled, Said, Stopper, Way, run_command};
 
@@ -41,6 +42,25 @@ struct Note {
 }
 
 impl Note {
+    /// Whether it is one that is made here. The file can have been changed,
+    /// and what is in it is given to Flatpak, also as root.
+    fn is_valid(&self) -> bool {
+        let Some(reference) = Ref::parse(&self.reference) else {
+            return false;
+        };
+        let is_place = match self.place.strip_prefix("--installation=") {
+            Some(name) => is_name(name),
+            None => matches!(self.place.as_str(), "--user" | "--system")
+        };
+        reference.to_string() == self.reference
+            && is_place
+            && is_commit(&self.commit)
+            && !self.patterns.is_empty()
+            && self.patterns.iter().all(|one| {
+                is_pattern(one) && !is_wide(one) && is_held_by(one, &reference)
+            })
+    }
+
     /// Whether it is of `reference` in `place`.
     fn is_of(&self, reference: &str, place: &str) -> bool {
         self.reference == reference && self.place == place
@@ -77,13 +97,14 @@ impl Notes {
         Ok(lock.try_lock().is_ok().then_some(lock))
     }
 
-    /// What is noted.
+    /// What is noted, without what is no note of this program.
     fn read(&self) -> Result<Vec<Note>> {
         let text = match fs::read_to_string(&self.0) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             read => read
         };
-        text.map_err(anyhow::Error::from)
+        let mut all: Vec<Note> = text
+            .map_err(anyhow::Error::from)
             .and_then(|text| Ok(serde_json::from_str(&text)?))
             .with_context(|| {
                 format!(
@@ -91,7 +112,9 @@ impl Notes {
                      be read",
                     self.0.display()
                 )
-            })
+            })?;
+        all.retain(Note::is_valid);
+        Ok(all)
     }
 
     /// Notes `all`, for good: the power may go at once.
@@ -555,6 +578,62 @@ mod tests {
         let mut order = go(&paint(), Installation::System, &commit());
         order.terms.clear();
         assert!(super::going(&order).is_err());
+    }
+
+    #[test]
+    fn a_note_that_is_not_ours_is_dropped() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let notes = Notes::at(&dir.path().join("holds.json"));
+        let good = Note {
+            reference: paint().to_string(),
+            place: "--system".to_string(),
+            commit: commit(),
+            patterns: vec![
+                "org.example.Paint".to_string(),
+                paint().to_string(),
+            ],
+            was_held: true
+        };
+        let named = Note {
+            place: "--installation=games".to_string(),
+            ..good.clone()
+        };
+        let holds = |patterns: &[&str]| Note {
+            patterns: patterns.iter().map(ToString::to_string).collect(),
+            ..good.clone()
+        };
+        let at = |place: &str| Note {
+            place: place.to_string(),
+            ..good.clone()
+        };
+        let of = |reference: &str| Note {
+            reference: reference.to_string(),
+            ..good.clone()
+        };
+        let mut all = vec![
+            // It is a part of the command, and no option is one.
+            holds(&["--remove"]),
+            holds(&["org.example.Paint", "$(reboot)"]),
+            holds(&[]),
+            // These hold others, or not this one.
+            holds(&["org.example.*"]),
+            holds(&["org.example.Other"]),
+            at(""),
+            at("--reboot"),
+            at("--installation=--user"),
+            of("org.example.Paint"),
+            of("app/org.example.Paint/x86_64/--force"),
+            Note {
+                commit: "a1".to_string(),
+                ..good.clone()
+            },
+        ];
+        notes.write(&all).expect("written");
+        assert_eq!(notes.read().expect("notes"), []);
+        all.insert(4, good.clone());
+        all.push(named.clone());
+        notes.write(&all).expect("written");
+        assert_eq!(notes.read().expect("notes"), [good, named]);
     }
 
     /// Runs the script with a program that notes what it is asked, says `plan`
