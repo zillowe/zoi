@@ -2005,10 +2005,10 @@ pub fn transaction_touched_kernel(modified_files: &[String]) -> bool {
 
 /// Returns true when a transaction touched what goes into an initramfs
 /// besides the kernel: dracut and its configuration, firmware, the console
-/// keymap and locale, and Plymouth's splash (its themes and the chosen
-/// one). Each makes the kernel pipeline rebuild every initramfs, which is
-/// the only place they are rebuilt (see `ZOI_KERNEL_PIPELINE` in
-/// `zoi_hooks::global`).
+/// keymap and locale, Plymouth's splash (its themes and the chosen one) and
+/// Bootvine (the program, its units and its settings). Each makes the kernel
+/// pipeline rebuild every initramfs, which is the only place they are rebuilt
+/// (see `ZOI_KERNEL_PIPELINE` in `zoi_hooks::global`).
 pub fn transaction_touched_initramfs_inputs(modified_files: &[String]) -> bool {
     const INPUTS: &[&str] = &[
         "/usr/lib/dracut/",
@@ -2018,7 +2018,10 @@ pub fn transaction_touched_initramfs_inputs(modified_files: &[String]) -> bool {
         "/etc/locale.conf",
         "/usr/share/plymouth/themes/",
         "/usr/share/plymouth/plymouthd.defaults",
-        "/etc/plymouth/plymouthd.conf"
+        "/etc/plymouth/plymouthd.conf",
+        "/usr/bin/bootvine",
+        "/usr/lib/systemd/system/bootvine",
+        "/etc/bootvine.toml"
     ];
     modified_files.iter().any(|file| {
         let normalized = file.replace("${usrroot}", "");
@@ -3352,7 +3355,10 @@ mod tests {
             "/etc/plymouth/plymouthd.conf",
             "${usrroot}/etc/dracut.conf.d/50-zoios-luks-unlock.conf",
             "${usrroot}/usr/lib/firmware/amdgpu/x.bin.zst",
-            "/etc/vconsole.conf"
+            "/etc/vconsole.conf",
+            "${usrroot}/usr/bin/bootvine",
+            "${usrroot}/usr/lib/systemd/system/bootvine.service",
+            "/etc/bootvine.toml"
         ] {
             assert!(
                 transaction_touched_initramfs_inputs(&[file.to_string()]),
@@ -3363,6 +3369,15 @@ mod tests {
                                                          share/plymouth-extra/\
                                                          readme"
             .to_string()]));
+        for file in [
+            "${usrroot}/usr/share/doc/bootvine/usage.md",
+            "${usrroot}/usr/share/bash-completion/completions/bootvine"
+        ] {
+            assert!(
+                !transaction_touched_initramfs_inputs(&[file.to_string()]),
+                "{file}"
+            );
+        }
     }
 
     #[test]
