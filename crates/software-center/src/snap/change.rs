@@ -10,7 +10,8 @@ use zoi_core::progress::{Cancel, Event, Line, Phase};
 use zoi_core::types::Scope;
 
 use super::answers::{self, Doings};
-use super::{Confinement, Known, Place, Snap, Trouble, client, is_name};
+use super::rights::is_end;
+use super::{Confinement, Known, Link, Place, Snap, Trouble, client, is_name};
 use crate::model::Update;
 use crate::process::{Cancelled, Said, Stopper};
 
@@ -45,6 +46,15 @@ pub enum Order {
         name: String,
         /// Whether no copy of those is kept.
         purge: bool
+    },
+    /// Let one use something, or not any more.
+    Connect {
+        /// Its name.
+        name: String,
+        /// What, and what offers it.
+        link: Link,
+        /// Whether it may.
+        on: bool
     }
 }
 
@@ -55,7 +65,8 @@ impl Order {
         match self {
             Self::Install { name, .. }
             | Self::Update { name, .. }
-            | Self::Remove { name, .. } => name
+            | Self::Remove { name, .. }
+            | Self::Connect { name, .. } => name
         }
     }
 
@@ -77,7 +88,7 @@ impl Order {
             Self::Install { agreed, .. } | Self::Update { agreed, .. } => {
                 confinement == Confinement::Strict || *agreed == confinement
             }
-            Self::Remove { .. } => true
+            Self::Remove { .. } | Self::Connect { .. } => true
         }
     }
 
@@ -85,6 +96,14 @@ impl Order {
     #[must_use]
     pub fn arguments(&self) -> Vec<String> {
         let (command, option) = match self {
+            Self::Connect { name, link, on } => {
+                let does = if *on { "connect" } else { "disconnect" };
+                return vec![
+                    does.to_string(),
+                    format!("{name}:{}", link.plug),
+                    format!("{}:{}", link.from, link.slot),
+                ];
+            }
             Self::Install { agreed, .. } => ("install", option(*agreed)),
             Self::Update { agreed, .. } => ("refresh", option(*agreed)),
             Self::Remove { purge, .. } => ("remove", purge.then_some("--purge"))
@@ -103,10 +122,31 @@ impl Order {
         format!("snap {}", self.arguments().join(" "))
     }
 
+    /// Where snapd is asked for it, unless a name in it is none.
+    fn path(&self) -> Option<String> {
+        if !is_name(self.name()) {
+            return None;
+        }
+        match self {
+            Self::Connect { link, .. } => (is_name(&link.from)
+                && is_end(&link.plug)
+                && is_end(&link.slot))
+            .then(|| "/v2/interfaces".to_string()),
+            _ => Some(format!("/v2/snaps/{}", self.name()))
+        }
+    }
+
     /// What snapd is sent. A snap without a sandbox is refused by it unless
     /// that is allowed here, whatever the store said before.
     fn body(&self) -> Value {
         let (action, agreed) = match self {
+            Self::Connect { name, link, on } => {
+                return json!({
+                    "action": if *on { "connect" } else { "disconnect" },
+                    "plugs": [{"snap": name, "plug": link.plug}],
+                    "slots": [{"snap": link.from, "slot": link.slot}]
+                });
+            }
             Self::Install { agreed, .. } => ("install", agreed),
             Self::Update { agreed, .. } => ("refresh", agreed),
             Self::Remove { purge: true, .. } => {
@@ -118,6 +158,23 @@ impl Order {
             Confinement::Strict => json!({"action": action}),
             Confinement::Classic => json!({"action": action, "classic": true}),
             Confinement::Devmode => json!({"action": action, "devmode": true})
+        }
+    }
+
+    /// It in words, as it is being done to the snap that people know as
+    /// `title`.
+    #[must_use]
+    pub fn describe(&self, title: &str) -> String {
+        match self {
+            Self::Install { .. } => format!("Installing {title}"),
+            Self::Update { .. } => format!("Updating {title}"),
+            Self::Remove { .. } => format!("Removing {title}"),
+            Self::Connect { link, on: true, .. } => {
+                format!("Allowing {title}: {}", link.title())
+            }
+            Self::Connect { link, .. } => {
+                format!("Taking back from {title}: {}", link.title())
+            }
         }
     }
 
@@ -135,6 +192,10 @@ impl Order {
             Self::Remove { .. } => {
                 "Snap took back what it had done. It is still installed, with \
                  its settings and files."
+            }
+            Self::Connect { .. } => {
+                "Snap took back what it had done. It may use what it could \
+                 before."
             }
         }
     }
@@ -318,10 +379,7 @@ fn outcome(doings: &Doings, obeyed: bool) -> Result<()> {
 impl Place {
     /// Has snapd begin `order`; the ID of the change.
     fn begin(&self, order: &Order) -> Result<String, Trouble> {
-        if !is_name(order.name()) {
-            return Err(Trouble::NotFound);
-        }
-        let path = format!("/v2/snaps/{}", order.name());
+        let path = order.path().ok_or(Trouble::NotFound)?;
         let removes = matches!(order, Order::Remove { .. });
         client::post(&self.socket, &path, &order.body(), self.typing)
             .and_then(|id| id.ok_or(Trouble::Nonsense))

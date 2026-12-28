@@ -101,6 +101,8 @@ pub enum View {
     Rights(Option<Box<flatpak::Installed>>),
     /// The versions there are of something that Flatpak has installed.
     Versions(Box<flatpak::Installed>),
+    /// What there is to look after of an installed snap, by its name.
+    Snap(String),
     /// One of Flatpak's sources.
     Source {
         /// Its name.
@@ -1257,6 +1259,7 @@ impl SoftwareCenter {
         self.look_inside(cx);
         self.look_after(cx);
         self.look_at_snap(cx);
+        self.look_after_snap(cx);
         self.look_in_store(cx);
         cx.notify();
     }
@@ -2209,16 +2212,11 @@ impl SoftwareCenter {
             Action::Run(task) => task.title.clone(),
             Action::Flatpak(order) => self.describe_flatpak(&order.change),
             Action::Snap(order) => {
-                let does = match order {
-                    snap::Order::Install { .. } => "Installing",
-                    snap::Order::Update { .. } => "Updating",
-                    snap::Order::Remove { .. } => "Removing"
-                };
                 let source = snap::source_of(order.name());
                 let title = self
                     .software(&source)
                     .map_or_else(|| order.name(), |s| s.title.as_str());
-                format!("{does} {title}")
+                order.describe(title)
             }
         }
     }
@@ -2767,6 +2765,7 @@ impl SoftwareCenter {
         if changed {
             self.look_at_rights(cx);
             self.look_at_data(cx);
+            self.look_after_snap(cx);
         }
         self.leave_if_done(cx);
         cx.notify();

@@ -201,7 +201,9 @@ impl SoftwareCenter {
                     .and_then(|newer| newer.asks)
                     .unwrap_or(Confinement::Strict)
             ),
-            Order::Remove { .. } => Some(Confinement::Strict)
+            Order::Remove { .. } | Order::Connect { .. } => {
+                Some(Confinement::Strict)
+            }
         }
     }
 
@@ -328,6 +330,8 @@ impl SoftwareCenter {
             Order::Remove { name, purge } => {
                 Self::render_snap_remove(software, name, *purge, cx)
             }
+            // It is done at once: it is taken back as easily.
+            Order::Connect { .. } => None
         }
     }
 

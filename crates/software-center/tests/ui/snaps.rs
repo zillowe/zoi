@@ -12,7 +12,7 @@ use zoi_software_center::pages::snap::PAUSE;
 use zoi_software_center::pages::sources;
 use zoi_software_center::process::Said;
 use zoi_software_center::snap::{
-    Confinement, Found, Known, Order, Sandbox, Trouble
+    Confinement, Found, Known, Link, Order, Sandbox, Trouble
 };
 use zoi_software_center::testing;
 use zoi_software_center::testing::snapd::{self, Reply, Snapd};
@@ -607,4 +607,84 @@ fn a_snap_that_became_classic_is_asked_about_again(cx: &mut TestAppContext) {
     });
     assert_eq!(opened.actions(cx), [] as [Action; 0]);
     assert!(is_there(&opened, cx, "step-again"));
+}
+
+/// Opens the page about looking after the installed snap `name`, on `snapd`.
+fn look_after(
+    opened: &Opened,
+    cx: &mut TestAppContext,
+    snapd: &Snapd,
+    name: &str
+) {
+    use_snapd(opened, cx, snapd);
+    let view = View::Snap(name.to_string());
+    let details = View::Details(format!("snap:{name}"));
+    opened.update(cx, |c, _, cx| c.go(details, cx));
+    opened.click(cx, "snap-care");
+    assert_eq!(opened.view(cx), view);
+}
+
+#[gpui_kit::test]
+fn what_a_snap_may_use_is_switched(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "tune-box");
+    assert!(is_there(&opened, cx, "snap-rights"));
+    let microphone = "snap-right-audio-record-snapd-audio-record";
+    let files = "snap-right-home-snapd-home";
+    let order = |plug: &str, on| {
+        Action::Snap(Order::Connect {
+            name: "tune-box".to_string(),
+            link: Link {
+                plug: plug.to_string(),
+                interface: plug.to_string(),
+                from: "snapd".to_string(),
+                slot: plug.to_string()
+            },
+            on
+        })
+    };
+    opened.click(cx, microphone);
+    let allow = order("audio-record", true);
+    assert_eq!(opened.actions(cx), std::slice::from_ref(&allow));
+    // The rest waits until that is done.
+    opened.click(cx, files);
+    assert_eq!(opened.actions(cx), std::slice::from_ref(&allow));
+    let before = snapd.asked().len();
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+    // How it is now is asked for.
+    cx.run_until_parked();
+    assert!(snapd.asked().len() > before);
+    opened.click(cx, files);
+    assert_eq!(opened.actions(cx), [order("home", false)]);
+}
+
+#[gpui_kit::test]
+fn a_snap_without_a_sandbox_has_nothing_to_allow(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "old-tool");
+    assert!(!is_there(&opened, cx, "snap-rights"));
+    assert!(!is_there(&opened, cx, "snap-right-home-snapd-home"));
+}
+
+#[gpui_kit::test]
+fn rights_that_cannot_be_read_can_be_asked_for_again(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(|path| {
+        if path.starts_with("/v2/connections") {
+            Reply::Problem("", "no")
+        } else {
+            snapd::well(path)
+        }
+    });
+    look_after(&opened, cx, &snapd, "tune-box");
+    let asked = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        let asked = snapd.asked();
+        asked.iter().filter(|p| p.contains("connections")).count()
+    };
+    let before = asked(cx);
+    opened.click(cx, "rights-again");
+    assert_eq!(asked(cx), before + 1);
 }

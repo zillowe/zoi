@@ -209,6 +209,15 @@ computer. *snapd* saves a copy of those first and usually keeps it for 31 days;
 *snap saved* lists the copies and *snap restore* brings one back. *Do not keep a
 copy of those files* removes the snap without one (*snap remove --purge*).
 
+Since Zoi 1.43.0 *What it may use* on the page of an installed snap lists what it
+may use besides its own files, such as the home folder, the camera or the
+network, and changes it at once for everyone (*snap connect* and *snap
+disconnect*). *snapd* asks for the password. What was taken back stays so when the
+snap is updated. What nothing on the computer offers is listed too, without a
+switch. A classic or devmode snap has no such list, as it can do everything the
+user can. Where the sandbox is worth little, most of what is turned off is still
+possible, and the window says so.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

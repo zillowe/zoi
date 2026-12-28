@@ -290,7 +290,7 @@ fn is_channel(name: &str) -> bool {
 }
 
 /// `text` on one line that can be shown.
-fn line(text: &str) -> String {
+pub(super) fn line(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     plain(&words.join(" ")).chars().take(LINE).collect()
 }
@@ -536,7 +536,9 @@ pub(crate) fn snaps(
 }
 
 /// Those in the list `told` that make sense; `null` is an empty list.
-fn some<T: DeserializeOwned>(told: Value) -> serde_json::Result<Vec<T>> {
+pub(super) fn some<T: DeserializeOwned>(
+    told: Value
+) -> serde_json::Result<Vec<T>> {
     let all: Option<Vec<Value>> = serde_json::from_value(told)?;
     Ok(all
         .into_iter()

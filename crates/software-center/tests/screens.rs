@@ -1435,6 +1435,18 @@ fn run_snap(shots: &mut Shots) {
         };
         ask(c, window, cx, "snap:tune-box", order);
     });
+    for (name, sandbox, width) in [
+        ("02z-snap-care", Sandbox::Nearly, wide),
+        ("02z-snap-care-selinux", Sandbox::Little, wide),
+        ("02z-snap-care-narrow", Sandbox::Little, 880.)
+    ] {
+        shots.shot(name, width, move |c, _, cx| {
+            c.learn_snaps(snapd::known(sandbox));
+            c.snaps.care =
+                Some(("tune-box".to_string(), snapd::care("tune-box")));
+            c.go(View::Snap("tune-box".to_string()), cx);
+        });
+    }
     for (name, asks) in [
         ("07h-updates-snap", false),
         ("07i-update-snap-classic", true)

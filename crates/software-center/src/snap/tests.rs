@@ -822,3 +822,159 @@ fn a_test_version_is_told_apart() {
         );
     }
 }
+
+/// What the player may use, as `title: about` with whether it does.
+fn listed(rights: &[Right]) -> Vec<(String, Vec<bool>)> {
+    rights
+        .iter()
+        .flat_map(|right| {
+            let about = &right.about;
+            if right.ways.is_empty() {
+                return vec![(format!("{}: {about}", right.title()), vec![])];
+            }
+            right
+                .ways
+                .iter()
+                .map(|(link, on)| {
+                    (format!("{}: {about}", link.title()), vec![*on])
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn what_a_snap_may_use_is_told_in_words() {
+    let snapd = Snapd::new(snapd::well);
+    let care = snapd.place().care("tune-box");
+    assert_eq!(care, snapd::care("tune-box"));
+    let rights = care.rights.expect("the rights");
+    let shares = "Another snap shares them with it: themes.";
+    let themes = format!("Files of gtk-common-themes: {shares}");
+    let others = format!("Files of other-themes: {shares}");
+    let expected = [
+        (
+            "Your files: Read and change everything in your home folder but \
+             hidden files.",
+            vec![true]
+        ),
+        (
+            "Some hidden files of yours: Read ~/.tunes, ~/.config/tunes. Read \
+             and change ~/.tunes/db.",
+            vec![false]
+        ),
+        ("Microphone: Record without asking.", vec![false]),
+        (
+            "Network: The internet, and other computers at home.",
+            vec![true]
+        ),
+        ("Sound: Play sound.", vec![true]),
+        (
+            "party-lamp: Snap says: allows control over party lamps.",
+            vec![false]
+        ),
+        (themes.as_str(), vec![true]),
+        (others.as_str(), vec![false]),
+        // Nothing here has one.
+        ("Cameras: Use them without asking.", Vec::new())
+    ]
+    .map(|(words, on)| (words.to_string(), on));
+    assert_eq!(listed(&rights), expected);
+
+    // What they are for is only asked where it is not known here.
+    let old = snapd.place().care("old-tool").rights.expect("the rights");
+    assert_eq!(old.len(), 1);
+    let asked = snapd.asked();
+    assert_eq!(
+        asked,
+        [
+            "/v2/connections?select=all",
+            "/v2/interfaces?select=all",
+            "/v2/connections?select=all"
+        ]
+    );
+}
+
+#[test]
+fn rights_that_cannot_be_read_say_why() {
+    let of = |reply: Reply| {
+        let snapd = Snapd::new(move |path| {
+            if path.starts_with("/v2/interfaces") {
+                return Reply::Problem("", "no");
+            }
+            reply.clone()
+        });
+        snapd.place().care("tune-box").rights
+    };
+    assert_eq!(of(Reply::Result(json!("no"))), Err(Trouble::Nonsense));
+    assert_eq!(of(Reply::Result(json!({}))), Ok(Vec::new()));
+    assert_eq!(
+        of(Reply::Problem("", "no")),
+        Err(Trouble::Said("no".to_string()))
+    );
+    // Without snapd's words, one that is not known here is still listed.
+    let rights = of(Reply::Result(snapd::connections())).expect("the rights");
+    let lamp = rights.iter().find(|one| one.interface == "party-lamp");
+    assert_eq!(
+        lamp.map(|one| one.about.as_str()),
+        Some("Zoi does not know what this is.")
+    );
+}
+
+/// Where `snapd` was told to do something first, and what.
+fn told_to(snapd: &Snapd) -> (String, Value) {
+    let asked = snapd.asked();
+    let first = asked.iter().find_map(|one| {
+        let mut parts = one.strip_prefix("POST ")?.splitn(2, ' ');
+        Some((parts.next()?.to_string(), parts.next()?.to_string()))
+    });
+    let (path, body) = first.expect("something to do");
+    (path, serde_json::from_str(&body).expect("JSON"))
+}
+
+/// Letting the player use the slot `slot` of `from`, or not any more.
+fn connect(from: &str, slot: &str, on: bool) -> Order {
+    Order::Connect {
+        name: "tune-box".to_string(),
+        link: Link {
+            plug: "audio-record".to_string(),
+            interface: "audio-record".to_string(),
+            from: from.to_string(),
+            slot: slot.to_string()
+        },
+        on
+    }
+}
+
+#[test]
+fn a_right_is_given_and_taken_back() {
+    for (on, does) in [(true, "connect"), (false, "disconnect")] {
+        let order = connect("snapd", "audio-record", on);
+        let done = snapd::change("Done", "", &[]);
+        let snapd = Snapd::new(snapd::changing(vec![done]));
+        let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_ok(), "{result:?}");
+        let body = json!({
+            "action": does,
+            "plugs": [{"snap": "tune-box", "plug": "audio-record"}],
+            "slots": [{"snap": "snapd", "slot": "audio-record"}]
+        });
+        assert_eq!(told_to(&snapd), ("/v2/interfaces".to_string(), body));
+        assert_eq!(
+            order.command_line(),
+            format!("snap {does} tune-box:audio-record snapd:audio-record")
+        );
+    }
+    // Somebody else took it back by now.
+    let snapd = Snapd::new(|_| Reply::Problem("interfaces-unchanged", "no"));
+    let order = connect("snapd", "audio-record", false);
+    let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+    assert!(result.is_ok(), "{result:?}");
+    // Names that are none are not sent.
+    let snapd = Snapd::new(snapd::well);
+    for order in [connect("snapd", "a b", true), connect("..", "home", true)] {
+        let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_err());
+    }
+    assert_eq!(snapd.asked(), [] as [String; 0]);
+}

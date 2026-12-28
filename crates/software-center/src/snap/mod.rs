@@ -8,8 +8,10 @@
 //! window but a page that tells how to get it.
 
 pub mod answers;
+pub mod care;
 pub mod change;
 pub mod client;
+pub mod rights;
 pub mod sandbox;
 
 use std::collections::HashMap;
@@ -20,8 +22,10 @@ use std::time::{Duration, SystemTime};
 pub use self::answers::{
     Channel, Confinement, Here, Publisher, Snap, Standing, is_name
 };
+pub use self::care::Care;
 pub use self::change::{Newer, Order};
 pub use self::client::Trouble;
+pub use self::rights::{Link, Right};
 pub use self::sandbox::Sandbox;
 use crate::launch::is_ready;
 use crate::model::{Kind, Launch, Software};

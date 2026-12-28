@@ -2,6 +2,7 @@
 //! the Snap Store finds for a search, what a snap may do on this computer,
 //! and what to do where there is no snapd.
 
+mod care;
 mod change;
 
 use std::collections::HashMap;
@@ -23,7 +24,8 @@ use crate::app::{Load, PAGE, SoftwareCenter, View};
 use crate::catalogue::{Catalogue, Filter};
 use crate::model::{Origin, Software};
 use crate::snap::{
-    self, Found, Known, Newer, OLDEST, Place, Snap, Standing, System, Trouble
+    self, Care, Found, Known, Newer, OLDEST, Place, Snap, Standing, System,
+    Trouble
 };
 use crate::theme;
 use crate::widgets::{
@@ -104,7 +106,12 @@ pub struct Snaps {
     /// Whether the store is being asked for those.
     pub asking: bool,
     /// Why it could not be.
-    pub unasked: Option<String>
+    pub unasked: Option<String>,
+    /// The snap whose own page was opened last, and what there is to look
+    /// after of it.
+    pub care: Option<(String, Care)>,
+    /// How often that was asked: only the last counts.
+    cared: usize
 }
 
 impl Snaps {
@@ -229,6 +236,7 @@ impl SoftwareCenter {
                 this.learn_snaps(known);
                 this.look_for_newer_snaps(cx);
                 this.look_in_store(cx);
+                this.look_after_snap(cx);
                 cx.notify();
             });
         })
@@ -629,6 +637,9 @@ impl SoftwareCenter {
                     words.line,
                     words.warns
                 ))
+                .when(snap.is_here(), |c| {
+                    c.child(list(vec![Self::care_row(snap, cx)]))
+                })
                 .when(channels.len() > 1, |c| {
                     c.child(heading("Versions in the store", 18.).mt(px(12.)))
                         .child(list(channels))

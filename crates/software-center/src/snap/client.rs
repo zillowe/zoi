@@ -188,9 +188,9 @@ impl Problem {
             "insufficient-disk-space" => Trouble::NoSpace,
             "snap-needs-classic" | "snap-needs-devmode"
             | "snap-not-classic" => Trouble::Changed,
-            "snap-already-installed" | "snap-no-update-available" => {
-                Trouble::Already
-            }
+            "snap-already-installed"
+            | "snap-no-update-available"
+            | "interfaces-unchanged" => Trouble::Already,
             "snap-not-installed" => Trouble::NotHere,
             "snap-channel-not-available"
             | "snap-revision-not-available"

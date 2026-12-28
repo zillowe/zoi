@@ -14,7 +14,10 @@ use tempfile::TempDir;
 use crate::app::SoftwareCenter;
 use crate::model::Launch;
 use crate::pages::snap::Search;
-use crate::snap::{Found, Known, Newer, Place, Sandbox, Snap, System, answers};
+use crate::snap::{
+    Care, Found, Known, Newer, Place, Sandbox, Snap, System, Trouble, answers,
+    rights
+};
 
 /// How it answers a question.
 #[derive(Debug, Clone)]
@@ -203,6 +206,78 @@ pub fn find(center: &mut SoftwareCenter) {
     center.learn_store(Ok(snaps(json!([krita(), editor()]), false)));
 }
 
+/// The plugs and slots of what is installed: the player hears music from the
+/// home folder, but not the microphone, and could have files of either of two
+/// snaps.
+#[must_use]
+pub fn connections() -> Value {
+    let plug = |name: &str, interface: &str, attrs: Value, to: Value| {
+        json!({
+            "snap": "tune-box", "plug": name, "interface": interface,
+            "attrs": attrs, "connections": to
+        })
+    };
+    let slot = |snap: &str, name: &str, interface: &str, attrs: Value| {
+        json!({
+            "snap": snap, "slot": name, "interface": interface,
+            "attrs": attrs
+        })
+    };
+    let system = |name: &str| json!([{"snap": "snapd", "slot": name}]);
+    let none = || json!({});
+    json!({
+        "established": [],
+        "plugs": [
+            plug("home", "home", none(), system("home")),
+            plug("audio-record", "audio-record", none(), Value::Null),
+            plug("audio-playback", "audio-playback", none(),
+                 system("audio-playback")),
+            plug("dot-tunes", "personal-files",
+                 json!({"read": ["$HOME/.tunes", "$HOME/.config/tunes"],
+                        "write": ["$HOME/.tunes/db"]}), Value::Null),
+            plug("network", "network", none(), system("network")),
+            plug("themes", "content", json!({"content": "gtk-3-themes"}),
+                 json!([{"snap": "gtk-common-themes", "slot": "gtk-3-themes"}])),
+            plug("lamp", "party-lamp", none(), Value::Null),
+            plug("camera", "camera", none(), Value::Null),
+            {"snap": "old-tool", "plug": "home", "interface": "home"},
+            {"snap": "tune-box", "plug": "a b", "interface": "home"},
+            "nonsense"
+        ],
+        "slots": [
+            slot("snapd", "home", "home", none()),
+            slot("snapd", "network", "network", none()),
+            slot("snapd", "audio-record", "audio-record", none()),
+            slot("snapd", "audio-playback", "audio-playback", none()),
+            slot("snapd", "personal-files", "personal-files", none()),
+            slot("snapd", "party-lamp", "party-lamp", none()),
+            slot("gtk-common-themes", "gtk-3-themes", "content", none()),
+            slot("other-themes", "all", "content",
+                 json!({"content": "gtk-3-themes"})),
+            slot("core24", "libraries", "content", none())
+        ]
+    })
+}
+
+/// What it says the interfaces are for.
+#[must_use]
+pub fn interfaces() -> Value {
+    json!([
+        {"name": "home", "summary": "allows access to non-hidden files"},
+        {"name": "party-lamp", "summary": "allows control over party lamps"}
+    ])
+}
+
+/// What there is to look after of the installed snap `name`.
+#[must_use]
+pub fn care(name: &str) -> Care {
+    let says = rights::summaries(interfaces()).unwrap_or_default();
+    Care {
+        rights: rights::rights(connections(), &says, name)
+            .map_err(|_| Trouble::Nonsense)
+    }
+}
+
 /// The newer versions of what is installed: the player's, and one of the tool
 /// that wants to run without a sandbox.
 #[must_use]
@@ -269,7 +344,7 @@ pub fn change(
 pub fn changing(steps: Vec<Value>) -> impl Fn(&str) -> Reply + Send + Sync {
     let at = AtomicUsize::new(0);
     move |path| {
-        if path.starts_with("POST /v2/snaps/") {
+        if path.starts_with("POST ") && !path.contains("/v2/changes/") {
             return Reply::Change("7");
         }
         if path != "/v2/changes/7" {
@@ -288,6 +363,8 @@ pub fn well(path: &str) -> Reply {
         "/v2/system-info" => system("2.78", false),
         "/v2/snaps" => installed(),
         "/v2/changes?select=in-progress" => json!([]),
+        "/v2/connections?select=all" => connections(),
+        "/v2/interfaces?select=all" => interfaces(),
         "/v2/find?select=refresh" => newer(),
         "/v2/find?name=swift-edit" => json!([editor()]),
         "/v2/find?name=krita" => json!([krita()]),
