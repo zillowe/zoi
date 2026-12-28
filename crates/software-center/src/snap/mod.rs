@@ -8,6 +8,7 @@
 //! window but a page that tells how to get it.
 
 pub mod answers;
+pub mod change;
 pub mod client;
 pub mod sandbox;
 
@@ -19,6 +20,7 @@ use std::time::{Duration, SystemTime};
 pub use self::answers::{
     Channel, Confinement, Here, Publisher, Snap, Standing, is_name
 };
+pub use self::change::Order;
 pub use self::client::Trouble;
 pub use self::sandbox::Sandbox;
 use crate::launch::is_ready;
@@ -42,6 +44,17 @@ const SOON: Duration = Duration::from_secs(10);
 /// How long it may take to ask the store: it tries for 38 seconds.
 const LATER: Duration = Duration::from_secs(45);
 
+/// How long it may take until a change begins: the password is typed first,
+/// and the store is asked.
+const TYPING: Duration = Duration::from_secs(600);
+
+/// How often it is asked how far a change is.
+const PAUSE: Duration = Duration::from_millis(400);
+
+/// How long snapd may be silent during a change. It starts anew when it
+/// updates itself, or installs itself as a snap.
+const SILENCE: Duration = Duration::from_secs(120);
+
 /// How many characters of what is searched for the store is sent.
 const LONGEST: usize = 100;
 
@@ -59,7 +72,13 @@ pub struct Place {
     /// How long it may take for what it knows itself.
     pub soon: Duration,
     /// How long it may take to ask the store.
-    pub later: Duration
+    pub later: Duration,
+    /// How long it may take until a change begins.
+    pub typing: Duration,
+    /// How long it is not asked how far a change is.
+    pub pause: Duration,
+    /// How long it may be silent during a change.
+    pub silence: Duration
 }
 
 impl Default for Place {
@@ -72,7 +91,10 @@ impl Default for Place {
             changes: PathBuf::from("/var/lib/snapd/sequence"),
             rules: PathBuf::from("/etc/apparmor.d/abi/5.0"),
             soon: SOON,
-            later: LATER
+            later: LATER,
+            typing: TYPING,
+            pause: PAUSE,
+            silence: SILENCE
         }
     }
 }
@@ -400,6 +422,15 @@ impl Snap {
     #[must_use]
     pub fn is_here(&self) -> bool {
         self.here.is_some()
+    }
+
+    /// Whether the version on offer is a finished one: others have to be
+    /// asked for in a terminal.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.channel
+            .as_ref()
+            .is_none_or(|name| name.split('/').any(|part| part == "stable"))
     }
 
     /// What starts it, when it is installed and has something to start.

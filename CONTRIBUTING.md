@@ -226,6 +226,12 @@ it, not with every commit. The tests use a made-up helper; with
 `ZOI_REAL_FLATPAK=1`, as in CI, `--test flatpak` uses the real one on a remote
 of its own, in a directory of its own.
 
+For snaps it needs nothing of the sort: it talks to snapd over its socket
+(`src/snap/client.rs`). The tests use a made-up snapd that listens on a socket in
+a temporary directory (`src/testing/snapd.rs`), says what a test tells it to, and
+notes what it was asked and told to do. No test talks to a real snapd or to the
+Snap Store.
+
 Building GPUI takes a lot of memory: avoid running another large cargo build
 at the same time.
 

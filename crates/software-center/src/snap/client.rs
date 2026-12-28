@@ -1,6 +1,6 @@
 //! Asks snapd, the service that looks after snaps, over its socket: HTTP with
-//! JSON, as its own command does. Only questions that anybody may ask are
-//! asked here, and nothing is changed.
+//! JSON, as its own command does. Anybody may ask it questions. Before it
+//! changes something, it has the desktop ask for the password.
 
 use std::fmt;
 use std::io::{self, Read as _};
@@ -39,6 +39,32 @@ pub enum Trouble {
     NotFound,
     /// The store cannot look for these words.
     BadWords,
+    /// The password was not given.
+    Dismissed,
+    /// The user may not do this.
+    Refused,
+    /// Something else is done with the snap, of this kind.
+    Busy(String),
+    /// The disk is full.
+    NoSpace,
+    /// The disk has no room for the copy that is made before a removal.
+    NoCopy,
+    /// It wants to do more than what was agreed to, or less.
+    Changed,
+    /// Nothing is left to do.
+    Already,
+    /// It is not installed.
+    NotHere,
+    /// There is no version of it for this computer.
+    NoVersion,
+    /// It cannot be updated while it runs.
+    Running,
+    /// Nobody knows whether snapd does it.
+    Unsure,
+    /// snapd stopped answering while it did it.
+    Lost,
+    /// Somebody else cancelled it.
+    Undone,
     /// Something else, in snapd's words.
     Said(String)
 }
@@ -46,16 +72,70 @@ pub enum Trouble {
 impl fmt::Display for Trouble {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Off => "Its service is not running.",
-            Self::Slow => "There was no answer in time.",
-            Self::Nonsense => "Its answer could not be read.",
+            Self::Off => "Snap's service is not running.",
+            Self::Slow => "Snap did not answer in time.",
+            Self::Nonsense => "Snap's answer could not be read.",
             Self::Offline => {
                 "The Snap Store cannot be reached. Check your connection."
             }
             Self::NotFound => "The Snap Store does not have this snap.",
             Self::BadWords => "The Snap Store cannot look for this.",
+            Self::Dismissed => {
+                "The password was not given, so nothing was changed."
+            }
+            Self::Refused => "You may not change this.",
+            Self::Busy(kind) => {
+                return write!(
+                    f,
+                    "It is being {} already. Another program began that, or \
+                     Snap itself. Wait until that is done, then try again.",
+                    doing(kind)
+                );
+            }
+            Self::NoSpace => "There is not enough space on the disk.",
+            Self::NoCopy => {
+                "Snap keeps a copy of the settings and files of what it \
+                 removes, and there is not enough space for that. Free some \
+                 space, or remove it without a copy."
+            }
+            Self::Changed => {
+                "What it may do on this computer is not what you agreed to any \
+                 more. Nothing was changed."
+            }
+            Self::Already => "There is nothing left to do.",
+            Self::NotHere => "It is not installed any more.",
+            Self::NoVersion => {
+                "The Snap Store has no finished version of it for this \
+                 computer."
+            }
+            Self::Running => {
+                "It is running. Close it, then try again: Snap does not update \
+                 what is in use."
+            }
+            Self::Unsure => {
+                "Snap did not say whether it began. It may still do it: look \
+                 at what is installed in some minutes, before you try again."
+            }
+            Self::Lost => {
+                "Snap stopped answering while it did this. It may still finish \
+                 it: look at what is installed in some minutes."
+            }
+            Self::Undone => {
+                "It was cancelled outside of this window. Everything is as it \
+                 was before."
+            }
             Self::Said(words) => words
         })
+    }
+}
+
+/// What is done to a snap in a change of this `kind`.
+fn doing(kind: &str) -> &'static str {
+    match kind {
+        "install-snap" => "installed",
+        "refresh-snap" | "auto-refresh" => "updated",
+        "remove-snap" => "removed",
+        _ => "changed"
     }
 }
 
@@ -69,7 +149,9 @@ struct Envelope {
     kind: String,
     /// The answer itself.
     #[serde(default)]
-    result: Value
+    result: Value,
+    /// The ID of the change that began, when one did.
+    change: Option<String>
 }
 
 /// What went wrong, as snapd tells it.
@@ -80,7 +162,10 @@ struct Problem {
     message: String,
     /// For programs. Many have none.
     #[serde(default)]
-    kind: String
+    kind: String,
+    /// More about it.
+    #[serde(default)]
+    value: Value
 }
 
 impl Problem {
@@ -90,16 +175,48 @@ impl Problem {
             "network-timeout" | "dns-failure" => Trouble::Offline,
             "snap-not-found" => Trouble::NotFound,
             "bad-query" => Trouble::BadWords,
-            _ => {
-                let words: String =
-                    plain(&self.message).chars().take(MAX_WORDS).collect();
-                if words.trim().is_empty() {
-                    Trouble::Nonsense
-                } else {
-                    Trouble::Said(words)
-                }
+            "auth-cancelled" => Trouble::Dismissed,
+            "login-required" => Trouble::Refused,
+            "snap-change-conflict" => {
+                let kind = self.value.get("change-kind");
+                Trouble::Busy(
+                    kind.and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                )
             }
+            "insufficient-disk-space" => Trouble::NoSpace,
+            "snap-needs-classic" | "snap-needs-devmode"
+            | "snap-not-classic" => Trouble::Changed,
+            "snap-already-installed" | "snap-no-update-available" => {
+                Trouble::Already
+            }
+            "snap-not-installed" => Trouble::NotHere,
+            "snap-channel-not-available"
+            | "snap-revision-not-available"
+            | "snap-architecture-not-available" => Trouble::NoVersion,
+            _ => in_words(&self.message)
         }
+    }
+}
+
+/// What snapd means where it only says it in `words`, for people.
+pub(super) fn in_words(words: &str) -> Trouble {
+    let is_one = |parts: &[&str]| parts.iter().any(|p| words.contains(p));
+    if is_one(&["has running apps", "has running hooks"]) {
+        return Trouble::Running;
+    }
+    if is_one(&["no space left on device"]) {
+        return Trouble::NoSpace;
+    }
+    if is_one(&["no such host", "network is unreachable", "i/o timeout"]) {
+        return Trouble::Offline;
+    }
+    let words: String = plain(words).chars().take(MAX_WORDS).collect();
+    if words.trim().is_empty() {
+        Trouble::Nonsense
+    } else {
+        Trouble::Said(words)
     }
 }
 
@@ -162,14 +279,15 @@ fn read(mut response: Response, until: Instant) -> Result<Vec<u8>, Trouble> {
     }
 }
 
-/// What snapd behind `socket` answers to `path` (`/v2/snaps`) with `query`,
-/// within `patience`.
-pub(super) fn get(
+/// Asks snapd behind `socket` for `path` with `query`, or has it do what
+/// `body` says, within `patience`.
+fn ask(
     socket: &Path,
     path: &str,
     query: &[(&str, &str)],
+    body: Option<&Value>,
     patience: Duration
-) -> Result<Value, Trouble> {
+) -> Result<Envelope, Trouble> {
     let until = Instant::now() + patience;
     // The host is only there for the form: the socket is where it goes.
     let mut url = Url::parse("http://localhost")
@@ -179,15 +297,56 @@ pub(super) fn get(
         url.query_pairs_mut().extend_pairs(query);
     }
     let response = connection(socket)
-        .and_then(|client| client.get(url).timeout(patience).send())
+        .and_then(|client| {
+            match body {
+                Some(body) => client
+                    .post(url)
+                    // The desktop asks for the password.
+                    .header("X-Allow-Interaction", "true")
+                    .header("Content-Type", "application/json")
+                    .body(body.to_string()),
+                None => client.get(url)
+            }
+            .timeout(patience)
+            .send()
+        })
         .map_err(|e| failed(&e))?;
     let bytes = read(response, until)?;
     let envelope: Envelope =
         serde_json::from_slice(&bytes).map_err(|_| Trouble::Nonsense)?;
     match envelope.kind.as_str() {
-        "sync" => Ok(envelope.result),
+        "sync" | "async" => Ok(envelope),
         "error" => Err(serde_json::from_value::<Problem>(envelope.result)
             .map_or(Trouble::Nonsense, Problem::trouble)),
         _ => Err(Trouble::Nonsense)
     }
+}
+
+/// What snapd behind `socket` answers to `path` (`/v2/snaps`) with `query`,
+/// within `patience`.
+pub(super) fn get(
+    socket: &Path,
+    path: &str,
+    query: &[(&str, &str)],
+    patience: Duration
+) -> Result<Value, Trouble> {
+    ask(socket, path, query, None, patience).map(|answer| answer.result)
+}
+
+/// Has snapd behind `socket` do what `body` says at `path`, within
+/// `patience`: that includes the time in which the password is typed. The ID
+/// of the change that began, if one did.
+pub(super) fn post(
+    socket: &Path,
+    path: &str,
+    body: &Value,
+    patience: Duration
+) -> Result<Option<String>, Trouble> {
+    let answer = ask(socket, path, &[], Some(body), patience)?;
+    // It becomes a part of a path.
+    let is_id = |id: &String| {
+        (1..=20).contains(&id.len())
+            && id.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    Ok(answer.change.filter(is_id))
 }

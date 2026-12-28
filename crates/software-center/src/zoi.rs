@@ -1628,7 +1628,7 @@ fn ask_first(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(line),
-        Said::Progress(_) => say(said)
+        Said::Progress(_) | Said::GoesOn => say(said)
     });
     let heard = heard.into_inner().unwrap_or_else(PoisonError::into_inner);
     match result {

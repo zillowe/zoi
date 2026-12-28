@@ -443,7 +443,8 @@ impl Watch {
                     phase: Phase::Download | Phase::Verify | Phase::Change,
                     ..
                 }
-            )
+            ),
+            Said::GoesOn => false
         };
         match (heard.hearing, said) {
             (Hearing::Warning, _) if goes_on => {

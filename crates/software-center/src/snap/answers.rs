@@ -135,6 +135,8 @@ pub struct Snap {
     pub download: Option<u64>,
     /// Bytes on disk, if known.
     pub size: Option<u64>,
+    /// The channel of the version on offer, where the store said it.
+    pub channel: Option<String>,
     /// What can be chosen, where the store said it.
     pub channels: Vec<Channel>,
     /// How it is installed, if it is.
@@ -191,6 +193,8 @@ struct Told {
     /// Whether it was installed for testing.
     #[serde(default)]
     devmode: bool,
+    /// The channel the version is in.
+    channel: Option<String>,
     /// The channel it is followed in.
     tracking_channel: Option<String>,
     /// What can be chosen.
@@ -506,6 +510,7 @@ impl Told {
             categories,
             download: bytes(self.download_size),
             size: bytes(self.installed_size),
+            channel: self.channel.filter(|name| is_channel(name)),
             channels: channels(
                 self.channels.unwrap_or_default(),
                 &self.tracks.unwrap_or_default()
@@ -575,4 +580,81 @@ struct Doing {
 /// Whether snapd is still setting itself up, by what it is doing.
 pub(super) fn is_starting(told: Value) -> serde_json::Result<bool> {
     Ok(some(told)?.iter().any(|one: &Doing| one.kind == "seed"))
+}
+
+/// Something that snapd does or did, in steps.
+#[derive(Debug, Deserialize)]
+pub(super) struct Doings {
+    /// How it is as a whole (`Doing`).
+    #[serde(default)]
+    pub(super) status: String,
+    /// Whether it ended.
+    #[serde(default)]
+    pub(super) ready: bool,
+    /// Why it failed.
+    #[serde(default)]
+    pub(super) err: String,
+    /// Its steps, in order.
+    #[serde(default)]
+    pub(super) tasks: Vec<Does>
+}
+
+/// One of the steps.
+#[derive(Debug, Deserialize)]
+pub(super) struct Does {
+    /// What sort of step (`download-snap`).
+    #[serde(default)]
+    pub(super) kind: String,
+    /// What it does, for people.
+    #[serde(default)]
+    summary: String,
+    /// How it is.
+    #[serde(default)]
+    pub(super) status: String,
+    /// How far it is.
+    progress: Option<HowFar>
+}
+
+/// How far a step is.
+#[derive(Debug, Deserialize)]
+struct HowFar {
+    /// How much is done: bytes, for a download.
+    #[serde(default)]
+    done: i64,
+    /// Of how much.
+    #[serde(default)]
+    total: i64
+}
+
+impl Does {
+    /// What it does, on one line.
+    pub(super) fn line(&self) -> String {
+        line(&self.summary)
+    }
+
+    /// Whether it downloads something.
+    pub(super) fn downloads(&self) -> bool {
+        self.kind.starts_with("download-")
+    }
+
+    /// Whether it was begun.
+    pub(super) fn is_begun(&self) -> bool {
+        self.status != "Do" && self.status != "Hold"
+    }
+
+    /// How much of it is done, in thousandths.
+    pub(super) fn thousandths(&self) -> u64 {
+        if self.status == "Done" {
+            return 1000;
+        }
+        let Some(far) = self.progress.as_ref().filter(|far| far.total > 1)
+        else {
+            return 0;
+        };
+        let done = u64::try_from(far.done).unwrap_or_default();
+        let total = u64::try_from(far.total).unwrap_or(1);
+        done.saturating_mul(1000)
+            .checked_div(total)
+            .map_or(0, |n| n.min(1000))
+    }
 }

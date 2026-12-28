@@ -51,7 +51,9 @@ pub enum Said {
     /// A line for people.
     Line(String),
     /// What it is doing.
-    Progress(progress::Line)
+    Progress(progress::Line),
+    /// It was to be cancelled, but goes on.
+    GoesOn
 }
 
 /// The error of a command that was cancelled: no package is changed.
@@ -129,6 +131,11 @@ impl Stopper {
         let mut state = self.lock();
         state.asked = true;
         state.tell();
+    }
+
+    /// Forgets that it was asked to stop: what runs goes on.
+    pub(crate) fn take_back(&self) {
+        self.lock().asked = false;
     }
 
     /// Whether it was asked to stop.

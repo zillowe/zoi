@@ -364,7 +364,8 @@ impl Job {
     pub fn hear(&mut self, said: Said) {
         match said {
             Said::Line(line) => self.log.push(line),
-            Said::Progress(line) => self.note(&line)
+            Said::Progress(line) => self.note(&line),
+            Said::GoesOn => self.progress.cancelled = false
         }
     }
 

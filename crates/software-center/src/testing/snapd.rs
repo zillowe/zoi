@@ -1,9 +1,10 @@
 //! A made-up snapd: a socket in a temporary directory that answers as snapd
 //! does, as told, and notes what it was asked. It changes nothing.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -24,6 +25,10 @@ pub enum Reply {
     Pieces(Value),
     /// With a problem: its kind and its words.
     Problem(&'static str, &'static str),
+    /// With a problem: all it says of it.
+    Trouble(Value),
+    /// That it began the change with this ID.
+    Change(&'static str),
     /// With exactly these bytes.
     Raw(Vec<u8>),
     /// With a body that never ends, as fast as it is read.
@@ -38,7 +43,8 @@ pub enum Reply {
 pub struct Snapd {
     /// Where its files are.
     dir: TempDir,
-    /// The questions it was asked, as `/v2/find?q=krita`.
+    /// The questions it was asked, as `/v2/find?q=krita`, and what it was to
+    /// do, as `POST /v2/snaps/krita {"action":"install"}`.
     asked: Arc<Mutex<Vec<String>>>
 }
 
@@ -197,6 +203,48 @@ pub fn find(center: &mut SoftwareCenter) {
     center.learn_store(Ok(snaps(json!([krita(), editor()]), false)));
 }
 
+/// A change with this `status` and `err` whose steps are `tasks`: each has
+/// its kind, its status, and how much of it is done of how much.
+#[must_use]
+pub fn change(
+    status: &str,
+    err: &str,
+    tasks: &[(&str, &str, i64, i64)]
+) -> Value {
+    let tasks: Vec<Value> = tasks
+        .iter()
+        .map(|(kind, status, done, total)| {
+            json!({
+                "id": "1", "kind": kind, "status": status,
+                "summary": format!("Do {kind}"),
+                "progress": {"label": "", "done": done, "total": total}
+            })
+        })
+        .collect();
+    json!({
+        "id": "7", "kind": "install-snap", "status": status, "err": err,
+        "ready": matches!(status, "Done" | "Undone" | "Hold" | "Error"),
+        "tasks": tasks
+    })
+}
+
+/// Answers as [`well`], and begins every change it is asked for. Asked how
+/// far that is, it says each of `steps`, and the last again and again.
+pub fn changing(steps: Vec<Value>) -> impl Fn(&str) -> Reply + Send + Sync {
+    let at = AtomicUsize::new(0);
+    move |path| {
+        if path.starts_with("POST /v2/snaps/") {
+            return Reply::Change("7");
+        }
+        if path != "/v2/changes/7" {
+            return well(path);
+        }
+        let now = at.fetch_add(1, Ordering::Relaxed);
+        let step = steps.get(now).or_else(|| steps.last());
+        Reply::Result(step.cloned().unwrap_or_default())
+    }
+}
+
 /// What it answers when everything is well: `path` is what it was asked.
 #[must_use]
 pub fn well(path: &str) -> Reply {
@@ -254,11 +302,22 @@ fn answer(stream: &mut UnixStream, reply: Reply) {
             send_piece(stream, b"");
         }
         Reply::Problem(kind, words) => {
+            let told = json!({"message": words, "kind": kind});
+            answer(stream, Reply::Trouble(told));
+        }
+        Reply::Trouble(told) => {
             let body = json!({
                 "type": "error", "status-code": 400, "status": "Bad Request",
-                "result": {"message": words, "kind": kind}
+                "result": told
             });
             send(stream, 400, &body.to_string());
+        }
+        Reply::Change(id) => {
+            let body = json!({
+                "type": "async", "status-code": 202, "status": "Accepted",
+                "result": null, "change": id
+            });
+            send(stream, 202, &body.to_string());
         }
         Reply::Raw(bytes) => {
             let _ = stream.write_all(&bytes);
@@ -282,16 +341,33 @@ fn answer(stream: &mut UnixStream, reply: Reply) {
     }
 }
 
-/// Reads a question; its path.
+/// Reads a question; its path. What it is to do has `POST` before that and
+/// the body after it, or `SILENT` where nobody may be asked for a password.
 fn question(stream: &UnixStream) -> Option<String> {
-    let mut lines = BufReader::new(stream).lines();
-    let first = lines.next()?.ok()?;
-    for line in lines {
-        if line.ok()?.is_empty() {
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    reader.read_line(&mut first).ok()?;
+    let path = first.split(' ').nth(1)?.to_string();
+    let (mut length, mut may_ask) = (0, false);
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let line = line.trim().to_lowercase();
+        if line.is_empty() {
             break;
         }
+        if let Some(count) = line.strip_prefix("content-length:") {
+            length = count.trim().parse().ok()?;
+        }
+        may_ask |= line == "x-allow-interaction: true";
     }
-    first.split(' ').nth(1).map(ToString::to_string)
+    if !first.starts_with("POST ") {
+        return Some(path);
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).ok()?;
+    let does = if may_ask { "POST" } else { "SILENT" };
+    Some(format!("{does} {path} {}", String::from_utf8(body).ok()?))
 }
 
 impl Snapd {
@@ -339,7 +415,10 @@ impl Snapd {
             changes: self.dir.path().join("sequence"),
             rules: self.dir.path().join("abi-5.0"),
             soon: patience,
-            later: patience
+            later: patience,
+            typing: patience,
+            pause: Duration::from_millis(5),
+            silence: Duration::from_millis(300)
         }
     }
 

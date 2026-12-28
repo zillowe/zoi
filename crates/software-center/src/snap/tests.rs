@@ -1,11 +1,15 @@
 //! Finding snapd and understanding it, on the made-up one of `testing`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use zoi_core::progress::{Cancel, Event, Phase};
 
 use super::*;
 use crate::model::{Origin, Picture};
+use crate::process::{Cancelled, Said, Stopper};
 use crate::testing;
 use crate::testing::snapd::{self, Reply, Snapd};
 
@@ -206,7 +210,8 @@ fn the_store_s_troubles_are_told_apart() {
         ("network-timeout", Trouble::Offline),
         ("dns-failure", Trouble::Offline),
         ("bad-query", Trouble::BadWords),
-        ("login-required", Trouble::Said("no".to_string()))
+        ("login-required", Trouble::Refused),
+        ("something-new", Trouble::Said("no".to_string()))
     ];
     for (kind, trouble) in kinds {
         assert_eq!(searched(Reply::Problem(kind, "no")), Err(trouble));
@@ -387,4 +392,397 @@ fn what_is_not_clear_is_not_the_same() {
             .filter(|s| s.is_from_zoi())
             .all(|s| s.snap.is_none())
     );
+}
+
+/// Installing Krita, with nothing agreed to.
+fn install() -> Order {
+    Order::Install {
+        name: "krita".to_string(),
+        agreed: Confinement::Strict
+    }
+}
+
+/// Removing it.
+fn remove() -> Order {
+    Order::Remove {
+        name: "krita".to_string(),
+        purge: false
+    }
+}
+
+/// What comes of `order`, and what was said meanwhile.
+fn carried_out(
+    snapd: &Snapd,
+    order: &Order,
+    stopper: &Stopper
+) -> (anyhow::Result<Vec<String>>, Vec<Said>) {
+    let said = Mutex::new(Vec::new());
+    let result = snapd.place().carry_out(order, stopper, &|one| {
+        said.lock().expect("lock").push(one);
+    });
+    (result, said.into_inner().expect("lock"))
+}
+
+/// Why `order` did not work with a snapd that does `steps`.
+fn trouble(order: &Order, steps: Vec<Value>) -> Trouble {
+    let snapd = Snapd::new(snapd::changing(steps));
+    let (result, _) = carried_out(&snapd, order, &Stopper::default());
+    result
+        .expect_err("it fails")
+        .downcast::<Trouble>()
+        .expect("a trouble")
+}
+
+/// Why `order` does not begin when snapd answers `reply`.
+fn refused(order: &Order, reply: Reply) -> Trouble {
+    let snapd = Snapd::new(move |path| {
+        assert!(path.starts_with("POST "), "{path}");
+        reply.clone()
+    });
+    let (result, _) = carried_out(&snapd, order, &Stopper::default());
+    // It is asked once: nothing is tried again by itself.
+    assert_eq!(snapd.asked().len(), 1);
+    result
+        .expect_err("it fails")
+        .downcast::<Trouble>()
+        .expect("a trouble")
+}
+
+/// What `said` tells of how far it is.
+fn phases(said: &[Said]) -> Vec<(Option<u8>, Phase, Cancel)> {
+    said.iter()
+        .filter_map(|one| match one {
+            Said::Progress(line) => match line.event {
+                Event::Phase { phase, cancel } => {
+                    Some((line.percent, phase, cancel))
+                }
+                _ => None
+            },
+            _ => None
+        })
+        .collect()
+}
+
+#[test]
+fn a_change_is_followed_to_its_end() {
+    let step = |status, done, link| {
+        snapd::change(
+            "Doing",
+            "",
+            &[
+                ("download-snap", status, done, 1000),
+                ("link-snap", link, 0, 1)
+            ]
+        )
+    };
+    let snapd = Snapd::new(snapd::changing(vec![
+        step("Doing", 0, "Do"),
+        step("Doing", 500, "Do"),
+        step("Done", 1000, "Doing"),
+        snapd::change("Done", "", &[]),
+    ]));
+    let (result, said) = carried_out(&snapd, &install(), &Stopper::default());
+    assert_eq!(result.expect("it works"), [] as [String; 0]);
+    assert_eq!(
+        phases(&said),
+        [
+            (Some(0), Phase::Download, Cancel::Now),
+            (Some(35), Phase::Download, Cancel::Now),
+            (Some(70), Phase::Change, Cancel::Now)
+        ]
+    );
+    assert!(said.contains(&Said::Line("Do link-snap".to_string())));
+    let asked = snapd.asked();
+    assert_eq!(
+        asked.first().map(String::as_str),
+        Some("POST /v2/snaps/krita {\"action\":\"install\"}")
+    );
+    assert_eq!(asked.len(), 5);
+}
+
+#[test]
+fn only_what_was_agreed_to_is_allowed() {
+    let name = || "krita".to_string();
+    let install = |agreed| Order::Install {
+        name: name(),
+        agreed
+    };
+    let update = |agreed| Order::Update {
+        name: name(),
+        agreed
+    };
+    for (order, body, command) in [
+        (
+            install(Confinement::Strict),
+            r#"{"action":"install"}"#,
+            "snap install krita"
+        ),
+        (
+            install(Confinement::Classic),
+            r#"{"action":"install","classic":true}"#,
+            "snap install krita --classic"
+        ),
+        (
+            install(Confinement::Devmode),
+            r#"{"action":"install","devmode":true}"#,
+            "snap install krita --devmode"
+        ),
+        (
+            update(Confinement::Strict),
+            r#"{"action":"refresh"}"#,
+            "snap refresh krita"
+        ),
+        (
+            update(Confinement::Classic),
+            r#"{"action":"refresh","classic":true}"#,
+            "snap refresh krita --classic"
+        ),
+        (remove(), r#"{"action":"remove"}"#, "snap remove krita"),
+        (
+            Order::Remove {
+                name: name(),
+                purge: true
+            },
+            r#"{"action":"remove","purge":true}"#,
+            "snap remove krita --purge"
+        )
+    ] {
+        let done = snapd::change("Done", "", &[]);
+        let snapd = Snapd::new(snapd::changing(vec![done]));
+        let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            snapd.asked().first(),
+            Some(&format!("POST /v2/snaps/krita {body}"))
+        );
+        assert_eq!(order.command_line(), command);
+    }
+    // One is not the other.
+    let classic = install(Confinement::Classic);
+    assert!(classic.allows(Confinement::Strict));
+    assert!(!classic.allows(Confinement::Devmode));
+    assert!(!install(Confinement::Strict).allows(Confinement::Classic));
+    // A name that is none is not sent.
+    let snapd = Snapd::new(snapd::well);
+    let odd = Order::Remove {
+        name: "../changes/1".to_string(),
+        purge: false
+    };
+    let (result, _) = carried_out(&snapd, &odd, &Stopper::default());
+    assert!(result.is_err());
+    assert_eq!(snapd.asked(), [] as [String; 0]);
+}
+
+/// A snapd whose change goes on until it is told to stop, which it answers
+/// with `reply`, and then ends as `end`.
+fn stopping(reply: Reply, end: Value) -> Snapd {
+    let was_told = AtomicBool::new(false);
+    Snapd::new(move |path| {
+        if path == "POST /v2/changes/7 {\"action\":\"abort\"}" {
+            was_told.store(true, Ordering::SeqCst);
+            return reply.clone();
+        }
+        if path.starts_with("POST ") {
+            return Reply::Change("7");
+        }
+        Reply::Result(if was_told.load(Ordering::SeqCst) {
+            end.clone()
+        } else {
+            snapd::change("Doing", "", &[("download-snap", "Doing", 1, 9)])
+        })
+    })
+}
+
+#[test]
+fn a_change_that_is_cancelled_is_undone() {
+    let stop = || {
+        let stopper = Stopper::default();
+        stopper.stop();
+        stopper
+    };
+    let took_it = || Reply::Result(json!({}));
+    // A download that was stopped fails, as snapd tells it.
+    let failed = "cannot perform the following tasks:\n- Download snap \
+                  \"krita\" (142) from channel \"stable\" (the download has \
+                  been cancelled: context canceled)";
+    for end in [
+        snapd::change("Undone", "", &[]),
+        snapd::change("Hold", "", &[]),
+        snapd::change("Error", failed, &[])
+    ] {
+        let snapd = stopping(took_it(), end);
+        let (result, _) = carried_out(&snapd, &install(), &stop());
+        let error = result.expect_err("it was cancelled");
+        assert!(error.is::<Cancelled>(), "{error:#}");
+    }
+    // Undoing it can fail too.
+    let broken = "cannot perform the following tasks:\n- Mount snap (no)";
+    let snapd = stopping(took_it(), snapd::change("Error", broken, &[]));
+    let (result, _) = carried_out(&snapd, &install(), &stop());
+    let error = result.expect_err("it fails");
+    assert_eq!(error.to_string(), "Mount snap (no)");
+    // It was faster.
+    let late = Reply::Problem("", "cannot abort change 7 with nothing pending");
+    let snapd = stopping(late, snapd::change("Done", "", &[]));
+    let (result, _) = carried_out(&snapd, &install(), &stop());
+    assert_eq!(result.expect("it is done").len(), 1);
+}
+
+#[test]
+fn without_the_password_it_is_not_cancelled() {
+    let no = Reply::Problem("auth-cancelled", "cancelled");
+    let snapd = stopping(no, snapd::change("Done", "", &[]));
+    let stopper = Stopper::default();
+    stopper.stop();
+    let (result, said) = carried_out(&snapd, &install(), &stopper);
+    assert_eq!(result.expect("it goes on"), [] as [String; 0]);
+    assert!(said.contains(&Said::GoesOn), "{said:?}");
+    // It can be tried again.
+    assert!(!stopper.is_asked());
+}
+
+#[test]
+fn a_removal_is_not_cancelled_once_files_are_deleted() {
+    let step = |save, clear| {
+        snapd::change(
+            "Doing",
+            "",
+            &[("save-snapshot", save, 0, 1), ("clear-snap", clear, 0, 1)]
+        )
+    };
+    let undoing = snapd::change("Undoing", "", &[]);
+    let snapd = Snapd::new(snapd::changing(vec![
+        step("Doing", "Do"),
+        step("Done", "Doing"),
+        undoing,
+        snapd::change("Done", "", &[]),
+    ]));
+    let (_, said) = carried_out(&snapd, &remove(), &Stopper::default());
+    assert_eq!(
+        phases(&said),
+        [
+            (Some(0), Phase::Change, Cancel::Now),
+            (Some(50), Phase::Change, Cancel::No),
+            (None, Phase::Undo, Cancel::No)
+        ]
+    );
+}
+
+#[test]
+fn what_does_not_begin_says_why() {
+    let of = |kind, words| refused(&install(), Reply::Problem(kind, words));
+    for (kind, trouble) in [
+        ("auth-cancelled", Trouble::Dismissed),
+        ("login-required", Trouble::Refused),
+        ("snap-needs-classic", Trouble::Changed),
+        ("snap-needs-devmode", Trouble::Changed),
+        ("insufficient-disk-space", Trouble::NoSpace),
+        ("snap-channel-not-available", Trouble::NoVersion),
+        ("network-timeout", Trouble::Offline),
+        ("", Trouble::Said("no".to_string()))
+    ] {
+        assert_eq!(of(kind, "no"), trouble, "{kind}");
+    }
+    let busy = refused(
+        &install(),
+        Reply::Trouble(json!({
+            "message": "snap \"krita\" has \"auto-refresh\" change in progress",
+            "kind": "snap-change-conflict",
+            "value": {"snap-name": "krita", "change-kind": "auto-refresh"}
+        }))
+    );
+    assert_eq!(busy, Trouble::Busy("auto-refresh".to_string()));
+    let runs = "snap \"krita\" has running apps (krita), pids: 42";
+    assert_eq!(of("", runs), Trouble::Running);
+    let full = Reply::Problem("insufficient-disk-space", "no");
+    assert_eq!(refused(&remove(), full), Trouble::NoCopy);
+    // It may have begun.
+    for reply in [Reply::Silent, Reply::Raw(Vec::new())] {
+        assert_eq!(refused(&install(), reply), Trouble::Unsure);
+    }
+}
+
+#[test]
+fn what_somebody_else_did_is_done() {
+    for (order, kind) in [
+        (install(), "snap-already-installed"),
+        (remove(), "snap-not-installed"),
+        (
+            Order::Update {
+                name: "krita".to_string(),
+                agreed: Confinement::Strict
+            },
+            "snap-no-update-available"
+        )
+    ] {
+        let snapd = Snapd::new(move |_| Reply::Problem(kind, "no"));
+        let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_ok(), "{kind}: {result:?}");
+    }
+}
+
+#[test]
+fn a_change_that_fails_says_why() {
+    let failed =
+        |err: &str| trouble(&install(), vec![snapd::change("Error", err, &[])]);
+    let of = |why: &str| {
+        failed(&format!(
+            "cannot perform the following tasks:\n- Mount ({why})"
+        ))
+    };
+    assert_eq!(of("no"), Trouble::Said("Mount (no)".to_string()));
+    assert_eq!(of("write x: no space left on device"), Trouble::NoSpace);
+    assert_eq!(of("lookup x: no such host"), Trouble::Offline);
+    // Nobody here cancelled it.
+    let undone = snapd::change("Undone", "", &[]);
+    assert_eq!(trouble(&install(), vec![undone]), Trouble::Undone);
+}
+
+#[test]
+fn a_snapd_that_starts_anew_is_waited_for() {
+    let count = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&count);
+    let snapd = Snapd::new(move |path| {
+        if path.starts_with("POST ") {
+            return Reply::Change("7");
+        }
+        let mut count = counted.lock().expect("lock");
+        *count += 1;
+        match *count {
+            1..=3 => Reply::Raw(Vec::new()),
+            _ => Reply::Result(snapd::change("Done", "", &[]))
+        }
+    });
+    let (result, _) = carried_out(&snapd, &install(), &Stopper::default());
+    assert!(result.is_ok(), "{result:?}");
+    // But not for ever.
+    let gone = Snapd::new(|path| {
+        if path.starts_with("POST ") {
+            Reply::Change("7")
+        } else {
+            Reply::Raw(Vec::new())
+        }
+    });
+    let (result, _) = carried_out(&gone, &install(), &Stopper::default());
+    let error = result.expect_err("it fails").downcast::<Trouble>();
+    assert_eq!(error.expect("a trouble"), Trouble::Lost);
+}
+
+#[test]
+fn a_test_version_is_told_apart() {
+    for (channel, finished) in [
+        (json!("latest/stable"), true),
+        (json!("stable"), true),
+        (json!("3.x/stable/fix"), true),
+        (Value::Null, true),
+        (json!("latest/edge"), false),
+        (json!("beta"), false)
+    ] {
+        let snap = told(snapd::krita(), &json!({"channel": channel}));
+        assert_eq!(
+            snap.map(|snap| snap.is_finished()),
+            Some(finished),
+            "{channel}"
+        );
+    }
 }
