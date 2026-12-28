@@ -5,6 +5,7 @@ mod addons;
 mod bundle;
 mod data;
 mod leftovers;
+mod moving;
 mod remotes;
 mod review;
 pub mod rights;
@@ -573,6 +574,9 @@ impl SoftwareCenter {
             ));
         }
         rows.extend(self.version_rows(&software.copies, cx));
+        for copy in &software.copies {
+            rows.extend(self.move_row(software, copy, cx));
+        }
         if let Some(copy) = software.copies.first() {
             let id = &copy.installed.reference.id;
             rows.extend(self.data_rows(software, copy, cx));

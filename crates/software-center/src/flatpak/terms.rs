@@ -327,6 +327,10 @@ impl Flatpak {
                 let dir = data_dir().context("There is no home folder")?;
                 self.delete_data(id, &dir).map(|()| Vec::new())
             }
+            // It marks the errors of its halves itself.
+            Change::Move { .. } => {
+                return self.move_over(order, stopper, say);
+            }
             Change::ClearData { id } => {
                 let dir = data_dir().context("There is no home folder")?;
                 self.clear_data(id, &dir).map(|()| Vec::new())

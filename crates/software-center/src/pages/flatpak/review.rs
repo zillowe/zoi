@@ -517,6 +517,7 @@ impl SoftwareCenter {
                 Self::render_flatpak_remove(software, change, cx)
             }
             Change::Go { .. } => self.render_go(software, change, cx),
+            Change::Move { .. } => self.render_move(software, change, cx),
             _ => None
         }
     }

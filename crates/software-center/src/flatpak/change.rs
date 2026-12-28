@@ -67,6 +67,17 @@ pub enum Change {
         /// Whether what the user did with it goes too.
         data: bool
     },
+    /// Have an application in another place instead of where it is.
+    Move {
+        /// What.
+        reference: Ref,
+        /// The remote it comes from there.
+        remote: String,
+        /// Where it is.
+        from: Installation,
+        /// Where it is then.
+        to: Installation
+    },
     /// Update what is named.
     Update {
         /// What.
@@ -185,6 +196,7 @@ impl Change {
         match self {
             Self::Install { to, .. }
             | Self::InstallBundle { to, .. }
+            | Self::Move { to, .. }
             | Self::AddRemote { to, .. } => to,
             Self::Remove { from, .. }
             | Self::RemoveRemote { from, .. }
@@ -216,6 +228,7 @@ impl Change {
         match self {
             Self::Install { reference, .. }
             | Self::Remove { reference, .. }
+            | Self::Move { reference, .. }
             | Self::Go { reference, .. }
             | Self::StartWith { reference, .. } => {
                 std::slice::from_ref(reference)
@@ -265,9 +278,9 @@ impl Change {
     }
 
     /// The arguments `flatpak` does the same with, for people who want to do
-    /// it in a terminal; none where it has nothing for it. Only what an
-    /// application was allowed is forgotten with them here too: the library has
-    /// nothing for that.
+    /// it in a terminal; none where it has nothing for it, and only the first
+    /// half of a move. Only what an application was allowed is forgotten with
+    /// them here too: the library has nothing for that.
     #[must_use]
     pub fn arguments(&self) -> Vec<String> {
         let place = self.installation().option();
@@ -342,14 +355,16 @@ impl Change {
             _ => {}
         }
         let command = match self {
-            Self::Install { .. } => "install",
+            Self::Install { .. } | Self::Move { .. } => "install",
             Self::Remove { .. } | Self::RemoveUnused { .. } => "uninstall",
             _ => "update"
         };
         let mut args = vec![command.to_string()];
         args.push(place);
         match self {
-            Self::Install { remote, .. } => args.push(remote.clone()),
+            Self::Install { remote, .. } | Self::Move { remote, .. } => {
+                args.push(remote.clone());
+            }
             Self::Remove { data: true, .. } => {
                 args.push("--delete-data".to_string());
             }
@@ -443,6 +458,7 @@ impl Change {
             | Self::ClearData { .. }
             | Self::KeepData { .. }
             | Self::BringData { .. }
+            | Self::Move { .. }
             | Self::ResetPermissions { .. }
             | Self::Mark { .. }
             | Self::StartWith { .. }
@@ -456,6 +472,7 @@ impl Change {
     pub(super) fn is_valid(&self) -> bool {
         let remote = match self {
             Self::Install { remote, .. }
+            | Self::Move { remote, .. }
             | Self::InstallBundle { source: remote, .. } => is_name(remote),
             _ => self.remote().is_none_or(is_name)
         };

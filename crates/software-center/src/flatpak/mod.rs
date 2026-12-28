@@ -21,6 +21,7 @@ pub mod index;
 pub mod known;
 pub mod leftovers;
 pub mod links;
+pub mod moving;
 pub mod overrides;
 pub mod permissions;
 pub mod protocol;

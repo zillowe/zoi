@@ -1456,6 +1456,9 @@ impl SoftwareCenter {
         let (copy, key) = match &change {
             flatpak::Change::Install {
                 reference, remote, ..
+            }
+            | flatpak::Change::Move {
+                reference, remote, ..
             } => (None, Some((remote.clone(), reference.clone()))),
             flatpak::Change::Go { reference, at, .. } => {
                 (self.flatpak.state.copy(reference, at).cloned(), None)
@@ -1480,6 +1483,12 @@ impl SoftwareCenter {
                                 reference,
                                 remote,
                                 to
+                            }
+                            | flatpak::Change::Move {
+                                reference,
+                                remote,
+                                to,
+                                ..
                             },
                             _
                         ) => command.coming(reference, remote, to),
@@ -1571,6 +1580,7 @@ impl SoftwareCenter {
         let terms = match (&change, &self.coming) {
             (
                 flatpak::Change::Install { reference, .. }
+                | flatpak::Change::Move { reference, .. }
                 | flatpak::Change::Go { reference, .. },
                 Some(Load::Ready(coming))
             ) if !coming.renamed => {
@@ -1578,7 +1588,9 @@ impl SoftwareCenter {
             }
             // Nobody knows yet what is agreed to.
             (
-                flatpak::Change::Install { .. } | flatpak::Change::Go { .. },
+                flatpak::Change::Install { .. }
+                | flatpak::Change::Move { .. }
+                | flatpak::Change::Go { .. },
                 _
             ) => return,
             _ => Vec::new()
@@ -2134,6 +2146,7 @@ impl SoftwareCenter {
             flatpak::Change::Remove { .. }
             | flatpak::Change::RemoveRemote { .. } => "Removing",
             flatpak::Change::Update { .. } => "Updating",
+            flatpak::Change::Move { .. } => "Moving",
             flatpak::Change::Go { .. } => "Changing the version of",
             flatpak::Change::StartWith { .. } => "Choosing what starts for",
             flatpak::Change::Mark {

@@ -12,6 +12,7 @@ no-autodownload=true
 
 [Extension org.example.Paint.Manual@two]
 no-autodownload=true
+autodelete=true
 
 [Context]
 version=9

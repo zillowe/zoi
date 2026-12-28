@@ -130,6 +130,13 @@ which version it was made. It is unpacked and checked first, and only takes the
 place of the other when it is whole; until then nothing is changed. None of
 this is done while the application runs.
 
+An application that *flatpak* installed only for the user can be for everyone
+instead, and the other way round, where its source is set up for both and it is
+not held. The question says what changes with that. It is installed in the new
+place first, and only then removed from the old one; the settings and files are
+the same for both. Its add-ons stay where they are and go on working, but those
+that *flatpak* removes with an application have to be installed again.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

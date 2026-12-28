@@ -1050,8 +1050,13 @@ fn run_flatpak(shots: &mut Shots) {
             }
         });
     }
-    for (name, asks) in [("02p-versions", false), ("02q-version-go", true)] {
-        shots.shot(name, wide, move |c, window, cx| {
+    for (name, asks, width) in [
+        ("02p-versions", false, wide),
+        ("02p-versions-narrow", false, 880.),
+        ("02q-version-go", true, wide),
+        ("02q-version-go-narrow", true, 880.)
+    ] {
+        shots.shot(name, width, move |c, window, cx| {
             let known = testing::flatpak_with(|_| true);
             let copy = known.on_disk.first().map(|one| one.installed.clone());
             c.learn_flatpak(known.into());
@@ -1087,7 +1092,9 @@ fn run_flatpak(shots: &mut Shots) {
             }
         });
     }
-    shots.shot("07h-updates-held", wide, |c, window, cx| {
+    let held = |c: &mut SoftwareCenter,
+                window: &mut Window,
+                cx: &mut Context<SoftwareCenter>| {
         let mut known = testing::outdated_flatpaks(None);
         let me = flatpak::Installation::User;
         known.state.masked = vec![(me.clone(), "org.example.gimp".to_string())];
@@ -1108,6 +1115,47 @@ fn run_flatpak(shots: &mut Shots) {
         c.learn_flatpak(known.into());
         c.updates = Load::Ready(Vec::new());
         c.go_top(View::Updates, window, cx);
+    };
+    shots.shot("07h-updates-held", wide, held);
+    shots.shot("07h-updates-held-narrow", 880., held);
+    let page = |c: &mut SoftwareCenter,
+                _: &mut Window,
+                cx: &mut Context<SoftwareCenter>| {
+        testing::add_flatpak(c, None);
+        let mail = "org.example.Mail";
+        c.go(View::Details(format!("flatpak:{mail}")), cx);
+        c.data = Some((mail.to_string(), Load::Ready(Some(52_000_000))));
+    };
+    shots.shot_after("02r-details-data", wide, page, &[], true);
+    shots.shot_after("02r-details-data-narrow", 880., page, &[], true);
+    for (name, width) in [("02s-move", wide), ("02s-move-narrow", 880.)] {
+        shots.shot(name, width, move |c, window, cx| {
+            page(c, window, cx);
+            c.learn_flatpak(testing::flatpaks_with_add_ons(None).into());
+            let source = "flatpak:org.example.Mail".to_string();
+            let change = c
+                .software(&source)
+                .and_then(|software| software.copies.first())
+                .map(|copy| c.flatpak.state.goal(&copy.installed));
+            if let Some(Some(flatpak::moving::Goal::Open(change))) = change {
+                let dialog = Dialog::Flatpak { source, change };
+                c.open_dialog(dialog, window, cx);
+                c.coming = Some(Load::Ready(testing::coming(true)));
+            }
+        });
+    }
+    shots.shot("02t-bring-back", 880., move |c, window, cx| {
+        page(c, window, cx);
+        let id = "org.example.Mail";
+        let mut label = flatpak::data::Label::new(
+            id,
+            Some("2.3".to_string()),
+            1_790_000_000
+        );
+        label.bytes = 48_000_000;
+        let from =
+            PathBuf::from("/home/ada/org.example.Mail-2026-09-21.tar.zst");
+        c.ask_to_bring_back(id, Ok((label, from)), cx);
     });
     shots.shot("09j-bundle", wide, |c, window, cx| {
         c.learn_flatpak(testing::flatpak_with(|_| true).into());
@@ -1198,16 +1246,30 @@ fn run_flatpak(shots: &mut Shots) {
             );
         }
     });
-    shots.shot_after(
-        "19d-maintenance-flatpak",
-        wide,
-        |c, _, cx| {
-            c.upkeep.leftovers = Some(testing::leftovers());
-            c.go(View::Maintenance(maintenance::Tab::Space), cx);
-        },
-        &[],
-        true
-    );
+    for (name, width) in [
+        ("19d-maintenance-flatpak", wide),
+        ("19d-maintenance-flatpak-narrow", 880.)
+    ] {
+        shots.shot_after(
+            name,
+            width,
+            |c, _, cx| {
+                let mut known = testing::flatpaks(None);
+                known.state.pinned = vec![
+                    (
+                        flatpak::Installation::System,
+                        "runtime/org.gnome.Platform/x86_64/48".to_string()
+                    ),
+                    (flatpak::Installation::User, "org.example.*".to_string()),
+                ];
+                c.learn_flatpak(known.into());
+                c.upkeep.leftovers = Some(testing::leftovers());
+                c.go(View::Maintenance(maintenance::Tab::Space), cx);
+            },
+            &[],
+            true
+        );
+    }
 }
 
 /// Renders every page into `$ZOI_SCREENS_DIR`.

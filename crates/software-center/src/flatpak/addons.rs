@@ -21,7 +21,9 @@ pub struct Point {
     /// Whether it takes those whose IDs start with the name.
     several: bool,
     /// Whether Flatpak brings them with the application by itself.
-    automatic: bool
+    automatic: bool,
+    /// Whether Flatpak removes them with the application.
+    leaves: bool
 }
 
 /// An add-on that fits an installed application.
@@ -62,7 +64,8 @@ pub fn points(metadata: &str, branch: &str) -> Vec<Point> {
                 name: name.split('@').next().unwrap_or(name).to_string(),
                 branches: Vec::new(),
                 several: false,
-                automatic: true
+                automatic: true,
+                leaves: false
             }));
             continue;
         }
@@ -87,6 +90,7 @@ pub fn points(metadata: &str, branch: &str) -> Vec<Point> {
             }
             "subdirectories" => point.several = value == "true",
             "no-autodownload" if value == "true" => point.automatic = false,
+            "autodelete" => point.leaves = value == "true",
             // Only on some computers.
             "download-if" => point.automatic = false,
             _ => {}
@@ -125,6 +129,15 @@ impl OnDisk {
     #[must_use]
     pub fn takes(&self, reference: &Ref) -> bool {
         self.point_for(reference).is_some()
+    }
+
+    /// Whether `reference` is an add-on somebody chose for it. `Some(true)`
+    /// for one that Flatpak removes with it, `Some(false)` for one that stays.
+    #[must_use]
+    pub fn leaves_with_it(&self, reference: &Ref) -> Option<bool> {
+        self.point_for(reference)
+            .filter(|point| !point.automatic)
+            .map(|point| point.leaves)
     }
 }
 
@@ -319,6 +332,18 @@ mod tests {
         ] {
             assert!(!takes(name), "{name}");
         }
+    }
+
+    #[test]
+    fn some_are_removed_with_the_application() {
+        let of = |id: &str| {
+            points(METADATA, "stable")
+                .into_iter()
+                .find(|point| point.name == id)
+                .map(|point| point.leaves)
+        };
+        assert_eq!(of("org.example.Paint.Plugin"), Some(false));
+        assert_eq!(of("org.example.Paint.Manual"), Some(true));
     }
 
     #[test]

@@ -536,6 +536,43 @@ fn stay_with_the_old_name(flatpak: &Flatpak) {
     assert!(!is_there(flatpak, &canvas, &system));
 }
 
+/// Paint goes from the user to everyone and back. Its add-on stays where it
+/// was.
+fn move_over(flatpak: &Flatpak) {
+    let paint = name("app", "Paint", "stable");
+    let blur = name("runtime", "Paint.Plugin.Blur", "1");
+    let (user, system) = (Installation::User, Installation::System);
+    let go = |from: &Installation, to: &Installation| {
+        let coming = flatpak.coming(&paint, "tests", to);
+        let order = Order {
+            change: Change::Move {
+                reference: paint.clone(),
+                remote: "tests".to_string(),
+                from: from.clone(),
+                to: to.clone()
+            },
+            terms: vec![(paint.clone(), coming.expect("terms").terms)]
+        };
+        carry_out(flatpak, &order);
+        assert!(is_there(flatpak, &paint, to));
+        assert!(!is_there(flatpak, &paint, from));
+    };
+    carry_out(flatpak, &order(flatpak, &paint, &user));
+    carry_out(flatpak, &order(flatpak, &blur, &user));
+    go(&user, &system);
+    assert!(is_there(flatpak, &blur, &user));
+    go(&system, &user);
+    assert!(is_there(flatpak, &blur, &user));
+    remove(flatpak, &blur, &user);
+    remove(flatpak, &paint, &user);
+    for at in [&user, &system] {
+        let left = flatpak.unused(at).expect("what nothing needs");
+        if !left.is_empty() {
+            remove_unused(flatpak, at);
+        }
+    }
+}
+
 /// The data of Paint, which does not run, is kept, deleted and brought back.
 fn keep_the_data(flatpak: &Flatpak, dir: &Path) {
     let id = "org.example.Paint";
@@ -1217,6 +1254,7 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     live_with_a_neighbour(&flatpak, dir, &address);
     change_rights(&flatpak);
     take_files_back(&flatpak, dir);
+    move_over(&flatpak);
     keep_the_data(&flatpak, dir);
     go_back(&flatpak, dir);
     use_branches(&flatpak, dir);

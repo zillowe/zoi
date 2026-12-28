@@ -1487,3 +1487,30 @@ fn the_data_of_a_flatpak_is_deleted_and_brought_back(cx: &mut TestAppContext) {
     };
     assert_eq!(log.first().map(String::as_str), from.to_str());
 }
+
+#[gpui_kit::test]
+fn a_flatpak_moves_to_everyone_after_a_question(cx: &mut TestAppContext) {
+    let opened = open_mail(cx, |_| {});
+    opened.click(cx, "flatpak-move--user-stable");
+    assert!(shows(&opened, cx, "move-sheet".into()));
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    let coming = testing::coming(false);
+    let terms = vec![(mail_ref("stable"), coming.terms.clone())];
+    opened.update(cx, |c, _, cx| {
+        c.coming = Some(Load::Ready(coming));
+        cx.notify();
+    });
+    opened.click(cx, "confirm");
+    let change = flatpak::Change::Move {
+        reference: mail_ref("stable"),
+        remote: "flathub".to_string(),
+        from: Installation::User,
+        to: Installation::System
+    };
+    let order = Order { change, terms };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(order)]);
+    // What is held stays.
+    let opened = open_mail(cx, held_by("org.example.Mail"));
+    assert!(!shows(&opened, cx, "flatpak-move--user-stable".into()));
+}
