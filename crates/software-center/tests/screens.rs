@@ -992,6 +992,21 @@ fn run_flatpak(shots: &mut Shots) {
             });
         });
     }
+    shots.shot_after(
+        "09j-source-end",
+        880.,
+        |c, _, cx| {
+            c.learn_flatpak(testing::flatpak_with(|_| true).into());
+            let view = View::Source {
+                name: "flathub".to_string(),
+                at: flatpak::Installation::User
+            };
+            c.go(view, cx);
+            c.facts = Load::Ready(flatpak::source::Facts::default());
+        },
+        &[],
+        true
+    );
     shots.shot("09e-sources-no-flatpak", wide, |c, window, cx| {
         c.learn_flatpak(flatpak::Known::default().into());
         c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);

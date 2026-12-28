@@ -281,7 +281,11 @@ impl SoftwareCenter {
     }
 
     /// The rows about what `remote` is.
-    fn source_facts(&self, remote: &Remote) -> Vec<AnyElement> {
+    fn source_facts(
+        &self,
+        remote: &Remote,
+        cx: &mut Context<Self>
+    ) -> Vec<AnyElement> {
         let more = &remote.more;
         let mut rows = vec![fact("Address", &remote.url)];
         if !remote.signed {
@@ -315,6 +319,21 @@ impl SoftwareCenter {
             ("Name on a drive (collection ID)", &more.collection)
         ] {
             rows.extend(value.as_deref().map(|value| fact(title, value)));
+        }
+        if remote.is_flathub() && more.collection.is_none() {
+            let set_up = self.does_button(
+                "source-drives".to_string(),
+                "Set it up",
+                &remote.title,
+                change(remote, Setting::Drives),
+                cx
+            );
+            rows.push(setting(
+                "Copies on a drive",
+                "Applications can be copied to a drive, for a computer \
+                 without a network, once this is set up here and there.",
+                set_up.into_any_element()
+            ));
         }
         rows
     }
@@ -361,13 +380,14 @@ impl SoftwareCenter {
             Load::Loading | Load::Ready(_) => None
         };
         let about = remote.more.about.clone().unwrap_or_default();
+        let facts = group("About it", &about, self.source_facts(remote, cx));
         column()
             .gap(px(26.))
             .child(page_title(&remote.title, whose).mb(px(0.)))
             .children(failed)
             .children(self.render_part(remote, cx))
             .child(group("How it is used", "", rows))
-            .child(group("About it", &about, self.source_facts(remote)))
+            .child(facts)
             .into_any_element()
     }
 }

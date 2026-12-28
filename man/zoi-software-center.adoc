@@ -155,6 +155,13 @@ place first, and only then removed from the old one; the settings and files are
 the same for both. Its add-ons stay where they are and go on working, but those
 that *flatpak* removes with an application have to be installed again.
 
+It can also be copied to a drive with the runtime it needs, for a computer
+without a network, as *flatpak create-usb* does. Its source needs a collection
+ID for that, which the page of Flathub in Sources sets, and its runtime has to
+be in the same place, for the user or for everyone. Afterwards the command
+is shown that installs it from the drive on the other computer, whose source
+needs the same ID. The window itself does not install from a drive.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

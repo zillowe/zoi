@@ -712,7 +712,8 @@ impl Action {
                     | Purpose::Extension,
                 ..
             }) | Self::Flatpak(Order {
-                change: crate::flatpak::Change::Repair { mends: false, .. },
+                change: crate::flatpak::Change::Repair { mends: false, .. }
+                    | crate::flatpak::Change::Copy { .. },
                 ..
             })
         )

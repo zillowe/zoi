@@ -185,6 +185,15 @@ impl State {
             .iter()
             .find(|one| one.reference == *reference && one.installation == *at)
     }
+
+    /// Whether the runtime of `copy` is in the same place as it. Flatpak also
+    /// takes that of everyone for what is the user's.
+    #[must_use]
+    pub fn has_its_runtime(&self, copy: &Installed) -> bool {
+        copy.runtime.as_ref().is_none_or(|runtime| {
+            self.copy(runtime, &copy.installation).is_some()
+        })
+    }
 }
 
 impl Flatpak {

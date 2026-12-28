@@ -345,6 +345,13 @@ impl Flatpak {
                 self.bring_data(label, &dir, from, stopper, say)
                     .map(|()| Vec::new())
             }
+            Change::Copy { reference, at, to } => {
+                if order.change.is_valid() {
+                    self.copy_to(reference, at, to, stopper, say)
+                } else {
+                    Err(anyhow::anyhow!("This is not a place for a copy."))
+                }
+            }
             Change::Repair { at, mends } => {
                 self.repair(at, *mends, stopper, say)
             }

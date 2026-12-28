@@ -1618,3 +1618,45 @@ fn flatpaks_updates_are_downloaded_for_later(cx: &mut TestAppContext) {
     });
     assert!(opened.read(cx, SoftwareCenter::is_downloaded));
 }
+
+#[gpui_kit::test]
+fn a_flatpak_is_copied_to_a_drive(cx: &mut TestAppContext) {
+    // Flathub has to be set up for that first.
+    let opened = open_mail(cx, |_| {});
+    opened.click(cx, "flatpak-drives--user-stable");
+    opened.update(cx, |c, _, cx| {
+        c.scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    opened.click(cx, "source-drives");
+    let named = |known: &mut flatpak::Known| {
+        for remote in &mut known.state.remotes {
+            remote.more.collection = Some("org.flathub.Stable".to_string());
+        }
+    };
+    // Its runtime is somewhere else.
+    let opened = open_mail(cx, named);
+    assert!(!shows(&opened, cx, "flatpak-drive--user-stable".into()));
+    let opened = open_mail(cx, |known| {
+        named(known);
+        let mail = known.state.installed.first().expect("one").clone();
+        known.state.installed.push(flatpak::Installed {
+            reference: mail.runtime.clone().expect("its runtime"),
+            runtime: None,
+            ..mail
+        });
+    });
+    assert!(shows(&opened, cx, "flatpak-drive--user-stable".into()));
+    assert!(!shows(&opened, cx, "flatpak-drives--user-stable".into()));
+    opened.update(cx, |c, _, cx| {
+        let mail = c
+            .software("flatpak:org.example.Mail")
+            .and_then(|software| software.copies.first())
+            .map(|copy| copy.installed.clone())
+            .expect("mail");
+        c.copy_to(&mail, Ok("/media/my drive".into()), cx);
+        assert_eq!(c.jobs.len(), 1);
+        c.finish(Ok(vec!["It is on the drive".to_string()]), cx);
+    });
+    assert!(matches!(dialog(&opened, cx), Some(Dialog::Output { .. })));
+}

@@ -17,6 +17,7 @@ pub mod care;
 pub mod change;
 pub mod data;
 pub mod documents;
+pub mod drive;
 pub mod holding;
 pub mod index;
 pub mod known;

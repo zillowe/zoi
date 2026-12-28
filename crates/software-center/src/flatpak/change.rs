@@ -13,6 +13,7 @@ use super::asking::can_stop;
 use super::bundle::Bundle;
 use super::care::Languages;
 use super::data::Label;
+use super::drive::is_drive;
 use super::protocol::{Message, Part, Reply, Request};
 use super::repo::Repo;
 use super::source::Setting;
@@ -79,6 +80,15 @@ pub enum Change {
         from: Installation,
         /// Where it is then.
         to: Installation
+    },
+    /// Copy an application to a drive, for a computer without a network.
+    Copy {
+        /// What.
+        reference: Ref,
+        /// Where it is.
+        at: Installation,
+        /// Where the drive is.
+        to: PathBuf
     },
     /// Update what is named.
     Update {
@@ -243,6 +253,7 @@ impl Change {
             | Self::Stop { .. }
             | Self::Answer { .. } => &Installation::User,
             Self::Update { at, .. }
+            | Self::Copy { at, .. }
             | Self::Go { at, .. }
             | Self::Mark { at, .. }
             | Self::StartWith { at, .. }
@@ -266,6 +277,7 @@ impl Change {
             Self::Install { reference, .. }
             | Self::Remove { reference, .. }
             | Self::Move { reference, .. }
+            | Self::Copy { reference, .. }
             | Self::Go { reference, .. }
             | Self::StartWith { reference, .. } => {
                 std::slice::from_ref(reference)
@@ -350,6 +362,13 @@ impl Change {
             Self::TurnRemote { name, on, .. } => {
                 let how = if *on { "--enable" } else { "--disable" };
                 return ["remote-modify", &place, how, name]
+                    .map(ToString::to_string)
+                    .to_vec();
+            }
+            Self::Copy { reference, to, .. } => {
+                let to = to.to_string_lossy();
+                let name = reference.to_string();
+                return ["create-usb", "--allow-partial", &place, &to, &name]
                     .map(ToString::to_string)
                     .to_vec();
             }
@@ -534,6 +553,7 @@ impl Change {
             | Self::BringData { .. }
             | Self::Move { .. }
             | Self::SetRemote { .. }
+            | Self::Copy { .. }
             | Self::Stop { .. }
             | Self::Repair { .. }
             | Self::SetLanguages { .. }
@@ -576,6 +596,7 @@ impl Change {
             Self::StartWith { reference, .. } => reference.app,
             Self::SetRemote { to, .. } => to.is_valid(),
             Self::SetLanguages { to, .. } => to.is_valid(),
+            Self::Copy { to, .. } => is_drive(to),
             _ => true
         };
         // Holding and keeping need no more than their patterns.

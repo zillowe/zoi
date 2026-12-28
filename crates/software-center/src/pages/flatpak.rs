@@ -4,6 +4,7 @@
 mod addons;
 mod bundle;
 mod data;
+mod drive;
 mod leftovers;
 mod moving;
 mod remotes;
@@ -579,6 +580,7 @@ impl SoftwareCenter {
         rows.extend(self.version_rows(&software.copies, cx));
         for copy in &software.copies {
             rows.extend(self.move_row(software, copy, cx));
+            rows.extend(self.drive_row(copy, cx));
         }
         if let Some(copy) = software.copies.first() {
             let id = &copy.installed.reference.id;

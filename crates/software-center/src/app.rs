@@ -2172,6 +2172,7 @@ impl SoftwareCenter {
             } => "Downloading",
             flatpak::Change::Update { .. } => "Updating",
             flatpak::Change::Move { .. } => "Moving",
+            flatpak::Change::Copy { .. } => "Copying",
             flatpak::Change::Go { .. } => "Changing the version of",
             flatpak::Change::StartWith { .. } => "Choosing what starts for",
             flatpak::Change::Mark {
@@ -2756,7 +2757,11 @@ impl SoftwareCenter {
                 self.fetch_lists = true;
             }
             Action::Flatpak(order)
-                if matches!(order.change, flatpak::Change::Repair { .. }) =>
+                if matches!(
+                    order.change,
+                    flatpak::Change::Repair { .. }
+                        | flatpak::Change::Copy { .. }
+                ) =>
             {
                 self.over(Dialog::Output {
                     title: job.title,

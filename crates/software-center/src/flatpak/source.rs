@@ -13,6 +13,9 @@ use super::{Flatpak, Installation, is_name};
 /// The highest place in the order that is set here.
 pub const HIGHEST: i32 = 99;
 
+/// What Flathub is called on a drive, as it says itself.
+const FLATHUB_ON_DRIVES: &str = "org.flathub.Stable";
+
 /// How much the file with an allow list may have in it: it is read each time
 /// Flatpak looks at the remote.
 const MOST: u64 = 1024 * 1024;
@@ -60,7 +63,9 @@ pub enum Setting {
     /// The file that says what of it is on offer; none offers everything.
     Allow(Option<PathBuf>),
     /// Whether runtimes that applications need can come from it.
-    Runtimes(bool)
+    Runtimes(bool),
+    /// What it is called on a drive: Flathub's own name for itself.
+    Drives
 }
 
 impl Setting {
@@ -74,7 +79,8 @@ impl Setting {
             }
             Self::Allow(None) => "--no-filter".to_string(),
             Self::Runtimes(true) => "--use-for-deps".to_string(),
-            Self::Runtimes(false) => "--no-use-for-deps".to_string()
+            Self::Runtimes(false) => "--no-use-for-deps".to_string(),
+            Self::Drives => format!("--collection-id={FLATHUB_ON_DRIVES}")
         }
     }
 
@@ -88,7 +94,10 @@ impl Setting {
                         .to_str()
                         .is_some_and(|path| !path.contains(char::is_control))
             }
-            Self::Only(_) | Self::Allow(None) | Self::Runtimes(_) => true
+            Self::Only(_)
+            | Self::Allow(None)
+            | Self::Runtimes(_)
+            | Self::Drives => true
         }
     }
 

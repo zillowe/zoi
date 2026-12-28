@@ -999,6 +999,63 @@ fn without_a_network(flatpak: &Flatpak, what: impl FnOnce()) {
     ask(&remote.url);
 }
 
+/// Copies an application to a drive, and installs it from there without the
+/// network, with the command that is shown.
+fn use_a_drive(flatpak: &Flatpak, dir: &Path) {
+    let stick = name("app", "Stick", "stable");
+    let platform = name("runtime", "Platform", "1");
+    let user = Installation::User;
+    // Flatpak copies a runtime only from where the application is.
+    let system = Installation::System;
+    remove(flatpak, &name("app", "Paint", "stable"), &system);
+    remove(flatpak, &name("app", "Canvas", "stable"), &user);
+    remove_unused(flatpak, &system);
+    let drive = dir.join("my drive");
+    std::fs::create_dir(&drive).expect("a drive");
+    make(dir, &["drives"]);
+    look(flatpak, dir);
+    carry_out(flatpak, &order(flatpak, &stick, &user));
+    let copy = Order::from(Change::Copy {
+        reference: stick.clone(),
+        at: user.clone(),
+        to: drive.clone()
+    });
+    let copied = || flatpak.carry_out(&copy, &Stopper::default(), &|_| {});
+    let error = copied().expect_err("its source has no name for it");
+    assert!(error.to_string().contains("set up for drives"), "{error:#}");
+    flatpak
+        .ask(&[
+            "remote-modify",
+            "--user",
+            "--collection-id=org.example.Tests",
+            "tests"
+        ])
+        .expect("a name");
+    let told = copied().unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(drive.join(".ostree/repo").is_dir());
+    let command = told.last().expect("the command");
+    remove(flatpak, &stick, &user);
+    remove_unused(flatpak, &user);
+
+    without_a_network(flatpak, || {
+        let script = command.replacen(
+            "flatpak install",
+            "\"$0\" install --user --noninteractive",
+            1
+        );
+        let status = Command::new("sh")
+            .args(["-c", &script])
+            .arg(dir.join("flatpak"))
+            .status()
+            .expect("sh");
+        assert!(status.success(), "{script}");
+    });
+    for one in [&stick, &platform] {
+        assert!(is_there(flatpak, one, &user), "{one}");
+    }
+    remove(flatpak, &stick, &user);
+}
+
 /// Has the helper begin to install `bundle` with its updates from `source`,
 /// and cancels that when it asks.
 fn cancel_a_file(flatpak: &Flatpak, dir: &Path, bundle: &Bundle, source: &str) {
@@ -1451,4 +1508,5 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     hold(&flatpak, dir);
     rename(&flatpak, dir);
     stay_with_the_old_name(&flatpak);
+    use_a_drive(&flatpak, dir);
 }

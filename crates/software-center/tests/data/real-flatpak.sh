@@ -5,6 +5,7 @@
 #   DIR paint VERSION PERMISSIONS   another version of Paint
 #   DIR words VERSION               another version of Words and its languages
 #   DIR beta                        a beta branch of Paint
+#   DIR drives                      its things can be copied to a drive
 #   DIR rename                      Paint is called Canvas from now on
 #   DIR bundle WHO ADDRESS FILE     Paint as it is now in a file by WHO: own,
 #                                   other or nobody, who signs nothing
@@ -92,6 +93,15 @@ paint)
 beta)
   app Paint beta 'shared=ipc;'
   export_ref "$dir/build/Paint-beta" beta
+  publish
+  exit
+  ;;
+drives)
+  flatpak build-update-repo --gpg-homedir="$gpg" \
+    --gpg-sign="$(cat "$dir/key")" --collection-id=$name.Tests "$dir/repo"
+  app Stick 1 'shared=ipc;'
+  export_ref "$dir/build/Stick-1" stable
+  export_ref "$dir/build/platform" 1 --runtime
   publish
   exit
   ;;
