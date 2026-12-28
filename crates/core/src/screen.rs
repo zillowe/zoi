@@ -11,6 +11,10 @@
 //!   crate that says `#[macro_use] extern crate zoi_core;`. They take the live
 //!   line away, print, and it comes back below.
 //! - Questions, and programs that get the terminal, run in [`suspend`].
+//! - The part of Zoi that runs as root through `sudo` is started with
+//!   [`helper_status`]. The live lines stay there meanwhile if `sudo` asks for
+//!   nothing, and [`stand_below`] has the helper take them away before it
+//!   prints or asks.
 //!
 //! Between two writes the cursor is at the top left of the live lines, and
 //! everything from there on is theirs. So they are taken away by clearing
@@ -563,6 +567,20 @@ impl State {
         }
     }
 
+    /// Makes ready for a helper that knows how to take the live lines away.
+    /// They stay if it `stays`, with what it is about to do.
+    fn lend(&mut self, stays: bool) {
+        self.erase();
+        if self.partial {
+            // What takes them away would take this too.
+            self.terminal.print(Stream::Err, "\n");
+            self.partial = false;
+        }
+        if stays {
+            self.draw(Instant::now());
+        }
+    }
+
     /// Goes to an empty line, after somebody else wrote to the terminal: where
     /// the cursor is then is not known. As many spaces as a line has only wrap
     /// when there was something on it.
@@ -720,13 +738,22 @@ impl Screen {
 
     /// Runs `work` with the terminal for itself.
     fn suspend<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.hold(State::erase, work)
+    }
+
+    /// Runs `work` with the terminal for itself, after `prepare`.
+    fn hold<T>(
+        &self,
+        prepare: impl FnOnce(&mut State),
+        work: impl FnOnce() -> T
+    ) -> T {
         let me = std::thread::current().id();
         {
             let mut state = lock(&self.0.state);
             loop {
                 match state.holder {
                     None => {
-                        state.erase();
+                        prepare(&mut state);
                         state.holder = Some((me, 1));
                         break;
                     }
@@ -762,6 +789,7 @@ impl Drop for Held<'_> {
             return;
         }
         state.holder = None;
+        state.shown = false;
         if self.0.0.real {
             PARTIAL.store(false, Ordering::SeqCst);
         }
@@ -771,7 +799,9 @@ impl Drop for Held<'_> {
         for (stream, text) in std::mem::take(&mut state.waiting) {
             state.print(stream, &text);
         }
-        state.draw_if_due();
+        // At once: what is started for each package would leave no line most
+        // of the time.
+        state.draw(Instant::now());
         drop(state);
         self.0.0.free.notify_one();
     }
@@ -792,6 +822,7 @@ pub fn print(stream: Stream, line: bool, text: Arguments<'_>) {
         SCREEN.print(stream, text);
         return;
     }
+    give_way();
     if !line {
         let text = text.to_string();
         if !text.is_empty() {
@@ -833,6 +864,25 @@ pub fn condense() {
     CONDENSED.store(true, Ordering::SeqCst);
 }
 
+/// The process that started this one may have left its live lines in the
+/// terminal ([`helper_status`]): they are taken away before anything is
+/// printed or asked here.
+pub fn stand_below() {
+    if std::io::stderr().is_terminal() {
+        DRAWN.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Takes away what [`stand_below`] told of. Nothing of this process may be
+/// shown.
+fn give_way() {
+    if DRAWN.swap(false, Ordering::SeqCst) {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(ERASE.as_bytes());
+        let _ = stderr.flush();
+    }
+}
+
 /// Whether a live line stands for what is done to each package: only what is
 /// worth keeping is printed then.
 #[must_use]
@@ -848,6 +898,9 @@ pub fn is_condensed() -> bool {
 ///
 /// `work` must not wait for a thread that does either.
 pub fn suspend<T>(work: impl FnOnce() -> T) -> T {
+    if !SCREEN.0.active.load(Ordering::SeqCst) {
+        give_way();
+    }
     // Nothing is ever drawn there.
     if !is_usable() {
         return work();
@@ -864,6 +917,47 @@ pub fn status(
     command: &mut std::process::Command
 ) -> std::io::Result<std::process::ExitStatus> {
     suspend(|| command.status())
+}
+
+/// Runs `command`, which starts Zoi as root through `sudo` or `doas`, as
+/// [`status`] does. If it is `condensed`, so that the other Zoi calls
+/// [`stand_below`], and `sudo` will not ask for a password, the live lines stay
+/// meanwhile.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be started or waited for.
+pub fn helper_status(
+    command: &mut std::process::Command,
+    condensed: bool
+) -> std::io::Result<std::process::ExitStatus> {
+    if !condensed || !is_usable() {
+        return status(command);
+    }
+    let stays = command.get_program() == "sudo" && sudo_asks_nothing();
+    SCREEN.hold(|state| state.lend(stays), || command.status())
+}
+
+/// How long it is taken for granted that `sudo` still asks for nothing. Each
+/// use of it starts the time over after which it asks again.
+const SUDO_KNOWN: Duration = Duration::from_secs(20);
+
+/// Whether `sudo` can be used now without a question.
+fn sudo_asks_nothing() -> bool {
+    /// When it last could.
+    static KNOWN: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut known = lock(&KNOWN);
+    if known.is_none_or(|known| known.elapsed() > SUDO_KNOWN) {
+        let asks_nothing = std::process::Command::new("sudo")
+            .args(["-n", "-v"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        *known = asks_nothing.then(Instant::now);
+    }
+    known.is_some()
 }
 
 /// Shows in a live line what goes on, until it is dropped.

@@ -2144,14 +2144,15 @@ fn install_prepared(
         if prepared.signature_verified {
             cmd.arg("--signature-verified");
         }
-        if live.is_some_and(Live::is_condensed) {
+        let condensed = live.is_some_and(Live::is_condensed);
+        if condensed {
             cmd.arg("--condensed");
         } else if live.is_some_and(Live::is_shown) {
             cmd.arg("--verbose");
         }
 
         // It has the terminal for itself: it may ask for the password.
-        let status = zoi_core::screen::status(&mut cmd)
+        let status = zoi_core::screen::helper_status(&mut cmd, condensed)
             .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
         if !zoi_core::process::helper_succeeded(status) {
             return Err(anyhow!("Escalated installation failed."));

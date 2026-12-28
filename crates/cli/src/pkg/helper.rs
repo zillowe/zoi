@@ -120,6 +120,9 @@ pub fn run_helper_as_root(
 pub fn elevate_install_node(
     cmd: &crate::cmd::helper::ElevateInstallNodeCommand
 ) -> Result<()> {
+    if cmd.condensed {
+        zoi_core::screen::stand_below();
+    }
     let content = read_temp_input(&cmd.node_json)?;
     let node: InstallNode = serde_json::from_str(&content)?;
 
@@ -319,6 +322,7 @@ pub fn elevate_uninstall(
 ) -> Result<()> {
     if cmd.condensed {
         zoi_core::screen::condense();
+        zoi_core::screen::stand_below();
     }
     let content = read_temp_input(&cmd.manifest_json)?;
     let manifest: types::InstallManifest = serde_json::from_str(&content)?;

@@ -475,6 +475,55 @@ fn others_wait_while_a_question_is_asked() {
 }
 
 #[test]
+fn the_line_stays_while_a_helper_says_nothing() {
+    let (screen, terminal) = screen(80, 24);
+    let live = packages(&screen, 3);
+    live.enter(Stage::Install);
+    for name in ["one", "two"] {
+        let _step = live.step(name);
+        screen.hold(
+            |state| state.lend(true),
+            || {
+                let rows = shown(&terminal);
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert!(rows.iter().all(|row| row.ends_with(name)), "{rows:?}");
+            }
+        );
+        assert_eq!(terminal.live_rows(), [0]);
+        assert_eq!(terminal.cursor(), (0, 0));
+    }
+    drop(live);
+    assert_eq!(terminal.rows(), Vec::<Line>::new());
+}
+
+#[test]
+fn a_helper_takes_the_line_away_before_it_asks() {
+    for stays in [true, false] {
+        let (screen, terminal) = screen(80, 24);
+        let live = packages(&screen, 3);
+        live.enter(Stage::Install);
+        let _step = live.step("one");
+        // Not a whole line, which must not be lost.
+        screen.print(Stream::Out, "half".to_string());
+        screen.hold(
+            |state| state.lend(stays),
+            || {
+                assert_eq!(terminal.live_rows().len(), usize::from(stays));
+                terminal.write(&format!("{ERASE}Warning: old\nSure? [y/N]: "));
+                assert_eq!(terminal.live_rows(), Vec::<u16>::new());
+                assert_eq!(terminal.cursor(), (2, 13));
+                terminal.write("y\n");
+            }
+        );
+        assert_eq!(terminal.live_rows(), [3]);
+        drop(live);
+        let texts: Vec<String> =
+            terminal.rows().into_iter().map(|row| row.text).collect();
+        assert_eq!(texts, ["half", "Warning: old", "Sure? [y/N]: y"]);
+    }
+}
+
+#[test]
 fn who_prints_a_lot_does_not_draw_as_often() {
     let (screen, terminal) = screen(80, 24);
     let began = Instant::now();

@@ -2013,10 +2013,11 @@ fn remove_escalated(
     if quiet {
         cmd.arg("--quiet");
     }
-    if zoi_core::screen::is_condensed() {
+    let condensed = zoi_core::screen::is_condensed();
+    if condensed {
         cmd.arg("--condensed");
     }
-    let status = zoi_core::screen::status(&mut cmd)
+    let status = zoi_core::screen::helper_status(&mut cmd, condensed)
         .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
     if !zoi_core::process::helper_succeeded(status) {
         return Err(anyhow!("Escalated uninstallation failed."));
