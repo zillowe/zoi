@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use libflatpak::glib;
 use zoi_software_center::flatpak::bundle::{Bundle, Room};
+use zoi_software_center::flatpak::change::Mark;
+use zoi_software_center::flatpak::holding::Notes;
 use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::overrides::{
     Drafts, Hold, Kind, Overview, Rights, Whose
@@ -20,7 +22,7 @@ use zoi_software_center::flatpak::protocol::{
 use zoi_software_center::flatpak::repo::Repo;
 use zoi_software_center::flatpak::updates::{Want, Wanted};
 use zoi_software_center::flatpak::{
-    Change, Flatpak, Found, Installation, Known, Order, Ref
+    Change, Flatpak, Found, Installation, Installed, Known, Order, Ref
 };
 use zoi_software_center::process::{Cancelled, Said, Stopper};
 
@@ -341,6 +343,196 @@ fn keep_to_a_language(flatpak: &Flatpak, dir: &Path) {
     assert!(look(flatpak, dir).outdated().is_empty());
     remove(flatpak, &words, &user);
     remove_unused(flatpak, &user);
+}
+
+/// The copy of Paint at `at`.
+fn paint_at(flatpak: &Flatpak, at: &Installation) -> Installed {
+    let state = flatpak.read();
+    let copy = state.copy(&name("app", "Paint", "stable"), at);
+    copy.expect("Paint").clone()
+}
+
+/// The build of `copy` before the newest, which its remote still has.
+fn one_before(flatpak: &Flatpak, copy: &Installed) -> String {
+    let builds = flatpak.builds(copy).expect("its builds");
+    let [newest, before, ..] = builds.as_slice() else {
+        panic!("{builds:?}");
+    };
+    assert!(newest.is(&copy.commit), "{builds:?}");
+    assert!(!before.is(&copy.commit) && !before.date.is_empty());
+    before.commit.clone()
+}
+
+/// Paint, which was held in a terminal, goes to an older build, is held there
+/// in the same way, and is updated once it is let go.
+fn go_back(flatpak: &Flatpak, dir: &Path) {
+    let paint = name("app", "Paint", "stable");
+    let user = Installation::User;
+    carry_out(flatpak, &order(flatpak, &paint, &user));
+    let newest = paint_at(flatpak, &user);
+    let older = one_before(flatpak, &newest);
+    flatpak.ask(&["mask", "--user", &paint.id]).expect("a hold");
+
+    let coming = flatpak
+        .coming_at(&newest, &older)
+        .expect("what it comes to");
+    assert!(coming.size.is_some(), "{coming:?}");
+    let runtime = name("runtime", "Platform", "1");
+    assert_eq!(coming.terms.runtime.as_ref(), Some(&runtime));
+    let go = Order {
+        change: Change::Go {
+            reference: paint.clone(),
+            at: user.clone(),
+            commit: older.clone()
+        },
+        terms: vec![(paint.clone(), coming.terms)]
+    };
+    let notes = Notes::at(&dir.join("state/holds.json"));
+    let stopper = Stopper::default();
+    flatpak
+        .go_to(&go, &notes, &stopper, &|_| {})
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(paint_at(flatpak, &user).commit, older);
+    let known = look(flatpak, dir).held_again(&notes);
+    assert_eq!(known.loose, []);
+    assert_eq!(known.state.holds(&paint, &user), [paint.id.as_str()]);
+    assert!(known.outdated().is_empty());
+
+    // Nothing that nobody agreed to, and it is held all the same.
+    let mut other = go;
+    if let Some((_, terms)) = other.terms.first_mut() {
+        terms.runtime = None;
+    }
+    flatpak
+        .go_to(&other, &notes, &stopper, &|_| {})
+        .expect_err("it is not what was agreed to");
+    assert_eq!(flatpak.read().holds(&paint, &user), [paint.id.as_str()]);
+
+    let let_go = Change::Mark {
+        mark: Mark::Held,
+        reference: Some(paint.clone()),
+        patterns: vec![paint.id.clone()],
+        at: user.clone(),
+        on: false
+    };
+    carry_out(flatpak, &let_go.into());
+    carry_out(flatpak, &update(flatpak, dir));
+    assert_eq!(paint_at(flatpak, &user).commit, newest.commit);
+}
+
+/// Another branch of Paint, which is there, goes beside it. Whichever is
+/// chosen starts.
+fn use_branches(flatpak: &Flatpak, dir: &Path) {
+    let user = Installation::User;
+    let [stable, beta] =
+        ["stable", "beta"].map(|branch| name("app", "Paint", branch));
+    let starts = || {
+        let mut all = look(flatpak, dir).on_disk;
+        all.retain(|copy| {
+            copy.current
+                && copy.installed.installation == user
+                && copy.installed.reference.id == stable.id
+        });
+        all.into_iter()
+            .map(|copy| copy.installed.reference)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(), std::slice::from_ref(&stable));
+    make(dir, &["beta"]);
+    carry_out(flatpak, &order(flatpak, &beta, &user));
+    assert!(is_there(flatpak, &stable, &user));
+    assert_eq!(starts(), std::slice::from_ref(&beta));
+    for one in [&stable, &beta, &stable] {
+        let start = Change::StartWith {
+            reference: one.clone(),
+            at: user.clone()
+        };
+        carry_out(flatpak, &start.into());
+        assert_eq!(starts(), std::slice::from_ref(one));
+    }
+    remove(flatpak, &beta, &user);
+    assert_eq!(starts(), [stable]);
+}
+
+/// The runtime stays though nothing needs it, until it is let go.
+fn keep_a_runtime(flatpak: &Flatpak) {
+    let user = Installation::User;
+    let platform = name("runtime", "Platform", "1");
+    remove(flatpak, &name("app", "Paint", "stable"), &user);
+    let keep = |on| {
+        let keep = Change::Mark {
+            mark: Mark::Kept,
+            reference: None,
+            patterns: vec![platform.to_string()],
+            at: user.clone(),
+            on
+        };
+        carry_out(flatpak, &keep.into());
+    };
+    keep(true);
+    assert_eq!(flatpak.unused(&user).expect("the unused"), []);
+    let pinned = (user.clone(), platform.to_string());
+    assert!(flatpak.read().pinned.contains(&pinned));
+    keep(false);
+    assert!(!flatpak.read().pinned.contains(&pinned));
+    remove_unused(flatpak, &user);
+}
+
+/// Has the script that runs as root take Paint, which is held for everyone,
+/// to the build `commit`. The password is not a part of it. Returns how it
+/// ended.
+fn as_root(flatpak: &Flatpak, commit: &str) -> Option<i32> {
+    let paint = name("app", "Paint", "stable");
+    let status = Command::new("/bin/sh")
+        .args(["-c", include_str!("../data/flatpak-version.sh"), "test"])
+        .arg(flatpak.program())
+        .args(["--system", &paint.to_string(), commit, "yes", "yes"])
+        .arg(&paint.id)
+        .status()
+        .expect("sh");
+    // It is held whatever came of it.
+    let holds = flatpak.read().holds(&paint, &Installation::System);
+    assert_eq!(holds, [paint.id]);
+    status.code()
+}
+
+/// Paint goes to an older build for everyone, and stays there, held.
+fn go_back_for_everyone(flatpak: &Flatpak) {
+    let paint = name("app", "Paint", "stable");
+    let system = Installation::System;
+    carry_out(flatpak, &order(flatpak, &paint, &system));
+    let newest = paint_at(flatpak, &system);
+    let older = one_before(flatpak, &newest);
+    flatpak
+        .ask(&["mask", "--system", &paint.id])
+        .expect("a hold");
+    // One that is not there changes nothing.
+    assert_ne!(as_root(flatpak, &"0a".repeat(32)), Some(0));
+    assert_eq!(paint_at(flatpak, &system).commit, newest.commit);
+    assert_eq!(as_root(flatpak, &older), Some(0));
+    assert_eq!(paint_at(flatpak, &system).commit, older);
+}
+
+/// Paint goes by another name now, which must not take its place for everyone
+/// without a question.
+fn stay_with_the_old_name(flatpak: &Flatpak) {
+    let system = Installation::System;
+    let before = paint_at(flatpak, &system);
+    let builds = flatpak.builds(&before).expect("its builds");
+    let other = builds
+        .iter()
+        .skip(1)
+        .find(|build| !build.is(&before.commit))
+        .expect("another build");
+    let ended = as_root(flatpak, &other.commit);
+    let now = paint_at(flatpak, &system);
+    if ended == Some(0) {
+        assert_eq!(now.commit, other.commit);
+    } else {
+        assert_eq!((ended, now), (Some(72), before));
+    }
+    let canvas = name("app", "Canvas", "stable");
+    assert!(!is_there(flatpak, &canvas, &system));
 }
 
 /// What the user holds is not said to be updated.
@@ -1002,6 +1194,11 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     live_with_a_neighbour(&flatpak, dir, &address);
     change_rights(&flatpak);
     take_files_back(&flatpak, dir);
+    go_back(&flatpak, dir);
+    use_branches(&flatpak, dir);
+    keep_a_runtime(&flatpak);
+    go_back_for_everyone(&flatpak);
     hold(&flatpak, dir);
     rename(&flatpak, dir);
+    stay_with_the_old_name(&flatpak);
 }

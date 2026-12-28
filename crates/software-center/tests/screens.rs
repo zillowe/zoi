@@ -1044,6 +1044,65 @@ fn run_flatpak(shots: &mut Shots) {
             }
         });
     }
+    for (name, asks) in [("02p-versions", false), ("02q-version-go", true)] {
+        shots.shot(name, wide, move |c, window, cx| {
+            let known = testing::flatpak_with(|_| true);
+            let copy = known.on_disk.first().map(|one| one.installed.clone());
+            c.learn_flatpak(known.into());
+            let Some(copy) = copy else {
+                return;
+            };
+            let build = |commit: &str, version: &str, date: &str| {
+                flatpak::versions::Build {
+                    commit: commit.to_string(),
+                    subject: format!("Update to {version}"),
+                    date: format!("{date} 10:20:30 +0000")
+                }
+            };
+            let before = "a1".repeat(32);
+            let reference = copy.reference.clone();
+            c.go(View::Versions(Box::new(copy)), cx);
+            c.builds = Load::Ready(vec![
+                build("01eacaf5a764", "3.2.6", "2026-12-20"),
+                build(&before, "3.2.4", "2026-11-02"),
+                build(&"b2".repeat(32), "3.2.2", "2026-09-14"),
+            ]);
+            if asks {
+                let dialog = Dialog::Flatpak {
+                    source: "#zoidberg@main/gimp".to_string(),
+                    change: flatpak::Change::Go {
+                        reference,
+                        at: flatpak::Installation::User,
+                        commit: before
+                    }
+                };
+                c.open_dialog(dialog, window, cx);
+                c.coming = Some(Load::Ready(testing::coming(false)));
+            }
+        });
+    }
+    shots.shot("07h-updates-held", wide, |c, window, cx| {
+        let mut known = testing::outdated_flatpaks(None);
+        let me = flatpak::Installation::User;
+        known.state.masked = vec![(me.clone(), "org.example.gimp".to_string())];
+        let mail = known
+            .on_disk
+            .iter()
+            .find(|copy| copy.about.title == "Mail")
+            .map(|copy| copy.installed.reference.clone());
+        known.loose = mail
+            .map(|reference| flatpak::holding::Loose {
+                patterns: vec![reference.to_string()],
+                reference,
+                at: me,
+                unclear: false
+            })
+            .into_iter()
+            .collect();
+        c.learn_flatpak(known.into());
+        c.updates = Load::Ready(Vec::new());
+        c.go_top(View::Updates, window, cx);
+    });
     shots.shot("09j-bundle", wide, |c, window, cx| {
         c.learn_flatpak(testing::flatpak_with(|_| true).into());
         c.go_top(View::Installed, window, cx);

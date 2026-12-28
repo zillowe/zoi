@@ -21,10 +21,12 @@ use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
+use crate::flatpak::change::Mark;
 use crate::flatpak::links::{Link, Wish};
 use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::repo::Repo;
 use crate::flatpak::updates::{Want, Wanted};
+use crate::flatpak::versions::Build;
 use crate::flatpak::{
     self, Coming, Known, Newer, Order, Outdated, Ref, overrides, same
 };
@@ -94,6 +96,8 @@ pub enum View {
     Manual(String),
     /// What an application of Flatpak may do, or all of them.
     Rights(Option<Box<flatpak::Installed>>),
+    /// The versions there are of something that Flatpak has installed.
+    Versions(Box<flatpak::Installed>),
     /// What is installed.
     Installed,
     /// What is outdated.
@@ -492,6 +496,8 @@ pub struct SoftwareCenter {
     pub listing: bool,
     /// Whether those are fetched next time however new they are.
     pub fetch_lists: bool,
+    /// The versions the open page lists.
+    pub builds: Load<Vec<Build>>,
     /// What the open page tells an application may do.
     pub rights: Load<rights::Shown>,
     /// Whether that is what holds for everyone.
@@ -655,6 +661,7 @@ impl SoftwareCenter {
             add_ons_open: None,
             listing: false,
             fetch_lists: false,
+            builds: Load::Loading,
             rights: Load::Loading,
             rights_everyone: false,
             right_drafts: BTreeMap::new(),
@@ -1192,6 +1199,7 @@ impl SoftwareCenter {
             self.rights_everyone = false;
             self.look_at_rights(cx);
         }
+        self.look_at_builds(cx);
         self.look_inside(cx);
         self.look_after(cx);
         cx.notify();
@@ -1436,15 +1444,17 @@ impl SoftwareCenter {
         .detach();
     }
 
-    /// Asks the remote what `change` comes to, when that installs something.
+    /// Asks the remote what `change` comes to, when that installs something
+    /// or goes to another version of it.
     fn ask_remote(&mut self, change: flatpak::Change, cx: &mut Context<Self>) {
-        let flatpak::Change::Install {
-            reference,
-            remote,
-            to
-        } = change
-        else {
-            return;
+        let (copy, key) = match &change {
+            flatpak::Change::Install {
+                reference, remote, ..
+            } => (None, Some((remote.clone(), reference.clone()))),
+            flatpak::Change::Go { reference, at, .. } => {
+                (self.flatpak.state.copy(reference, at).cloned(), None)
+            }
+            _ => return
         };
         self.coming = Some(Load::Loading);
         if !self.options.live {
@@ -1452,19 +1462,30 @@ impl SoftwareCenter {
         }
         let command = self.flatpak.found.ready().cloned();
         let planned = self.planned;
-        let key = (remote.clone(), reference.clone());
         cx.spawn(async move |this, cx| {
             let coming = cx
                 .background_spawn(async move {
-                    command
-                        .ok_or_else(|| {
-                            anyhow!("Flatpak is not here any more.")
-                        })?
-                        .coming(&reference, &remote, &to)
+                    let command = command.ok_or_else(|| {
+                        anyhow!("Flatpak is not here any more.")
+                    })?;
+                    match (&change, &copy) {
+                        (
+                            flatpak::Change::Install {
+                                reference,
+                                remote,
+                                to
+                            },
+                            _
+                        ) => command.coming(reference, remote, to),
+                        (flatpak::Change::Go { commit, .. }, Some(copy)) => {
+                            command.coming_at(copy, commit)
+                        }
+                        _ => Err(anyhow!("It is not installed any more."))
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(coming) = &coming {
+                if let (Ok(coming), Some(key)) = (&coming, key) {
                     let sandbox = coming.terms.permissions.sandbox();
                     this.sandboxes.insert(key, sandbox);
                 }
@@ -1543,13 +1564,17 @@ impl SoftwareCenter {
         let change = change.clone();
         let terms = match (&change, &self.coming) {
             (
-                flatpak::Change::Install { reference, .. },
+                flatpak::Change::Install { reference, .. }
+                | flatpak::Change::Go { reference, .. },
                 Some(Load::Ready(coming))
             ) if !coming.renamed => {
                 vec![(reference.clone(), coming.terms.clone())]
             }
             // Nobody knows yet what is agreed to.
-            (flatpak::Change::Install { .. }, _) => return,
+            (
+                flatpak::Change::Install { .. } | flatpak::Change::Go { .. },
+                _
+            ) => return,
             _ => Vec::new()
         };
         self.start(Action::Flatpak(Order { change, terms }), cx);
@@ -2103,6 +2128,25 @@ impl SoftwareCenter {
             flatpak::Change::Remove { .. }
             | flatpak::Change::RemoveRemote { .. } => "Removing",
             flatpak::Change::Update { .. } => "Updating",
+            flatpak::Change::Go { .. } => "Changing the version of",
+            flatpak::Change::StartWith { .. } => "Choosing what starts for",
+            flatpak::Change::Mark {
+                mark,
+                reference,
+                patterns,
+                on,
+                ..
+            } => {
+                let does = match (mark, on) {
+                    (Mark::Held, true) => "Holding",
+                    (Mark::Kept, true) => "Keeping",
+                    (_, false) => "Letting go of"
+                };
+                if reference.is_none() {
+                    return format!("{does} {}", patterns.join(", "));
+                }
+                does
+            }
             flatpak::Change::AddRemote { repo, .. } => {
                 return format!("Adding {}", repo.title);
             }

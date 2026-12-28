@@ -3,10 +3,11 @@
 //!
 //! A helper with Flatpak's library reads and changes everything (see
 //! [`asking`]). The `flatpak` command does what the library cannot: it tells
-//! what the user holds, forgets what an application was allowed, and starts
-//! applications. Flatpak asks for a password itself where it needs one, so
-//! nothing here runs as root. Where there is no Flatpak, there is nothing of
-//! this in the window.
+//! and changes what the user holds, tells of older versions, forgets what an
+//! application was allowed, and starts applications. Flatpak asks for a
+//! password itself where it needs one. Only what it does for nobody but root
+//! runs as root: see [`holding`] and [`versions`]. Where there is no Flatpak,
+//! there is nothing of this in the window.
 
 pub mod addons;
 pub mod answers;
@@ -14,6 +15,7 @@ pub mod asking;
 pub mod bundle;
 pub mod change;
 pub mod documents;
+pub mod holding;
 pub mod index;
 pub mod known;
 pub mod leftovers;
@@ -25,6 +27,7 @@ pub mod repo;
 pub mod same;
 pub mod terms;
 pub mod updates;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -223,6 +226,9 @@ pub struct State {
     pub installed: Vec<Installed>,
     /// The patterns of what the user holds with `flatpak mask`.
     pub masked: Vec<(Installation, String)>,
+    /// The patterns of the runtimes that stay though nothing needs them, as
+    /// the user pinned them or installed them by themselves.
+    pub pinned: Vec<(Installation, String)>,
     /// What could not be read, with the reason.
     pub unread: Vec<String>
 }
@@ -396,9 +402,14 @@ impl Flatpak {
     ///
     /// Returns why it could not be told, in Flatpak's words when it has any.
     pub fn ask(&self, args: &[&str]) -> Result<String> {
+        self.ask_within(args, self.limit)
+    }
+
+    /// [`Self::ask`], where it may take `limit`.
+    fn ask_within(&self, args: &[&str], limit: Duration) -> Result<String> {
         let output = output_within(
             in_english(&mut Command::new(&self.program)).args(args),
-            self.limit
+            limit
         )
         .context("Flatpak could not be asked")?;
         if !output.status.success() {
@@ -421,11 +432,15 @@ impl Flatpak {
                 Ok(installed) => state.installed.extend(installed),
                 Err(e) => state.unread.push(format!("{e:#}"))
             }
-            match self.masks(installation) {
-                Ok(masks) => state.masked.extend(
-                    masks.into_iter().map(|mask| (installation.clone(), mask))
-                ),
-                Err(e) => state.unread.push(format!("{e:#}"))
+            for (command, patterns) in
+                [("mask", &mut state.masked), ("pin", &mut state.pinned)]
+            {
+                match self.patterns(command, installation) {
+                    Ok(all) => patterns.extend(
+                        all.into_iter().map(|one| (installation.clone(), one))
+                    ),
+                    Err(e) => state.unread.push(format!("{e:#}"))
+                }
             }
         }
         state
@@ -469,7 +484,17 @@ impl Flatpak {
     /// The patterns of what the user holds in `installation`. The library
     /// does not tell them.
     fn masks(&self, installation: &Installation) -> Result<Vec<String>> {
-        let printed = self.ask(&["mask", &installation.option()])?;
+        self.patterns("mask", installation)
+    }
+
+    /// The patterns that `flatpak mask` or `flatpak pin` lists for
+    /// `installation`.
+    fn patterns(
+        &self,
+        command: &str,
+        installation: &Installation
+    ) -> Result<Vec<String>> {
+        let printed = self.ask(&[command, &installation.option()])?;
         Ok(printed
             .lines()
             .filter_map(|line| line.strip_prefix("  "))

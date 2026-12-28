@@ -16,6 +16,7 @@ use anyhow::{Context as _, Result, ensure};
 use zoi_core::hash::{HashAlgorithm, calculate_string_hash};
 
 use super::permissions::{Access, Allowed, Permissions, tidy};
+use super::versions::pkexec;
 use super::{Flatpak, Installation, Installed, is_id};
 use crate::process::{Stopper, Way, plain, run_command};
 
@@ -34,9 +35,6 @@ const EVERYONES: &str = "/var/lib/flatpak";
 
 /// Replaces a file there.
 const REPLACE: &str = include_str!("../../data/flatpak-overrides.sh");
-
-/// Where the program is that asks for the password.
-const PKEXEC: [&str; 2] = ["/usr/bin/pkexec", "/run/wrappers/bin/pkexec"];
 
 /// All kinds, in the order they are told of.
 const KINDS: [Kind; 9] = [
@@ -1005,12 +1003,8 @@ impl Flatpak {
                 self.can_change_everyones(),
                 "Flatpak is not in {EVERYONES} here."
             );
-            let pkexec = PKEXEC
-                .into_iter()
-                .find(|path| Path::new(path).is_file())
-                .context("pkexec is missing, which asks for the password")?;
             // That it can be one was checked with the path.
-            let mut argv = vec![pkexec.to_string()];
+            let mut argv = vec![pkexec()?];
             argv.extend(replacing(
                 &format!("{EVERYONES}/overrides"),
                 before.whose.file(),

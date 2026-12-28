@@ -305,11 +305,12 @@ pub(super) fn install(
     })
 }
 
-/// Updates `references`.
+/// Updates `references`, or has the only one be the build `commit`.
 pub(super) fn update(
     channel: &Rc<Channel>,
     place: &Installation,
-    references: &[String]
+    references: &[String],
+    commit: Option<&str>
 ) -> Result<(), glib::Error> {
     run(channel, place, references, true, |work| {
         for reference in references {
@@ -326,7 +327,7 @@ pub(super) fn update(
             let parts = there.subpaths();
             let parts: Vec<&str> =
                 parts.iter().map(glib::GString::as_str).collect();
-            work.add_update(reference, &parts, None)?;
+            work.add_update(reference, &parts, commit)?;
         }
         Ok(())
     })

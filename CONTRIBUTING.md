@@ -220,9 +220,11 @@ sudo apt-get install libflatpak-dev  # Debian, Ubuntu
 
 `./configure --with-bin=zoi-software-center`, `just check`, `just lint`,
 `just test`, `just bump` and the `center` recipes say so when they are missing.
-The two talk in lines of JSON (`src/flatpak/protocol.rs`); raise the version
-there with every change. The tests use a made-up helper; with `ZOI_REAL_FLATPAK=1`, as in CI, `--test flatpak`
-uses the real one on a remote of its own, in a directory of its own.
+The two talk in lines of JSON (`src/flatpak/protocol.rs`). They are always of
+the same release, so raise the version there once for each release that changes
+it, not with every commit. The tests use a made-up helper; with
+`ZOI_REAL_FLATPAK=1`, as in CI, `--test flatpak` uses the real one on a remote
+of its own, in a directory of its own.
 
 Building GPUI takes a lot of memory: avoid running another large cargo build
 at the same time.

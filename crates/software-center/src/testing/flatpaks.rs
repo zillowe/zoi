@@ -118,6 +118,7 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         let reference = about.flatpak.as_deref().and_then(Ref::parse)?;
         Some(OnDisk {
             points: Vec::new(),
+            current: true,
             launch: Some(Launch::Flatpak {
                 program: PathBuf::from("/usr/bin/flatpak"),
                 installation: Installation::User,
@@ -152,6 +153,7 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
             remotes: both.iter().cloned().map(remote).collect(),
             installed: on_disk.iter().map(|o| o.installed.clone()).collect(),
             masked: Vec::new(),
+            pinned: Vec::new(),
             unread: Vec::new()
         },
         offerings: both

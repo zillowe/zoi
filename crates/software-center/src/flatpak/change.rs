@@ -12,12 +12,25 @@ use super::asking::can_stop;
 use super::bundle::Bundle;
 use super::protocol::{Message, Reply, Request};
 use super::repo::Repo;
+use super::versions::{is_commit, is_pattern};
 use super::{Flatpak, Installation, Ref, is_id, is_name};
 use crate::process::{Said, Stopper, plain};
 
 /// How long Flatpak may take to find out all that is to be done: it asks the
 /// remotes for that.
 const PREPARING: Duration = Duration::from_mins(5);
+
+/// How long Flatpak may take where it can ask for a password.
+const ASKING: Duration = Duration::from_mins(5);
+
+/// What Flatpak keeps lists of patterns for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// What stays at its version.
+    Held,
+    /// The runtimes that stay though nothing needs them.
+    Kept
+}
 
 /// Something the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +69,36 @@ pub enum Change {
     Update {
         /// What.
         references: Vec<Ref>,
+        /// Where.
+        at: Installation
+    },
+    /// Go to another build of something, and hold it there.
+    Go {
+        /// What.
+        reference: Ref,
+        /// Where.
+        at: Installation,
+        /// The build, by its whole checksum.
+        commit: String
+    },
+    /// Hold something or let it go, or keep a runtime or not.
+    Mark {
+        /// Which of them.
+        mark: Mark,
+        /// What it is about, if that is one thing.
+        reference: Option<Ref>,
+        /// The patterns that say so.
+        patterns: Vec<String>,
+        /// Where.
+        at: Installation,
+        /// Whether they hold from then on.
+        on: bool
+    },
+    /// Have one of the installed branches of an application be the one that
+    /// starts.
+    StartWith {
+        /// The application, with that branch.
+        reference: Ref,
         /// Where.
         at: Installation
     },
@@ -129,7 +172,11 @@ impl Change {
             Self::DeleteData { .. }
             | Self::ResetPermissions { .. }
             | Self::Answer { .. } => &Installation::User,
-            Self::Update { at, .. } | Self::TurnRemote { at, .. } => at
+            Self::Update { at, .. }
+            | Self::Go { at, .. }
+            | Self::Mark { at, .. }
+            | Self::StartWith { at, .. }
+            | Self::TurnRemote { at, .. } => at
         }
     }
 
@@ -144,7 +191,12 @@ impl Change {
     pub fn references(&self) -> &[Ref] {
         match self {
             Self::Install { reference, .. }
-            | Self::Remove { reference, .. } => std::slice::from_ref(reference),
+            | Self::Remove { reference, .. }
+            | Self::Go { reference, .. }
+            | Self::StartWith { reference, .. } => {
+                std::slice::from_ref(reference)
+            }
+            Self::Mark { reference, .. } => reference.as_slice(),
             Self::InstallBundle { bundle, .. } => {
                 std::slice::from_ref(&bundle.reference)
             }
@@ -213,6 +265,25 @@ impl Change {
                     .map(ToString::to_string)
                     .to_vec();
             }
+            Self::Mark {
+                mark, patterns, on, ..
+            } => {
+                let command = match mark {
+                    Mark::Held => "mask",
+                    Mark::Kept => "pin"
+                };
+                let off = (!on).then(|| "--remove".to_string());
+                return [command.to_string(), place]
+                    .into_iter()
+                    .chain(off)
+                    .chain(patterns.iter().cloned())
+                    .collect();
+            }
+            Self::StartWith { reference, .. } => {
+                return ["make-current", &place, &reference.to_string()]
+                    .map(ToString::to_string)
+                    .to_vec();
+            }
             Self::Answer {
                 id,
                 table,
@@ -250,6 +321,9 @@ impl Change {
             // Only what was shown goes.
             Self::RemoveUnused { .. } => {
                 args.push("--no-related".to_string());
+            }
+            Self::Go { commit, .. } => {
+                args.push(format!("--commit={commit}"));
             }
             _ => {}
         }
@@ -294,7 +368,16 @@ impl Change {
                 signed: bundle.signed,
                 alone: *alone
             },
-            Self::Update { .. } => Request::Update { at, references },
+            Self::Update { .. } => Request::Update {
+                at,
+                references,
+                commit: None
+            },
+            Self::Go { commit, .. } => Request::Update {
+                at,
+                references,
+                commit: Some(commit.clone())
+            },
             Self::Remove { .. } => Request::Remove {
                 at,
                 references,
@@ -323,6 +406,8 @@ impl Change {
             },
             Self::DeleteData { .. }
             | Self::ResetPermissions { .. }
+            | Self::Mark { .. }
+            | Self::StartWith { .. }
             | Self::Answer { .. } => {
                 return None;
             }
@@ -330,7 +415,7 @@ impl Change {
     }
 
     /// Whether every name in it is one Flatpak takes for a name.
-    fn is_valid(&self) -> bool {
+    pub(super) fn is_valid(&self) -> bool {
         let remote = match self {
             Self::Install { remote, .. }
             | Self::InstallBundle { source: remote, .. } => is_name(remote),
@@ -353,12 +438,28 @@ impl Change {
                 .all(|one| is_key(one)),
             _ => true
         };
+        let version = match self {
+            Self::Go { commit, .. } => is_commit(commit),
+            Self::StartWith { reference, .. } => reference.app,
+            _ => true
+        };
+        // Holding and keeping need no more than their patterns.
+        let patterns = match self {
+            Self::Mark { patterns, .. } => Some(patterns),
+            _ => None
+        };
+        let are_patterns = patterns.is_none_or(|all| {
+            !all.is_empty() && all.iter().all(|one| is_pattern(one))
+        });
         // Without a name an update is one of everything.
         remote
+            && version
             && answer
             && place
             && id
-            && (self.remote().is_some()
+            && are_patterns
+            && (patterns.is_some()
+                || self.remote().is_some()
                 || self.id().is_some()
                 || !self.references().is_empty())
             && self
@@ -435,10 +536,14 @@ impl Flatpak {
         if let Change::ResetPermissions { id } = change {
             self.take_all_back(id)?;
         }
+        if let Change::StartWith { reference, at } = change {
+            self.start_with(reference, at)?;
+            return Ok(outcome);
+        }
         let Some(request) = change.request() else {
             let args = change.arguments();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.ask(&args)?;
+            self.ask_within(&args, ASKING)?;
             return Ok(outcome);
         };
         // The others can ask for a password first, which takes as long as it
@@ -599,6 +704,54 @@ mod tests {
         );
         assert!(answer("camera", None).is_valid());
         assert!(!answer("--data=x", Some("no")).is_valid());
+    }
+
+    #[test]
+    fn something_is_held_and_let_go() {
+        let builder = two().first().cloned();
+        let hold = |mark, pattern: &str, on| Change::Mark {
+            mark,
+            reference: builder.clone(),
+            patterns: vec![pattern.to_string()],
+            at: Installation::System,
+            on
+        };
+        assert_eq!(
+            hold(Mark::Held, "org.gnome.Builder", true).command_line(),
+            "flatpak mask --system org.gnome.Builder"
+        );
+        assert_eq!(
+            hold(Mark::Kept, "org.gnome.*", false).command_line(),
+            "flatpak pin --system --remove 'org.gnome.*'"
+        );
+        assert!(hold(Mark::Held, "org.gnome.Builder", true).is_valid());
+        for wrong in ["", "--remove", "a b"] {
+            assert!(!hold(Mark::Held, wrong, true).is_valid(), "{wrong}");
+        }
+        let start = |reference| Change::StartWith {
+            reference,
+            at: Installation::User
+        };
+        let mut both = two();
+        let runtime = both.pop().expect("a runtime");
+        let builder = both.pop().expect("Builder");
+        assert!(!start(runtime).is_valid());
+        assert_eq!(
+            start(builder.clone()).command_line(),
+            "flatpak make-current --user app/org.gnome.Builder/x86_64/stable"
+        );
+        assert!(start(builder.clone()).is_valid());
+        let go = |commit: &str| Change::Go {
+            reference: builder.clone(),
+            at: Installation::User,
+            commit: commit.to_string()
+        };
+        assert!(!go("a1b2").is_valid());
+        assert!(go(&"a1".repeat(32)).is_valid());
+        assert_eq!(
+            go("a1").arguments().join(" "),
+            "update --user --commit=a1 app/org.gnome.Builder/x86_64/stable"
+        );
     }
 
     #[test]

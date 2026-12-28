@@ -4,8 +4,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, px};
 
 use crate::app::{Dialog, SoftwareCenter};
+use crate::flatpak::change::Mark;
 use crate::flatpak::leftovers::Data;
-use crate::flatpak::{Change, Installation, Installed};
+use crate::flatpak::versions::hold_of;
+use crate::flatpak::{Change, Installation, Installed, Ref};
 use crate::model::Action;
 use crate::pages::chores::Press;
 use crate::pages::setup::setting;
@@ -50,13 +52,37 @@ fn remove(place: &Installation, unused: &[Installed]) -> Dialog {
     }
 }
 
+/// `runtime` by name, with its version.
+fn name(runtime: &Ref) -> String {
+    format!("{} {}", runtime.id, runtime.branch)
+}
+
 /// `unused` by name, with their versions.
 fn names(unused: &[Installed]) -> String {
-    let names: Vec<String> = unused
-        .iter()
-        .map(|one| format!("{} {}", one.reference.id, one.reference.branch))
-        .collect();
+    let names: Vec<String> =
+        unused.iter().map(|one| name(&one.reference)).collect();
     names.join(", ")
+}
+
+/// Whose the things in `place` are.
+fn whose(place: &Installation) -> String {
+    match place {
+        Installation::User => "Yours".to_string(),
+        Installation::System => "For everyone".to_string(),
+        Installation::Named(name) => format!("For everyone, in {name}")
+    }
+}
+
+/// Keeping the runtimes that fit `pattern` in `at` though nothing needs them,
+/// or not any more.
+fn keep(pattern: String, at: &Installation, on: bool) -> Change {
+    Change::Mark {
+        mark: Mark::Kept,
+        reference: None,
+        patterns: vec![pattern],
+        at: at.clone(),
+        on
+    }
 }
 
 /// The question whether to delete `data`.
@@ -124,43 +150,51 @@ impl SoftwareCenter {
         cx: &mut Context<Self>
     ) -> Vec<AnyElement> {
         let Some(left) = &self.upkeep.leftovers else {
-            return Vec::new();
+            return self.render_kept(cx).into_iter().collect();
         };
         let mut groups = Vec::new();
         if !left.runtimes.is_empty() {
-            let rows = left
-                .runtimes
-                .iter()
-                .map(|(place, unused)| {
-                    let title = match place {
-                        Installation::User => "Yours".to_string(),
-                        Installation::System => "For everyone".to_string(),
-                        Installation::Named(name) => {
-                            format!("For everyone, in {name}")
-                        }
-                    };
-                    let bytes: u64 = unused.iter().map(|one| one.size).sum();
-                    let what = format!("Flatpak runtimes, {title}");
-                    let button = self.press_button(
-                        format!("flatpak-unused{}", place.option()),
-                        "Remove",
-                        &what,
-                        Press::Ask(Box::new(remove(place, unused))),
+            let mut rows = Vec::new();
+            for (place, unused) in &left.runtimes {
+                let title = whose(place);
+                let bytes: u64 = unused.iter().map(|one| one.size).sum();
+                let what = format!("Flatpak runtimes, {title}");
+                let button = self.press_button(
+                    format!("flatpak-unused{}", place.option()),
+                    "Remove",
+                    &what,
+                    Press::Ask(Box::new(remove(place, unused))),
+                    cx
+                );
+                rows.push(setting(
+                    &title,
+                    &format!("About {} in all", size(bytes)),
+                    button.into_any_element()
+                ));
+                for (at, one) in unused.iter().enumerate() {
+                    let title = name(&one.reference);
+                    let button = self.does_button(
+                        format!("flatpak-keep{}-{at}", place.option()),
+                        "Keep",
+                        &title,
+                        keep(hold_of(&one.reference), place, true),
                         cx
                     );
-                    setting(
+                    rows.push(setting(
                         &title,
-                        &format!("About {}: {}", size(bytes), names(unused)),
+                        &format!("About {}", size(one.size)),
                         button.into_any_element()
-                    )
-                })
-                .collect();
+                    ));
+                }
+            }
             groups.push(group(
                 "Flatpak runtimes nothing needs",
-                "They came with applications that are gone or use a newer one.",
+                "They came with applications that are gone or use a newer \
+                 one. What you keep is not listed here again.",
                 rows
             ));
         }
+        groups.extend(self.render_kept(cx));
         if !left.data.is_empty() {
             let rows = left
                 .data
@@ -195,6 +229,35 @@ impl SoftwareCenter {
             ));
         }
         groups
+    }
+
+    /// The runtimes that stay though nothing needs them.
+    fn render_kept(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pinned = &self.flatpak.state.pinned;
+        let rows: Vec<AnyElement> = pinned
+            .iter()
+            .enumerate()
+            .map(|(at, (place, pattern))| {
+                let title = Ref::parse(pattern)
+                    .map_or_else(|| pattern.clone(), |one| name(&one));
+                let button = self.does_button(
+                    format!("flatpak-kept-{at}"),
+                    "Let go",
+                    &title,
+                    keep(pattern.clone(), place, false),
+                    cx
+                );
+                setting(&title, &whose(place), button.into_any_element())
+            })
+            .collect();
+        (!rows.is_empty()).then(|| {
+            group(
+                "Flatpak runtimes you keep",
+                "They stay though nothing may need them. Flatpak also keeps \
+                 those that were installed by themselves.",
+                rows
+            )
+        })
     }
 
     /// The row that resets what `title`, the application `id`, was allowed.

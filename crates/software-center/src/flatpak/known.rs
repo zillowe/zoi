@@ -11,6 +11,7 @@ use std::time::SystemTime;
 pub(super) use zoi_system::home::flatpak::FLATHUB;
 
 use super::addons::{Point, points};
+use super::holding::{Loose, Notes};
 use super::index::{Details, Offering};
 use super::repo::host;
 use super::{
@@ -73,7 +74,9 @@ pub struct OnDisk {
     /// What starts it, when it is in the menu.
     pub launch: Option<Launch>,
     /// Where add-ons go to in it.
-    pub points: Vec<Point>
+    pub points: Vec<Point>,
+    /// Whether it is the branch that starts, of those installed beside it.
+    pub current: bool
 }
 
 /// An application, wherever it is from.
@@ -102,6 +105,9 @@ pub struct Known {
     pub details: HashMap<(Installation, String), HashMap<Ref, Details>>,
     /// The installed applications.
     pub on_disk: Vec<OnDisk>,
+    /// What was let go to change its version, and is not held again. Updates
+    /// leave it out.
+    pub loose: Vec<Loose>,
     /// What could not be read, with the reason.
     pub unread: Vec<String>,
     /// The remotes that could not be asked for what is new, with the reason.
@@ -156,6 +162,7 @@ impl Flatpak {
             offerings,
             details: HashMap::new(),
             on_disk,
+            loose: Vec::new(),
             unread,
             unasked: Vec::new(),
             changed
@@ -238,6 +245,7 @@ impl Flatpak {
             version: about.version.clone(),
             about,
             points: places,
+            current: self.is_current(reference, &installed.installation),
             launch: entry.filter(|text| !is_hidden(text)).map(|_| {
                 Launch::Flatpak {
                     program: self.program().to_path_buf(),
@@ -262,11 +270,19 @@ fn described_by(id: &str, entry: &str) -> Component {
 }
 
 impl Known {
-    /// Reads what is on this computer: see [`Flatpak::known`].
+    /// Reads what is on this computer: see [`Flatpak::known`]. What was let go
+    /// for a change that was interrupted is held again.
     #[must_use]
     pub fn read(cache: &Path) -> Self {
         match super::find() {
-            Found::Ready(flatpak) => flatpak.known(cache),
+            Found::Ready(flatpak) => {
+                let known = flatpak.known(cache);
+                match Notes::of_user() {
+                    Ok(notes) => known.held_again(&notes),
+                    // Without a home folder nothing was noted.
+                    Err(_) => known
+                }
+            }
             found => Self {
                 found,
                 ..Self::default()

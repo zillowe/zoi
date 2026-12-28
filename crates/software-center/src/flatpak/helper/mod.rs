@@ -102,8 +102,12 @@ fn answer(channel: &Rc<Channel>, request: Request) -> Result<(), glib::Error> {
         }
         Request::Update {
             at: place,
-            references
-        } => work::update(channel, &at(&place)?, &references),
+            references,
+            commit
+        } => {
+            let place = at(&place)?;
+            work::update(channel, &place, &references, commit.as_deref())
+        }
         Request::Remove {
             at: place,
             references,

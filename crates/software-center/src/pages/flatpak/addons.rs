@@ -54,7 +54,7 @@ fn says(add_on: &AddOn, app: &str) -> String {
 
 impl SoftwareCenter {
     /// Whether something is being done with `reference`, or waits for that.
-    fn is_at_work_on(&self, reference: &Ref) -> bool {
+    pub(super) fn is_at_work_on(&self, reference: &Ref) -> bool {
         self.jobs.iter().any(|job| {
             matches!(&job.action, Action::Flatpak(order)
                 if order.change.references().contains(reference))

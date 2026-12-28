@@ -5,10 +5,12 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{ElementId, SharedString, TestAppContext, point, px};
 use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
+use zoi_software_center::flatpak::holding::Loose;
 use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::permissions::Sandbox;
 use zoi_software_center::flatpak::terms::Changed;
 use zoi_software_center::flatpak::updates::{Wanted, runtimes};
+use zoi_software_center::flatpak::versions::Build;
 use zoi_software_center::flatpak::{Installation, Order, Ref, overrides};
 use zoi_software_center::handover::Request;
 use zoi_software_center::model::Action;
@@ -1218,4 +1220,209 @@ fn an_empty_front_page_leads_on(cx: &mut TestAppContext) {
     opened.click(cx, "discover-check");
     assert!(opened.read(cx, |c| c.fetch_lists), "however new they are");
     assert_eq!(opened.actions(cx), [Action::Refresh { scope: Scope::User }]);
+}
+
+/// What Flatpak calls the `branch` of Mail.
+fn mail_ref(branch: &str) -> Ref {
+    let name = format!("app/org.example.Mail/x86_64/{branch}");
+    Ref::parse(&name).expect("a ref")
+}
+
+/// The button that holds Mail or lets it go, in the part `place` of a page.
+fn hold_mail(place: &str) -> ElementId {
+    let id =
+        format!("flatpak-hold-{place}--userapp-org.example.Mail-x86_64-stable");
+    SharedString::from(id).into()
+}
+
+/// The commands that do what waits in a terminal.
+fn commands(opened: &Opened, cx: &mut TestAppContext) -> Vec<String> {
+    opened
+        .actions(cx)
+        .iter()
+        .map(|action| match action {
+            Action::Flatpak(order) => order.change.command_line(),
+            other => panic!("{other:?}")
+        })
+        .collect()
+}
+
+/// Opens the page of Mail at its end, with what `change` makes of what there
+/// is.
+fn open_mail(
+    cx: &mut TestAppContext,
+    change: impl FnOnce(&mut flatpak::Known)
+) -> Opened {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        let mut known = testing::flatpaks(None);
+        change(&mut known);
+        c.learn_flatpak(known.into());
+        c.go(View::Details("flatpak:org.example.Mail".to_string()), cx);
+    });
+    opened.update(cx, |c, _, cx| {
+        c.scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    opened
+}
+
+/// Holds Mail with the pattern `mask`.
+fn held_by(mask: &str) -> impl FnOnce(&mut flatpak::Known) {
+    let mask = mask.to_string();
+    move |known| known.state.masked.push((Installation::User, mask))
+}
+
+#[gpui_kit::test]
+fn a_flatpak_is_held_and_let_go(cx: &mut TestAppContext) {
+    let opened = open_mail(cx, |_| {});
+    opened.click(cx, hold_mail("page"));
+    assert_eq!(
+        commands(&opened, cx),
+        ["flatpak mask --user app/org.example.Mail/x86_64/stable"]
+    );
+
+    // By what it was held in a terminal.
+    let opened = open_mail(cx, held_by("org.example.Mail"));
+    opened.click(cx, hold_mail("page"));
+    let let_go = ["flatpak mask --user --remove org.example.Mail"];
+    assert_eq!(commands(&opened, cx), let_go);
+    let opened = open_mail(cx, held_by("org.example.Mail"));
+    opened.click(cx, "place-updates");
+    opened.click(cx, hold_mail("held"));
+    assert_eq!(commands(&opened, cx), let_go);
+
+    // That would let others go too.
+    let opened = open_mail(cx, held_by("org.example.*"));
+    assert!(!shows(&opened, cx, hold_mail("page")));
+    opened.click(cx, "place-updates");
+    assert!(shows(&opened, cx, "held".into()));
+    assert!(!shows(&opened, cx, hold_mail("held")));
+}
+
+#[gpui_kit::test]
+fn an_older_version_is_gone_to_after_a_question(cx: &mut TestAppContext) {
+    let opened = open_mail(cx, |_| {});
+    let before = "a1".repeat(32);
+    let build = |commit: &str, subject: &str| Build {
+        commit: commit.to_string(),
+        subject: subject.to_string(),
+        date: "2026-12-01 10:20:30 +0000".to_string()
+    };
+    opened.update(cx, |c, _, cx| {
+        let copy = c
+            .flatpak
+            .state
+            .copy(&mail_ref("stable"), &Installation::User);
+        let copy = copy.expect("Mail").clone();
+        c.go(View::Versions(Box::new(copy)), cx);
+        assert_eq!(c.builds, Load::Loading);
+        c.builds = Load::Ready(vec![
+            build("01eacaf5a764\u{2026}", "Version 2.4"),
+            build(&before, "Version 2.3"),
+        ]);
+        cx.notify();
+    });
+    assert!(shows(&opened, cx, hold_mail("versions")));
+    assert!(!shows(&opened, cx, "build-0".into()));
+    opened.click(cx, "build-1");
+    assert!(shows(&opened, cx, "go-sheet".into()));
+    // Its source has not said yet what it may do.
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    let mut coming = testing::coming(false);
+    coming.terms.commit.clone_from(&before);
+    let terms = vec![(mail_ref("stable"), coming.terms.clone())];
+    opened.update(cx, |c, _, cx| {
+        c.coming = Some(Load::Ready(coming));
+        cx.notify();
+    });
+    opened.click(cx, "confirm");
+    let change = flatpak::Change::Go {
+        reference: mail_ref("stable"),
+        at: Installation::User,
+        commit: before
+    };
+    let order = Order { change, terms };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(order)]);
+    assert_eq!(dialog(&opened, cx), None);
+}
+
+#[gpui_kit::test]
+fn what_is_not_held_again_is_told_of_and_not_updated(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, _| {
+        let mut known = testing::outdated_flatpaks(None);
+        known.loose = vec![Loose {
+            reference: mail_ref("stable"),
+            at: Installation::User,
+            patterns: vec!["org.example.Mail".to_string()],
+            unclear: false
+        }];
+        c.learn_flatpak(known.into());
+    });
+    opened.click(cx, "place-updates");
+    assert!(shows(&opened, cx, "flatpak-loose".into()));
+    let updates = opened.read(cx, |c| {
+        let apps = c.outdated.apps.iter();
+        apps.map(|one| one.reference.id.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(updates, ["org.example.gimp", "org.example.Tunes"]);
+    opened.click(cx, hold_mail("loose"));
+    assert_eq!(
+        commands(&opened, cx),
+        ["flatpak mask --user org.example.Mail"]
+    );
+}
+
+#[gpui_kit::test]
+fn another_branch_can_be_the_one_that_starts(cx: &mut TestAppContext) {
+    let opened = open_mail(cx, |known| {
+        let mut beta = known
+            .on_disk
+            .iter()
+            .find(|copy| copy.installed.reference == mail_ref("stable"))
+            .expect("Mail")
+            .clone();
+        beta.installed.reference = mail_ref("beta");
+        beta.current = false;
+        known.state.installed.push(beta.installed.clone());
+        known.on_disk.push(beta);
+    });
+    let buttons = ["flatpak-start-0", "flatpak-start-1"];
+    let there: Vec<&str> = buttons
+        .into_iter()
+        .filter(|id| shows(&opened, cx, (*id).into()))
+        .collect();
+    let [other] = there.as_slice() else {
+        panic!("{there:?}");
+    };
+    opened.click(cx, SharedString::from((*other).to_string()));
+    assert_eq!(
+        commands(&opened, cx),
+        ["flatpak make-current --user app/org.example.Mail/x86_64/beta"]
+    );
+}
+
+#[gpui_kit::test]
+fn a_runtime_is_kept_and_let_go(cx: &mut TestAppContext) {
+    let opened = maintain(cx, maintenance::Tab::Space);
+    assert!(!shows(&opened, cx, "flatpak-kept-0".into()));
+    opened.update(cx, |c, _, cx| {
+        let mut known = testing::flatpaks(None);
+        known.state.pinned =
+            vec![(Installation::User, "org.example.*".to_string())];
+        c.learn_flatpak(known.into());
+        c.upkeep.leftovers = Some(testing::leftovers());
+        cx.notify();
+    });
+    opened.click(cx, "flatpak-keep--system-0");
+    opened.click(cx, "flatpak-kept-0");
+    assert_eq!(
+        commands(&opened, cx),
+        [
+            "flatpak pin --system runtime/org.gnome.Sdk/x86_64/49",
+            "flatpak pin --user --remove 'org.example.*'"
+        ]
+    );
 }

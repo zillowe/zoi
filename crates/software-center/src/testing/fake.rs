@@ -182,6 +182,7 @@ impl Fake {
         for (args, text) in [
             ("--version", "Flatpak 1.18.6\n"),
             ("mask", ""),
+            ("pin", ""),
             (r#"{"catalogue""#, "\"done\"\n")
         ] {
             fake.answer(args, text, 0);

@@ -567,7 +567,8 @@ impl SoftwareCenter {
     /// The versions held, each with a button that lets it go.
     fn render_held(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let held = &self.reads.held;
-        if held.is_empty() {
+        let flatpaks = self.held_flatpaks(cx);
+        if held.is_empty() && flatpaks.is_empty() {
             return None;
         }
         let everyones = held.everyones.iter().map(|pin| (pin, Scope::System));
@@ -611,7 +612,8 @@ impl SoftwareCenter {
                     go.into_any_element()
                 )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let rows = rows.into_iter().chain(flatpaks).collect();
         Some(
             column()
                 .id("held")
@@ -740,6 +742,7 @@ impl SoftwareCenter {
             return column()
                 .gap(px(26.))
                 .children(unchecked)
+                .children(self.render_loose(cx))
                 .children(self.render_new_zoi(cx))
                 .child(page)
                 .children(self.render_held_back())
@@ -787,6 +790,7 @@ impl SoftwareCenter {
             )
             .children(self.render_new_zoi(cx))
             .children(unchecked)
+            .children(self.render_loose(cx))
             .when(system && self.options.snapshots, |page| {
                 page.child(notice(
                     "snapshot-first",

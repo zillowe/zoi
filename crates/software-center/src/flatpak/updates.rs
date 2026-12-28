@@ -258,7 +258,7 @@ fn fits(pattern: &str, name: &str) -> bool {
 
 /// Whether the user holds `reference` with the pattern `mask`, as `flatpak
 /// mask` has it: `[KIND/]ID[/ARCH[/BRANCH]]`.
-fn is_held_by(mask: &str, reference: &Ref) -> bool {
+pub(super) fn is_held_by(mask: &str, reference: &Ref) -> bool {
     let kind = if reference.app { "app/" } else { "runtime/" };
     let mask = match mask.strip_prefix(kind) {
         Some(rest) => rest,
@@ -335,6 +335,7 @@ impl Known {
                 new.end_of_life.as_ref().and_then(|e| e.successor.clone());
             if becomes.is_none() && is_same_build(&one.commit, &new.commit)
                 || self.is_held(one)
+                || self.is_loose(&one.reference, &one.installation)
             {
                 continue;
             }

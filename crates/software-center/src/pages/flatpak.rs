@@ -7,6 +7,7 @@ mod leftovers;
 mod remotes;
 mod review;
 pub mod rights;
+mod versions;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -19,6 +20,7 @@ use napled::menu::{DropdownMenu as _, PopupMenuItem};
 use napled::prelude::Button;
 use zoi_core::types::Scope;
 
+use self::versions::with_branch;
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::flatpak::permissions::Sandbox;
 use crate::flatpak::{Change, Installation, Newer, Offer, OnDisk};
@@ -87,11 +89,7 @@ fn in_short(version: &str, download: Option<String>) -> String {
 /// The name of who offers `offer`, with the branch when it is not the usual
 /// one.
 fn title_of(offer: &Offer) -> String {
-    if offer.reference.branch == "stable" {
-        offer.title.clone()
-    } else {
-        format!("{} ({})", offer.title, offer.reference.branch)
-    }
+    with_branch(&offer.title, &offer.reference)
 }
 
 /// The remote that `software` is from, for people.
@@ -440,7 +438,17 @@ impl SoftwareCenter {
             references: vec![newer.reference.clone()],
             at: newer.installation.clone()
         };
-        button(id, "Update", look)
+        // It takes its data along.
+        let label = newer.becomes.as_ref().map_or_else(
+            || "Update".to_string(),
+            |other| {
+                let title = self
+                    .of_ref(other)
+                    .map_or(&other.id, |software| &software.title);
+                format!("Move to {title}")
+            }
+        );
+        button(id, label, look)
             .disabled(self.is_updating(newer))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.start(Action::Flatpak(change.clone().into()), cx);
@@ -548,10 +556,12 @@ impl SoftwareCenter {
             let update = newer.map(|newer| {
                 let id = SharedString::from(format!("flatpak-update-{index}"));
                 self.update_flatpak(id, newer, Look::Update, cx)
-                    .aria_label(format!("Update the one from {from}"))
+                    .when(newer.becomes.is_none(), |b| {
+                        b.aria_label(format!("Update the one from {from}"))
+                    })
             });
             rows.push(setting(
-                from,
+                &with_branch(from, &copy.installed.reference),
                 &installed(copy),
                 row()
                     .gap(px(8.))
@@ -561,6 +571,7 @@ impl SoftwareCenter {
                     .into_any_element()
             ));
         }
+        rows.extend(self.version_rows(&software.copies, cx));
         if let Some(copy) = software.copies.first() {
             let id = &copy.installed.reference.id;
             rows.push(self.render_reset(&software.title, id, cx));
@@ -636,9 +647,20 @@ impl SoftwareCenter {
                 change
             };
             let way = ways.iter().find(|way| way.is(&asks)).cloned();
+            let mut says = about(offer, scopes);
+            let is_beside = software
+                .copies
+                .iter()
+                .any(|copy| copy.installed.reference.id == offer.reference.id);
+            if is_beside {
+                says.push_str(
+                    " It goes beside the one you have, with the same settings \
+                     and files, and the menu starts it from then on."
+                );
+            }
             rows.push(setting(
                 &title_of(offer),
-                &about(offer, scopes),
+                &says,
                 column()
                     .children(way.map(|way| get(at + 1, way, cx)))
                     .into_any_element()

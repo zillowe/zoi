@@ -83,6 +83,7 @@ impl SoftwareCenter {
                     | View::Details(_)
                     | View::Manual(_)
                     | View::Rights(_)
+                    | View::Versions(_)
                     | View::Category(_)
                     | View::Terminal
             )
@@ -504,6 +505,7 @@ impl SoftwareCenter {
             View::Details(source) => self.render_details(&source, window, cx),
             View::Manual(_) => self.render_manual(cx),
             View::Rights(_) => self.render_rights(cx),
+            View::Versions(copy) => self.render_versions(&copy, cx),
             View::Updates => self.render_updates(cx),
             View::History => self.render_history(cx),
             View::Sources(tab) => self.render_sources(tab, cx),

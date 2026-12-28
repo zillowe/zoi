@@ -8,6 +8,7 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use zoi_core::progress::Code;
 
+use super::holding::Notes;
 use super::index::read_details;
 use super::leftovers::data_dir;
 use super::permissions::Permissions;
@@ -316,6 +317,11 @@ impl Flatpak {
                         if only_removes(steps, references, false))
                 })
                 .map(|outcome| outcome.printed)
+            }
+            Change::Go { .. } => {
+                let notes = Notes::of_user()
+                    .context("It could not be noted what is to be held")?;
+                self.go_to(order, &notes, stopper, say)
             }
             Change::DeleteData { id } => {
                 let dir = data_dir().context("There is no home folder")?;

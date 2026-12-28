@@ -14,7 +14,8 @@ use std::io::{self, BufRead, Read as _, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// The version of all this. It goes up with every change of it.
+/// The version of all this. It goes up once for each release of Zoi that
+/// changes it, as both programs are of the same release.
 pub const VERSION: u32 = 1;
 
 /// The most bytes in a line. The longest has the metadata of all that is
@@ -158,7 +159,11 @@ pub enum Request {
         /// Where.
         at: Place,
         /// The things.
-        references: Vec<String>
+        references: Vec<String>,
+        /// The build to go to, which can be an older one, instead of the
+        /// newest. There is only one thing then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>
     },
     /// Remove what is named.
     Remove {

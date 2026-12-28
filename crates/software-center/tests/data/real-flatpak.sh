@@ -4,6 +4,7 @@
 # directory $1. Or it only changes something in the remote:
 #   DIR paint VERSION PERMISSIONS   another version of Paint
 #   DIR words VERSION               another version of Words and its languages
+#   DIR beta                        a beta branch of Paint
 #   DIR rename                      Paint is called Canvas from now on
 #   DIR bundle WHO ADDRESS FILE     Paint as it is now in a file by WHO: own,
 #                                   other or nobody, who signs nothing
@@ -85,6 +86,12 @@ paint)
   app Paint "$3" "$4"
   echo "$3" > "$dir/paint"
   export_ref "$dir/build/Paint-$3" stable
+  publish
+  exit
+  ;;
+beta)
+  app Paint beta 'shared=ipc;'
+  export_ref "$dir/build/Paint-beta" beta
   publish
   exit
   ;;

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Stands in for Flatpak where that is run as root (src/flatpak/holding.rs),
+# which links to it from a directory of its own: notes what it is asked, says
+# what the file `says` there has when it is asked about an update, and ends one
+# with what the file `status` has.
+dir=${0%/*}
+echo "$*" >> "$dir/asked"
+case "$1 $2" in
+"update -y")
+  read -r status < "$dir/status"
+  exit "$status"
+  ;;
+update*)
+  cat "$dir/says"
+  exit 1
+  ;;
+esac
