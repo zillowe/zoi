@@ -762,9 +762,12 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
         );
     }
 
-    /// `paths` as text.
+    /// `paths` as text, on Windows too as the systems they are in write them.
     fn shown(paths: &[PathBuf]) -> Vec<String> {
-        paths.iter().map(|p| p.display().to_string()).collect()
+        paths
+            .iter()
+            .map(|p| p.display().to_string().replace('\\', "/"))
+            .collect()
     }
 
     #[test]
