@@ -62,8 +62,8 @@ pub fn progress_sizes<'a>(
 ///   disables prebuilt archives (`zpa = false`), or if the user explicitly
 ///   requested a build (via `--build` or `--type source`).
 ///
-/// It utilizes `rayon` for parallel evaluation of pre-built availability across
-/// mirrors and registries.
+/// The registries' servers are only asked, in parallel, about archives the
+/// synced index does not list as published.
 ///
 /// # Errors
 ///
@@ -73,76 +73,71 @@ pub fn create_install_plan<S: std::hash::BuildHasher + Sync>(
     build_type: Option<&str>,
     build: bool
 ) -> Result<HashMap<String, InstallAction>> {
-    let plan: HashMap<String, InstallAction> = graph
-        .par_iter()
-        .map(|(id, node)| {
-            let is_archive = std::path::Path::new(&node.source)
-                .extension()
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("zpa")
-                        || ext.eq_ignore_ascii_case("zsa")
-                });
+    let decide = |(id, node): (&String, &InstallNode)| {
+        let is_archive = std::path::Path::new(&node.source)
+            .extension()
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("zpa")
+                    || ext.eq_ignore_ascii_case("zsa")
+            });
 
-            if (build
-                || (build_type.is_some()
-                    && build_type != Some("pre-compiled")
-                    && build_type != Some("pre-built")))
-                && !is_archive
-            {
-                return (id.clone(), InstallAction::BuildAndInstall);
-            }
+        if (build
+            || (build_type.is_some()
+                && build_type != Some("pre-compiled")
+                && build_type != Some("pre-built")))
+            && !is_archive
+        {
+            return (id.clone(), InstallAction::BuildAndInstall);
+        }
 
-            if is_archive {
-                return (
-                    id.clone(),
-                    InstallAction::InstallFromArchive(PathBuf::from(
-                        &node.source
-                    ))
+        if is_archive {
+            return (
+                id.clone(),
+                InstallAction::InstallFromArchive(PathBuf::from(&node.source))
+            );
+        }
+
+        // Only the package file is distributed: there is no archive to
+        // look for, so it is always built on this machine.
+        if node.pkg.is_zpa_disabled() {
+            return (id.clone(), InstallAction::BuildAndInstall);
+        }
+
+        let action = match util::find_prebuilt_info(node) {
+            Ok(Some(info)) => {
+                // The node's sub-package lives on the node, not on its
+                // `pkg`. Without it, `gcc:libgcc` was sized as the whole
+                // of gcc.
+                let mut pkg = node.pkg.clone();
+                if pkg.sub_package.is_none() {
+                    pkg.sub_package.clone_from(&node.sub_package);
+                }
+                let (down_size, inst_size) = util::get_package_sizes(
+                    &pkg,
+                    &node.registry_handle,
+                    &node.version
                 );
+
+                InstallAction::DownloadAndInstall(PrebuiltDetails {
+                    info,
+                    download_size: down_size,
+                    installed_size: inst_size
+                })
             }
-
-            // Only the package file is distributed: there is no archive to
-            // look for, so it is always built on this machine.
-            if node.pkg.is_zpa_disabled() {
-                return (id.clone(), InstallAction::BuildAndInstall);
+            Ok(None) => InstallAction::BuildAndInstall,
+            Err(e) => {
+                eprintln!(
+                    "Error finding prebuilt info for {}: {}. Assuming build.",
+                    node.pkg.name, e
+                );
+                InstallAction::BuildAndInstall
             }
-
-            let action = match util::find_prebuilt_info(node) {
-                Ok(Some(info)) => {
-                    // The node's sub-package lives on the node, not on its
-                    // `pkg`. Without it, `gcc:libgcc` was sized as the whole
-                    // of gcc.
-                    let mut pkg = node.pkg.clone();
-                    if pkg.sub_package.is_none() {
-                        pkg.sub_package.clone_from(&node.sub_package);
-                    }
-                    let (down_size, inst_size) = util::get_package_sizes(
-                        &pkg,
-                        &node.registry_handle,
-                        &node.version
-                    );
-
-                    InstallAction::DownloadAndInstall(PrebuiltDetails {
-                        info,
-                        download_size: down_size,
-                        installed_size: inst_size
-                    })
-                }
-                Ok(None) => InstallAction::BuildAndInstall,
-                Err(e) => {
-                    eprintln!(
-                        "Error finding prebuilt info for {}: {}. Assuming \
-                         build.",
-                        node.pkg.name, e
-                    );
-                    InstallAction::BuildAndInstall
-                }
-            };
-            (id.clone(), action)
-        })
-        .collect();
-
-    Ok(plan)
+        };
+        (id.clone(), action)
+    };
+    Ok(crate::published::asking(|| {
+        graph.par_iter().map(decide).collect()
+    }))
 }
 
 /// The archive file `details` downloads, as the cache and pkg-dirs name it.

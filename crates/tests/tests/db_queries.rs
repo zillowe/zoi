@@ -240,11 +240,13 @@ fn index_cache_round_trips_and_drops_removed_recipes() {
         files: files.map(|f| f.into_iter().map(String::from).collect()),
         sizes: Some((10, 20)),
         hash: Some("ab".repeat(64)),
+        name: Some("a-1.0-1-linux-amd64.zpa".to_string()),
         subs: vec![db::SubArchiveInfo {
             sub: "libs".to_string(),
             files: Some(vec!["usr/lib/liba.so".to_string()]),
             sizes: Some((1, 2)),
-            hash: Some("cd".repeat(64))
+            hash: Some("cd".repeat(64)),
+            name: Some("a-1.0-1-linux-amd64.libs.zpa".to_string())
         }],
         complete: true,
         fetched_at: 1_700_000_000

@@ -334,6 +334,7 @@ fn a_signed_registrys_index_is_not_taken_from_the_set() {
             files: None,
             sizes: None,
             hash: None,
+            name: None,
             subs: Vec::new(),
             complete: true,
             fetched_at: 0

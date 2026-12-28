@@ -296,13 +296,16 @@ fn sync() {
     zoi_sync::run(false, false, true, false, None).expect("sync");
 }
 
-/// The archive hash and sizes the synced index has for `name` (`sub`).
+/// The archive hash, and the sizes, version and file name the synced index
+/// has for `name` (`sub`).
 fn archive_row(name: &str, sub: Option<&str>) -> (Option<String>, String) {
     let hash = db::get_package_hash_from_db("idx", name, sub, "main")
         .expect("hash query");
     let sizes = db::get_package_sizes_from_db("idx", name, sub, "main")
         .expect("size query");
-    (hash, format!("{sizes:?}"))
+    let archive = db::get_indexed_archive("idx", name, sub, "main")
+        .expect("archive query");
+    (hash, format!("{sizes:?} {archive:?}"))
 }
 
 /// The synced file list of `name` (`sub`).
@@ -336,6 +339,24 @@ fn a_sync_with_the_index_makes_no_archive_requests_and_indexes_the_same() {
     assert_eq!(
         archive_row("two", None).0,
         Some(hash_of(&format!("two-2.0-1-{}.zpa", env.platform)))
+    );
+
+    for (name, sub, file) in [
+        ("one", None, format!("one-1.0-1-{}.zpa", env.platform)),
+        ("lib", None, format!("lib-3.0-1-{}.bin.zpa", env.platform)),
+        (
+            "lib",
+            Some("dev"),
+            format!("lib-3.0-1-{}.dev.zpa", env.platform)
+        )
+    ] {
+        let (_, row) = archive_row(name, sub);
+        assert!(row.contains(&format!("{file:?}")), "{row}");
+    }
+    assert_eq!(
+        db::get_indexed_archive("idx", "late", None, "main").expect("query"),
+        None,
+        "not published"
     );
 
     let reports = env.generate(index::IndexOptions::default());

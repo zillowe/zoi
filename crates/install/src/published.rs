@@ -16,6 +16,7 @@
 //! as before.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -23,6 +24,7 @@ use std::time::Duration;
 use colored::Colorize;
 use rayon::prelude::*;
 use reqwest::StatusCode;
+use zoi_core::progress::Code;
 use zoi_core::{types, utils};
 
 use crate::plan::{InstallAction, PrebuiltDetails};
@@ -49,7 +51,172 @@ pub fn archive_missing(info: &types::PrebuiltInfo) -> bool {
         Some(hash_url) => client.get(hash_url).send(),
         None => client.head(&info.final_url).send()
     };
-    response.is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
+    response.is_ok_and(|response| {
+        let status = response.status();
+        // Read to its end, the connection is there for the next question.
+        let _ =
+            std::io::copy(&mut response.take(MAX_ANSWER), &mut std::io::sink());
+        status == StatusCode::NOT_FOUND
+    })
+}
+
+/// How much of an answer about an archive is read at most. They are small.
+const MAX_ANSWER: u64 = 64 * 1024;
+
+/// How many archives are asked about at a time: a question is nearly all
+/// waiting, so many more than there are processors.
+const QUESTIONS: usize = 24;
+
+/// Runs `work`, whose parallel iterators ask registries, on threads for that.
+pub(crate) fn asking<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    /// The threads, started on first use.
+    static THREADS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let threads = THREADS.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(QUESTIONS)
+            .thread_name(|n| format!("zoi-ask-{n}"))
+            .build()
+            .ok()
+    });
+    match threads {
+        Some(threads) => threads.install(work),
+        None => work()
+    }
+}
+
+/// Where it is known from whether an archive is missing.
+#[derive(Debug, Clone)]
+enum Source {
+    /// The registry's server, asked once.
+    Server(Arc<OnceLock<bool>>),
+    /// The synced index.
+    Index {
+        /// Whether it is missing.
+        missing: bool
+    },
+    /// The synced index had it, and the registry does not (any more).
+    Gone
+}
+
+/// Which archives are published, as far as this process knows, by the URL
+/// that is asked about each.
+#[derive(Debug, Default)]
+pub(crate) struct Known(Mutex<HashMap<String, Source>>);
+
+/// What this process knows.
+pub(crate) static KNOWN: std::sync::LazyLock<Known> =
+    std::sync::LazyLock::new(Known::default);
+
+/// The URL asked about the archive `info` names.
+fn asked_url(info: &types::PrebuiltInfo) -> &String {
+    info.hash_url.as_ref().unwrap_or(&info.final_url)
+}
+
+impl Known {
+    /// What is known.
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Source>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the archive `info` names is missing. Asks if that is not
+    /// known (see [`archive_missing`]).
+    pub(crate) fn missing(&self, info: &types::PrebuiltInfo) -> bool {
+        let source = self
+            .all()
+            .entry(asked_url(info).clone())
+            .or_insert_with(|| Source::Server(Arc::default()))
+            .clone();
+        match source {
+            Source::Server(answer) => {
+                *answer.get_or_init(|| archive_missing(info))
+            }
+            Source::Index { missing } => missing,
+            Source::Gone => true
+        }
+    }
+
+    /// Notes that the synced index has the archive `info` names, and that
+    /// it is not published under the name of `instead`. What the server said
+    /// counts more, and an index that was wrong is not believed again.
+    pub(crate) fn note(
+        &self,
+        info: &types::PrebuiltInfo,
+        instead: Option<&types::PrebuiltInfo>
+    ) {
+        let mut all = self.all();
+        match all.get(asked_url(info)) {
+            None => {
+                all.insert(
+                    asked_url(info).clone(),
+                    Source::Index { missing: false }
+                );
+                if let Some(instead) = instead {
+                    all.entry(asked_url(instead).clone())
+                        .or_insert(Source::Index { missing: true });
+                }
+            }
+            Some(Source::Gone) => {
+                if let Some(url) = instead.map(asked_url)
+                    && matches!(all.get(url), Some(Source::Index { .. }))
+                {
+                    all.remove(url);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Whether the synced index has the archive `info` names, but the
+    /// registry does not. Asks, so it is for after a download that failed.
+    fn is_gone(&self, info: &types::PrebuiltInfo) -> bool {
+        match self.all().get(asked_url(info)) {
+            Some(Source::Gone) => return true,
+            Some(Source::Index { missing: false }) => {}
+            _ => return false
+        }
+        // The archive can be gone and its small files still be there.
+        let gone = archive_missing(info)
+            || archive_missing(&types::PrebuiltInfo {
+                hash_url: None,
+                ..info.clone()
+            });
+        if gone {
+            self.all().insert(asked_url(info).clone(), Source::Gone);
+        }
+        gone
+    }
+}
+
+/// What to do after the archive `info` names, of `node`, could not be
+/// downloaded because of `error`. When the synced index has it but the
+/// registry does not, the server is asked for the other name it can be
+/// published under, which is returned.
+///
+/// # Errors
+///
+/// Returns `error`, or that the synced index is out of date if the registry
+/// has the archive under neither name.
+pub fn after_failed_download(
+    node: &InstallNode,
+    info: &types::PrebuiltInfo,
+    error: anyhow::Error
+) -> anyhow::Result<types::PrebuiltInfo> {
+    if zoi_core::offline::is_offline() || !KNOWN.is_gone(info) {
+        return Err(error);
+    }
+    if let Ok(Some(other)) = crate::util::find_prebuilt_info(node)
+        && other.final_url != info.final_url
+        && !crate::util::archive_missing_cached(&other)
+    {
+        return Ok(other);
+    }
+    Err(Code::NotPublished.mark(anyhow::anyhow!(
+        "Registry '{}' no longer has the archive of {} {} that the synced \
+         index lists: the index is out of date. Run 'zoi sync' and try again.",
+        node.registry_handle,
+        node.progress_name(),
+        node.store_version()
+    )))
 }
 
 /// How often a [`CarefulLookup`] asks one URL that gives no clear answer.
@@ -88,7 +255,7 @@ struct Lookup {
 impl Lookup {
     /// Whether the archive `info` names is published, asked once.
     fn answer(&self, info: &types::PrebuiltInfo) -> Answer {
-        let key = info.hash_url.as_ref().unwrap_or(&info.final_url);
+        let key = asked_url(info);
         let known = self
             .answers
             .lock()
@@ -220,7 +387,7 @@ fn host(url: &str) -> String {
 
 /// The server asked first about the archive `info` names.
 fn server(info: &types::PrebuiltInfo) -> String {
-    host(info.hash_url.as_deref().unwrap_or(&info.final_url))
+    host(asked_url(info))
 }
 
 /// The careful lookup going on, if any.
@@ -299,14 +466,14 @@ pub(crate) fn carefully_missing(info: &types::PrebuiltInfo) -> Option<bool> {
 /// archive, so for a while the index offers a version that cannot be
 /// downloaded. The install command checks this before asking to proceed
 /// instead of failing at the download. Only a 404 counts as missing (see
-/// [`archive_missing`]), and the answers are the ones planning already asked
-/// for, so this rarely makes a request of its own. Offline, nothing is
-/// reported, and neither is a build whose archive is here already: an older
-/// one stays installable after the registry removed it.
+/// [`archive_missing`]). The synced index and what planning already asked
+/// answer for nearly all of them; the rest is asked in parallel. Offline,
+/// nothing is reported, and neither is a build whose archive is here already:
+/// an older one stays installable after the registry removed it.
 #[must_use]
 pub fn unpublished_downloads<
-    S: std::hash::BuildHasher,
-    T: std::hash::BuildHasher
+    S: std::hash::BuildHasher + Sync,
+    T: std::hash::BuildHasher + Sync
 >(
     nodes: &std::collections::HashMap<String, InstallNode, S>,
     plan: &std::collections::HashMap<String, InstallAction, T>
@@ -314,29 +481,28 @@ pub fn unpublished_downloads<
     if zoi_core::offline::is_offline() {
         return Vec::new();
     }
-    let mut missing: Vec<String> = plan
-        .iter()
-        .filter_map(|(id, action)| {
-            let InstallAction::DownloadAndInstall(details) = action else {
-                return None;
-            };
-            if crate::plan::archive_is_here(details)
-                || !crate::util::archive_missing_cached(&details.info)
-            {
-                return None;
-            }
-            let node = nodes.get(id)?;
-            let name = node.sub_package.as_ref().map_or_else(
-                || node.pkg.name.clone(),
-                |sub| format!("{}:{sub}", node.pkg.name)
-            );
-            Some(format!(
-                "{name} {} ({})",
-                node.store_version(),
-                node.registry_handle
-            ))
-        })
-        .collect();
+    let label = |(id, action): (&String, &InstallAction)| {
+        let InstallAction::DownloadAndInstall(details) = action else {
+            return None;
+        };
+        if crate::plan::archive_is_here(details)
+            || !crate::util::archive_missing_cached(&details.info)
+        {
+            return None;
+        }
+        let node = nodes.get(id)?;
+        let name = node.sub_package.as_ref().map_or_else(
+            || node.pkg.name.clone(),
+            |sub| format!("{}:{sub}", node.pkg.name)
+        );
+        Some(format!(
+            "{name} {} ({})",
+            node.store_version(),
+            node.registry_handle
+        ))
+    };
+    let mut missing: Vec<String> =
+        asking(|| plan.par_iter().filter_map(label).collect());
     missing.sort();
     missing.dedup();
     missing

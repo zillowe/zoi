@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -2981,6 +2982,17 @@ impl<'a> Orchestrator<'a> {
             Some((graph.nodes.get(&task.id)?, install_plan.get(&task.id)?))
         })));
         let m = MultiProgress::new();
+        // Whether anything but downloads happened: the updates above, or a
+        // build, which installs what it needs.
+        let changed = AtomicBool::new(
+            !first.transactions.is_empty()
+                || tasks.iter().any(|task| {
+                    matches!(
+                        install_plan.get(&task.id),
+                        Some(plan::InstallAction::BuildAndInstall)
+                    )
+                })
+        );
 
         let prepare = |pkg_id: &str| -> Result<installer::PreparedNode> {
             let node = graph.nodes.get(pkg_id).ok_or_else(|| {
@@ -3020,6 +3032,9 @@ impl<'a> Orchestrator<'a> {
                 // provide, before the first package that needs it (and with
                 // --deps-only, where no package may follow). Before the
                 // library check, as it can bring libraries.
+                if !non_zoi_deps.is_empty() {
+                    changed.store(true, Ordering::Relaxed);
+                }
                 install_external_dependencies(
                     &non_zoi_deps,
                     scope_override.unwrap_or_default(),
@@ -3052,6 +3067,7 @@ impl<'a> Orchestrator<'a> {
                     &host_provided
                 )?;
             }
+            changed.store(true, Ordering::Relaxed);
             // Written before the package is touched, so an interrupted
             // install is found and cleaned up.
             transaction::record_pending(
@@ -3144,8 +3160,11 @@ impl<'a> Orchestrator<'a> {
             {
                 return Err(e.context("Installation failed"));
             }
-            let message =
+            let mut message =
                 format!("Installation failed for: {}", failed.join(", "));
+            if !changed.into_inner() {
+                message.push_str(". Nothing was changed");
+            }
             return Err(match only_error {
                 Some(e) => e.context(message),
                 None => anyhow!(message)

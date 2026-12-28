@@ -430,7 +430,7 @@ fn setup_schema(conn: &Connection) -> Result<()> {
 
 /// The version of Zoi's schema a database was last migrated to. Bump it
 /// whenever [`migrate`] changes, so existing databases run it again.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// The schema version recorded in the database (`PRAGMA user_version`; 0
 /// for a new database or one only older Zoi versions have used).
@@ -455,6 +455,16 @@ fn migrate_locked(conn: &Connection) -> Result<()> {
     migrate(conn)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
+}
+
+/// Adds the column with the names archives are published under to `table`,
+/// if it has none. The next sync that indexes a recipe fills it.
+fn add_archive_name(conn: &Connection, table: &str) {
+    // It fails when the column is there.
+    let _ = conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN archive_name TEXT"),
+        []
+    );
 }
 
 /// Creates the schema, or brings one an older Zoi left up to date. Every
@@ -585,6 +595,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         let _ = conn
             .execute("ALTER TABLE packages ADD COLUMN archive_hash TEXT", []);
     }
+    add_archive_name(conn, "packages");
 
     // Heal legacy duplicate rows. The previous INSERT ... ON CONFLICT upsert
     // could never match rows with NULL sub_package/scope/registry (SQLite
@@ -719,6 +730,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         )",
         []
     )?;
+    add_archive_name(conn, "index_cache");
 
     // What each package provides as detected from its archive (`so:` and
     // `pkgconfig:` capabilities) and its recipe's `provides`, for the
@@ -1427,6 +1439,54 @@ pub fn set_package_hash(
         params![hash, package_id]
     )?;
     Ok(())
+}
+
+/// Records the file name the archive of a package is published under.
+///
+/// # Errors
+///
+/// Returns an error if the database update fails.
+pub fn set_package_archive_name(
+    conn: &Connection,
+    package_id: i64,
+    name: &str
+) -> Result<()> {
+    conn.execute(
+        "UPDATE packages SET archive_name = ?1 WHERE id = ?2",
+        params![name, package_id]
+    )?;
+    Ok(())
+}
+
+/// The full version (`[epoch_]version-revision`) the registry index lists
+/// for a package and the file name of its archive, if the archive was
+/// published when the index was made. `None` also when the name is not
+/// recorded.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be read.
+pub fn get_indexed_archive(
+    registry_handle: &str,
+    name: &str,
+    sub_package: Option<&str>,
+    repo: &str
+) -> Result<Option<(String, String)>> {
+    let conn = read_connection(registry_handle)?;
+    let Ok(pkg_id) =
+        get_package_id(&conn, name, sub_package, repo, registry_handle)
+    else {
+        return Ok(None);
+    };
+    let archive: Option<String> = conn
+        .prepare_cached(
+            "SELECT archive_name FROM packages WHERE id = ?1 AND \
+             COALESCE(archive_hash, '') <> '' AND COALESCE(archive_name, '') \
+             <> ''"
+        )?
+        .query_row(params![pkg_id], |row| row.get(0))
+        .optional()?;
+    Ok(get_package_full_version(&conn, pkg_id)?.zip(archive))
 }
 
 /// Returns the `version` and `revision` the registry index lists for a
@@ -2254,6 +2314,8 @@ pub struct IndexCacheEntry {
     pub sizes: Option<(u64, u64)>,
     /// The archive's published digest (its `.hash`), if it was fetched.
     pub hash: Option<String>,
+    /// The archive's file name, if it is published.
+    pub name: Option<String>,
     /// The same for each sub-package archive of a split package.
     pub subs: Vec<SubArchiveInfo>,
     /// Whether every remote lookup succeeded (otherwise the next sync
@@ -2274,7 +2336,10 @@ pub struct SubArchiveInfo {
     pub sizes: Option<(u64, u64)>,
     /// The archive's published digest (its `.hash`), if it was fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>
+    pub hash: Option<String>,
+    /// The archive's file name, if it is published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>
 }
 
 /// Loads the cached per-recipe index results, keyed by recipe path.
@@ -2287,8 +2352,8 @@ pub fn load_index_cache(
 ) -> Result<HashMap<String, IndexCacheEntry>> {
     let mut stmt = conn.prepare(
         "SELECT path, fingerprint, package_json, files, size_down, \
-         size_install, complete, fetched_at, sub_info, archive_hash FROM \
-         index_cache"
+         size_install, complete, fetched_at, sub_info, archive_hash, \
+         archive_name FROM index_cache"
     )?;
     let rows = stmt.query_map([], |row| {
         let files: Option<String> = row.get(3)?;
@@ -2311,7 +2376,8 @@ pub fn load_index_cache(
                 .unwrap_or_default(),
             complete: row.get::<_, i64>(6)? != 0,
             fetched_at: row.get(7)?,
-            hash: row.get(9)?
+            hash: row.get(9)?,
+            name: row.get(10)?
         })
     })?;
     Ok(rows
@@ -2334,7 +2400,8 @@ pub fn store_index_cache(
     let mut stmt = conn.prepare(
         "INSERT INTO index_cache (path, fingerprint, package_json, files, \
          size_down, size_install, complete, fetched_at, sub_info, \
-         archive_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+         archive_hash, archive_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
+         ?9, ?10, ?11)"
     )?;
     for e in entries {
         let (down, install) = e
@@ -2356,7 +2423,8 @@ pub fn store_index_cache(
             i64::from(e.complete),
             e.fetched_at,
             serde_json::to_string(&e.subs).ok(),
-            e.hash
+            e.hash,
+            e.name
         ])?;
     }
     Ok(())

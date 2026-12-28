@@ -342,11 +342,18 @@ fn refresh_registry_db(
             .unwrap_or_else(|| "main".to_string());
         let sub_info =
             |sub: &str| entry.subs.iter().find(|info| info.sub == sub);
-        let (plain_files, plain_sizes, plain_hash) = if entry.subs.is_empty() {
-            (entry.files.as_ref(), entry.sizes, entry.hash.as_deref())
+        let main_info = sub_info(main_sub.as_str());
+        let (plain_files, plain_sizes) = if entry.subs.is_empty() {
+            (entry.files.as_ref(), entry.sizes)
         } else {
-            sub_info(main_sub.as_str()).map_or((None, None, None), |info| {
-                (info.files.as_ref(), info.sizes, info.hash.as_deref())
+            main_info
+                .map_or((None, None), |info| (info.files.as_ref(), info.sizes))
+        };
+        let (plain_hash, plain_name) = if entry.subs.is_empty() {
+            (entry.hash.as_deref(), entry.name.as_deref())
+        } else {
+            main_info.map_or((None, None), |info| {
+                (info.hash.as_deref(), info.name.as_deref())
             })
         };
         if let Some((down_size, install_size)) = plain_sizes {
@@ -357,6 +364,9 @@ fn refresh_registry_db(
         // again; this copy is what an offline install from the cache checks
         // against. An empty value clears a stale one.
         let _ = db::set_package_hash(&tx, pkg_id, plain_hash.unwrap_or(""));
+        // With its name, an install knows without asking that it is there.
+        let _ =
+            db::set_package_archive_name(&tx, pkg_id, plain_name.unwrap_or(""));
 
         if let Some(subs) = &pkg.sub_packages {
             for sub in subs {
@@ -397,6 +407,11 @@ fn refresh_registry_db(
                         &tx,
                         sub_id,
                         info.and_then(|i| i.hash.as_deref()).unwrap_or("")
+                    );
+                    let _ = db::set_package_archive_name(
+                        &tx,
+                        sub_id,
+                        info.and_then(|i| i.name.as_deref()).unwrap_or("")
                     );
                 }
             }
@@ -639,54 +654,69 @@ fn index_recipe(
             .and_then(|archives| archives.get(sub.unwrap_or("")))
         {
             // From the index; the file list comes with its file lists.
-            return info.as_ref().map_or((None, None, None, None), |info| {
-                (None, info.size, info.hash.clone(), info.deps.clone())
-            });
+            return info.as_ref().map_or_else(
+                ArchiveDetails::default,
+                |info| ArchiveDetails {
+                    files: None,
+                    sizes: info.size,
+                    hash: info.hash.clone(),
+                    name: Some(info.name.clone()),
+                    deps: info.deps.clone()
+                }
+            );
         }
         if let Some((entry, same)) = &recorded {
             return recorded_archive(entry, same, sub);
         }
         if ctx.recorded.is_some() {
-            return (None, None, None, None);
+            return ArchiveDetails::default();
         }
         looked_up |= publishes_archive_info(ctx);
         let found = lookup_archive(ctx, &pkg, sub);
         complete &= found.complete;
-        (found.files, found.sizes, found.hash, found.deps)
+        ArchiveDetails {
+            name: found.found().then_some(found.name),
+            files: found.files,
+            sizes: found.sizes,
+            hash: found.hash,
+            deps: found.deps
+        }
     };
-    let (files, sizes, hash, plain_deps) = if split_subs.is_empty() {
+    let plain = if split_subs.is_empty() {
         lookup(None)
     } else {
-        (None, None, None, None)
+        ArchiveDetails::default()
     };
     let mut sub_deps = BTreeMap::new();
     let subs = split_subs
         .iter()
         .map(|sub| {
-            let (files, sizes, hash, deps) = lookup(Some(sub));
-            if let Some(deps) = deps {
+            let found = lookup(Some(sub));
+            if let Some(deps) = found.deps {
                 sub_deps.insert(sub.clone(), deps);
             }
             db::SubArchiveInfo {
                 sub: sub.clone(),
-                files,
-                sizes,
-                hash
+                files: found.files,
+                sizes: found.sizes,
+                hash: found.hash,
+                name: found.name
             }
         })
         .collect();
     // What the published archives detected they provide and need, which
     // the solver resolves (`so:` and `pkgconfig:` requirements).
-    pkg.detected_deps = plain_deps;
+    pkg.detected_deps = plain.deps;
     pkg.sub_detected_deps = (!sub_deps.is_empty()).then_some(sub_deps);
 
     let entry = db::IndexCacheEntry {
         path: rel,
         fingerprint,
         package_json: serde_json::to_string(&pkg)?,
-        files,
-        sizes,
-        hash,
+        files: plain.files,
+        sizes: plain.sizes,
+        hash: plain.hash,
+        name: plain.name,
         subs,
         complete,
         fetched_at: if looked_up { now } else { i64::MAX }
@@ -694,14 +724,20 @@ fn index_recipe(
     Ok((entry, false))
 }
 
-/// What an index says about one archive: its files, sizes, hash and what its
-/// build detected it provides and needs.
-type ArchiveDetails = (
-    Option<Vec<String>>,
-    Option<(u64, u64)>,
-    Option<String>,
-    Option<zoi_core::autodeps::DetectedDeps>
-);
+/// What an index says about one archive.
+#[derive(Default)]
+struct ArchiveDetails {
+    /// Its files.
+    files: Option<Vec<String>>,
+    /// Its download and installed size.
+    sizes: Option<(u64, u64)>,
+    /// Its digest.
+    hash: Option<String>,
+    /// Its file name.
+    name: Option<String>,
+    /// What its build detected it provides and needs.
+    deps: Option<zoi_core::autodeps::DetectedDeps>
+}
 
 /// What the index entry `entry`, of package `pkg`, recorded about its
 /// archive (sub-package `sub`'s, when given).
@@ -711,24 +747,28 @@ fn recorded_archive(
     sub: Option<&str>
 ) -> ArchiveDetails {
     let Some(sub) = sub else {
-        return (
-            entry.files.clone(),
-            entry.sizes,
-            entry.hash.clone(),
-            pkg.detected_deps.clone()
-        );
+        return ArchiveDetails {
+            files: entry.files.clone(),
+            sizes: entry.sizes,
+            hash: entry.hash.clone(),
+            name: entry.name.clone(),
+            deps: pkg.detected_deps.clone()
+        };
     };
     let deps = pkg
         .sub_detected_deps
         .as_ref()
         .and_then(|deps| deps.get(sub).cloned());
-    entry
-        .subs
-        .iter()
-        .find(|info| info.sub == sub)
-        .map_or((None, None, None, None), |info| {
-            (info.files.clone(), info.sizes, info.hash.clone(), deps)
-        })
+    entry.subs.iter().find(|info| info.sub == sub).map_or_else(
+        ArchiveDetails::default,
+        |info| ArchiveDetails {
+            files: info.files.clone(),
+            sizes: info.sizes,
+            hash: info.hash.clone(),
+            name: info.name.clone(),
+            deps
+        }
+    )
 }
 
 /// Whether the registry publishes files about its archives to look up.
@@ -801,7 +841,7 @@ fn fill_repo(registry_path: &Path, path: &Path, pkg: &mut types::Package) {
 /// What looking up one published archive found.
 struct ArchiveLookup {
     /// The archive's file name: as its `.hash` names it, else as the
-    /// registry's URL template does.
+    /// registry's URL template does that what is known was found with.
     name: String,
     /// Its file list (`.files`).
     files: Option<Vec<String>>,
@@ -838,27 +878,35 @@ fn lookup_archive(
         None => Ok(None)
     };
     // A `.deps` that cannot be read says as little as none that came.
-    let deps = deps.and_then(|text| {
-        text.map(|text| serde_json::from_str(&text).map_err(|_| ()))
+    let deps = deps.and_then(|found| {
+        found
+            .map(|found| serde_json::from_str(&found.text).map_err(|_| ()))
             .transpose()
     });
     let complete =
         files.is_ok() && sizes.is_ok() && hash.is_ok() && deps.is_ok();
     let deps = deps.ok().flatten();
-    let files = files.ok().flatten().map(|text| {
+    // An older build is named after the plain version.
+    let legacy = [&hash, &sizes, &files]
+        .into_iter()
+        .find_map(|found| found.as_ref().ok()?.as_ref())
+        .is_some_and(|found| found.legacy);
+    let [files, sizes, hash] = [files, sizes, hash]
+        .map(|found| found.ok().flatten().map(|found| found.text));
+    let files = files.map(|text| {
         text.lines()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
     });
-    let sizes = sizes.ok().flatten().and_then(|text| parse_size_file(&text));
-    let expected = archive_file_name(ctx, pkg, sub);
-    let hash_text = hash.ok().flatten();
+    let sizes = sizes.and_then(|text| parse_size_file(&text));
+    let expected = archive_file_name(ctx, pkg, sub, legacy);
+    let hash_text = hash;
     let hash = hash_text
         .as_deref()
         .and_then(|text| parse_hash_file(text, expected.as_deref()));
     // `sha512sum` output names the file it hashed: the archive actually
-    // published (an older build is named after the plain version).
+    // published.
     let named = hash_text.as_deref().and_then(|text| {
         text.split_whitespace()
             .nth(1)
@@ -913,7 +961,7 @@ fn fetch_archive_info<'a>(
     pkg: &types::Package,
     sub: Option<&str>,
     pick: impl Fn(&'a types::PkgLink) -> Option<&'a String>
-) -> std::result::Result<Option<String>, ()> {
+) -> std::result::Result<Option<Sidecar>, ()> {
     let Some(template) = archive_template(ctx, pick) else {
         return Ok(None);
     };
@@ -927,7 +975,7 @@ fn fetch_from_template(
     pkg: &types::Package,
     sub: Option<&str>,
     template: &str
-) -> std::result::Result<Option<String>, ()> {
+) -> std::result::Result<Option<Sidecar>, ()> {
     let Some(client) = ctx.client else {
         return Ok(None);
     };
@@ -935,13 +983,33 @@ fn fetch_from_template(
         let url = resolve_archive_url(ctx, pkg, sub, template);
         ctx.retries.run(|| fetch_text(client, &url)).map_err(|_| ())
     };
-    let text = get(template)?;
+    if let Some(text) = get(template)? {
+        return Ok(Some(Sidecar {
+            text,
+            legacy: false
+        }));
+    }
     // Builds published before archives carried the revision are named after
     // the plain version until they are rebuilt.
-    if text.is_none() && template.contains("{full_version}") {
-        return get(&template.replace("{full_version}", "{version}"));
+    if !template.contains("{full_version}") {
+        return Ok(None);
     }
-    Ok(text)
+    let text = get(&legacy_template(template))?;
+    Ok(text.map(|text| Sidecar { text, legacy: true }))
+}
+
+/// A text file published next to an archive.
+struct Sidecar {
+    /// What it says.
+    text: String,
+    /// Whether it has the name of a build from before archives carried the
+    /// revision.
+    legacy: bool
+}
+
+/// The URL `template` for builds named after the plain version.
+fn legacy_template(template: &str) -> String {
+    template.replace("{full_version}", "{version}")
 }
 
 /// Fetches the text file at `url` once; `Ok(None)` when there is none (HTTP
@@ -991,14 +1059,20 @@ fn resolve_archive_url(
 }
 
 /// The file name of the package's archive (of sub-package `sub`'s, when
-/// given), which a `.hash` file listing several archives is keyed by.
+/// given), which a `.hash` file listing several archives is keyed by; with
+/// `legacy`, that of a build named after the plain version.
 fn archive_file_name(
     ctx: &IndexContext,
     pkg: &types::Package,
-    sub: Option<&str>
+    sub: Option<&str>,
+    legacy: bool
 ) -> Option<String> {
     let template = archive_template(ctx, |p| Some(&p.url))?;
-    let url = resolve_archive_url(ctx, pkg, sub, template);
+    let url = if legacy {
+        resolve_archive_url(ctx, pkg, sub, &legacy_template(template))
+    } else {
+        resolve_archive_url(ctx, pkg, sub, template)
+    };
     url.rsplit('/').next().map(ToString::to_string)
 }
 

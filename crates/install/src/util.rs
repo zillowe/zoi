@@ -1,7 +1,5 @@
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -384,6 +382,9 @@ pub fn find_registry_info_for_package(
             let legacy = info_from_link(
                 &pkg_link, pkg, version, &platform, is_source, true
             );
+            if !is_source {
+                note_indexed(pkg, registry_handle, version, &info, &legacy);
+            }
             let use_legacy = legacy.final_url != info.final_url
                 && uses_legacy_name(&info, &legacy);
             let mut info = if use_legacy { legacy } else { info };
@@ -407,28 +408,56 @@ pub fn find_registry_info_for_package(
     Ok(None)
 }
 
-/// Whether the archive at `info` is known to be missing, asked once per
-/// process for each archive.
+/// Whether the archive at `info` is known to be missing: from the synced
+/// index (see [`note_indexed`]), else asked once per process for each archive.
 pub(crate) fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
-    static MISSING: LazyLock<Mutex<HashMap<String, bool>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    if let Some(missing) = crate::published::carefully_missing(info) {
-        return missing;
-    }
-    let key = info
-        .hash_url
-        .clone()
-        .unwrap_or_else(|| info.final_url.clone());
-    if let Some(missing) =
-        MISSING.lock().ok().and_then(|m| m.get(&key).copied())
+    crate::published::carefully_missing(info)
+        .unwrap_or_else(|| crate::published::KNOWN.missing(info))
+}
+
+/// Takes from the synced index under which name, that of `info` or `legacy`,
+/// the archive of `pkg` at `version` is published, so that the registry's
+/// server is not asked. The index only knows it of the build it lists.
+fn note_indexed(
+    pkg: &types::Package,
+    registry_handle: &str,
+    version: zoi_core::version::FullVersion<'_>,
+    info: &types::PrebuiltInfo,
+    legacy: &types::PrebuiltInfo
+) {
+    // Offline nobody is asked, a careful lookup always asks, and zoi-mini
+    // has no synced index.
+    if zoi_core::offline::is_offline()
+        || crate::published::is_careful()
+        || zoi_core::utils::is_mini_mode()
     {
-        return missing;
+        return;
     }
-    let missing = crate::published::archive_missing(info);
-    if let Ok(mut m) = MISSING.lock() {
-        m.insert(key, missing);
+    let Ok(Some((listed, name))) = db::get_indexed_archive(
+        registry_handle,
+        &pkg.name,
+        pkg.sub_package.as_deref(),
+        &pkg.repo
+    ) else {
+        return;
+    };
+    let wanted = zoi_core::version::file_version(
+        version.epoch,
+        version.version,
+        version.revision
+    );
+    if listed != wanted {
+        return;
     }
-    missing
+    // The name has the platform and the sub-package in it.
+    let is_named = |info: &types::PrebuiltInfo| {
+        get_filename_from_url(&info.final_url) == Some(name.as_str())
+    };
+    if is_named(info) {
+        crate::published::KNOWN.note(info, None);
+    } else if is_named(legacy) {
+        crate::published::KNOWN.note(legacy, Some(info));
+    }
 }
 
 /// Falls back to the names registries published under before builds carried

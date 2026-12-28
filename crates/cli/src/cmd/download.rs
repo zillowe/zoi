@@ -112,7 +112,16 @@ pub fn run_one(
             })?
         };
         if urls.insert(info.final_url.clone()) {
-            download_file(node, &info, &dest_dir, to_cache)?;
+            download_file(node, &info, &dest_dir, to_cache).or_else(
+                |error| {
+                    // The synced index can be older than what the registry
+                    // has.
+                    let info = zoi_install::published::after_failed_download(
+                        node, &info, error
+                    )?;
+                    download_file(node, &info, &dest_dir, to_cache)
+                }
+            )?;
         }
     }
     Ok(())

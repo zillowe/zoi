@@ -549,6 +549,7 @@ This file contains the cryptographic hash of the `.zpa` archive.
 - **Parsing:** Zoi will search the file for a 128-character hex string (for SHA-512) that is associated with the archive's filename. If the file contains only a single hash string, Zoi will use that.
 - **Supported Algorithms:** SHA-512 (recommended) and SHA-256.
 - **Caching:** During `zoi sync`, Zoi downloads the `.hash` file of each package's archive (per sub-package for split packages) alongside `.size` and `.files`, or takes it from the registry's [index](#publishing-a-registry-index), and caches it in the local database. Online, an install fetches the archive's current `.hash` again (an archive can be rebuilt after the sync); offline, it checks the archive from the cache against the hash the last sync cached. Offline with no cached hash, a registry with trusted keys relies on the archive's signature, which is then mandatory; without trusted keys the install stops with an error asking you to sync while online.
+- **Published or not:** Since Zoi 1.42.0, an install does not ask the server whether an archive is published when the synced index lists that very build with its hash. Only other builds are asked about. When a listed archive is gone at the download, Zoi looks for it under its older name and otherwise stops, before anything is installed, and asks you to run `zoi sync`.
 
 ### The `.size` File
 

@@ -359,6 +359,7 @@ impl Registry {
             files: None,
             sizes: None,
             hash: None,
+            name: None,
             subs: Vec::new(),
             complete: true,
             fetched_at: 0

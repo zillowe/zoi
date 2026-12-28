@@ -298,6 +298,7 @@ fn replacing_recipes_come_from_the_index_when_there_is_one() {
             files: None,
             sizes: None,
             hash: None,
+            name: None,
             subs: Vec::new(),
             complete: true,
             fetched_at: 0

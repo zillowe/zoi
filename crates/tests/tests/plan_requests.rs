@@ -4,10 +4,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tempfile::{TempDir, tempdir};
+use zoi_core::progress::Code;
 use zoi_core::types::{InstallReason, Package};
+use zoi_install::plan::{InstallAction, PrebuiltDetails, create_install_plan};
+use zoi_install::published::{CarefulLookup, unpublished_downloads};
 use zoi_install::resolver::{DependencyGraph, InstallNode};
 
 mod common;
@@ -26,9 +30,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A registry with no package in its index. Its server has the paths that
-    /// `has` accepts.
-    fn new(has: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+    /// A registry with no package in its index. Its server has what `has`
+    /// returns for a path.
+    fn new(
+        has: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static
+    ) -> Self {
         let mut ctx = common::TestContextGuard::acquire();
         let tmp = tempdir().expect("tempdir");
         ctx.set_env_var("HOME", tmp.path());
@@ -54,11 +60,38 @@ impl Fixture {
         )
         .expect("repo.yaml");
         zoi_db::open_connection(REGISTRY).expect("index");
+        zoi_install::util::set_download_retry_attempts(1);
         Self {
             _ctx: ctx,
             _tmp: tmp,
             requests
         }
+    }
+
+    /// Adds `names` to the synced index, their archives published under the
+    /// names `file` returns, as a sync does.
+    fn index<S: AsRef<str>>(&self, names: &[S], file: impl Fn(&str) -> String) {
+        let conn = zoi_db::open_connection(REGISTRY).expect("index");
+        conn.execute_batch("BEGIN").expect("begin");
+        for name in names {
+            let name = name.as_ref();
+            let id = zoi_db::update_package(
+                &conn,
+                &node(name).pkg,
+                REGISTRY,
+                None,
+                None,
+                None
+            )
+            .expect("package");
+            zoi_db::set_package_hash(&conn, id, &"ab".repeat(64))
+                .expect("hash");
+            zoi_db::set_package_sizes(&conn, id, 100, 300).expect("sizes");
+            zoi_db::set_package_archive_name(&conn, id, &file(name))
+                .expect("name");
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+        assert_eq!(self.asked(), Vec::<String>::new());
     }
 
     /// The paths that were asked for since the last call, sorted.
@@ -71,10 +104,10 @@ impl Fixture {
     }
 }
 
-/// Serves, on threads of its own, a short text at the paths that `has`
-/// accepts and notes in `requests` what is asked for. Returns the address.
+/// Serves, on threads of its own, what `has` returns for a path and notes in
+/// `requests` what is asked for. Returns the address.
 fn serve(
-    has: impl Fn(&str) -> bool + Send + Sync + 'static,
+    has: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
     requests: Arc<Mutex<Vec<String>>>
 ) -> String {
     let listener =
@@ -98,20 +131,24 @@ fn serve(
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or_default()
                     .to_string();
-                let status = if has(&path) {
+                let found = has(&path);
+                let status = if found.is_some() {
                     "200 OK"
                 } else {
                     "404 Not Found"
                 };
+                let body = found.unwrap_or_default();
                 requests
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(path);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: \
-                     close\r\n\r\n"
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: \
+                     close\r\n\r\n",
+                    body.len()
                 );
+                let _ = stream.write_all(&body);
             });
         }
     });
@@ -152,9 +189,14 @@ fn nodes<S: AsRef<str>>(names: &[S]) -> HashMap<String, InstallNode> {
         .collect()
 }
 
+/// Whether `path` is the checksum of an archive.
+fn is_hash(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e == "hash")
+}
+
 #[test]
 fn looking_for_conflicts_asks_the_server_nothing() {
-    let fixture = Fixture::new(|_| true);
+    let fixture = Fixture::new(|_| Some(Vec::new()));
     let names: Vec<String> = (0..50).map(|n| format!("tool-{n}")).collect();
     let graph = DependencyGraph {
         nodes: nodes(&names),
@@ -169,4 +211,192 @@ fn looking_for_conflicts_asks_the_server_nothing() {
             .expect("no conflict");
     }
     assert_eq!(fixture.asked(), Vec::<String>::new());
+}
+
+/// The file name of the archive of `name` 1.0-2.
+fn new_name(name: &str) -> String {
+    let platform = zoi_core::utils::get_platform().expect("platform");
+    format!("{name}-1.0-2-{platform}.zpa")
+}
+
+/// That of a build from before the names had the revision.
+fn old_name(name: &str) -> String {
+    let platform = zoi_core::utils::get_platform().expect("platform");
+    format!("{name}-1.0-{platform}.zpa")
+}
+
+/// A server that has the archives `files`, each holding its own name, and
+/// what is published next to them.
+fn archives(
+    files: &[String]
+) -> impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static {
+    let files = files.to_vec();
+    move |path| {
+        let path = path.trim_start_matches('/');
+        let file = files.iter().find(|file| path.starts_with(*file))?;
+        match path.strip_prefix(file.as_str())? {
+            "" => Some(file.clone().into_bytes()),
+            ".hash" => {
+                let digest = zoi_core::hash::bytes_digest(file.as_bytes());
+                let hex = digest.trim_start_matches("sha512-");
+                Some(format!("{hex}  {file}\n").into_bytes())
+            }
+            ".size" => Some(b"down: 100\ninstall: 300\n".to_vec()),
+            _ => None
+        }
+    }
+}
+
+/// What is downloaded for `name` by `plan`.
+fn details<'a>(
+    plan: &'a HashMap<String, InstallAction>,
+    name: &str
+) -> &'a PrebuiltDetails {
+    match plan.get(name) {
+        Some(InstallAction::DownloadAndInstall(details)) => details,
+        _ => panic!("{name} is not downloaded")
+    }
+}
+
+/// The file `plan` downloads for `name`.
+fn file(plan: &HashMap<String, InstallAction>, name: &str) -> String {
+    zoi_install::plan::archive_file_name(details(plan, name))
+        .expect("a file name")
+        .to_string()
+}
+
+/// Downloads the archive of `name` as `plan` says and returns what it holds.
+fn download(
+    plan: &HashMap<String, InstallAction>,
+    name: &str
+) -> anyhow::Result<String> {
+    let (path, _) = zoi_install::installer::download_and_cache_archive(
+        &node(name),
+        details(plan, name),
+        None,
+        false,
+        false
+    )?;
+    Ok(fs::read_to_string(path)?)
+}
+
+#[test]
+fn a_plan_asks_only_about_what_the_index_does_not_have() {
+    let names: Vec<String> = (0..300).map(|n| format!("tool-{n}")).collect();
+    let mut files: Vec<String> =
+        names.iter().map(|name| new_name(name)).collect();
+    files.push(new_name("fresh"));
+    let fixture = Fixture::new(archives(&files));
+
+    // As it was: one request for each.
+    let all = nodes(&names);
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    assert_eq!(unpublished_downloads(&all, &plan), Vec::<String>::new());
+    let asked = fixture.asked();
+    let hashes = asked.iter().filter(|path| is_hash(path)).count();
+    println!("not indexed: {} requests, {hashes} for .hash", asked.len());
+    assert_eq!(hashes, 300, "each is asked about once");
+    drop(fixture);
+
+    let fixture = Fixture::new(archives(&files));
+    fixture.index(&names, new_name);
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    assert_eq!(unpublished_downloads(&all, &plan), Vec::<String>::new());
+    let asked = fixture.asked();
+    println!("indexed: {} requests", asked.len());
+    assert_eq!(asked, Vec::<String>::new());
+    assert_eq!(details(&plan, "tool-7").download_size, 100);
+    assert_eq!(file(&plan, "tool-7"), new_name("tool-7"));
+
+    // One the index does not have, and one whose build is not there yet.
+    let mut all = all;
+    all.extend(nodes(&["fresh", "unbuilt"]));
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    assert_eq!(
+        unpublished_downloads(&all, &plan),
+        ["unbuilt 1.0-2 (testreg)"]
+    );
+    let hash = |file: String| format!("/{file}.hash");
+    let mut asked = fixture.asked();
+    asked.retain(|path| is_hash(path));
+    let mut expected = vec![
+        hash(new_name("fresh")),
+        hash(new_name("unbuilt")),
+        hash(old_name("unbuilt")),
+    ];
+    expected.sort();
+    assert_eq!(asked, expected);
+
+    // A check of the archives takes nobody's word.
+    let one = nodes(&["tool-1"]);
+    let lookup = CarefulLookup::start();
+    let plan = create_install_plan(&one, None, false).expect("plan");
+    assert_eq!(lookup.unanswered(&plan), None);
+    assert_eq!(fixture.asked(), [hash(new_name("tool-1"))]);
+}
+
+#[test]
+fn another_build_than_the_indexed_one_is_asked_about() {
+    let fixture = Fixture::new(archives(&[new_name("tool")]));
+    fixture.index(&["tool"], new_name);
+    let mut all = nodes(&["tool"]);
+    for node in all.values_mut() {
+        node.revision = "3".to_string();
+        node.pkg.revision = "3".to_string();
+    }
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    assert_eq!(unpublished_downloads(&all, &plan), ["tool 1.0-3 (testreg)"]);
+    assert_ne!(fixture.asked(), Vec::<String>::new());
+}
+
+#[test]
+fn an_archive_with_an_old_name_is_found_with_and_without_the_index() {
+    let files = [old_name("tool"), old_name("other")];
+    let fixture = Fixture::new(archives(&files));
+    fixture.index(&["tool"], old_name);
+    let all = nodes(&["tool", "other"]);
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    for name in ["tool", "other"] {
+        assert_eq!(file(&plan, name), old_name(name));
+    }
+    let asked = fixture.asked();
+    assert!(!asked.iter().any(|path| path.contains("tool")), "{asked:?}");
+    assert_eq!(download(&plan, "tool").expect("download"), old_name("tool"));
+}
+
+#[test]
+fn a_wrong_name_in_the_index_does_not_fail_the_download() {
+    let files = [new_name("was-old"), old_name("was-new")];
+    let fixture = Fixture::new(archives(&files));
+    fixture.index(&["was-old"], old_name);
+    fixture.index(&["was-new"], new_name);
+    let all = nodes(&["was-old", "was-new"]);
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    assert_eq!(fixture.asked(), Vec::<String>::new());
+    assert_eq!(
+        download(&plan, "was-old").expect("download"),
+        new_name("was-old")
+    );
+    assert_eq!(
+        download(&plan, "was-new").expect("download"),
+        old_name("was-new")
+    );
+    // Now it is known.
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    assert_eq!(file(&plan, "was-old"), new_name("was-old"));
+    assert_eq!(file(&plan, "was-new"), old_name("was-new"));
+}
+
+#[test]
+fn an_index_that_is_out_of_date_is_told_at_the_download() {
+    let fixture = Fixture::new(archives(&[]));
+    fixture.index(&["tool"], new_name);
+    let all = nodes(&["tool"]);
+    let plan = create_install_plan(&all, None, false).expect("plan");
+    assert_eq!(unpublished_downloads(&all, &plan), Vec::<String>::new());
+    let error = download(&plan, "tool").expect_err("it is gone");
+    assert_eq!(Code::of(&error), Some(Code::NotPublished));
+    let error = format!("{error:#}");
+    assert!(error.contains("Run 'zoi sync'"), "{error}");
+    assert_eq!(unpublished_downloads(&all, &plan), ["tool 1.0-2 (testreg)"]);
 }

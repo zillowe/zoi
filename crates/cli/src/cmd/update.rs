@@ -2702,7 +2702,9 @@ fn perform_transaction(
     let work = [(graph, install_plan)];
     let before = BeforeBuilds::note(install_plan.values())?;
     let prepared = prepare_upgrades(&work, verbose, &m)
-        .map_err(|e| Code::keep(&e, anyhow!("Update failed: {e:#}")))
+        .map_err(|e| {
+            Code::keep(&e, anyhow!("Update failed, nothing was changed: {e:#}"))
+        })
         .and_then(|prepared| {
             check_files(&work, &prepared, yes).map(|()| prepared)
         });
