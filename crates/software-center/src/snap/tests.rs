@@ -1094,3 +1094,178 @@ fn versions_are_changed_as_agreed() {
     }
     assert_eq!(snapd.asked(), [] as [String; 0]);
 }
+
+/// A file with a snap that says `text` of itself.
+fn snap_file(text: &str) -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new()
+        .prefix("a snap ")
+        .suffix(".snap")
+        .tempfile()
+        .expect("a file");
+    fs::write(file.path(), text).expect("it is written");
+    file
+}
+
+/// What is read of a snap that says `text` of itself.
+fn unpacked(text: &str) -> anyhow::Result<Packed> {
+    let snapd = Snapd::new(snapd::well);
+    snapd.place().open(snap_file(text).path())
+}
+
+#[test]
+fn a_file_says_what_is_in_it() {
+    let packed = unpacked(
+        "name: krita\nversion: 1.10\ntitle: \"Krita\\e[31m \\n \
+         too\"\nsummary: Paint\nconfinement: classic\napps: {krita: {command: \
+         a}}"
+    )
+    .expect("a snap");
+    assert_eq!(packed.name, "krita");
+    // It is no number.
+    assert_eq!(packed.version, "1.10");
+    assert_eq!(packed.title, "Krita too");
+    assert_eq!(packed.summary, "Paint");
+    assert_eq!(packed.confinement, Confinement::Classic);
+    let least = unpacked("name: krita\ntype: app").expect("a snap");
+    assert_eq!(least.title, "krita");
+    assert_eq!(least.confinement, Confinement::Strict);
+}
+
+#[test]
+fn a_file_that_is_no_application_says_why() {
+    let long = format!("name: krita\nsummary: {}", "a".repeat(1 << 21));
+    for (text, why) in [
+        ("", "no snap in this file"),
+        ("name: [", "cannot be read"),
+        ("version: 1", "cannot be read"),
+        ("name: krita\nconfinement: none", "cannot be read"),
+        ("name: --classic", "which snap"),
+        ("name: krita_two", "which snap"),
+        ("name: core26\ntype: base", "a part of Snap"),
+        (long.as_str(), "cannot be read")
+    ] {
+        let error = format!("{:#}", unpacked(text).expect_err(why));
+        assert!(error.contains(why), "{error}");
+    }
+    let place = Snapd::new(snapd::well).place();
+    let dir = tempfile::tempdir().expect("a directory");
+    assert!(place.open(&dir.path().join("none.snap")).is_err());
+    let no_file = place.open(dir.path()).expect_err("a directory");
+    assert_eq!(no_file.to_string(), "This is no file.");
+    let place = Place {
+        unpacker: dir.path().join("none"),
+        ..place
+    };
+    let error = place.open(snap_file("name: krita").path());
+    let error = error.expect_err("no program").to_string();
+    assert!(error.contains("Install squashfs-tools"), "{error}");
+}
+
+/// Installing what is in `file`, which nobody signed.
+fn from_file(file: Packed, agreed: Confinement) -> Order {
+    Order::File {
+        file: Box::new(file),
+        agreed,
+        trusted: true
+    }
+}
+
+/// Why `order` does not work with `snapd`.
+fn not_taken(snapd: &Snapd, order: &Order) -> Option<Trouble> {
+    let (result, _) = carried_out(snapd, order, &Stopper::default());
+    result.expect_err("it fails").downcast().ok()
+}
+
+#[test]
+fn a_file_is_given_to_snapd() {
+    let text = "name: krita\nsummary: Paint";
+    let file = snap_file(text);
+    let done = snapd::change("Done", "", &[]);
+    let snapd = Snapd::new(snapd::changing(vec![done]));
+    let packed = snapd.place().open(file.path()).expect("a snap");
+    let order = from_file(packed, Confinement::Classic);
+    let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+    assert!(result.is_ok(), "{result:?}");
+    let asked = snapd.asked();
+    let sent = asked.first().expect("a question");
+    let form = sent.strip_prefix("POST /v2/snaps --").expect("a form");
+    let (boundary, _) = form.split_once("\r\n").expect("a line");
+    let path = file.path().to_string_lossy().into_owned();
+    let form = format!("--{form}");
+    let mut parts: Vec<&str> = form.split(&format!("--{boundary}")).collect();
+    assert_eq!(parts.pop(), Some("--\r\n"));
+    let field = |name: &str, value: &str| {
+        let line = "Content-Disposition: form-data;";
+        format!("\r\n{line} name=\"{name}\"\r\n\r\n{value}\r\n")
+    };
+    for (name, value) in [
+        ("name", "krita"),
+        ("snap-path", path.as_str()),
+        ("dangerous", "true"),
+        ("classic", "true")
+    ] {
+        assert!(parts.contains(&field(name, value).as_str()), "{sent}");
+    }
+    // The file is the last.
+    let last = parts.pop().expect("the file");
+    assert!(last.contains("; name=\"snap\"; filename=\"file.snap\"\r\n"));
+    assert!(last.ends_with(&format!("\r\n\r\n{text}\r\n")), "{last}");
+    assert_eq!(
+        order.command_line(),
+        format!("snap install --dangerous --classic '{path}'")
+    );
+}
+
+#[test]
+fn a_file_that_changed_is_not_given_to_snapd() {
+    let file = snap_file("name: krita");
+    let snapd = Snapd::new(snapd::well);
+    let packed = snapd.place().open(file.path()).expect("a snap");
+    let order = from_file(packed, Confinement::Strict);
+    fs::write(file.path(), "name: other").expect("it is written");
+    let later = SystemTime::now() + Duration::from_secs(60);
+    file.as_file().set_modified(later).expect("a time");
+    assert_eq!(not_taken(&snapd, &order), Some(Trouble::FileChanged));
+    drop(file);
+    assert_eq!(not_taken(&snapd, &order), Some(Trouble::FileChanged));
+    assert_eq!(snapd.asked(), [] as [String; 0]);
+}
+
+#[test]
+fn a_file_that_snapd_does_not_take_is_told_apart() {
+    // More than fits between the two at once.
+    let file = snap_file("");
+    file.as_file().set_len(8 << 20).expect("a size");
+    let data = file.as_file().metadata().expect("a file");
+    let packed = Packed {
+        path: file.path().to_path_buf(),
+        stamp: file::Stamp::of(&data),
+        ..snapd::packed("krita", "Krita", Confinement::Strict)
+    };
+    let order = from_file(packed, Confinement::Strict);
+    assert_eq!(not_taken(&Snapd::deaf(), &order), Some(Trouble::NotTaken));
+    // It has all of it, so it may do it.
+    let silent = Snapd::new(|_| Reply::Raw(Vec::new()));
+    assert_eq!(not_taken(&silent, &order), Some(Trouble::Unsure));
+    let refuses = Snapd::new(|_| Reply::Problem("snap-needs-classic", "no"));
+    assert_eq!(not_taken(&refuses, &order), Some(Trouble::Changed));
+}
+
+#[test]
+fn a_file_takes_an_agreement_of_its_own() {
+    let packed = snapd::packed("krita", "Krita", Confinement::Classic);
+    let order = from_file(packed.clone(), Confinement::Strict);
+    assert!(!order.allows(Confinement::Classic));
+    assert!(
+        order
+            .agree(Confinement::Classic)
+            .allows(Confinement::Classic)
+    );
+    let order = Order::File {
+        file: Box::new(packed),
+        agreed: Confinement::Classic,
+        trusted: false
+    };
+    assert!(!order.allows(Confinement::Classic));
+    assert!(!order.allows(Confinement::Strict));
+}

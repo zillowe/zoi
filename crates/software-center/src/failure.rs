@@ -14,7 +14,9 @@ fn kind_of(trouble: &Trouble) -> (Option<Code>, bool) {
     let code = match trouble {
         Trouble::Offline => Code::Download,
         Trouble::NotFound | Trouble::NoVersion => Code::NotFound,
-        Trouble::Dismissed | Trouble::Refused => Code::Permission,
+        Trouble::Dismissed | Trouble::Refused | Trouble::NotTaken => {
+            Code::Permission
+        }
         Trouble::Busy(_) => Code::Busy,
         Trouble::NoSpace | Trouble::NoCopy => Code::NoSpace,
         Trouble::NotHere | Trouble::Unsure | Trouble::Lost => {
@@ -23,7 +25,10 @@ fn kind_of(trouble: &Trouble) -> (Option<Code>, bool) {
         _ => Code::Failed
     };
     // The question before a removal is where the copy can be left out.
-    let asks_again = matches!(trouble, Trouble::Changed | Trouble::NoCopy);
+    let asks_again = matches!(
+        trouble,
+        Trouble::Changed | Trouble::NoCopy | Trouble::FileChanged
+    );
     (Some(code), asks_again)
 }
 

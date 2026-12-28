@@ -8,11 +8,13 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use zoi_core::progress::{Cancel, Event, Line, Phase};
 use zoi_core::types::Scope;
+use zoi_core::utils::shell_quote;
 
 use super::answers::{self, Doings, is_channel, is_revision};
 use super::rights::is_end;
 use super::{
-    Before, Confinement, Known, Link, Place, Snap, Trouble, client, is_name
+    Before, Confinement, Known, Link, Packed, Place, Snap, Trouble, client,
+    is_name
 };
 use crate::model::Update;
 use crate::process::{Cancelled, Said, Stopper};
@@ -34,6 +36,16 @@ pub enum Order {
         /// What was agreed to: anything but [`Confinement::Strict`] was
         /// ticked.
         agreed: Confinement
+    },
+    /// Install the one that is in a file, for everyone. It takes the place
+    /// of one with this name.
+    File {
+        /// What the file says.
+        file: Box<Packed>,
+        /// What was agreed to, as before.
+        agreed: Confinement,
+        /// Whether it was agreed that nobody signed it.
+        trusted: bool
     },
     /// Update one.
     Update {
@@ -90,6 +102,7 @@ impl Order {
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
+            Self::File { file, .. } => &file.name,
             Self::Install { name, .. }
             | Self::Update { name, .. }
             | Self::Remove { name, .. }
@@ -104,6 +117,7 @@ impl Order {
     #[must_use]
     pub fn agree(mut self, confinement: Confinement) -> Self {
         if let Self::Install { agreed, .. }
+        | Self::File { agreed, .. }
         | Self::Update { agreed, .. }
         | Self::Switch { agreed, .. }
         | Self::Revert { agreed, .. } = &mut self
@@ -117,7 +131,9 @@ impl Order {
     #[must_use]
     pub fn allows(&self, confinement: Confinement) -> bool {
         match self {
+            Self::File { trusted: false, .. } => false,
             Self::Install { agreed, .. }
+            | Self::File { agreed, .. }
             | Self::Update { agreed, .. }
             | Self::Switch { agreed, .. }
             | Self::Revert { agreed, .. } => {
@@ -140,6 +156,14 @@ impl Order {
                     format!("{name}:{}", link.plug),
                     format!("{}:{}", link.from, link.slot),
                 ];
+            }
+            Self::File { file, agreed, .. } => {
+                return ["install", "--dangerous"]
+                    .into_iter()
+                    .chain(option(*agreed))
+                    .map(ToString::to_string)
+                    .chain([file.path.to_string_lossy().into_owned()])
+                    .collect();
             }
             Self::Install { agreed, .. } => ("install", option(*agreed)),
             Self::Update { agreed, .. } | Self::Switch { agreed, .. } => {
@@ -169,11 +193,15 @@ impl Order {
             .collect()
     }
 
-    /// The command that does the same in a terminal. A name has nothing in
-    /// it that a shell would change.
+    /// The command that does the same in a terminal.
     #[must_use]
     pub fn command_line(&self) -> String {
-        format!("snap {}", self.arguments().join(" "))
+        let words: Vec<String> = self
+            .arguments()
+            .iter()
+            .map(|word| shell_quote(word))
+            .collect();
+        format!("snap {}", words.join(" "))
     }
 
     /// Where snapd is asked for it, unless a name in it is none.
@@ -214,6 +242,17 @@ impl Order {
             }
             Self::Hold { .. } => return json!({"action": "unhold"}),
             Self::Install { agreed, .. } => ("install", agreed),
+            // It is sent as a form, with the file. snapd refuses one that
+            // has another name inside.
+            Self::File { file, agreed, .. } => {
+                let mut fields = json!({
+                    "name": file.name,
+                    "snap-path": file.path.to_string_lossy(),
+                    "dangerous": true
+                });
+                allow(&mut fields, *agreed);
+                return fields;
+            }
             Self::Update { agreed, .. } | Self::Switch { agreed, .. } => {
                 ("refresh", agreed)
             }
@@ -242,6 +281,7 @@ impl Order {
     pub fn describe(&self, title: &str) -> String {
         match self {
             Self::Install { .. } => format!("Installing {title}"),
+            Self::File { file, .. } => format!("Installing {}", file.title),
             Self::Update { .. } => format!("Updating {title}"),
             Self::Remove { .. } => format!("Removing {title}"),
             Self::Switch { channel, .. } => {
@@ -267,6 +307,10 @@ impl Order {
         match self {
             Self::Install { .. } => {
                 "Snap took back what it had done. It is not installed."
+            }
+            Self::File { .. } => {
+                "Snap took back what it had done. Everything is as it was \
+                 before."
             }
             Self::Update { .. }
             | Self::Switch { .. }
@@ -487,8 +531,13 @@ impl Place {
     fn begin(&self, order: &Order) -> Result<String, Trouble> {
         let path = order.path().ok_or(Trouble::NotFound)?;
         let removes = matches!(order, Order::Remove { .. });
-        client::post(&self.socket, &path, &order.body(), self.typing)
-            .and_then(|id| id.ok_or(Trouble::Nonsense))
+        let id = match order {
+            Order::File { file, .. } => self.send(file, &order.body()),
+            order => {
+                client::post(&self.socket, &path, &order.body(), self.typing)
+            }
+        };
+        id.and_then(|id| id.ok_or(Trouble::Nonsense))
             .map_err(|why| match why {
                 Trouble::Slow | Trouble::Nonsense => Trouble::Unsure,
                 Trouble::NoSpace if removes => Trouble::NoCopy,

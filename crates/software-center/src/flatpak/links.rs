@@ -1,6 +1,7 @@
 //! What the window can be asked to open from outside: links to
 //! applications, and the files that name one (`.flatpakref`), have one in
-//! them (`.flatpak`), or name a remote (`.flatpakrepo`).
+//! them (`.flatpak`), or name a remote (`.flatpakrepo`). Snaps have links and
+//! files (`.snap`) too.
 //!
 //! Such a file can come from anywhere. It is read here and shown, and
 //! nothing in it is done before somebody agreed to it: given the file itself,
@@ -16,6 +17,7 @@ use super::index::ARCH;
 use super::repo::{self, Repo};
 use super::{Known, Offering, Ref};
 use crate::appstream::Component;
+use crate::snap;
 
 /// What the program is given to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub enum Link {
     Package(String),
     /// An application, by its ID (`appstream:org.gimp.GIMP`).
     App(String),
+    /// A snap, by its name (`snap://krita`).
+    Snap(String),
     /// A file at an address.
     Address(String),
     /// A file on this computer.
@@ -34,6 +38,18 @@ pub enum Link {
 fn after<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
     let (start, rest) = text.split_at_checked(scheme.len())?;
     start.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// The snap that `text` links to: `snap://NAME`, or its page on the web.
+fn snap_in(text: &str) -> Option<&str> {
+    let rest = if let Some(rest) = after(text, "snap:") {
+        rest.trim_start_matches('/')
+    } else {
+        let rest = after(text, "https://snapcraft.io/")?;
+        after(rest, "install/").unwrap_or(rest)
+    };
+    let name = rest.split(['/', '?', '#']).next()?;
+    snap::is_name(name).then_some(name)
 }
 
 /// `text` with what is written as `%20` in an address.
@@ -78,6 +94,9 @@ impl Link {
         if !super::SUPPORTED {
             return Self::Package(text.to_string());
         }
+        if let Some(name) = snap_in(text) {
+            return Self::Snap(name.to_string());
+        }
         if let Some(rest) = after(text, "flatpak+") {
             return Self::Address(rest.to_string());
         }
@@ -96,7 +115,9 @@ impl Link {
             return Self::File(PathBuf::from(decoded(path)));
         }
         let path = Path::new(text);
-        if ends_in(path, &["flatpakref", "flatpakrepo", "flatpak"]) {
+        if ends_in(path, &["flatpakref", "flatpakrepo", "flatpak"])
+            || snap::file::is_one(path)
+        {
             return Self::File(path.to_path_buf());
         }
         Self::Package(text.to_string())
@@ -229,7 +250,9 @@ impl File {
             Link::File(path) => {
                 Self::read(&repo::open(path)?, &path.to_string_lossy())?
             }
-            Link::Package(_) | Link::App(_) => bail!("This is no file.")
+            Link::Package(_) | Link::App(_) | Link::Snap(_) => {
+                bail!("This is no file.")
+            }
         };
         Ok(match file {
             Self::App(wish) => Self::App(Box::new(wish.with_runtime())),
@@ -293,6 +316,23 @@ mod tests {
                 "flatpak+https://a.example/b.flatpakref",
                 address("https://a.example/b.flatpakref")
             ),
+            ("snap://krita", Link::Snap("krita".to_string())),
+            ("snap:krita?channel=edge", Link::Snap("krita".to_string())),
+            (
+                "snap:--classic",
+                Link::Package("snap:--classic".to_string())
+            ),
+            (
+                "https://snapcraft.io/krita",
+                Link::Snap("krita".to_string())
+            ),
+            (
+                "https://snapcraft.io/install/krita/fedora",
+                Link::Snap("krita".to_string())
+            ),
+            ("https://snapcraft.io/", address("https://snapcraft.io/")),
+            ("krita_5.snap", file("krita_5.snap")),
+            ("file:///tmp/a%20b.snap", file("/tmp/a b.snap")),
             ("https://a.example/b", address("https://a.example/b")),
             ("/tmp/a b.flatpakref", file("/tmp/a b.flatpakref")),
             ("a.FlatpakRepo", file("a.FlatpakRepo")),

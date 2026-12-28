@@ -4,6 +4,7 @@
 
 mod care;
 mod change;
+mod file;
 mod versions;
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use gpui_kit::{
 };
 use napled::prelude::{Button, Checkbox, Spinner};
 
+pub use self::file::Sought;
 use super::flatpak::{Missing, install_command};
 use super::setup::setting;
 use super::{empty, loading};
@@ -114,7 +116,9 @@ pub struct Snaps {
     /// How often that was asked: only the last counts.
     cared: usize,
     /// What the store has of that snap in each of its channels.
-    pub offers: Option<(String, Load<Vec<Channel>>)>
+    pub offers: Option<(String, Load<Vec<Channel>>)>,
+    /// What is to be shown once it is known what there is.
+    sought: Option<Sought>
 }
 
 impl Snaps {
@@ -240,6 +244,7 @@ impl SoftwareCenter {
                 this.look_for_newer_snaps(cx);
                 this.look_in_store(cx);
                 this.look_after_snap(cx);
+                this.go_on_to_snap(cx);
                 cx.notify();
             });
         })
@@ -877,6 +882,7 @@ impl SoftwareCenter {
                     &count,
                     div().into_any_element()
                 ),
+                Self::snap_file_row(cx),
             ]))
             .into_any_element()
     }

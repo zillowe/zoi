@@ -1472,6 +1472,27 @@ fn run_snap(shots: &mut Shots) {
             snapd::offer(c, &snapd::in_channels());
         });
     }
+    for (name, sandbox, snap, title, confinement) in [
+        (
+            "02z-snap-file",
+            Sandbox::Nearly,
+            "krita",
+            "Krita",
+            Confinement::Strict
+        ),
+        (
+            "02z-snap-file-classic",
+            Sandbox::Little,
+            "tune-box",
+            "Tune Box",
+            Confinement::Classic
+        )
+    ] {
+        shots.shot(name, wide, move |c, _, cx| {
+            c.learn_snaps(snapd::known(sandbox));
+            c.show_snap_file(snapd::packed(snap, title, confinement), cx);
+        });
+    }
     shots.shot("07j-updates-snap-held", wide, |c, window, cx| {
         c.learn_snaps(snapd::held());
         c.go_top(View::Updates, window, cx);

@@ -11,6 +11,7 @@ pub mod answers;
 pub mod care;
 pub mod change;
 pub mod client;
+pub mod file;
 pub mod rights;
 pub mod sandbox;
 
@@ -25,6 +26,7 @@ pub use self::answers::{
 pub use self::care::Care;
 pub use self::change::{Newer, Order};
 pub use self::client::Trouble;
+pub use self::file::Packed;
 pub use self::rights::{Link, Right};
 pub use self::sandbox::Sandbox;
 use crate::launch::is_ready;
@@ -73,6 +75,8 @@ pub struct Place {
     pub changes: PathBuf,
     /// The newest rules for the sandbox that `AppArmor` brings.
     pub rules: PathBuf,
+    /// The program that looks into the file of a snap.
+    pub unpacker: PathBuf,
     /// How long it may take for what it knows itself.
     pub soon: Duration,
     /// How long it may take to ask the store.
@@ -94,6 +98,7 @@ impl Default for Place {
                 .to_vec(),
             changes: PathBuf::from("/var/lib/snapd/sequence"),
             rules: PathBuf::from("/etc/apparmor.d/abi/5.0"),
+            unpacker: PathBuf::from("unsquashfs"),
             soon: SOON,
             later: LATER,
             typing: TYPING,

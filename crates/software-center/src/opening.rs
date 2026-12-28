@@ -18,7 +18,9 @@ use crate::flatpak::{Change, Found, Installation, Remote};
 #[cfg(target_os = "linux")]
 use crate::handover::{self, Request};
 use crate::model::Action;
+use crate::pages::snap::Sought;
 use crate::pages::sources;
+use crate::snap;
 
 /// What the ID in an `appstream:` link starts with, among what is looked for.
 pub(crate) const APPSTREAM: &str = "appstream:";
@@ -109,12 +111,19 @@ impl SoftwareCenter {
         match link {
             Link::Package(name) => self.wanted = Some(name),
             Link::App(id) => self.wanted = Some(format!("{APPSTREAM}{id}")),
+            Link::Snap(name) => self.seek_snap(Sought::Page(name), cx),
             link => self.open_file(link, cx)
         }
     }
 
     /// Gets the file that `link` leads to, and asks about what it names.
     pub fn open_file(&mut self, link: Link, cx: &mut Context<Self>) {
+        if let Link::File(path) = &link
+            && snap::file::is_one(path)
+        {
+            self.seek_snap(Sought::File(path.clone()), cx);
+            return;
+        }
         if !self.options.live {
             return;
         }
@@ -136,7 +145,7 @@ impl SoftwareCenter {
     }
 
     /// Says what went wrong.
-    fn fail(
+    pub(crate) fn fail(
         &mut self,
         title: impl Into<String>,
         error: &dyn std::fmt::Display,

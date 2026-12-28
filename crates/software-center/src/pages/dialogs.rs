@@ -654,6 +654,10 @@ impl SoftwareCenter {
                 let software = self.software(&source)?.clone();
                 self.render_flatpak(&software, &change, cx)?
             }
+            Dialog::Snap {
+                order: order @ crate::snap::Order::File { .. },
+                ..
+            } => self.render_snap_file(&order, cx)?,
             Dialog::Snap { source, order } => {
                 let software = self.software(&source)?.clone();
                 self.render_snap_question(&software, &order, cx)?

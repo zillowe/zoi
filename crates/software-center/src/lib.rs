@@ -264,7 +264,9 @@ mod tests {
                 "application/vnd.flatpak.ref",
                 "application/vnd.flatpak.repo",
                 "x-scheme-handler/flatpak+https",
-                "x-scheme-handler/appstream"
+                "x-scheme-handler/appstream",
+                "application/vnd.snap",
+                "x-scheme-handler/snap"
             ]
         );
     }

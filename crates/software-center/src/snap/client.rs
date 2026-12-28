@@ -8,10 +8,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Body, Client, Response};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::file::Parcel;
 use crate::process::plain;
 
 /// The most bytes of an answer. A list of a hundred snaps is under one
@@ -65,6 +66,10 @@ pub enum Trouble {
     Lost,
     /// Somebody else cancelled it.
     Undone,
+    /// It did not take the file that it was sent.
+    NotTaken,
+    /// The file is not the one that was looked at.
+    FileChanged,
     /// Something else, in snapd's words.
     Said(String)
 }
@@ -123,6 +128,14 @@ impl fmt::Display for Trouble {
             Self::Undone => {
                 "It was cancelled outside of this window. Everything is as it \
                  was before."
+            }
+            Self::NotTaken => {
+                "Snap did not take the file, as when the password is not \
+                 given. Nothing was changed."
+            }
+            Self::FileChanged => {
+                "The file is not the one you looked at any more, or it is \
+                 gone. Nothing was changed."
             }
             Self::Said(words) => words
         })
@@ -279,13 +292,30 @@ fn read(mut response: Response, until: Instant) -> Result<Vec<u8>, Trouble> {
     }
 }
 
+/// What snapd is sent with a question.
+pub(super) enum Sending {
+    /// Nothing: it is only asked.
+    Nothing,
+    /// What it is to do.
+    Json(String),
+    /// A form with a file.
+    Parcel {
+        /// What stands between its parts.
+        boundary: String,
+        /// The form.
+        parcel: Parcel,
+        /// How many bytes it has.
+        length: u64
+    }
+}
+
 /// Asks snapd behind `socket` for `path` with `query`, or has it do what
-/// `body` says, within `patience`.
+/// `sending` says, within `patience`.
 fn ask(
     socket: &Path,
     path: &str,
     query: &[(&str, &str)],
-    body: Option<&Value>,
+    sending: Sending,
     patience: Duration
 ) -> Result<Envelope, Trouble> {
     let until = Instant::now() + patience;
@@ -298,17 +328,30 @@ fn ask(
     }
     let response = connection(socket)
         .and_then(|client| {
-            match body {
-                Some(body) => client
-                    .post(url)
-                    // The desktop asks for the password.
-                    .header("X-Allow-Interaction", "true")
-                    .header("Content-Type", "application/json")
-                    .body(body.to_string()),
-                None => client.get(url)
-            }
-            .timeout(patience)
-            .send()
+            let (kind, body) = match sending {
+                Sending::Nothing => {
+                    return client.get(url).timeout(patience).send();
+                }
+                Sending::Json(body) => {
+                    ("application/json".to_string(), Body::from(body))
+                }
+                Sending::Parcel {
+                    boundary,
+                    parcel,
+                    length
+                } => (
+                    format!("multipart/form-data; boundary={boundary}"),
+                    Body::sized(parcel, length)
+                )
+            };
+            client
+                .post(url)
+                // The desktop asks for the password.
+                .header("X-Allow-Interaction", "true")
+                .header("Content-Type", kind)
+                .body(body)
+                .timeout(patience)
+                .send()
         })
         .map_err(|e| failed(&e))?;
     let bytes = read(response, until)?;
@@ -330,7 +373,8 @@ pub(super) fn get(
     query: &[(&str, &str)],
     patience: Duration
 ) -> Result<Value, Trouble> {
-    ask(socket, path, query, None, patience).map(|answer| answer.result)
+    ask(socket, path, query, Sending::Nothing, patience)
+        .map(|answer| answer.result)
 }
 
 /// Has snapd behind `socket` do what `body` says at `path`, within
@@ -342,7 +386,17 @@ pub(super) fn post(
     body: &Value,
     patience: Duration
 ) -> Result<Option<String>, Trouble> {
-    let answer = ask(socket, path, &[], Some(body), patience)?;
+    change(socket, path, Sending::Json(body.to_string()), patience)
+}
+
+/// The same with anything that can be sent.
+pub(super) fn change(
+    socket: &Path,
+    path: &str,
+    sending: Sending,
+    patience: Duration
+) -> Result<Option<String>, Trouble> {
+    let answer = ask(socket, path, &[], sending, patience)?;
     // It becomes a part of a path.
     let is_id = |id: &String| {
         (1..=20).contains(&id.len())

@@ -932,6 +932,7 @@ impl SoftwareCenter {
                     }
                 }
                 this.go_on_opening(cx);
+                this.go_on_to_snap(cx);
                 this.look_inside(cx);
                 // Not before: the packages can be shown without them.
                 this.fetch_catalogues(cx);
@@ -1948,6 +1949,19 @@ impl SoftwareCenter {
     /// Lets the file of a remote or an application be chosen, and asks about
     /// what it names.
     pub fn choose_remote(&mut self, cx: &mut Context<Self>) {
+        Self::choose_file(
+            |this, path, cx| {
+                this.open_file(Link::File(path), cx);
+            },
+            cx
+        );
+    }
+
+    /// Lets a file be chosen, and does `then` with it.
+    pub(crate) fn choose_file(
+        then: fn(&mut Self, PathBuf, &mut Context<Self>),
+        cx: &mut Context<Self>
+    ) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1974,9 +1988,7 @@ impl SoftwareCenter {
             let Some(path) = chosen else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
-                this.open_file(Link::File(path), cx);
-            });
+            let _ = this.update(cx, |this, cx| then(this, path, cx));
         })
         .detach();
     }
@@ -2690,6 +2702,11 @@ impl SoftwareCenter {
             }
             Step::Refresh => self.check_again(cx),
             Step::Review => {
+                if let Action::Snap(snap::Order::File { file, .. }) = action {
+                    // It is read again, as it may be another by now.
+                    self.open_file(Link::File(file.path), cx);
+                    return;
+                }
                 if let Action::Snap(order) = action {
                     // What was agreed to was something else.
                     let order = order.agree(snap::Confinement::Strict);

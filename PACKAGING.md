@@ -240,7 +240,9 @@ Discover and GNOME Software do.
 
 The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
 entry must keep that name. Since Zoi 1.41.0 the entry also opens `.flatpakref`
-and `.flatpakrepo` files, and `flatpak+https:` and `appstream:` links. Where
+and `.flatpakrepo` files, and `flatpak+https:` and `appstream:` links, and since
+Zoi 1.43.0 `.snap` files and `snap:` links. Looking into a `.snap` file takes
+`unsquashfs` (squashfs-tools), which snapd needs too. Where
 another program opens them too, such as Discover or GNOME Software, a
 distribution chooses the default in `mimeapps.list`. The window's name, its
 logo, the featured applications and the front page's rows are the

@@ -185,14 +185,28 @@ pub(crate) fn output_within(
     command: &mut Command,
     limit: Duration
 ) -> Result<Output> {
+    output_up_to(command, limit, u64::MAX)
+}
+
+/// The same, for a command that could print more than there is memory: at
+/// most `most` bytes of it are taken.
+///
+/// # Errors
+///
+/// Returns an error if it does not start, takes too long or prints more.
+pub(crate) fn output_up_to(
+    command: &mut Command,
+    limit: Duration,
+    most: u64
+) -> Result<Output> {
     let end = Instant::now() + limit;
     let mut child = without_console(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = child.stdout.take().map(collected);
-    let stderr = child.stderr.take().map(collected);
+    let stdout = child.stdout.take().map(|pipe| collected(pipe, most));
+    let stderr = child.stderr.take().map(|pipe| collected(pipe, most));
     let read = |printed: Option<mpsc::Receiver<Vec<u8>>>| match printed {
         // A program it started can keep the pipe open.
         Some(printed) => printed
@@ -209,6 +223,9 @@ pub(crate) fn output_within(
         }
     };
     if let (Some((stdout, stderr)), Some(status)) = (printed, status) {
+        if stdout.len().max(stderr.len()) as u64 > most {
+            return Err(anyhow!("The answer is too long."));
+        }
         return Ok(Output {
             status,
             stdout,
@@ -222,14 +239,17 @@ pub(crate) fn output_within(
 }
 
 /// All that `pipe` brings, read by a thread of its own: a full pipe would
-/// stop the command.
+/// stop the command. One that prints more than `most` bytes is left alone
+/// after the next.
 fn collected(
-    mut pipe: impl std::io::Read + Send + 'static
+    pipe: impl std::io::Read + Send + 'static,
+    most: u64
 ) -> mpsc::Receiver<Vec<u8>> {
+    use std::io::Read as _;
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
+        let _ = pipe.take(most.saturating_add(1)).read_to_end(&mut bytes);
         // Nobody waits any more when it took too long.
         let _ = tell.send(bytes);
     });

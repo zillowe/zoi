@@ -394,10 +394,21 @@ one's source. Nothing is installed if not, or if it cannot be told which
 application a source of the same name is for. Where that is another application,
 it keeps its source, and the new one gets another name, which the question shows
 (_paint1-origin_ beside _paint-origin_).
++
+Since Zoi 1.43.0 it can also be a _.snap_ file on this computer, where *snapd*
+runs. *unsquashfs*(1) reads what the snap says of itself. The window then says
+that the file is not signed and whether the snap has a sandbox, and installs it
+only after a tick that you trust where it is from (*snap install --dangerous*),
+with another one for a classic or devmode snap. It takes the place of an
+installed snap of the same name, whose settings and files stay, and gets no
+updates. A file that changed after it was shown is not installed. *Choose a file*
+under Snap in Sources opens one, too.
 
 _LINK_::
   Since Zoi 1.41.0: show the application with this ID, given as
-  _appstream:ID_.
+  _appstream:ID_. Since Zoi 1.43.0 also the snap with this name, given as
+  _snap://NAME_ or as its page _https://snapcraft.io/NAME_. A link installs
+  nothing.
 
 *--updates*::
   Show the updates.

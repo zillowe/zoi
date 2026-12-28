@@ -1,0 +1,5 @@
+#!/bin/sh
+# A made-up unsquashfs. The files of the tests are only what a snap says of
+# itself, so they are printed as they are; an empty one is no snap.
+[ "$1" = -cat ] && [ "$3" = meta/snap.yaml ] && [ -s "$2" ] && exec cat "$2"
+exit 1

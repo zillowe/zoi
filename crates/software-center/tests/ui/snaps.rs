@@ -7,6 +7,7 @@ use gpui_kit::{SharedString, TestAppContext};
 use zoi_core::progress::{Cancel, Event, Line, Phase};
 use zoi_software_center::app::{Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::catalogue::Origin;
+use zoi_software_center::flatpak::links::Link as Opens;
 use zoi_software_center::model::{Action, Choices};
 use zoi_software_center::pages::snap::PAUSE;
 use zoi_software_center::pages::sources;
@@ -802,4 +803,92 @@ fn a_snap_from_a_file_has_no_channels(cx: &mut TestAppContext) {
     assert!(!asked_store(&snapd).iter().any(|p| p.contains("name=")));
     assert!(opened.read(cx, |c| c.snaps.offers.is_none()));
     assert!(!is_there(&opened, cx, "snap-hold-old-tool"));
+}
+
+#[gpui_kit::test]
+fn a_link_shows_the_page_of_a_snap(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    use_snapd(&opened, cx, &snapd);
+    opened.update(cx, |c, _, cx| {
+        c.open_link(Opens::read("snap://krita"), cx);
+    });
+    let page = View::Details("snap:krita".to_string());
+    assert_eq!(opened.view(cx), page);
+    assert!(is_there(&opened, cx, "snap"));
+    // It is only shown.
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+}
+
+#[gpui_kit::test]
+fn a_link_without_snapd_says_so(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    let mut place = snapd.place();
+    place.socket = place.socket.with_file_name("none");
+    opened.update(cx, |c, _, cx| {
+        c.snaps.place = Some(Arc::new(place));
+        // It is not looked for yet, so this waits.
+        c.open_link(Opens::read("snap://krita"), cx);
+        assert!(c.dialog.is_none());
+        c.look_at_snaps(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(opened.view(cx), View::Sources(sources::Tab::Snap));
+    assert!(opened.read(cx, |c| matches!(
+        &c.dialog,
+        Some(Dialog::Failure(failure)) if failure.title == "This needs Snap"
+    )));
+}
+
+#[gpui_kit::test]
+fn a_snap_from_a_file_takes_two_ticks(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    use_snapd(&opened, cx, &snapd);
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("tunes.snap");
+    std::fs::write(&path, "name: tune-box\nconfinement: classic")
+        .expect("it is written");
+    opened.update(cx, |c, _, cx| c.open_link(Opens::File(path.clone()), cx));
+    // It takes the place of this one.
+    let page = View::Details("snap:tune-box".to_string());
+    assert_eq!(opened.view(cx), page);
+    for tick in ["snap-trust", "snap-agree"] {
+        opened.click(cx, "confirm");
+        assert_eq!(opened.actions(cx), [] as [Action; 0]);
+        opened.click(cx, tick);
+    }
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    assert!(matches!(
+        order_in(actions.first()),
+        Some(Order::File { file, agreed: Confinement::Classic, trusted: true })
+            if file.path == path
+    ));
+
+    // What changed meanwhile is read again, and agreed to again.
+    opened.update(cx, |c, _, cx| {
+        c.finish(Err(Trouble::FileChanged.into()), cx);
+    });
+    std::fs::write(&path, "name: tune-box").expect("it is written");
+    opened.click(cx, "step-review");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    assert!(!is_there(&opened, cx, "snap-agree"));
+}
+
+#[gpui_kit::test]
+fn a_file_without_a_snap_says_so(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    use_snapd(&opened, cx, &snapd);
+    let path = std::path::PathBuf::from("/nonexistent/a.snap");
+    opened.update(cx, |c, _, cx| c.open_link(Opens::File(path), cx));
+    assert!(opened.read(cx, |c| matches!(
+        &c.dialog,
+        Some(Dialog::Failure(failure))
+            if failure.title == "This cannot be opened"
+    )));
 }

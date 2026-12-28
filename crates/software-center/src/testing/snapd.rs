@@ -15,8 +15,8 @@ use crate::app::{Load, SoftwareCenter};
 use crate::model::Launch;
 use crate::pages::snap::Search;
 use crate::snap::{
-    Care, Found, Known, Newer, Place, Sandbox, Snap, System, Trouble, answers,
-    rights
+    Care, Confinement, Found, Known, Newer, Packed, Place, Sandbox, Snap,
+    System, Trouble, answers, file, rights
 };
 
 /// How it answers a question.
@@ -363,6 +363,23 @@ pub fn find_newer(center: &mut SoftwareCenter) {
     center.learn_newer(Ok(found));
 }
 
+/// The snap `name` in a file, which is not there.
+#[must_use]
+pub fn packed(name: &str, title: &str, confinement: Confinement) -> Packed {
+    Packed {
+        path: format!("/home/ada/Downloads/{name}_5.0_amd64.snap").into(),
+        name: name.to_string(),
+        title: title.to_string(),
+        version: "5.0".to_string(),
+        summary: "Made at home".to_string(),
+        confinement,
+        stamp: file::Stamp {
+            size: 87_000_000,
+            changed: None
+        }
+    }
+}
+
 /// Has the store say of the snap `told` what the dialog of `center` asks.
 pub fn offer(center: &mut SoftwareCenter, told: &Value) {
     center.snaps.offer = snaps(json!([told]), false).pop().map(Load::Ready);
@@ -513,7 +530,8 @@ fn answer(stream: &mut UnixStream, reply: Reply) {
 
 /// Reads a question; its path. What it is to do has `POST` before that and
 /// the body after it, or `SILENT` where nobody may be asked for a password.
-fn question(stream: &UnixStream) -> Option<String> {
+/// The body is left where it is unless it `listens`.
+fn question(stream: &UnixStream, listens: bool) -> Option<String> {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
     reader.read_line(&mut first).ok()?;
@@ -534,6 +552,9 @@ fn question(stream: &UnixStream) -> Option<String> {
     if !first.starts_with("POST ") {
         return Some(path);
     }
+    if !listens {
+        return Some(format!("POST {path}"));
+    }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
     let does = if may_ask { "POST" } else { "SILENT" };
@@ -550,6 +571,22 @@ impl Snapd {
     pub fn new(
         replies: impl Fn(&str) -> Reply + Send + Sync + 'static
     ) -> Self {
+        Self::start(replies, true)
+    }
+
+    /// One that hangs up on whoever sends it something, without a word and
+    /// before it read that.
+    #[must_use]
+    pub fn deaf() -> Self {
+        Self::start(|_| Reply::Raw(Vec::new()), false)
+    }
+
+    /// One that answers what `replies` says, and reads what it is sent if it
+    /// `listens`.
+    fn start(
+        replies: impl Fn(&str) -> Reply + Send + Sync + 'static,
+        listens: bool
+    ) -> Self {
         let dir = tempfile::tempdir().expect("a directory");
         let listener =
             UnixListener::bind(dir.path().join("socket")).expect("a socket");
@@ -560,7 +597,7 @@ impl Snapd {
                 let (notes, replies) =
                     (Arc::clone(&notes), Arc::clone(&replies));
                 std::thread::spawn(move || {
-                    let Some(path) = question(&stream) else {
+                    let Some(path) = question(&stream, listens) else {
                         return;
                     };
                     let reply = replies(&path);
@@ -584,6 +621,11 @@ impl Snapd {
             programs: vec![self.dir.path().join("snapd")],
             changes: self.dir.path().join("sequence"),
             rules: self.dir.path().join("abi-5.0"),
+            unpacker: concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/testing/unsquashfs"
+            )
+            .into(),
             soon: patience,
             later: patience,
             typing: patience,

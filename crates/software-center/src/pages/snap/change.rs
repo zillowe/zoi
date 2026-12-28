@@ -188,6 +188,7 @@ impl SoftwareCenter {
     /// What has to be agreed to for `order`, once that is known.
     pub(super) fn asks_for(&self, order: &Order) -> Option<Confinement> {
         match order {
+            Order::File { file, .. } => Some(file.confinement),
             Order::Install { .. } => self
                 .snaps
                 .offer
@@ -247,7 +248,7 @@ impl SoftwareCenter {
     }
 
     /// Changes what the dialog that is open is about to do.
-    fn change_snap(&mut self, to: Order, cx: &mut Context<Self>) {
+    pub(super) fn change_snap(&mut self, to: Order, cx: &mut Context<Self>) {
         if let Some(Dialog::Snap { order, .. }) = &mut self.dialog {
             *order = to;
             cx.notify();
@@ -355,7 +356,10 @@ impl SoftwareCenter {
             Order::Switch { .. } => self.render_snap_switch(order, cx),
             Order::Revert { .. } => self.render_snap_revert(order, cx),
             // They are done at once: they are taken back as easily.
-            Order::Hold { .. } | Order::Connect { .. } => None
+            // The one about a file has no entry in the catalogue.
+            Order::File { .. } | Order::Hold { .. } | Order::Connect { .. } => {
+                None
+            }
         }
     }
 
