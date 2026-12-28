@@ -166,7 +166,11 @@ Detected dependencies: *zoi package build* records the shared libraries
 resolve the needs through the packages that provide them. *auto_deps*
 (`false` turns this off), *provides_exclude* and *requires_exclude* (lists
 of globs, or regular expressions starting with `^` or ending with `$`,
-matching entries to leave out) control it.
+matching entries to leave out) control it. Since Zoi 1.42.0, a library
+without a soname that is directly in a library directory is recorded by its
+file name, and a `.pc` link to a file staged with it by the link's name.
+A recorded one is always a dependency, even on a package declared as
+optional: *requires_exclude* keeps it optional.
 +
 What software centers show: *title* (such as `"OBS Studio"`),
 *long_description* (Markdown), *icon* (a URL), *screenshots* (a list of

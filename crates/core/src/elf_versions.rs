@@ -179,6 +179,18 @@ pub fn soname(data: &[u8]) -> Option<String> {
     DynStr::of(&elf, data).get(offset).map(str::to_string)
 }
 
+/// Whether `data` is a shared library: a shared object with a dynamic
+/// section that names no program interpreter, as a position-independent
+/// program does.
+#[must_use]
+pub fn is_shared_library(data: &[u8]) -> bool {
+    parse(data).is_some_and(|elf| {
+        elf.header.e_type == goblin::elf::header::ET_DYN
+            && elf.interpreter.is_none()
+            && has_dynamic_section(&elf)
+    })
+}
+
 /// The symbols `data` (a shared library) exports: defined, global or weak
 /// dynamic symbols, as `name@version` when they carry a version and `name`
 /// otherwise. Symbols hidden behind a version (`name@VERS_1` next to the

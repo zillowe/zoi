@@ -1,13 +1,14 @@
 //! Detecting what a built sub-package provides and needs, from the files
 //! `package()` staged (see [`zoi_core::autodeps`]): like rpm's `elfdeps`
-//! and `pkgconfigdeps`, every shared library shipped becomes a `so:`
-//! provide, every library a program or library loads that the sub-package
-//! does not ship a `so:` requirement, and every pkg-config file a
-//! `pkgconfig:` provide (and its `Requires:` requirements).
+//! and `pkgconfigdeps`, every shared library shipped (by its soname, or by
+//! its file name when it has none) becomes a `so:` provide, every library a
+//! program or library loads that the sub-package does not ship a `so:`
+//! requirement, and every pkg-config file a `pkgconfig:` provide (and its
+//! `Requires:` requirements).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use walkdir::WalkDir;
@@ -66,6 +67,17 @@ fn is_pc_file(rel: &str) -> bool {
             .is_some_and(|dir| dir == "pkgconfig")
 }
 
+/// The file the relative symbolic link `path` leads to, when that is a file
+/// in the staging directory `root` (its canonical path). A link out of it,
+/// or an absolute one, would name a file of the system that builds.
+fn linked_in_staging(path: &Path, root: &Path) -> Option<PathBuf> {
+    if fs::read_link(path).ok()?.is_absolute() {
+        return None;
+    }
+    let target = fs::canonicalize(path).ok()?;
+    (target.starts_with(root) && target.is_file()).then_some(target)
+}
+
 /// Scans the files staged under `staging`. ELF files are only read when
 /// `elf` is set (Linux targets).
 ///
@@ -74,6 +86,7 @@ fn is_pc_file(rel: &str) -> bool {
 /// Returns an error if the directory cannot be walked or a file read.
 pub fn scan(staging: &Path, elf: bool) -> Result<Scan> {
     let mut found = Scan::default();
+    let root = fs::canonicalize(staging)?;
     for entry in WalkDir::new(staging).min_depth(1) {
         let entry = entry?;
         let rel = zoi_core::utils::with_forward_slashes(
@@ -88,10 +101,23 @@ pub fn scan(staging: &Path, elf: bool) -> Result<Scan> {
                 .shipped
                 .insert(entry.file_name().to_string_lossy().into_owned());
         }
-        if !entry.file_type().is_file() || is_debug_file(&rel) {
+        if is_debug_file(&rel) {
             continue;
         }
-        if is_pc_file(&rel) {
+        let is_pc = is_pc_file(&rel);
+        // `libpng.pc` is often a link to `libpng16.pc`: a name of its own.
+        if is_pc
+            && entry.path_is_symlink()
+            && let Some(target) = linked_in_staging(entry.path(), &root)
+        {
+            let text = fs::read_to_string(target).unwrap_or_default();
+            scan_pc(&mut found, entry.path(), &text, &rel);
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if is_pc {
             let text = fs::read_to_string(entry.path()).unwrap_or_default();
             scan_pc(&mut found, entry.path(), &text, &rel);
             continue;
@@ -130,19 +156,34 @@ fn scan_pc(found: &mut Scan, path: &Path, text: &str, rel: &str) {
     }
 }
 
+/// The name programs load the library `data` (staged as `rel`) by: its
+/// soname, or its file name when it has none and is where the loader finds
+/// it. `None` for programs and for plugins without a soname.
+fn library_name(data: &[u8], rel: &str) -> Option<String> {
+    use zoi_core::elf_versions;
+    elf_versions::soname(data).or_else(|| {
+        autodeps::loader_file_name(rel)
+            .filter(|file| file.split('.').skip(1).any(|part| part == "so"))
+            .filter(|_| elf_versions::is_shared_library(data))
+            .map(str::to_string)
+    })
+}
+
 /// Adds what the ELF file `data` (staged as `rel`) provides and needs.
 fn scan_elf(found: &mut Scan, data: &[u8], rel: &str) {
     use zoi_core::elf_versions;
-    if let Some(soname) = elf_versions::soname(data) {
+    if let Some(name) = library_name(data, rel) {
         for version in elf_versions::defined_versions(data) {
-            found.provides.insert(format!("so:{soname}({version})"));
+            found.provides.insert(format!("so:{name}({version})"));
         }
-        found.provides.insert(format!("so:{soname}"));
+        found.provides.insert(format!("so:{name}"));
     }
     for library in elf_versions::needed_libraries(data) {
+        let library = autodeps::needed_library(&library);
         found.need(format!("so:{library}"), rel);
     }
     for (library, versions) in elf_versions::needed_versions(data) {
+        let library = autodeps::needed_library(&library);
         for version in versions {
             found.need(format!("so:{library}({version})"), rel);
         }
@@ -242,5 +283,40 @@ mod tests {
         let exclude =
             DepFilter::new(&["libc.so.6".to_string()]).expect("pattern");
         assert!(finalize(&found, &none, &exclude).requires.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pkg_config_links_are_followed_within_the_staging_directory() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let staging = tmp.path().join("staging");
+        let dir = staging.join("usrroot/usr/lib/pkgconfig");
+        fs::create_dir_all(&dir).expect("dirs");
+        fs::write(dir.join("foo16.pc"), "Version: 1.6\nRequires: zlib\n")
+            .expect("pc");
+        fs::write(tmp.path().join("host.pc"), "Version: 9\n").expect("pc");
+        symlink("foo16.pc", dir.join("foo.pc")).expect("link");
+        symlink("foo.pc", dir.join("chained.pc")).expect("link");
+        symlink("../../../../../host.pc", dir.join("outside.pc"))
+            .expect("link");
+        symlink(tmp.path().join("host.pc"), dir.join("absolute.pc"))
+            .expect("link");
+        symlink("missing.pc", dir.join("dangling.pc")).expect("link");
+        // The link out of the staging directory does lead to a file.
+        assert!(dir.join("outside.pc").is_file());
+
+        let found = scan(&staging, true).expect("scan");
+        let provides: Vec<&str> =
+            found.provides.iter().map(String::as_str).collect();
+        assert_eq!(
+            provides,
+            [
+                "pkgconfig:chained = 1.6",
+                "pkgconfig:foo = 1.6",
+                "pkgconfig:foo16 = 1.6"
+            ]
+        );
+        assert!(found.requires.contains_key("pkgconfig:zlib"));
     }
 }

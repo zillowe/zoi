@@ -178,6 +178,63 @@ fn a_build_records_what_each_sub_package_provides_and_needs() {
     );
 }
 
+/// A library without a soname goes by its file name, which is what a program
+/// linked with it loads, but only where the loader finds it.
+#[test]
+fn a_library_without_a_soname_is_provided_by_its_file_name() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path();
+    fs::write(dir.join("bare.c"), "int bare(void) { return 7; }\n")
+        .expect("library source");
+    fs::write(
+        dir.join("tool.c"),
+        "int bare(void);\nint main(void) { return bare() - 7; }\n"
+    )
+    .expect("program source");
+    let lib = dir.join("libbare.so");
+    let by_path = lib.to_string_lossy().into_owned();
+    if !cc(dir, &["-shared", "-fPIC", "-o", "libbare.so", "bare.c"])
+        || !cc(dir, &["-o", "tool", "tool.c", "-L.", "-lbare"])
+        || !cc(dir, &["-o", "tool-by-path", "tool.c", &by_path])
+    {
+        eprintln!("skipping: no C compiler");
+        return;
+    }
+    let none = DepFilter::default();
+    let provides = |rel: &str, file: &Path| {
+        let staged = staging(&[(rel, file)]);
+        let found = scan(staged.path(), true).expect("scan");
+        finalize(&found, &none, &none).provides
+    };
+    assert_eq!(
+        provides("usrroot/usr/lib/libbare.so", &lib),
+        ["so:libbare.so"]
+    );
+    assert_eq!(provides("pkgstore/lib/libbare.so", &lib), ["so:libbare.so"]);
+    for (rel, file) in [
+        // A plugin, a file not named like a library, and a program.
+        ("usrroot/usr/lib/app/libbare.so", lib.clone()),
+        ("usrroot/usr/lib/bare", lib.clone()),
+        ("usrroot/usr/lib/tool.so", dir.join("tool"))
+    ] {
+        assert_eq!(provides(rel, &file), Vec::<String>::new(), "{rel}");
+    }
+
+    let cli = staging(&[("usrroot/usr/bin/tool", &dir.join("tool"))]);
+    let found = scan(cli.path(), true).expect("scan");
+    assert!(found.requires.contains_key("so:libbare.so"), "{found:?}");
+    // Linked by its path, which is not in a library directory here.
+    let cli = staging(&[("usrroot/usr/bin/tool", &dir.join("tool-by-path"))]);
+    let found = scan(cli.path(), true).expect("scan");
+    assert!(
+        found.requires.contains_key(&format!("so:{by_path}")),
+        "{found:?}"
+    );
+}
+
 /// A throwaway registry `autoreg` with the repository `core`.
 struct Registry {
     /// Keeps the directory alive.

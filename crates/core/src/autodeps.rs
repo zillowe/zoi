@@ -6,12 +6,15 @@
 //!
 //! - `so:<soname>` for each shared library it ships (`so:libssl.so.3`), and
 //!   `so:<soname>(<version>)` for each symbol version the library defines
-//!   (`so:libssl.so.3(OPENSSL_3.0.0)`);
+//!   (`so:libssl.so.3(OPENSSL_3.0.0)`). A library without a soname that is
+//!   directly in a library directory goes by its file name, which is what
+//!   programs linked with it load;
 //! - `so:<soname>` for each library a program or library loads (`DT_NEEDED`)
 //!   that the sub-package does not ship itself, and `so:<soname>(<version>)`
 //!   for each symbol version it needs from it;
-//! - `pkgconfig:<name> = <version>` for each pkg-config file it ships, and
-//!   `pkgconfig:<name> [op version]` for each entry of their `Requires:`.
+//! - `pkgconfig:<name> = <version>` for each pkg-config file it ships (or link
+//!   to one), and `pkgconfig:<name> [op version]` for each entry of their
+//!   `Requires:`.
 //!
 //! The solver resolves requirements through the packages that provide
 //! them; see the install crate.
@@ -176,6 +179,36 @@ pub enum Kind {
     PkgConfig
 }
 
+/// The file name of the staged or installed file `path` when it is directly
+/// in a directory the dynamic loader searches (`usr/lib`, `lib` and their
+/// 64-bit variants, of the system or of a package's store directory), as
+/// `pkgstore/lib/libfoo.so` and `/usr/lib/libfoo.so` are. `None` for one
+/// elsewhere, such as a plugin in a directory of its own.
+#[must_use]
+pub fn loader_file_name(path: &str) -> Option<&str> {
+    let (dir, file) = path.rsplit_once('/')?;
+    let dir = ["pkgstore/", "usrroot/", "${pkgstore}/", "${usrroot}/", "/"]
+        .iter()
+        .find_map(|root| dir.strip_prefix(root))
+        .unwrap_or(dir);
+    (matches!(dir, "usr/lib" | "usr/lib64" | "lib" | "lib64")
+        && !file.is_empty())
+    .then_some(file)
+}
+
+/// The library name to look for when a file loads `needed` (`DT_NEEDED`).
+/// Linking with a library that has no soname by its path records that path
+/// (`/usr/lib/libmujs.so`): in a directory the loader searches, that is the
+/// library's file name. Any other path only means that very file.
+#[must_use]
+pub fn needed_library(needed: &str) -> &str {
+    if needed.starts_with('/') {
+        loader_file_name(needed).unwrap_or(needed)
+    } else {
+        needed
+    }
+}
+
 /// A parsed capability string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capability {
@@ -207,7 +240,7 @@ impl Capability {
             }
             return Some(Self {
                 kind: Kind::So,
-                name: name.to_string(),
+                name: needed_library(name).to_string(),
                 symbol_version: version.filter(|v| !v.is_empty()),
                 constraint: None
             });
@@ -463,6 +496,32 @@ mod tests {
         assert_eq!(pc.key(), "pkgconfig:glib-2.0");
         assert_eq!(pc.constraint, Some((">=".into(), "2.50".into())));
         assert!(Capability::parse("@core/foo").is_none());
+        // A library loaded by its path in a library directory is that
+        // library; one elsewhere is only that file.
+        let path = Capability::parse("so:/usr/lib/libfoo.so").expect("path");
+        assert_eq!(path.key(), "so:libfoo.so");
+        let own = Capability::parse("so:/opt/foo/libfoo.so").expect("path");
+        assert_eq!(own.key(), "so:/opt/foo/libfoo.so");
+    }
+
+    #[test]
+    fn library_directories_are_told_from_others() {
+        for path in [
+            "pkgstore/lib/libfoo.so",
+            "usrroot/usr/lib/libfoo.so",
+            "${usrroot}/usr/lib64/libfoo.so",
+            "/usr/lib/libfoo.so"
+        ] {
+            assert_eq!(loader_file_name(path), Some("libfoo.so"), "{path}");
+        }
+        for path in [
+            "usrroot/usr/lib/foo/libfoo.so",
+            "usrroot/opt/foo/lib/libfoo.so",
+            "usrhome/lib/libfoo.so",
+            "libfoo.so"
+        ] {
+            assert_eq!(loader_file_name(path), None, "{path}");
+        }
     }
 
     #[test]
