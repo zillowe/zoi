@@ -166,6 +166,14 @@ pub enum Dialog {
         /// What is done then.
         change: flatpak::Change
     },
+    /// Installing a snap, updating one that wants to do more than before, or
+    /// removing one.
+    Snap {
+        /// What it is about.
+        source: String,
+        /// What is done then.
+        order: snap::Order
+    },
     /// Showing what changes of what applications may do come to, before they
     /// are saved.
     Rights(Box<rights::Review>),
@@ -320,7 +328,8 @@ pub struct Progress {
     pub cancelled: bool,
     /// Whether the command that told this has ended.
     pub ended: bool,
-    /// Whether it has changed something. With Flatpak that stays.
+    /// Whether it has changed something. With Flatpak that stays, and snapd
+    /// undoes it.
     pub changed: bool
 }
 
@@ -1423,6 +1432,13 @@ impl SoftwareCenter {
         // A plan still being made is no longer wanted.
         self.planned += 1;
         self.coming = None;
+        self.snaps.offer = None;
+        if let Some(Dialog::Snap { order, .. }) = &self.dialog {
+            let order = order.clone();
+            self.review = None;
+            self.ask_about_offer(&order, cx);
+            return;
+        }
         if let Some(Dialog::Flatpak { change, .. }) = &self.dialog {
             let change = change.clone();
             self.review = None;
@@ -1699,6 +1715,10 @@ impl SoftwareCenter {
     pub fn start_reviewed(&mut self, cx: &mut Context<Self>) {
         if matches!(self.dialog, Some(Dialog::Flatpak { .. })) {
             self.start_flatpak(cx);
+            return;
+        }
+        if matches!(self.dialog, Some(Dialog::Snap { .. })) {
+            self.start_snap(cx);
             return;
         }
         if let Some(Dialog::Bundle { bundle, to }) = &self.dialog {
@@ -2117,6 +2137,13 @@ impl SoftwareCenter {
                     order.change.references().iter().any(|r| software.is_ref(r))
                 })
             }
+            Action::Snap(order) => {
+                snap::source_of(order.name()) == wanted
+                    || self
+                        .software(wanted)
+                        .and_then(|software| self.snap_of(software))
+                        .is_some_and(|snap| snap.name == order.name())
+            }
             _ => false
         })
     }
@@ -2178,7 +2205,19 @@ impl SoftwareCenter {
             Action::GoBack { .. } => "Going back to a snapshot".to_string(),
             Action::Refresh { .. } => "Checking for new versions".to_string(),
             Action::Run(task) => task.title.clone(),
-            Action::Flatpak(order) => self.describe_flatpak(&order.change)
+            Action::Flatpak(order) => self.describe_flatpak(&order.change),
+            Action::Snap(order) => {
+                let does = match order {
+                    snap::Order::Install { .. } => "Installing",
+                    snap::Order::Update { .. } => "Updating",
+                    snap::Order::Remove { .. } => "Removing"
+                };
+                let source = snap::source_of(order.name());
+                let title = self
+                    .software(&source)
+                    .map_or_else(|| order.name(), |s| s.title.as_str());
+                format!("{does} {title}")
+            }
         }
     }
 
@@ -2350,6 +2389,7 @@ impl SoftwareCenter {
         let said = Arc::new(Mutex::new(Vec::<Said>::new()));
         let heard = Arc::clone(&said);
         let command = self.flatpak.found.ready().cloned();
+        let snapd = self.snaps.place.clone();
         let task = cx.background_spawn(async move {
             let say = |said| {
                 heard
@@ -2360,6 +2400,9 @@ impl SoftwareCenter {
             match &action {
                 Action::Flatpak(order) => command
                     .ok_or_else(|| anyhow!("Flatpak is not here any more."))?
+                    .carry_out(order, &stopper, &say),
+                Action::Snap(order) => snapd
+                    .ok_or_else(|| anyhow!("Snap is not here any more."))?
                     .carry_out(order, &stopper, &say),
                 action => zoi::run(action, &choices, &stopper, &say)
             }
@@ -2410,7 +2453,8 @@ impl SoftwareCenter {
         .detach();
     }
 
-    /// Cancels what is being done, if nothing has been changed yet.
+    /// Cancels what is being done, if nothing has been changed yet, or if it
+    /// is undone then.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         let Some(job) = self.jobs.front_mut() else {
             return;
@@ -2439,18 +2483,21 @@ impl SoftwareCenter {
         if job.as_ref().is_some_and(Job::adds_remote) {
             self.opening = None;
         }
-        if let Some(job) = job
-            && job.progress.changed
-            && matches!(job.action, Action::Flatpak(_))
-        {
-            self.over(Dialog::Output {
-                title: format!("{} was cancelled", job.title),
-                log: vec![
+        if let Some(job) = job.filter(|job| job.progress.changed) {
+            let left = match &job.action {
+                Action::Flatpak(_) => Some(
                     "What was finished before stays, such as a runtime it \
                      needs."
-                        .to_string(),
-                ]
-            });
+                ),
+                Action::Snap(order) => Some(order.undone()),
+                _ => None
+            };
+            if let Some(left) = left {
+                self.over(Dialog::Output {
+                    title: format!("{} was cancelled", job.title),
+                    log: vec![left.to_string()]
+                });
+            }
         }
         self.go_on(changed, cx);
     }
@@ -2731,6 +2778,7 @@ impl SoftwareCenter {
         self.entry_error = None;
         self.review = None;
         self.coming = None;
+        self.snaps.offer = None;
         self.placed = false;
         self.dialog = Some(dialog);
     }
@@ -2788,6 +2836,12 @@ impl SoftwareCenter {
                         | flatpak::Change::Copy { .. }
                 ) =>
             {
+                self.over(Dialog::Output {
+                    title: job.title,
+                    log: printed
+                });
+            }
+            Action::Snap(_) if !printed.is_empty() => {
                 self.over(Dialog::Output {
                     title: job.title,
                     log: printed

@@ -2,6 +2,8 @@
 //! the Snap Store finds for a search, what a snap may do on this computer,
 //! and what to do where there is no snapd.
 
+mod change;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,7 +93,12 @@ pub struct Snaps {
     same: HashMap<String, Snap>,
     /// The snap whose page was opened last, and why it could not be asked
     /// about.
-    page: Option<(String, Option<Trouble>)>
+    page: Option<(String, Option<Trouble>)>,
+    /// What the store says now of the snap that the dialog is about to
+    /// install.
+    pub offer: Option<Load<Snap>>,
+    /// How often that was asked: only the last counts.
+    offered: usize
 }
 
 impl Snaps {
@@ -503,23 +510,32 @@ impl SoftwareCenter {
 
     /// The buttons beside the name of `software`, which is only a snap.
     pub(super) fn snap_actions(
+        &self,
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
         let Some(snap) = software.snap_here() else {
-            return div().into_any_element();
+            return self.render_get(software, cx);
         };
         let is_on = snap.here.as_ref().is_some_and(|here| here.on);
+        let open = snap.launch().cloned().map(|launch| {
+            button("open", "Open", Look::Primary).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.launch(&launch, window, cx);
+                }
+            ))
+        });
+        let remove = Self::remove_snap_button(
+            "remove",
+            &software.source,
+            snap,
+            Look::Danger,
+            cx
+        );
         column()
             .items_end()
             .gap(px(7.))
-            .children(snap.launch().cloned().map(|launch| {
-                button("open", "Open", Look::Primary).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.launch(&launch, window, cx);
-                    }
-                ))
-            }))
+            .child(row().gap(px(9.)).children(open).child(remove))
             .child(text(
                 if is_on {
                     "Installed for everyone"
@@ -574,7 +590,7 @@ impl SoftwareCenter {
                     18.
                 ))
                 .when(is_other, |c| {
-                    c.child(list(vec![Self::snap_row(snap, cx)]))
+                    c.child(list(vec![self.snap_row(software, snap, cx)]))
                 })
                 .child(notice(
                     "snap-sandbox",
@@ -592,8 +608,13 @@ impl SoftwareCenter {
         )
     }
 
-    /// The row of `snap` on the page of what is the same.
-    fn snap_row(snap: &Snap, cx: &mut Context<Self>) -> AnyElement {
+    /// The row of `snap` on the page of `software`, which is the same.
+    fn snap_row(
+        &self,
+        software: &Software,
+        snap: &Snap,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let mut says = vec![format!("Version {}", snap.version)];
         if let Some(bytes) = snap.download {
             says.push(format!("{} to download", size(bytes)));
@@ -607,6 +628,27 @@ impl SoftwareCenter {
                 .aria_label("Open the snap")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.launch(&launch, window, cx);
+                }))
+        });
+        let busy = self.is_busy(&snap::source_of(&snap.name));
+        let remove = snap.is_here().then(|| {
+            let source = &software.source;
+            Self::remove_snap_button(
+                "snap-remove",
+                source,
+                snap,
+                Look::Open,
+                cx
+            )
+            .aria_label("Remove the snap")
+            .disabled(busy)
+        });
+        let install = self.snap_way(software).map(|way| {
+            button("snap-install", "Install", Look::Get)
+                .aria_label("Install the snap")
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_dialog(way.dialog.clone(), window, cx);
                 }))
         });
         setting(
@@ -623,8 +665,21 @@ impl SoftwareCenter {
                     ))
                 })
                 .children(open)
+                .children(remove)
+                .children(install)
                 .into_any_element()
         )
+    }
+
+    /// Who besides Zoi has software installed, for the middle of a line.
+    pub(super) fn others_with_software(&self) -> Option<&'static str> {
+        let has_flatpaks = !self.flatpak.state.installed.is_empty();
+        match (has_flatpaks, !self.snaps.installed().is_empty()) {
+            (true, true) => Some("Flatpak and Snap"),
+            (true, false) => Some("Flatpak"),
+            (false, true) => Some("Snap"),
+            (false, false) => None
+        }
     }
 
     // MARK: sources

@@ -133,7 +133,7 @@ fn about_wants(names: &[String], wants: &[Want], others: bool) -> String {
 }
 
 /// A line about something it may do that reaches far.
-pub(super) fn grave(content: String) -> Div {
+pub(in crate::pages) fn grave(content: String) -> Div {
     row()
         .items_start()
         .gap(px(11.))
@@ -167,7 +167,11 @@ pub(super) fn place_item(place: &Installation) -> RadioItem {
 }
 
 /// A line that can take several.
-pub(super) fn told(name: IconName, good: bool, content: String) -> Div {
+pub(in crate::pages) fn told(
+    name: IconName,
+    good: bool,
+    content: String
+) -> Div {
     let color = if good {
         theme::success()
     } else {
@@ -708,6 +712,9 @@ pub(super) fn is_same_way(one: &Dialog, other: &Dialog) -> bool {
                 ..
             }
         ) => reference == other && remote == from,
+        (Dialog::Snap { order, .. }, Dialog::Snap { order: other, .. }) => {
+            order.name() == other.name()
+        }
         _ => false
     }
 }

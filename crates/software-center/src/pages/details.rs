@@ -81,7 +81,7 @@ impl SoftwareCenter {
                 .into_any_element();
         }
         if software.is_snap() {
-            return Self::snap_actions(software, cx);
+            return self.snap_actions(software, cx);
         }
         let Some(copy) = software.installed.first() else {
             return if software.copies.is_empty() {

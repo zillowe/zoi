@@ -203,6 +203,13 @@ pub fn find(center: &mut SoftwareCenter) {
     center.learn_store(Ok(snaps(json!([krita(), editor()]), false)));
 }
 
+/// Has the store say of the snap `told` what the dialog of `center` asks.
+pub fn offer(center: &mut SoftwareCenter, told: &Value) {
+    center.snaps.offer = snaps(json!([told]), false)
+        .pop()
+        .map(crate::app::Load::Ready);
+}
+
 /// A change with this `status` and `err` whose steps are `tasks`: each has
 /// its kind, its status, and how much of it is done of how much.
 #[must_use]

@@ -1468,7 +1468,7 @@ fn way(action: &Action, platform: Platform) -> Way {
 /// Whether `action` can be cancelled before it changes packages.
 #[must_use]
 pub fn can_cancel(action: &Action) -> bool {
-    matches!(action, Action::Flatpak(_))
+    matches!(action, Action::Flatpak(_) | Action::Snap(_))
         || matches!(way(action, Platform::this()), Way::Signal | Way::Line)
 }
 

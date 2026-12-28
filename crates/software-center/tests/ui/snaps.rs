@@ -4,11 +4,16 @@ use std::sync::Arc;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{SharedString, TestAppContext};
-use zoi_software_center::app::{Load, View};
+use zoi_core::progress::{Cancel, Event, Line, Phase};
+use zoi_software_center::app::{Dialog, Load, View};
 use zoi_software_center::catalogue::Origin;
+use zoi_software_center::model::Action;
 use zoi_software_center::pages::snap::PAUSE;
 use zoi_software_center::pages::sources;
-use zoi_software_center::snap::{Found, Known, Sandbox, Trouble};
+use zoi_software_center::process::Said;
+use zoi_software_center::snap::{
+    Confinement, Found, Known, Order, Sandbox, Trouble
+};
 use zoi_software_center::testing;
 use zoi_software_center::testing::snapd::{self, Reply, Snapd};
 
@@ -90,8 +95,7 @@ fn the_store_is_asked_once_nothing_more_is_typed(cx: &mut TestAppContext) {
     assert!(is_there(&opened, cx, "row-main/krita"));
     assert!(is_there(&opened, cx, "row-swift-edit"));
     assert!(!is_there(&opened, cx, "row-krita"));
-    // It is only shown.
-    assert!(!is_there(&opened, cx, "get-swift-edit"));
+    assert!(is_there(&opened, cx, "get-swift-edit"));
 
     opened.click(cx, "row-swift-edit");
     let editor = "snap:swift-edit".to_string();
@@ -107,7 +111,7 @@ fn the_store_is_asked_once_nothing_more_is_typed(cx: &mut TestAppContext) {
     });
     assert_eq!(channels, Some(3));
     assert!(is_there(&opened, cx, "snap"));
-    assert!(!is_there(&opened, cx, "install"));
+    assert!(is_there(&opened, cx, "install"));
 
     // Back at the search, it is not asked again.
     opened.click(cx, "back");
@@ -257,14 +261,16 @@ fn installed_snaps_are_listed_and_opened(cx: &mut TestAppContext) {
     opened.click(cx, "place-installed");
     assert!(is_there(&opened, cx, "row-tune-box"));
     assert!(is_there(&opened, cx, "row-old-tool"));
-    // It can be started, but Zoi can do nothing about it.
+    // It can be started.
     assert!(is_there(&opened, cx, "get-tune-box"));
     opened.click(cx, "from-snap");
     assert!(!is_there(&opened, cx, "row-main/kate"));
     opened.click(cx, "row-tune-box");
     assert!(is_there(&opened, cx, "open"));
     assert!(is_there(&opened, cx, "snap"));
-    for id in ["remove", "install", "tree", "manual"] {
+    assert!(is_there(&opened, cx, "remove"));
+    // Zoi has nothing to do with it.
+    for id in ["install", "tree", "manual"] {
         assert!(!is_there(&opened, cx, id), "{id}");
     }
 }
@@ -311,4 +317,195 @@ fn sources_tell_what_there_is_to_do(cx: &mut TestAppContext) {
     });
     opened.click(cx, "snap-check");
     assert!(is_there(&opened, cx, "snap-search"));
+}
+
+/// What installs `name` with this agreed to.
+fn install(name: &str, agreed: Confinement) -> Action {
+    Action::Snap(Order::Install {
+        name: name.to_string(),
+        agreed
+    })
+}
+
+/// What removes `name`.
+fn remove(name: &str, purge: bool) -> Action {
+    Action::Snap(Order::Remove {
+        name: name.to_string(),
+        purge
+    })
+}
+
+#[gpui_kit::test]
+fn a_classic_snap_needs_a_tick_of_its_own(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    use_snapd(&opened, cx, &snapd);
+    search(&opened, cx, "krita");
+    wait(cx);
+    opened.click(cx, "row-swift-edit");
+    opened.click(cx, "install");
+    assert!(is_there(&opened, cx, "install-sheet"));
+    assert!(is_there(&opened, cx, "snap-warning"));
+    // The store was asked once for the page, and again for this.
+    let asked = asked_store(&snapd);
+    assert_eq!(
+        asked.iter().filter(|path| path.contains("name=")).count(),
+        2
+    );
+    // Nothing happens without the tick.
+    opened.click(cx, "confirm");
+    opened.update(cx, |c, _, cx| c.start_reviewed(cx));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "snap-agree");
+    opened.click(cx, "snap-agree");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "snap-agree");
+    opened.click(cx, "confirm");
+    assert_eq!(
+        opened.actions(cx),
+        [install("swift-edit", Confinement::Classic)]
+    );
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    assert!(opened.read(cx, |c| c.is_busy("snap:swift-edit")));
+    assert!(!is_there(&opened, cx, "install"));
+}
+
+#[gpui_kit::test]
+fn a_snap_is_one_of_the_ways_to_have_an_app(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    use_snapd(&opened, cx, &snapd);
+    search(&opened, cx, "krita");
+    wait(cx);
+    opened.click(cx, "row-main/krita");
+    let ways = opened.read(cx, |c| {
+        let krita = c.software(&source("main/krita")).expect("Krita");
+        c.ways(krita)
+            .into_iter()
+            .map(|way| way.title)
+            .collect::<Vec<_>>()
+    });
+    // Zoi's comes first.
+    assert_eq!(ways, ["Zoi", "Snap Store"]);
+    opened.click(cx, "install");
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Install { .. })
+    ));
+    opened.click(cx, "way-1");
+    assert!(is_there(&opened, cx, "snap-warning"));
+    // It is made for the sandbox, so there is nothing to tick.
+    assert!(!is_there(&opened, cx, "snap-agree"));
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [install("krita", Confinement::Strict)]);
+}
+
+#[gpui_kit::test]
+fn a_row_of_the_store_installs_the_snap(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    use_snapd(&opened, cx, &snapd);
+    search(&opened, cx, "krita");
+    opened.click(cx, "from-snap");
+    wait(cx);
+    opened.click(cx, "get-krita");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [install("krita", Confinement::Strict)]);
+}
+
+#[gpui_kit::test]
+fn what_nobody_knows_is_not_installed(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Full));
+        c.go(View::Search, cx);
+        snapd::find(c);
+        c.go(View::Details("snap:swift-edit".to_string()), cx);
+    });
+    opened.click(cx, "install");
+    let confirm = |cx: &mut TestAppContext| {
+        opened.update(cx, |c, _, cx| c.start_reviewed(cx));
+        assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    };
+    // It is being asked for.
+    confirm(cx);
+    assert!(!is_there(&opened, cx, "snap-agree"));
+    opened.update(cx, |c, _, cx| {
+        c.snaps.offer = Some(Load::Failed(Trouble::Offline.to_string()));
+        cx.notify();
+    });
+    assert!(is_there(&opened, cx, "ask-again"));
+    confirm(cx);
+    // There is only a test version.
+    opened.update(cx, |c, _, cx| {
+        let mut krita = snapd::krita();
+        if let Some(fields) = krita.as_object_mut() {
+            fields.insert("channel".to_string(), "latest/edge".into());
+        }
+        snapd::offer(c, &krita);
+        cx.notify();
+    });
+    confirm(cx);
+}
+
+#[gpui_kit::test]
+fn removing_a_snap_says_what_becomes_of_its_files(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Full));
+        c.go(View::Details("snap:tune-box".to_string()), cx);
+    });
+    opened.click(cx, "remove");
+    opened.click(cx, "cancel");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "remove");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [remove("tune-box", false)]);
+
+    opened.update(cx, |c, _, cx| c.stopped(cx));
+    opened.click(cx, "remove");
+    opened.click(cx, "snap-purge");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [remove("tune-box", true)]);
+}
+
+#[gpui_kit::test]
+fn cancelling_a_snap_says_that_it_was_undone(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let say = |cx: &mut TestAppContext, said: Said| {
+        opened.update(cx, |c, _, cx| {
+            c.jobs.front_mut().expect("a job").hear(said);
+            cx.notify();
+        });
+    };
+    let far = |cancel| {
+        Said::Progress(Line {
+            event: Event::Phase {
+                phase: Phase::Change,
+                cancel
+            },
+            percent: Some(80)
+        })
+    };
+    opened.update(cx, |c, _, cx| {
+        c.start(install("krita", Confinement::Strict), cx);
+    });
+    assert!(!is_there(&opened, cx, "job-cancel"));
+    // Unlike with Zoi, also once something was changed.
+    say(cx, far(Cancel::Now));
+    opened.click(cx, "job-cancel");
+    assert!(!is_there(&opened, cx, "job-cancel"));
+    // The password was not given: it goes on.
+    say(cx, Said::GoesOn);
+    assert!(is_there(&opened, cx, "job-cancel"));
+    say(cx, far(Cancel::No));
+    assert!(!is_there(&opened, cx, "job-cancel"));
+    opened.update(cx, |c, _, cx| c.stopped(cx));
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    let Some(Dialog::Output { title, log }) = dialog else {
+        panic!("{dialog:?}");
+    };
+    assert!(title.ends_with("was cancelled"), "{title}");
+    assert!(log.concat().contains("not installed"), "{log:?}");
 }

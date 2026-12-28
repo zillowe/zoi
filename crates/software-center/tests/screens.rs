@@ -1322,7 +1322,9 @@ fn run_flatpak(shots: &mut Shots) {
 /// Renders what is about snaps.
 #[cfg(target_os = "linux")]
 fn run_snap(shots: &mut Shots) {
-    use zoi_software_center::snap::{Found, Known, Sandbox};
+    use zoi_software_center::snap::{
+        Confinement, Found, Known, Order, Sandbox
+    };
     use zoi_software_center::testing::snapd;
 
     let wide = 1180.;
@@ -1370,6 +1372,68 @@ fn run_snap(shots: &mut Shots) {
             true
         );
     }
+    let install = |name: &str, agreed| Order::Install {
+        name: name.to_string(),
+        agreed
+    };
+    let ask = move |c: &mut SoftwareCenter,
+                    window: &mut Window,
+                    cx: &mut Context<SoftwareCenter>,
+                    source: &str,
+                    order: Order| {
+        c.go(View::Details(source.to_string()), cx);
+        let dialog = Dialog::Snap {
+            source: source.to_string(),
+            order
+        };
+        c.open_dialog(dialog, window, cx);
+    };
+    for (name, source, sandbox, agreed) in [
+        (
+            "02u-install-snap-classic",
+            "snap:swift-edit",
+            Sandbox::Nearly,
+            Confinement::Strict
+        ),
+        (
+            "02v-install-snap-classic-ticked",
+            "snap:swift-edit",
+            Sandbox::Nearly,
+            Confinement::Classic
+        ),
+        (
+            "02w-install-snap-selinux",
+            "#zoidberg@main/krita",
+            Sandbox::Little,
+            Confinement::Strict
+        ),
+        (
+            "02x-install-snap",
+            "#zoidberg@main/krita",
+            Sandbox::Full,
+            Confinement::Strict
+        )
+    ] {
+        shots.shot(name, wide, move |c, window, cx| {
+            search(c, window, cx, "edit");
+            c.learn_snaps(snapd::known(sandbox));
+            let (snap, told) = if source.starts_with("snap:") {
+                ("swift-edit", snapd::editor())
+            } else {
+                ("krita", snapd::krita())
+            };
+            ask(c, window, cx, source, install(snap, agreed));
+            snapd::offer(c, &told);
+        });
+    }
+    shots.shot("02y-remove-snap", wide, move |c, window, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Little));
+        let order = Order::Remove {
+            name: "tune-box".to_string(),
+            purge: false
+        };
+        ask(c, window, cx, "snap:tune-box", order);
+    });
     shots.shot("06c-installed-snap", wide, |c, window, cx| {
         c.learn_snaps(snapd::known(Sandbox::Little));
         c.go_top(View::Installed, window, cx);

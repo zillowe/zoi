@@ -190,6 +190,24 @@ the store calls it strict. When it is not clear, the window says that too. A
 _classic_ snap has no sandbox anywhere, and one for _devmode_ is meant for
 testing.
 
+Before a snap is installed, the window asks the store for it again and shows
+what it can reach, its publisher and whether Canonical has checked them, and how
+much is downloaded. A classic or devmode snap is only installed after a tick of
+its own. *snapd* refuses it without that, also when it became classic after it
+was shown. Snaps are always installed for everyone, and only finished versions
+(_stable_). Where Zoi or Flatpak have the application too, theirs come first.
+
+Installing, updating and removing a snap ask for the administrator's password,
+which *snapd* does itself. All of them can be cancelled, a removal until it
+starts to delete files. *snapd* then undoes what it did, which can need the
+password too; without it, the change goes on. A change that began goes on when
+the window is closed.
+
+Removing a snap also deletes its settings and files, of everybody who uses the
+computer. *snapd* saves a copy of those first and usually keeps it for 31 days;
+*snap saved* lists the copies and *snap restore* brings one back. *Do not keep a
+copy of those files* removes the snap without one (*snap remove --purge*).
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

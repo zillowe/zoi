@@ -654,6 +654,10 @@ impl SoftwareCenter {
                 let software = self.software(&source)?.clone();
                 self.render_flatpak(&software, &change, cx)?
             }
+            Dialog::Snap { source, order } => {
+                let software = self.software(&source)?.clone();
+                self.render_snap_question(&software, &order, cx)?
+            }
             Dialog::Rights(review) => self.render_right_review(&review, cx),
             Dialog::AddRight(kind) => {
                 let (title, about, _) = addition(kind);

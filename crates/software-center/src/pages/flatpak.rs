@@ -27,6 +27,7 @@ use zoi_core::types::Scope;
 
 pub(super) use self::leftovers::{group, whose};
 pub(super) use self::remotes::{Missing, install_command};
+pub(super) use self::review::{grave, told};
 use self::versions::with_branch;
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::flatpak::permissions::Sandbox;
@@ -87,7 +88,7 @@ impl Way {
 }
 
 /// A version and a size, as far as they are known.
-fn in_short(version: &str, download: Option<String>) -> String {
+pub(super) fn in_short(version: &str, download: Option<String>) -> String {
     let version = Some(version.to_string()).filter(|v| !v.is_empty());
     let parts: Vec<String> = version.into_iter().chain(download).collect();
     parts.join(", ")
@@ -348,9 +349,12 @@ impl SoftwareCenter {
                 }
             });
         }
+        ways.extend(self.snap_way(software));
         if self.settings.prefers == Prefers::Flatpak {
-            ways.sort_by_key(|way| {
-                matches!(way.dialog, Dialog::Install { .. })
+            ways.sort_by_key(|way| match way.dialog {
+                Dialog::Flatpak { .. } => 0,
+                Dialog::Install { .. } => 1,
+                _ => 2
             });
         }
         ways

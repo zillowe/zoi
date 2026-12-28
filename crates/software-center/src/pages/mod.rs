@@ -321,7 +321,11 @@ impl SoftwareCenter {
         let waiting = self.jobs.len() - 1;
         let progress = job.progress;
         let percent = progress.percent;
-        let line = if progress.cancelled {
+        // snapd takes a while to undo what it did.
+        let undoes = progress.phase == Some(Phase::Undo);
+        let line = if progress.cancelled && undoes {
+            "Undoing what was changed…".to_string()
+        } else if progress.cancelled {
             "Cancelling…".to_string()
         } else if let Some(doing) = progress.phase.and_then(doing) {
             percent.map_or_else(
@@ -608,10 +612,6 @@ impl SoftwareCenter {
                     .child(text("Installed", 13.5, theme::muted_foreground()))
                     .into_any_element()
             };
-        }
-        // Snaps are only shown for now.
-        if software.is_snap() {
-            return div().into_any_element();
         }
         button(id, "Get", Look::Get)
             .aria_label(format!("Get {}", software.title))

@@ -588,7 +588,9 @@ pub enum Action {
     /// Anything else Zoi can do.
     Run(Task),
     /// Something that Flatpak does, not Zoi.
-    Flatpak(Order)
+    Flatpak(Order),
+    /// Something that snapd does.
+    Snap(snap::Order)
 }
 
 impl Action {
@@ -608,7 +610,7 @@ impl Action {
             Self::Undo { .. } | Self::GoBack { .. } | Self::Refresh { .. } => {
                 false
             }
-            Self::Flatpak(_) => true
+            Self::Flatpak(_) | Self::Snap(_) => true
         }
     }
 }
@@ -788,18 +790,21 @@ impl Action {
             | Self::Update { scope, .. }
             | Self::Undo { scope, .. }
             | Self::Refresh { scope } => *scope,
-            Self::GoBack { .. } => Scope::System,
+            Self::GoBack { .. } | Self::Snap(_) => Scope::System,
             Self::Run(task) => task.scope,
             Self::Flatpak(order) => order.change.scope()
         }
     }
 
-    /// The arguments `zoi`, or `flatpak`, does it with. `yes` adds the option
-    /// that answers its questions, which the window has asked already.
+    /// The arguments `zoi`, `flatpak` or `snap` does it with. `yes` adds the
+    /// option that answers its questions, which the window has asked already.
     #[must_use]
     pub fn arguments(&self, yes: bool) -> Vec<String> {
         if let Self::Flatpak(order) = self {
             return order.change.arguments();
+        }
+        if let Self::Snap(order) = self {
+            return order.arguments();
         }
         let mut args: Vec<String> = Vec::new();
         if yes {
@@ -885,7 +890,7 @@ impl Action {
             }
             Self::Run(task) => args.extend(task.args.iter().cloned()),
             // See above.
-            Self::Flatpak(_) => {}
+            Self::Flatpak(_) | Self::Snap(_) => {}
         }
         args
     }
@@ -902,6 +907,9 @@ impl Action {
     pub fn command_line_with(&self, choices: &Choices) -> String {
         if let Self::Flatpak(order) = self {
             return order.change.command_line();
+        }
+        if let Self::Snap(order) = self {
+            return order.command_line();
         }
         let words: Vec<String> = self
             .arguments(false)
