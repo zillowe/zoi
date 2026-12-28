@@ -700,6 +700,13 @@ fn set_up_a_source(flatpak: &Flatpak, dir: &Path) {
         to: at.clone()
     };
     carry_out(flatpak, &Order::from(add));
+    // As `flatpak remote-add` has it. Without these, only root could install
+    // from a source for everyone.
+    let config = dir.join("user/repo/config");
+    let config = std::fs::read_to_string(config).expect("the config");
+    for line in ["gpg-verify=true", "gpg-verify-summary=true"] {
+        assert!(config.lines().any(|one| one == line), "{line}: {config}");
+    }
     let set = |to: Setting| {
         let change = Change::SetRemote {
             name: name.clone(),

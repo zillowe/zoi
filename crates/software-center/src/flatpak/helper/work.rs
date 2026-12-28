@@ -26,6 +26,11 @@ pub(super) fn add_remote(
 ) -> Result<(), glib::Error> {
     let cancel = Some(channel.cancel());
     let remote = Remote::from_file(name, &glib::Bytes::from(file.as_bytes()))?;
+    // The library keeps the key of the file but, unlike the command, does not
+    // say that it counts. Flatpak's system helper then installs nothing for
+    // everyone, and nobody checks the signature of the list of what there is.
+    // Files without a key are refused before.
+    remote.set_gpg_verify(true);
     place.add_remote(&remote, false, cancel)?;
     // What the remote says of itself, as `flatpak remote-add` asks for too.
     // It can be offline.
