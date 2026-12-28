@@ -185,7 +185,7 @@ pub fn merge(mut software: Vec<Software>, known: &Known) -> Vec<Software> {
     software
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::appstream::Component;

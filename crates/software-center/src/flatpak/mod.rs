@@ -40,6 +40,10 @@ pub use self::terms::{Coming, Order, Terms};
 pub use self::updates::{Newer, Outdated};
 use crate::process::{flatpak_error, in_english, output_within};
 
+/// Whether this system can have Flatpak: only Linux has it. Elsewhere there is
+/// nothing of it in the window, and nothing looks for it.
+pub const SUPPORTED: bool = cfg!(target_os = "linux");
+
 /// The oldest Flatpak that can be used.
 pub const OLDEST: (u32, u32) = (1, 12);
 
@@ -275,10 +279,10 @@ fn program() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Looks for Flatpak, which only Linux has.
+/// Looks for Flatpak, where it is [`SUPPORTED`].
 #[must_use]
 pub fn find() -> Found {
-    if !cfg!(target_os = "linux") {
+    if !SUPPORTED {
         return Found::Absent;
     }
     let Some(program) = program() else {
@@ -345,6 +349,7 @@ impl Flatpak {
 
     /// One for the tests of the window, which never runs `program`.
     #[must_use]
+    #[cfg(target_os = "linux")]
     pub(crate) fn made_up(program: PathBuf) -> Self {
         Self {
             helper: PathBuf::new(),
@@ -545,7 +550,7 @@ fn end_of_life(thing: &Thing) -> Option<EndOfLife> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -667,7 +672,6 @@ mod tests {
         assert_eq!(title(other, "Radio"), "Radio");
     }
 
-    #[cfg(unix)]
     #[test]
     fn flatpak_tells_its_remotes_and_what_is_installed() {
         let fake = crate::testing::fake::Fake::new();
@@ -713,7 +717,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn what_cannot_be_read_does_not_hide_the_rest() {
         let fake = crate::testing::fake::Fake::new();
@@ -724,7 +727,6 @@ mod tests {
         assert_ne!(state.installed, []);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_flatpak_that_does_not_answer_is_not_waited_for() {
         let fake = crate::testing::fake::Fake::new();
@@ -739,7 +741,6 @@ mod tests {
         assert!(flatpak.ask(&["--version"]).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_old_flatpak_or_none_is_told_apart() {
         let fake = crate::testing::fake::Fake::new();
@@ -749,7 +750,6 @@ mod tests {
         assert_eq!(Flatpak::look(none.into(), none.into()), Found::Absent);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_flatpak_that_fails_is_not_a_missing_one() {
         let fake = crate::testing::fake::Fake::new();
@@ -770,7 +770,6 @@ mod tests {
         assert!(why.contains("no answer in time"), "{why}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn sources_that_are_not_listed_in_time_are_told_of() {
         let fake = crate::testing::fake::Fake::new();

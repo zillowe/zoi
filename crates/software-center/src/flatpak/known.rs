@@ -436,7 +436,7 @@ impl Known {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::testing::fake::Fake;

@@ -24,10 +24,9 @@ use zoi_software_center::app::{
     Dialog, Job, Load, Progress, SoftwareCenter, View
 };
 use zoi_software_center::asks::Asked;
-use zoi_software_center::catalogue::{Catalogue, Filter, Origin};
+use zoi_software_center::catalogue::{Catalogue, Filter};
 use zoi_software_center::config::{Config, Section};
 use zoi_software_center::failure::{Failure, Tried};
-use zoi_software_center::flatpak::overrides::{self, Hold, Rights, Whose};
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Change, Choices, Kind, Moved, Update
@@ -36,7 +35,7 @@ use zoi_software_center::pages::{history, maintenance, sources};
 use zoi_software_center::plan::Planned;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::{self, Knowledge};
-use zoi_software_center::{ASSETS, flatpak, opening, testing, theme};
+use zoi_software_center::{ASSETS, testing, theme};
 
 /// The output of a task already run to completion.
 fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
@@ -451,77 +450,6 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     shots.shot("03-apps", wide, |c, window, cx| {
         c.go_top(View::Browse(Kind::App), window, cx);
     });
-    let pictures = shots.pictures.clone();
-    shots.shot("03b-apps-flatpak", wide, move |c, window, cx| {
-        testing::add_flatpak(c, pictures.as_deref());
-        c.go_top(View::Browse(Kind::App), window, cx);
-        c.scroll.scroll_to_bottom();
-    });
-    let pictures = shots.pictures.clone();
-    shots.shot("03c-apps-only-flatpak", wide, move |c, window, cx| {
-        testing::add_flatpak(c, pictures.as_deref());
-        c.go_top(View::Browse(Kind::App), window, cx);
-        c.filter.from = Some(Origin::Flatpak);
-    });
-    for (name, source) in [
-        ("02g-details-flatpak", "flatpak:org.example.Blanket"),
-        ("02h-details-flatpak-installed", "flatpak:org.example.Local"),
-        (
-            "02i-details-flatpak-unverified",
-            "flatpak:org.example.Tunes"
-        ),
-        ("02j-details-both", "#zoidberg@main/inkscape"),
-        ("02k-details-both-installed", "#zoidberg@main/gimp")
-    ] {
-        let pictures = shots.pictures.clone();
-        shots.shot(name, wide, move |c, _, cx| {
-            testing::add_flatpak(c, pictures.as_deref());
-            c.go(View::Details(source.to_string()), cx);
-        });
-    }
-    for (name, asks) in
-        [("02l-details-add-ons", false), ("02m-add-on-install", true)]
-    {
-        let pictures = shots.pictures.clone();
-        shots.shot(name, wide, move |c, window, cx| {
-            let known = testing::flatpaks_with_add_ons(pictures.as_deref());
-            let mail = "flatpak:org.example.Mail".to_string();
-            let calendar = known
-                .on_disk
-                .iter()
-                .flat_map(|copy| known.add_ons(std::slice::from_ref(copy)))
-                .find(|one| one.title == "Calendar");
-            c.learn_flatpak(known.into());
-            c.go(View::Details(mail.clone()), cx);
-            if let Some(one) = calendar.filter(|_| asks) {
-                let change = flatpak::Change::Install {
-                    reference: one.reference,
-                    remote: "flathub".to_string(),
-                    to: one.to
-                };
-                let dialog = Dialog::Flatpak {
-                    source: mail,
-                    change
-                };
-                c.open_dialog(dialog, window, cx);
-                c.coming = Some(Load::Ready(testing::coming_add_on()));
-            }
-        });
-    }
-    let pictures = shots.pictures.clone();
-    shots.shot("05b-search-flatpak", wide, move |c, window, cx| {
-        testing::add_flatpak(c, pictures.as_deref());
-        c.search.update(cx, |search, cx| {
-            search.set_value("listen", window, cx);
-        });
-        c.query = "listen".to_string();
-        c.go(View::Search, cx);
-    });
-    let pictures = shots.pictures.clone();
-    shots.shot("06b-installed-flatpak", wide, move |c, window, cx| {
-        testing::add_flatpak(c, pictures.as_deref());
-        c.go_top(View::Installed, window, cx);
-    });
     shots.shot("04-category", wide, |c, _, cx| {
         c.go(View::Category(Category::Media), cx);
     });
@@ -549,29 +477,6 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         if let Some((source, scope)) = first {
             c.pick(&source, scope, true, cx);
         }
-    });
-    for (name, only) in [
-        ("07e-updates-flatpak", false),
-        ("07f-updates-flatpak-only", true)
-    ] {
-        let pictures = shots.pictures.clone();
-        shots.shot(name, wide, move |c, window, cx| {
-            let known = testing::outdated_flatpaks(pictures.as_deref());
-            c.learn_flatpak(known.into());
-            if only {
-                c.updates = Load::Ready(Vec::new());
-                c.runtimes_open = vec![Scope::System];
-            }
-            c.go_top(View::Updates, window, cx);
-        });
-    }
-    let pictures = shots.pictures.clone();
-    shots.shot("07g-updates-want-more", wide, move |c, window, cx| {
-        let known = testing::outdated_flatpaks(pictures.as_deref());
-        c.learn_flatpak(known.into());
-        c.go_top(View::Updates, window, cx);
-        let (wants, order) = testing::wanted();
-        c.open_dialog(Dialog::Wanted { wants, order }, window, cx);
     });
     shots.shot_after(
         "07c-updates-end",
@@ -642,98 +547,6 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     shots.shot("09c-sources-extensions", wide, |c, window, cx| {
         c.go_top(View::Sources(sources::Tab::Extensions), window, cx);
     });
-    shots.shot("09d-sources-flatpak", wide, |c, window, cx| {
-        let known = testing::flatpak_with(|_| true);
-        c.learn_flatpak(known.into());
-        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
-    });
-    shots.shot("09e-sources-no-flatpak", wide, |c, window, cx| {
-        c.learn_flatpak(flatpak::Known::default().into());
-        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
-    });
-    shots.shot("09f-use-flathub", wide, |c, window, cx| {
-        let known = testing::flatpak_with(|_| false);
-        c.learn_flatpak(known.into());
-        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
-        if let Ok(repo) = flatpak::repo::Repo::flathub() {
-            c.ask_about_remote(repo, cx);
-        }
-    });
-    shots.shot("09g-file-source", wide, |c, window, cx| {
-        c.learn_flatpak(testing::flatpak_with(|_| true).into());
-        c.go_top(View::Discover, window, cx);
-        let text = testing::flatpakref("Branch=stable");
-        if let Ok(file) = flatpak::links::File::read(&text, "Radio.flatpakref")
-        {
-            c.show_file(file, cx);
-        }
-    });
-    shots.shot("09h-file-runtime", wide, |c, window, cx| {
-        let mut known = testing::flatpak_with(|_| false);
-        known.state.remotes.push(testing::radio_remote());
-        c.learn_flatpak(known.into());
-        c.go_top(View::Discover, window, cx);
-        if let Ok(repo) = flatpak::repo::Repo::flathub() {
-            let purpose = opening::Purpose {
-                title: "Radio".to_string(),
-                runtime: Some(flatpak::Installation::User)
-            };
-            c.ask_about_remote_for(repo, Some(purpose), cx);
-        }
-    });
-    shots.shot("09i-file-install", wide, |c, window, cx| {
-        let mut known = testing::flatpak_with(|_| true);
-        known.state.remotes.push(testing::radio_remote());
-        c.learn_flatpak(known.into());
-        c.go_top(View::Discover, window, cx);
-        let text = testing::flatpakref("Branch=stable");
-        if let Ok(file) = flatpak::links::File::read(&text, "Radio.flatpakref")
-        {
-            c.show_file(file, cx);
-        }
-        c.coming = Some(Load::Ready(testing::coming(true)));
-    });
-    for (name, all, review) in [
-        ("02n-rights", false, false),
-        ("02o-rights-review", false, true),
-        ("10e-rights-all", true, false)
-    ] {
-        shots.shot(name, wide, move |c, _, cx| {
-            let known = testing::flatpak_with(|_| true);
-            let copy = known.on_disk.first().map(|one| one.installed.clone());
-            c.learn_flatpak(known.into());
-            c.go(View::Rights(copy.filter(|_| !all).map(Box::new)), cx);
-            let mut shown = testing::rights();
-            if all {
-                shown.answers.clear();
-                shown.overview.whose = Whose::All;
-                shown.overview.usual = Rights::default();
-            }
-            c.rights = Load::Ready(shown);
-            let host = "host".to_string();
-            let yes = Hold::Yes("rw".to_string());
-            c.draft_right(overrides::Kind::Files, host, Some(yes), cx);
-            c.draft_right(
-                overrides::Kind::Shared,
-                "network".to_string(),
-                None,
-                cx
-            );
-            if review {
-                c.review_rights(cx);
-            }
-        });
-    }
-    shots.shot("09j-bundle", wide, |c, window, cx| {
-        c.learn_flatpak(testing::flatpak_with(|_| true).into());
-        c.go_top(View::Installed, window, cx);
-        let origin = Some("https://apps.example.org/repo/");
-        let file = flatpak::links::File::Bundle {
-            bundle: Box::new(testing::radio_bundle(origin, true)),
-            runtime: None
-        };
-        c.show_file(file, cx);
-    });
     shots.shot("10-settings", wide, |c, window, cx| {
         c.go_top(View::Settings, window, cx);
     });
@@ -773,85 +586,6 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                 "These packages are built for ZoiOS and cannot be installed \
                  on Fedora Linux 45: @main/texlive (needed by @main/inkscape)"
             )));
-        }
-    });
-    let pictures = shots.pictures.clone();
-    let both = move |c: &mut SoftwareCenter,
-                     _: &mut Window,
-                     cx: &mut Context<SoftwareCenter>| {
-        testing::add_flatpak(c, pictures.as_deref());
-        c.personal.managed = true;
-        let id = "app/org.example.inkscape/x86_64/stable";
-        if let Some(reference) = flatpak::Ref::parse(id) {
-            let key = ("flathub".to_string(), reference);
-            c.sandboxes
-                .insert(key, flatpak::permissions::Sandbox::Holds);
-        }
-        c.go(View::Details(inkscape()), cx);
-    };
-    let menu = [("install", "menu")];
-    shots.shot_after("11f-install-menu", wide, both, &menu, false);
-    for (name, source, asks_much) in [
-        (
-            "11g-install-flatpak",
-            "flatpak:org.example.Blanket",
-            Some(false)
-        ),
-        (
-            "11h-install-flatpak-unverified",
-            "flatpak:org.example.Tunes",
-            Some(true)
-        ),
-        (
-            "11i-install-flatpak-asking",
-            "flatpak:org.example.Tunes",
-            None
-        )
-    ] {
-        let pictures = shots.pictures.clone();
-        shots.shot(name, wide, move |c, window, cx| {
-            testing::add_flatpak(c, pictures.as_deref());
-            c.go(View::Details(source.to_string()), cx);
-            c.press_get(source, window, cx);
-            if let Some(much) = asks_much {
-                c.coming = Some(Load::Ready(testing::coming(much)));
-            }
-        });
-    }
-    let pictures = shots.pictures.clone();
-    shots.shot("11j-install-either", wide, move |c, window, cx| {
-        testing::add_flatpak(c, pictures.as_deref());
-        c.go(View::Details(inkscape()), cx);
-        let flathub = c
-            .software(&inkscape())
-            .and_then(|software| c.ways(software).into_iter().nth(1));
-        if let Some(way) = flathub {
-            c.open_dialog(way.dialog, window, cx);
-        }
-        c.coming = Some(Load::Ready(testing::coming(false)));
-    });
-    let pictures = shots.pictures.clone();
-    shots.shot("13c-remove-flatpak", wide, move |c, window, cx| {
-        testing::add_flatpak(c, pictures.as_deref());
-        let mail = "flatpak:org.example.Mail".to_string();
-        c.go(View::Details(mail.clone()), cx);
-        let copy = c
-            .software(&mail)
-            .and_then(|s| s.copies.first())
-            .map(|copy| copy.installed.clone());
-        if let Some(copy) = copy {
-            c.open_dialog(
-                Dialog::Flatpak {
-                    source: mail,
-                    change: flatpak::Change::Remove {
-                        reference: copy.reference,
-                        from: copy.installation,
-                        data: false
-                    }
-                },
-                window,
-                cx
-            );
         }
     });
     shots.shot("11d-install-planning", wide, move |c, window, cx| {
@@ -1010,16 +744,6 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         testing::manage(c);
         c.go_top(View::Home, window, cx);
     });
-    shots.shot_after(
-        "19d-maintenance-flatpak",
-        wide,
-        |c, _, cx| {
-            c.upkeep.leftovers = Some(testing::leftovers());
-            c.go(View::Maintenance(maintenance::Tab::Space), cx);
-        },
-        &[],
-        true
-    );
     for tab in maintenance::Tab::ALL {
         let name = format!("19-maintenance-{}", tab.title().to_lowercase());
         shots.shot(&name, wide, move |c, window, cx| {
@@ -1130,6 +854,295 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             cx
         );
     });
+    #[cfg(target_os = "linux")]
+    run_flatpak(&mut shots);
+}
+
+/// Renders what is about Flatpak.
+#[cfg(target_os = "linux")]
+fn run_flatpak(shots: &mut Shots) {
+    use zoi_software_center::catalogue::Origin;
+    use zoi_software_center::flatpak::overrides::{self, Hold, Rights, Whose};
+    use zoi_software_center::{flatpak, opening};
+
+    let inkscape = || "#zoidberg@main/inkscape".to_string();
+    let wide = 1180.;
+
+    let pictures = shots.pictures.clone();
+    shots.shot("03b-apps-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go_top(View::Browse(Kind::App), window, cx);
+        c.scroll.scroll_to_bottom();
+    });
+    let pictures = shots.pictures.clone();
+    shots.shot("03c-apps-only-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go_top(View::Browse(Kind::App), window, cx);
+        c.filter.from = Some(Origin::Flatpak);
+    });
+    for (name, source) in [
+        ("02g-details-flatpak", "flatpak:org.example.Blanket"),
+        ("02h-details-flatpak-installed", "flatpak:org.example.Local"),
+        (
+            "02i-details-flatpak-unverified",
+            "flatpak:org.example.Tunes"
+        ),
+        ("02j-details-both", "#zoidberg@main/inkscape"),
+        ("02k-details-both-installed", "#zoidberg@main/gimp")
+    ] {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, _, cx| {
+            testing::add_flatpak(c, pictures.as_deref());
+            c.go(View::Details(source.to_string()), cx);
+        });
+    }
+    for (name, asks) in
+        [("02l-details-add-ons", false), ("02m-add-on-install", true)]
+    {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, window, cx| {
+            let known = testing::flatpaks_with_add_ons(pictures.as_deref());
+            let mail = "flatpak:org.example.Mail".to_string();
+            let calendar = known
+                .on_disk
+                .iter()
+                .flat_map(|copy| known.add_ons(std::slice::from_ref(copy)))
+                .find(|one| one.title == "Calendar");
+            c.learn_flatpak(known.into());
+            c.go(View::Details(mail.clone()), cx);
+            if let Some(one) = calendar.filter(|_| asks) {
+                let change = flatpak::Change::Install {
+                    reference: one.reference,
+                    remote: "flathub".to_string(),
+                    to: one.to
+                };
+                let dialog = Dialog::Flatpak {
+                    source: mail,
+                    change
+                };
+                c.open_dialog(dialog, window, cx);
+                c.coming = Some(Load::Ready(testing::coming_add_on()));
+            }
+        });
+    }
+    let pictures = shots.pictures.clone();
+    shots.shot("05b-search-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.search.update(cx, |search, cx| {
+            search.set_value("listen", window, cx);
+        });
+        c.query = "listen".to_string();
+        c.go(View::Search, cx);
+    });
+    let pictures = shots.pictures.clone();
+    shots.shot("06b-installed-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go_top(View::Installed, window, cx);
+    });
+    for (name, only) in [
+        ("07e-updates-flatpak", false),
+        ("07f-updates-flatpak-only", true)
+    ] {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, window, cx| {
+            let known = testing::outdated_flatpaks(pictures.as_deref());
+            c.learn_flatpak(known.into());
+            if only {
+                c.updates = Load::Ready(Vec::new());
+                c.runtimes_open = vec![Scope::System];
+            }
+            c.go_top(View::Updates, window, cx);
+        });
+    }
+    let pictures = shots.pictures.clone();
+    shots.shot("07g-updates-want-more", wide, move |c, window, cx| {
+        let known = testing::outdated_flatpaks(pictures.as_deref());
+        c.learn_flatpak(known.into());
+        c.go_top(View::Updates, window, cx);
+        let (wants, order) = testing::wanted();
+        c.open_dialog(Dialog::Wanted { wants, order }, window, cx);
+    });
+    shots.shot("09d-sources-flatpak", wide, |c, window, cx| {
+        let known = testing::flatpak_with(|_| true);
+        c.learn_flatpak(known.into());
+        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
+    });
+    shots.shot("09e-sources-no-flatpak", wide, |c, window, cx| {
+        c.learn_flatpak(flatpak::Known::default().into());
+        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
+    });
+    shots.shot("09f-use-flathub", wide, |c, window, cx| {
+        let known = testing::flatpak_with(|_| false);
+        c.learn_flatpak(known.into());
+        c.go_top(View::Sources(sources::Tab::Flatpak), window, cx);
+        if let Ok(repo) = flatpak::repo::Repo::flathub() {
+            c.ask_about_remote(repo, cx);
+        }
+    });
+    shots.shot("09g-file-source", wide, |c, window, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.go_top(View::Discover, window, cx);
+        let text = testing::flatpakref("Branch=stable");
+        if let Ok(file) = flatpak::links::File::read(&text, "Radio.flatpakref")
+        {
+            c.show_file(file, cx);
+        }
+    });
+    shots.shot("09h-file-runtime", wide, |c, window, cx| {
+        let mut known = testing::flatpak_with(|_| false);
+        known.state.remotes.push(testing::radio_remote());
+        c.learn_flatpak(known.into());
+        c.go_top(View::Discover, window, cx);
+        if let Ok(repo) = flatpak::repo::Repo::flathub() {
+            let purpose = opening::Purpose {
+                title: "Radio".to_string(),
+                runtime: Some(flatpak::Installation::User)
+            };
+            c.ask_about_remote_for(repo, Some(purpose), cx);
+        }
+    });
+    shots.shot("09i-file-install", wide, |c, window, cx| {
+        let mut known = testing::flatpak_with(|_| true);
+        known.state.remotes.push(testing::radio_remote());
+        c.learn_flatpak(known.into());
+        c.go_top(View::Discover, window, cx);
+        let text = testing::flatpakref("Branch=stable");
+        if let Ok(file) = flatpak::links::File::read(&text, "Radio.flatpakref")
+        {
+            c.show_file(file, cx);
+        }
+        c.coming = Some(Load::Ready(testing::coming(true)));
+    });
+    for (name, all, review) in [
+        ("02n-rights", false, false),
+        ("02o-rights-review", false, true),
+        ("10e-rights-all", true, false)
+    ] {
+        shots.shot(name, wide, move |c, _, cx| {
+            let known = testing::flatpak_with(|_| true);
+            let copy = known.on_disk.first().map(|one| one.installed.clone());
+            c.learn_flatpak(known.into());
+            c.go(View::Rights(copy.filter(|_| !all).map(Box::new)), cx);
+            let mut shown = testing::rights();
+            if all {
+                shown.answers.clear();
+                shown.overview.whose = Whose::All;
+                shown.overview.usual = Rights::default();
+            }
+            c.rights = Load::Ready(shown);
+            let host = "host".to_string();
+            let yes = Hold::Yes("rw".to_string());
+            c.draft_right(overrides::Kind::Files, host, Some(yes), cx);
+            c.draft_right(
+                overrides::Kind::Shared,
+                "network".to_string(),
+                None,
+                cx
+            );
+            if review {
+                c.review_rights(cx);
+            }
+        });
+    }
+    shots.shot("09j-bundle", wide, |c, window, cx| {
+        c.learn_flatpak(testing::flatpak_with(|_| true).into());
+        c.go_top(View::Installed, window, cx);
+        let origin = Some("https://apps.example.org/repo/");
+        let file = flatpak::links::File::Bundle {
+            bundle: Box::new(testing::radio_bundle(origin, true)),
+            runtime: None
+        };
+        c.show_file(file, cx);
+    });
+    let pictures = shots.pictures.clone();
+    let both = move |c: &mut SoftwareCenter,
+                     _: &mut Window,
+                     cx: &mut Context<SoftwareCenter>| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.personal.managed = true;
+        let id = "app/org.example.inkscape/x86_64/stable";
+        if let Some(reference) = flatpak::Ref::parse(id) {
+            let key = ("flathub".to_string(), reference);
+            c.sandboxes
+                .insert(key, flatpak::permissions::Sandbox::Holds);
+        }
+        c.go(View::Details(inkscape()), cx);
+    };
+    let menu = [("install", "menu")];
+    shots.shot_after("11f-install-menu", wide, both, &menu, false);
+    for (name, source, asks_much) in [
+        (
+            "11g-install-flatpak",
+            "flatpak:org.example.Blanket",
+            Some(false)
+        ),
+        (
+            "11h-install-flatpak-unverified",
+            "flatpak:org.example.Tunes",
+            Some(true)
+        ),
+        (
+            "11i-install-flatpak-asking",
+            "flatpak:org.example.Tunes",
+            None
+        )
+    ] {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, window, cx| {
+            testing::add_flatpak(c, pictures.as_deref());
+            c.go(View::Details(source.to_string()), cx);
+            c.press_get(source, window, cx);
+            if let Some(much) = asks_much {
+                c.coming = Some(Load::Ready(testing::coming(much)));
+            }
+        });
+    }
+    let pictures = shots.pictures.clone();
+    shots.shot("11j-install-either", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        c.go(View::Details(inkscape()), cx);
+        let flathub = c
+            .software(&inkscape())
+            .and_then(|software| c.ways(software).into_iter().nth(1));
+        if let Some(way) = flathub {
+            c.open_dialog(way.dialog, window, cx);
+        }
+        c.coming = Some(Load::Ready(testing::coming(false)));
+    });
+    let pictures = shots.pictures.clone();
+    shots.shot("13c-remove-flatpak", wide, move |c, window, cx| {
+        testing::add_flatpak(c, pictures.as_deref());
+        let mail = "flatpak:org.example.Mail".to_string();
+        c.go(View::Details(mail.clone()), cx);
+        let copy = c
+            .software(&mail)
+            .and_then(|s| s.copies.first())
+            .map(|copy| copy.installed.clone());
+        if let Some(copy) = copy {
+            c.open_dialog(
+                Dialog::Flatpak {
+                    source: mail,
+                    change: flatpak::Change::Remove {
+                        reference: copy.reference,
+                        from: copy.installation,
+                        data: false
+                    }
+                },
+                window,
+                cx
+            );
+        }
+    });
+    shots.shot_after(
+        "19d-maintenance-flatpak",
+        wide,
+        |c, _, cx| {
+            c.upkeep.leftovers = Some(testing::leftovers());
+            c.go(View::Maintenance(maintenance::Tab::Space), cx);
+        },
+        &[],
+        true
+    );
 }
 
 /// Renders every page into `$ZOI_SCREENS_DIR`.

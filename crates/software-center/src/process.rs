@@ -681,6 +681,7 @@ mod tests {
         assert_eq!(last_error(""), "Zoi stopped without saying why.");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn flatpak_s_error_is_the_one_that_says_something() {
         for (text, error) in [

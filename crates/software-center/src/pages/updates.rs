@@ -820,6 +820,7 @@ impl SoftwareCenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::flatpak::{Installation, Ref};
 
     #[test]
@@ -834,6 +835,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_an_update_brings_is_said() {
         let of = |text: &str| Ref::parse(text).expect("a ref");

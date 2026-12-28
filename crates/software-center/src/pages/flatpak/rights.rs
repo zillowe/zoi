@@ -1166,7 +1166,7 @@ fn code(id: &'static str, lines: &[String]) -> AnyElement {
         .into_any_element()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

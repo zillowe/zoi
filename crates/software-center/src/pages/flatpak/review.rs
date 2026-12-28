@@ -721,7 +721,7 @@ pub(super) fn is_same_way(one: &Dialog, other: &Dialog) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

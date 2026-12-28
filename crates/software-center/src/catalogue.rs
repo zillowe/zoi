@@ -693,6 +693,7 @@ mod tests {
     }
 
     /// The titles of what `list` gives.
+    #[cfg(target_os = "linux")]
     fn listed(filter: Filter, order: Order) -> Vec<String> {
         titles(&testing::merged().list(&List {
             query: String::new(),
@@ -701,6 +702,7 @@ mod tests {
         }))
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_only_flatpak_has_comes_after_what_zoi_has() {
         for order in [Order::Best, Order::Kind, Order::Popular] {
@@ -720,6 +722,7 @@ mod tests {
         assert!(testing::merged().has_flatpaks());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_list_can_be_of_one_source() {
         let of = |from, installed| {
@@ -742,6 +745,7 @@ mod tests {
         assert!(!installed.contains(&"Inkscape".to_string()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_flatpak_is_found_by_its_id_and_in_other_languages() {
         let catalogue = testing::merged();
@@ -758,6 +762,7 @@ mod tests {
         assert_eq!(catalogue.search("inkscape", Filter::default()).len(), 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_flatpak_is_only_featured_when_it_is_named() {
         let catalogue = testing::merged();
@@ -772,6 +777,7 @@ mod tests {
 
     /// The limit is generous: what it is there for is a search that does
     /// work for each of them again and again.
+    #[cfg(target_os = "linux")]
     #[test]
     fn thousands_of_flatpaks_do_not_slow_a_search() {
         let known = testing::many_flatpaks(3500);

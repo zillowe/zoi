@@ -635,7 +635,7 @@ impl Flatpak {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -663,7 +663,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     mod asking {
         use anyhow::Error;
 

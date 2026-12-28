@@ -408,20 +408,18 @@ fn nonsense() -> &'static str {
      that makes no sense, so it was stopped."
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     /// The status `raw`, as the system has it: the signal, or the exit code
     /// in the next byte.
-    #[cfg(unix)]
     fn status(raw: i32) -> ExitStatus {
         use std::os::unix::process::ExitStatusExt as _;
 
         ExitStatus::from_raw(raw)
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_missing_library_is_told_from_a_crash() {
         for missing in [
@@ -448,7 +446,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_helper_that_says_nothing_is_told_of_by_how_it_ended() {
         for (raw, how) in [
@@ -478,7 +475,6 @@ mod tests {
         assert!(path.ends_with(HELPER));
     }
 
-    #[cfg(unix)]
     mod talking {
         use super::*;
         use crate::flatpak::Found;

@@ -455,7 +455,7 @@ impl Known {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -513,7 +513,6 @@ mod tests {
         assert_eq!(runtime_in("[Runtime]\nruntime=d.e.F/x86_64/2"), None);
     }
 
-    #[cfg(unix)]
     mod asking {
         use super::*;
         use crate::testing::fake::Fake;

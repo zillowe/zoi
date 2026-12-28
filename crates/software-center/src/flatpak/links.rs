@@ -74,6 +74,10 @@ impl Link {
             let id = id.split(['/', '?', '#']).next().unwrap_or_default();
             return Self::App(decoded(id));
         }
+        // The others are to files that only Flatpak can use.
+        if !super::SUPPORTED {
+            return Self::Package(text.to_string());
+        }
         if let Some(rest) = after(text, "flatpak+") {
             return Self::Address(rest.to_string());
         }
@@ -269,7 +273,7 @@ impl Known {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::testing::{self, flatpakref};

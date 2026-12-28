@@ -22,11 +22,11 @@ use crate::pages::setup::setting;
 use crate::pages::terminal::Topic;
 use crate::pages::{empty, page_title, tabs};
 use crate::questions::{Question, look_at_extension};
-use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, link, list, panel, row, text, well
 };
 use crate::zoi::Source;
+use crate::{flatpak, theme};
 
 /// The tabs of the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -701,8 +701,7 @@ impl SoftwareCenter {
         cx: &mut Context<Self>
     ) -> AnyElement {
         let mut all = Tab::ALL.to_vec();
-        // Only Linux has it.
-        if !cfg!(target_os = "linux") {
+        if !flatpak::SUPPORTED {
             all.retain(|(tab, _)| *tab != Tab::Flatpak);
         }
         let content = match tab {

@@ -1136,7 +1136,7 @@ pub fn name_of(kind: Kind, typed: &str) -> Result<String, String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -1513,7 +1513,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_users_file_is_changed_and_goes_when_empty() {
         let fake = crate::testing::fake::Fake::new();
@@ -1569,7 +1568,6 @@ mod tests {
         assert!(error.contains(EVERYONES), "{error}");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn everyones_file_is_replaced_as_it_was_looked_at() {
         use std::os::unix::fs::PermissionsExt as _;

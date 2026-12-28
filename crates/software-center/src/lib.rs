@@ -112,9 +112,12 @@ pub const ASSETS: napled::MoreAssets<CenterIcons> =
 #[command(name = "zoi-software-center", version, about, long_about = None)]
 pub struct Args {
     /// What to show: a package, as repository/name or name; since Zoi 1.41.0
-    /// also a .flatpakref or .flatpakrepo file, the address of one, or a
-    /// link to an application (appstream:ID); since Zoi 1.42.0 also a
-    /// .flatpak file
+    /// also a link to an application (appstream:ID)
+    #[cfg_attr(
+        target_os = "linux",
+        doc = "or a .flatpakref or .flatpakrepo file, or the address of one; \
+               since Zoi 1.42.0 also a .flatpak file"
+    )]
     #[arg(value_name = "PACKAGE")]
     pub package: Option<String>,
 
@@ -243,6 +246,7 @@ mod tests {
     use gpui_kit::AssetSource as _;
 
     /// What it opens is given to it, and it can open what it says.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_desktop_entry_opens_files_and_links() {
         let entry = include_str!("../data/org.zillowe.SoftwareCenter.desktop");

@@ -435,7 +435,7 @@ fn refused(bundle: &Bundle, error: anyhow::Error) -> anyhow::Error {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io::Write as _;
 
@@ -713,7 +713,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     mod asking {
         use super::*;
         use crate::flatpak::Order;

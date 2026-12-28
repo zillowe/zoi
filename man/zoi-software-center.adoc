@@ -230,12 +230,12 @@ _PACKAGE_::
   Show this package, given as _repository/name_ or _name_.
 
 _FILE_::
-  Since Zoi 1.41.0: ask about the application that a _.flatpakref_ file names,
-  or the remote that a _.flatpakrepo_ file names. It can also be an address
-  that starts with _https://_ or _flatpak+https://_. A _.flatpakref_ file can
-  name remotes that are not set up. Each is asked about by itself, with the
-  fingerprint of its key, before the question whether to install the
-  application, and none is added without that.
+  Only on Linux, since Zoi 1.41.0: ask about the application that a
+  _.flatpakref_ file names, or the remote that a _.flatpakrepo_ file names. It
+  can also be an address that starts with _https://_ or _flatpak+https://_. A
+  _.flatpakref_ file can name remotes that are not set up. Each is asked about
+  by itself, with the fingerprint of its key, before the question whether to
+  install the application, and none is added without that.
 +
 Since Zoi 1.42.0 it can also be a _.flatpak_ file, which has the whole
 application in it and has to be on this computer. The question whether to

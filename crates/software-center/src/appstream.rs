@@ -670,6 +670,7 @@ mod tests {
 
     /// A catalogue as Flatpak's remotes have them: an application, one that
     /// is broken, an add-on, a tool and a package of the distribution.
+    #[cfg(target_os = "linux")]
     const FLATPAKS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <components version="0.16" origin="flatpak" media_baseurl="https://media.example.org/media/">
   <component type="desktop-application">
@@ -702,6 +703,7 @@ mod tests {
 </components>"#;
 
     /// The titles in `catalogue`, read in steps of `step` bytes.
+    #[cfg(target_os = "linux")]
     fn titles(catalogue: &str, step: usize) -> Vec<String> {
         let reader =
             std::io::BufReader::with_capacity(step, catalogue.as_bytes());
@@ -712,6 +714,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_catalogue_of_flatpaks_is_read_piece_by_piece() {
         for step in [1, 7, 64, 1 << 20] {
@@ -728,6 +731,7 @@ mod tests {
         assert_eq!(titles(empty, 64), [] as [String; 0]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_component_that_is_too_large_is_left_out() {
         let large = usize::try_from(MAX_PIECE).expect("a size") + 100;
@@ -747,6 +751,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_flatpak_says_what_it_is_and_where_it_is_from() {
         let found = flatpaks(FLATPAKS.as_bytes(), Path::new("/nonexistent"))

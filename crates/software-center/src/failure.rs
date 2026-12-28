@@ -395,6 +395,7 @@ mod tests {
     use zoi_core::progress::BlockedFile;
 
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::flatpak::{Installation, Order, Ref};
 
     /// Installing something in `scope`.
@@ -449,6 +450,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn zoi_is_not_checked_for_what_flatpak_could_not_do() {
         let action = || {

@@ -241,6 +241,7 @@ mod tests {
         assert!(words(&Launch::Program("../draw".into())).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_flatpak_is_started_as_the_copy_it_is() {
         let flatpak = Launch::Flatpak {
