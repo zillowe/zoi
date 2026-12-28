@@ -15,6 +15,7 @@ use crate::flatpak::overrides::{
     Altered, Drafts, Hold, Kind, Overview, Whose, means, opens, reaches
 };
 use crate::flatpak::permissions::Access;
+use crate::flatpak::protocol::Document;
 use crate::pages::dialogs::{buttons, sheet};
 use crate::pages::setup::setting;
 use crate::pages::{empty, loading, page_title};
@@ -24,6 +25,9 @@ use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, notice, pill, pills, row, short_link, text
 };
+
+/// How many files are listed at most.
+const DOCUMENTS: usize = 50;
 
 /// Something that is allowed or not.
 struct Switched {
@@ -653,6 +657,80 @@ impl SoftwareCenter {
         rows
     }
 
+    /// The files that the application `id` was given, if there are any.
+    fn render_documents(
+        &self,
+        id: &str,
+        documents: &Result<Vec<Document>, String>,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        let title = "Files you gave it";
+        let all = match documents {
+            Ok(all) if all.is_empty() => return None,
+            Ok(all) => all,
+            Err(why) => {
+                let why = format!("They could not be read. {}", plain(why));
+                return Some(group(title, &why, Vec::new()));
+            }
+        };
+        let back = |key: String,
+                    words: &'static str,
+                    label: String,
+                    which: Vec<Document>,
+                    cx: &mut Context<Self>| {
+            let id = id.to_string();
+            button(SharedString::from(key), words, Look::Open)
+                .aria_label(label)
+                .disabled(self.takes_back)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.take_back(&id, which.clone(), cx);
+                }))
+        };
+        let mut rows = Vec::new();
+        for (at, one) in all.iter().take(DOCUMENTS).enumerate() {
+            let (name, folder) = one.place();
+            let may = if one.writes {
+                "It can change it"
+            } else {
+                "It can only read it"
+            };
+            let take = back(
+                format!("document-back-{at}"),
+                "Take back",
+                format!("Take back: {name}"),
+                vec![one.clone()],
+                cx
+            );
+            let line = format!("{may}. In {folder}");
+            rows.push(setting(&name, &line, take.into_any_element()));
+        }
+        if all.len() > 1 {
+            let line = match all.len().saturating_sub(DOCUMENTS) {
+                0 => String::new(),
+                more => format!("Also {more} that are not listed here.")
+            };
+            let take = back(
+                "documents-back".to_string(),
+                "Take all back",
+                "Take all of these files back".to_string(),
+                all.clone(),
+                cx
+            );
+            rows.push(setting(
+                &format!("All {} files", all.len()),
+                &line,
+                take.into_any_element()
+            ));
+        }
+        Some(group(
+            title,
+            "You opened or chose them with it. Taking one back does not \
+             delete it. What is allowed under Files can be reached without \
+             being given.",
+            rows
+        ))
+    }
+
     /// The page of what one application may do, or all.
     pub(in crate::pages) fn render_rights(
         &self,
@@ -675,7 +753,11 @@ impl SoftwareCenter {
             }
             Load::Ready(shown) => shown.clone()
         };
-        let Shown { overview, answers } = shown;
+        let Shown {
+            overview,
+            answers,
+            documents
+        } = shown;
         // As it is with what is not saved yet.
         let overview = match self.right_drafts() {
             Some(drafts) => overview.with(drafts),
@@ -767,6 +849,12 @@ impl SoftwareCenter {
             )),
             _ => None
         };
+        let documents = match &overview.whose {
+            Whose::App(id) if !everyone => {
+                self.render_documents(id, &documents, cx)
+            }
+            _ => None
+        };
         column()
             .child(page_title(&title, about))
             .children(turns)
@@ -791,6 +879,7 @@ impl SoftwareCenter {
                 column()
                     .gap(px(28.))
                     .children(answers)
+                    .children(documents)
                     .child(group(
                         "Desktop and network",
                         "",

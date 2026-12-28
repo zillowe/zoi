@@ -500,6 +500,8 @@ pub struct SoftwareCenter {
     pub right_drafts: BTreeMap<rights::Of, overrides::Drafts>,
     /// Whether some of it is being saved.
     pub saves_rights: bool,
+    /// Whether files are taken back from an application right now.
+    pub takes_back: bool,
     /// How often Flatpak was looked at.
     flatpak_round: usize,
     /// What was changed.
@@ -657,6 +659,7 @@ impl SoftwareCenter {
             rights_everyone: false,
             right_drafts: BTreeMap::new(),
             saves_rights: false,
+            takes_back: false,
             flatpak_round: 0,
             history: Load::Loading,
             pictures,

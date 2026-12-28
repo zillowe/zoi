@@ -79,7 +79,6 @@ impl Answer {
             "location" => "Your location".to_string(),
             "screencast" => "Record the screen again".to_string(),
             "remote-desktop" => "Control the desktop again".to_string(),
-            "documents" => "A file you opened with it".to_string(),
             "desktop-used-apps" => {
                 format!("What opens {}", self.object)
             }
@@ -105,7 +104,8 @@ pub(super) fn is_key(text: &str) -> bool {
 }
 
 /// The answers in what `flatpak permission-show` prints: the table, what it
-/// is about, the application, the answers and further data.
+/// is about, the application, the answers and further data. The files it was
+/// given are there too, but not as they are now: see [`super::documents`].
 fn read(printed: &str, id: &str) -> Vec<Answer> {
     printed
         .lines()
@@ -115,7 +115,8 @@ fn read(printed: &str, id: &str) -> Vec<Answer> {
             let object = cells.next()?;
             let of = cells.next()?;
             let says = cells.next()?;
-            (of == id && is_key(table) && is_key(object)).then(|| Answer {
+            let is_one = of == id && table != "documents";
+            (is_one && is_key(table) && is_key(object)).then(|| Answer {
                 table: table.to_string(),
                 object: object.to_string(),
                 says: plain(says)
@@ -146,6 +147,7 @@ mod tests {
             "devices\tcamera\torg.a.App\tyes\t0x00\n",
             "screencast\ttab_C1\torg.a.App\tyes\t('KDE', 1, <[]>)\n",
             "notifications\tnotification\torg.a.Other\tno\t\n",
+            "documents\t1f2e\torg.a.App\tread\t(b'/a', 1, 2, 0)\n",
             "devices\t--all\torg.a.App\tyes\t\n\nbroken\n"
         );
         let answers = read(printed, "org.a.App");

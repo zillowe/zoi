@@ -13,6 +13,7 @@ pub mod answers;
 pub mod asking;
 pub mod bundle;
 pub mod change;
+pub mod documents;
 pub mod index;
 pub mod known;
 pub mod leftovers;

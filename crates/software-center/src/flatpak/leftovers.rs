@@ -171,6 +171,7 @@ impl Flatpak {
             })?;
         }
         // Not every desktop keeps any.
+        let _ = self.take_all_back(id);
         let _ = self.ask(&["permission-reset", id]);
         Ok(())
     }

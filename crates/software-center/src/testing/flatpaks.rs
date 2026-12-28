@@ -496,6 +496,7 @@ pub fn radio_remote() -> Remote {
 pub fn rights() -> crate::rights::Shown {
     use crate::flatpak::answers::Answer;
     use crate::flatpak::overrides::{Overview, Rights, Whose};
+    use crate::flatpak::protocol::Document;
 
     let usual = concat!(
         "[Context]\nshared=network;ipc;\n",
@@ -519,7 +520,18 @@ pub fn rights() -> crate::rights::Shown {
             table: "devices".to_string(),
             object: "camera".to_string(),
             says: "yes".to_string()
-        }]
+        }],
+        documents: Ok([
+            ("5ea1", "/home/ada/Documents/poster.png", true),
+            ("77c0", "/home/ada/Downloads/map.pdf", false),
+            ("b30f", "/media/ada/CAMERA/Trip", true)
+        ]
+        .map(|(id, path, writes)| Document {
+            id: id.to_string(),
+            path: path.to_string(),
+            writes
+        })
+        .to_vec())
     }
 }
 

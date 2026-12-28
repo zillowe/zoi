@@ -847,6 +847,56 @@ fn change_rights(flatpak: &Flatpak) {
     remove(flatpak, &paint, &system);
 }
 
+/// Takes a file back that two applications were given, from one of them. The
+/// desktop's own portal has them.
+fn take_files_back(flatpak: &Flatpak, dir: &Path) {
+    let (paint, other) = ("org.example.Paint", "org.example.Other");
+    let file = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, "a file").expect("a file");
+        path.to_str().expect("a path").to_string()
+    };
+    let (picture, notes) = (file("my picture.png"), file("notes.txt"));
+    let give = |path: &str, more: &[&str]| {
+        let apps = [paint, other].map(|id| format!("--app={id}"));
+        let mut args = vec!["document-export", "--allow-read"];
+        args.extend(apps.iter().map(String::as_str));
+        args.extend(more);
+        args.push(path);
+        flatpak.ask(&args).expect("it is given");
+    };
+    assert_eq!(flatpak.documents(paint).expect("none yet"), []);
+    give(&picture, &["--allow-write"]);
+    give(&notes, &[]);
+
+    let has = |id: &str| {
+        let all = flatpak.documents(id).expect("what it was given");
+        all.into_iter()
+            .map(|one| (one.path, one.writes))
+            .collect::<Vec<_>>()
+    };
+    let both = [(picture, true), (notes.clone(), false)];
+    assert_eq!(has(paint), both);
+    assert_eq!(has(other), both);
+    let all = flatpak.documents(paint).expect("what it was given");
+    let first = all.first().expect("the picture");
+    flatpak
+        .take_back(paint, std::slice::from_ref(first))
+        .expect("it is taken back");
+    assert_eq!(has(paint), [(notes, false)]);
+    assert_eq!(has(other), both, "nothing was taken from it");
+    // The desktop would not notice if only Flatpak forgot them.
+    let forget = Change::ResetPermissions {
+        id: other.to_string()
+    };
+    carry_out(flatpak, &forget.into());
+    assert_eq!(has(other), []);
+    assert_eq!(has(paint).len(), 1);
+    for (path, _) in both {
+        assert!(Path::new(&path).is_file(), "{path}");
+    }
+}
+
 /// All that `GLib` reads in `text`, which Flatpak and Flatseal read it with.
 fn read_by_glib(text: &str) -> Vec<(String, String, String)> {
     let file = glib::KeyFile::new();
@@ -951,6 +1001,7 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     live_with_a_file(&flatpak, dir, &address);
     live_with_a_neighbour(&flatpak, dir, &address);
     change_rights(&flatpak);
+    take_files_back(&flatpak, dir);
     hold(&flatpak, dir);
     rename(&flatpak, dir);
 }

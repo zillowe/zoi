@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::flatpak::protocol::{
-    Bundle, Doing, Message, Place, Remote, Step, Thing
+    Bundle, Document, Doing, Message, Place, Remote, Step, Thing
 };
 use crate::flatpak::{Flatpak, Found, Ref};
 
@@ -186,6 +186,8 @@ impl Fake {
         ] {
             fake.answer(args, text, 0);
         }
+        fake.tells(r#"{"documents""#, Vec::new());
+        fake.tells(r#"{"take-back""#, Vec::new());
         let place = |at, path: PathBuf| Message::Installation {
             at,
             path: path.to_string_lossy().into_owned()
@@ -299,6 +301,18 @@ impl Fake {
     /// Panics if the answer cannot be written.
     pub fn tells_bundle(&self, bundle: Bundle) {
         self.tells(r#"{"bundle""#, vec![Message::Bundle(Box::new(bundle))]);
+    }
+
+    /// Has the application `id` have been given `documents`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the answer cannot be written.
+    pub fn gives(&self, id: &str, documents: &[Document]) {
+        self.tells(
+            &format!(r#"{{"documents":{{"app":"{id}""#),
+            documents.iter().cloned().map(Message::Document).collect()
+        );
     }
 
     /// Has nothing at `at` need the runtimes `references`.

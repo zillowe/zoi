@@ -958,6 +958,35 @@ fn what_an_application_may_do_is_shown_before_it_is_saved(
 }
 
 #[gpui_kit::test]
+fn files_are_taken_back(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    open_rights(&opened, cx);
+    let given = |cx: &mut TestAppContext| {
+        opened.read(cx, |c| {
+            let shown = c.rights.ready().expect("what it may do");
+            let all = shown.documents.clone().expect("they are known");
+            all.into_iter().map(|one| one.path).collect::<Vec<_>>()
+        })
+    };
+    let all = given(cx);
+    assert_eq!(all.len(), 3);
+    // They are further down than the window reaches.
+    opened.update(cx, |c, _, cx| {
+        c.scroll.set_offset(point(px(0.), px(-500.)));
+        cx.notify();
+    });
+    opened.click(cx, "document-back-1");
+    let left = given(cx);
+    assert_eq!(left.len(), 2);
+    assert!(all.get(1).is_some_and(|one| !left.contains(one)));
+    opened.click(cx, "documents-back");
+    assert_eq!(given(cx), [] as [String; 0]);
+    assert!(!shows(&opened, cx, "document-back-0".into()));
+    // Nothing of it is a task to wait for.
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
+#[gpui_kit::test]
 fn what_holds_for_everyone_is_another_page(cx: &mut TestAppContext) {
     use overrides::{Hold, Kind};
 

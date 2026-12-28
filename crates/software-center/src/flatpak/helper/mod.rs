@@ -3,6 +3,7 @@
 
 mod bundle;
 mod channel;
+mod documents;
 mod reading;
 mod work;
 
@@ -78,6 +79,11 @@ fn answer(channel: &Rc<Channel>, request: Request) -> Result<(), glib::Error> {
             remote,
             reference
         } => work::install(channel, &at(&place)?, &remote, &reference),
+        Request::Documents { app } => documents::tell(channel, &app),
+        Request::TakeBack {
+            app,
+            documents: ids
+        } => documents::take_back(channel, &app, &ids),
         Request::Bundle { path } => bundle::tell(channel, &path),
         Request::InstallBundle {
             at: place,

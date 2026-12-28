@@ -7,6 +7,7 @@ use crate::app::{Dialog, Load, SoftwareCenter, View};
 use crate::failure::Failure;
 use crate::flatpak::answers::Answer;
 use crate::flatpak::overrides::{Drafts, Hold, Kind, Overview, Whose};
+use crate::flatpak::protocol::Document;
 use crate::flatpak::{Change, Flatpak, Installation};
 use crate::model::Action;
 
@@ -16,7 +17,9 @@ pub struct Shown {
     /// What holds, and what of that was changed.
     pub overview: Overview,
     /// What the user answered it.
-    pub answers: Vec<Answer>
+    pub answers: Vec<Answer>,
+    /// The files it was given, or why they are not known.
+    pub documents: Result<Vec<Document>, String>
 }
 
 /// Changes as they are shown before they are written.
@@ -56,14 +59,19 @@ impl SoftwareCenter {
                 .background_spawn(async move {
                     let overview =
                         flatpak.overview(copy.as_deref(), everyone)?;
-                    let answers = match &overview.whose {
-                        // Not every desktop keeps any.
-                        Whose::App(id) => {
-                            flatpak.answers(id).unwrap_or_default()
-                        }
-                        Whose::All => Vec::new()
+                    let (answers, documents) = match &overview.whose {
+                        Whose::App(id) => (
+                            // Not every desktop keeps any.
+                            flatpak.answers(id).unwrap_or_default(),
+                            flatpak.documents(id).map_err(|e| format!("{e:#}"))
+                        ),
+                        Whose::All => (Vec::new(), Ok(Vec::new()))
                     };
-                    anyhow::Ok(Shown { overview, answers })
+                    anyhow::Ok(Shown {
+                        overview,
+                        answers,
+                        documents
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -267,5 +275,53 @@ impl SoftwareCenter {
             says: says.map(ToString::to_string)
         };
         self.start(Action::Flatpak(change.into()), cx);
+    }
+
+    /// Takes `documents` back from the application `id`: it cannot open them
+    /// any more, until somebody opens them with it again.
+    pub fn take_back(
+        &mut self,
+        id: &str,
+        documents: Vec<Document>,
+        cx: &mut Context<Self>
+    ) {
+        if self.takes_back {
+            return;
+        }
+        if !self.options.live {
+            if let Load::Ready(shown) = &mut self.rights
+                && let Ok(all) = &mut shown.documents
+            {
+                all.retain(|one| !documents.contains(one));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(flatpak) = self.flatpak.found.ready().cloned() else {
+            return;
+        };
+        self.takes_back = true;
+        cx.notify();
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_spawn(
+                    async move { flatpak.take_back(&id, &documents) }
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.takes_back = false;
+                if let Err(e) = done {
+                    let failure = Failure::new(
+                        "Not every file was taken back",
+                        format!("{e:#}")
+                    );
+                    this.show_over(Dialog::Failure(failure), cx);
+                }
+                this.look_at_rights(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

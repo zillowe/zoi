@@ -96,7 +96,10 @@ count from the next start of the application. They are in
 it is, also with *Reset all*. When a file was changed by something else after
 it was shown, it is not written, and the changes are kept to be reviewed again.
 The page also lists what the application was
-allowed or refused when it asked, such as the camera, to be changed one by one.
+allowed or refused when it asked, such as the camera, to be changed one by one,
+and the files it was given by opening or choosing them with it. Taking one back
+does so only for this application, and does not delete the file. *flatpak
+document-unexport* takes it from every application.
 
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every

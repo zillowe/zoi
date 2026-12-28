@@ -342,8 +342,9 @@ test:linux-amd64:
     - *base_apt
     # zoid's D-Bus interface is tested with pkcon on a bus of its own.
     - apt-get install -y --no-install-recommends bubblewrap dbus-daemon packagekit-tools
-    # The Software Center is tested with a real Flatpak.
-    - apt-get install -y --no-install-recommends dbus flatpak gpg gpg-agent python3
+    # The Software Center is tested with a real Flatpak, and with the portal
+    # that has the files applications were given.
+    - apt-get install -y --no-install-recommends dbus flatpak fuse3 gpg gpg-agent python3 xdg-desktop-portal
     - *mold
     - *system_libs
     - export RUSTUP_TOOLCHAIN="$RUST_VERSION"

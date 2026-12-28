@@ -122,6 +122,18 @@ pub enum Request {
         /// Where the file is.
         path: String
     },
+    /// Tell which files an application was given.
+    Documents {
+        /// Its ID.
+        app: String
+    },
+    /// Take files back from an application.
+    TakeBack {
+        /// Its ID.
+        app: String,
+        /// Which, by [`Document::id`].
+        documents: Vec<String>
+    },
     /// Install what is in a `.flatpak` file, with what it needs.
     InstallBundle {
         /// Where to.
@@ -241,6 +253,17 @@ pub struct Bundle {
     pub appstream: Option<String>
 }
 
+/// A file or a folder that an application was given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    /// What the desktop calls it.
+    pub id: String,
+    /// Where it is.
+    pub path: String,
+    /// Whether the application may change it too.
+    pub writes: bool
+}
+
 /// What is done to a [`Step`]'s thing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -295,6 +318,8 @@ pub enum Message {
     Thing(Box<Thing>),
     /// What a file has in it.
     Bundle(Box<Bundle>),
+    /// A file that an application was given.
+    Document(Document),
     /// Something that nothing needs.
     Unused(String),
     /// May another thing take the place of this one? Without that it stays

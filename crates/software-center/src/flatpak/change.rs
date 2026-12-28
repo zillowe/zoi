@@ -432,6 +432,9 @@ impl Flatpak {
             "This is not something Flatpak can be asked for."
         );
         let mut outcome = Outcome::default();
+        if let Change::ResetPermissions { id } = change {
+            self.take_all_back(id)?;
+        }
         let Some(request) = change.request() else {
             let args = change.arguments();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
