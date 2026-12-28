@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use zoi_system::edit::same_package;
 
 use crate::flatpak::same;
+pub use crate::model::Origin;
 use crate::model::{Category, Kind, Software};
 use crate::same::plain;
 
@@ -130,15 +131,6 @@ const POPULAR: [&str; 27] = [
     "htop"
 ];
 
-/// Which of the two software is from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    /// Zoi's registries.
-    Zoi,
-    /// Flatpak's remotes.
-    Flatpak
-}
-
 /// What a search is limited to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Filter {
@@ -167,7 +159,7 @@ impl Filter {
             && self.from.is_none_or(|from| match from {
                 // What is installed is from where that is from.
                 Origin::Zoi if self.installed => software.is_installed(),
-                Origin::Zoi => !software.is_flatpak(),
+                Origin::Zoi => software.is_from_zoi(),
                 Origin::Flatpak if self.installed => {
                     !software.copies.is_empty()
                 }
@@ -293,7 +285,7 @@ impl Catalogue {
     pub fn browse(&self, filter: Filter) -> Vec<&Software> {
         let mut found: Vec<_> =
             self.software.iter().filter(|s| filter.allows(s)).collect();
-        found.sort_by_key(|s| (s.is_flatpak(), s.icon.is_none()));
+        found.sort_by_key(|s| (s.origin(), s.icon.is_none()));
         found
     }
 
@@ -332,7 +324,7 @@ impl Catalogue {
         let mut found = self.search(&list.query, list.filter);
         match list.order {
             Order::Best => {}
-            Order::Kind => found.sort_by_key(|s| (s.is_flatpak(), s.kind)),
+            Order::Kind => found.sort_by_key(|s| (s.origin(), s.kind)),
             Order::Asked => found.sort_by_key(|s| {
                 let asked = s.installed.iter().any(|i| i.direct)
                     || !s.copies.is_empty();
@@ -342,7 +334,7 @@ impl Catalogue {
             Order::Popular => found.sort_by_key(|s| {
                 let known = POPULAR.iter().position(|t| *t == s.name);
                 (
-                    s.is_flatpak(),
+                    s.origin(),
                     known.unwrap_or(POPULAR.len()),
                     s.categories.is_empty()
                 )
@@ -403,7 +395,7 @@ impl Catalogue {
             .software
             .iter()
             .filter(|s| !s.screenshots.is_empty())
-            .filter(|s| !s.is_flatpak() || is_named(s))
+            .filter(|s| s.is_from_zoi() || is_named(s))
             .collect();
         let named: Vec<_> =
             shown.iter().copied().filter(|s| is_named(s)).collect();
@@ -500,9 +492,10 @@ fn score(
         total += 2;
     }
     // Of two that fit as well, the one Zoi has.
-    if !software.is_flatpak() {
-        total += 1;
-    }
+    total += match software.origin() {
+        Origin::Zoi => 1,
+        Origin::Flatpak => 0
+    };
     Some(total)
 }
 

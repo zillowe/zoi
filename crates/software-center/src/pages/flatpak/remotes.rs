@@ -26,8 +26,23 @@ use crate::widgets::{
     text
 };
 
+/// A program that has software of its own, and is not installed.
+pub(in crate::pages) struct Missing {
+    /// Its name, for people.
+    pub(in crate::pages) title: &'static str,
+    /// What it is good for.
+    pub(in crate::pages) why: &'static str,
+    /// Zoi's package of it.
+    pub(in crate::pages) package: &'static str,
+    /// The command that installs it on a distribution of this family.
+    pub(in crate::pages) command: fn(&str) -> Option<String>
+}
+
 /// The command that installs `package` on a distribution of `family`.
-fn install_command(family: &str, package: &str) -> Option<String> {
+pub(in crate::pages) fn install_command(
+    family: &str,
+    package: &str
+) -> Option<String> {
     let manager = match family {
         "debian" => "sudo apt install",
         "fedora" => "sudo dnf install",
@@ -417,20 +432,44 @@ impl SoftwareCenter {
         /// What it is good for.
         const WHY: &str = "With Flatpak you can also install applications \
                            from Flathub and others, most of them in a sandbox.";
+        let missing = Missing {
+            title: "Flatpak",
+            why: WHY,
+            package: "flatpak",
+            command: flatpak_command
+        };
+        self.render_missing(&missing, cx)
+    }
+
+    /// What there is to do where a program that has software of its own is
+    /// missing.
+    pub(in crate::pages) fn render_missing(
+        &self,
+        missing: &Missing,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let Missing {
+            title,
+            why,
+            package,
+            command
+        } = *missing;
+        let id = SharedString::from(format!("get-{package}"));
+        let is_missing = format!("{title} is not installed");
         // It needs files of the system that Zoi only looks after there.
         let own = self
             .catalogue
             .ready()
             .filter(|_| self.personal.managed)
-            .and_then(|all| all.named("flatpak"))
+            .and_then(|all| all.named(package))
             .map(|software| software.source.clone());
         if let Some(source) = own {
             return empty(
                 IconName::Blocks,
-                "Flatpak is not installed",
-                WHY,
+                &is_missing,
+                why,
                 Some(
-                    button("get-flatpak", "Show Flatpak", Look::Primary)
+                    button(id, format!("Show {title}"), Look::Primary)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.go(View::Details(source.clone()), cx);
                         }))
@@ -438,26 +477,22 @@ impl SoftwareCenter {
             );
         }
         let family = zoi_core::utils::get_linux_distro_family();
-        let command = family.as_deref().and_then(flatpak_command);
+        let command = family.as_deref().and_then(command);
         column()
             .items_center()
             .gap(px(18.))
             .child(empty(
                 IconName::Blocks,
-                "Flatpak is not installed",
+                &is_missing,
                 &format!(
-                    "{WHY} Install it with the package manager of your \
+                    "{why} Install it with the package manager of your \
                      distribution, then start the computer again."
                 ),
                 None
             ))
             .children(command.map(|command| {
-                terminal_note(
-                    "get-flatpak",
-                    "Install it in a terminal:",
-                    command
-                )
-                .items_center()
+                terminal_note(id, "Install it in a terminal:", command)
+                    .items_center()
             }))
             .into_any_element()
     }

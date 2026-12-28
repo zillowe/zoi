@@ -294,7 +294,7 @@ impl SoftwareCenter {
             .find(|scope| **scope == preferred)
             .or_else(|| scopes.first());
         if let Some(scope) =
-            scope.filter(|_| !software.is_flatpak() && !software.is_installed())
+            scope.filter(|_| software.is_from_zoi() && !software.is_installed())
         {
             ways.push(Way {
                 title: "Zoi".to_string(),

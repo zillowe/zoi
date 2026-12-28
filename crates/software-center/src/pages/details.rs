@@ -421,7 +421,7 @@ impl SoftwareCenter {
             facts.push(Self::fact("Built from", web("recipe", "Recipe", url)));
         }
         // Mostly tools have one; of what is installed it is known.
-        let has_manual = software.kind == Kind::Tool && !software.is_flatpak()
+        let has_manual = software.kind == Kind::Tool && software.is_from_zoi()
             || self.inside.as_ref().is_some_and(|(source, inside)| {
                 *source == software.source
                     && inside.ready().is_some_and(|inside| {
@@ -454,7 +454,7 @@ impl SoftwareCenter {
     fn try_note(&self, software: &Software) -> Option<AnyElement> {
         if software.kind != Kind::Tool
             || software.is_installed()
-            || software.is_flatpak()
+            || !software.is_from_zoi()
         {
             return None;
         }
@@ -482,7 +482,7 @@ impl SoftwareCenter {
         software: &Software,
         cx: &mut Context<Self>
     ) -> Option<AnyElement> {
-        if software.is_installed() || software.is_flatpak() {
+        if software.is_installed() || !software.is_from_zoi() {
             return None;
         }
         let task = tree(&software.title, &software.source);

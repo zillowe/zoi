@@ -29,6 +29,28 @@ pub struct Shot {
     pub caption: String
 }
 
+/// Which of them software is from. Where several have it, or it fits a search
+/// as well, the first one goes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// Zoi's registries.
+    Zoi,
+    /// Flatpak's remotes.
+    Flatpak
+}
+
+impl Origin {
+    /// Whose the entry with this source is.
+    #[must_use]
+    pub fn of(source: &str) -> Self {
+        if source.starts_with(same::PREFIX) {
+            Self::Flatpak
+        } else {
+            Self::Zoi
+        }
+    }
+}
+
 /// What sort of software something is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -256,10 +278,22 @@ impl Software {
         !self.installed.is_empty()
     }
 
+    /// Whose entry it is: the first of those that have it.
+    #[must_use]
+    pub fn origin(&self) -> Origin {
+        Origin::of(&self.source)
+    }
+
+    /// Whether Zoi has it, so that Zoi can be asked about it.
+    #[must_use]
+    pub fn is_from_zoi(&self) -> bool {
+        self.origin() == Origin::Zoi
+    }
+
     /// Whether only Flatpak has it, not Zoi.
     #[must_use]
     pub fn is_flatpak(&self) -> bool {
-        self.source.starts_with(same::PREFIX)
+        self.origin() == Origin::Flatpak
     }
 
     /// What Flatpak offers of it where it is not installed yet.
@@ -533,11 +567,11 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether it names something that only Flatpak has, which Zoi must not
+    /// Whether it names something that Zoi does not have, which it must not
     /// be asked for.
     #[must_use]
-    pub fn names_flatpak(&self) -> bool {
-        let is_one = |source: &String| source.starts_with(same::PREFIX);
+    pub fn names_others(&self) -> bool {
+        let is_one = |source: &String| Origin::of(source) != Origin::Zoi;
         match self {
             Self::Install { source, .. } | Self::Remove { source, .. } => {
                 is_one(source)

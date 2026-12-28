@@ -1267,7 +1267,7 @@ impl SoftwareCenter {
         };
         let Some(software) = self
             .software(source)
-            .filter(|s| self.options.live && !s.is_flatpak())
+            .filter(|s| self.options.live && s.is_from_zoi())
         else {
             return;
         };

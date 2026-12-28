@@ -39,7 +39,7 @@ use crate::process::{
 const MAX_CHANGES: usize = 200;
 
 /// Why Zoi is not asked for something that only Flatpak has.
-const NOT_ZOI: &str = "This is from Flatpak, not from Zoi.";
+const NOT_ZOI: &str = "This is not from Zoi.";
 
 /// A registry software comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1481,7 +1481,7 @@ pub fn commands(
     system_synced: bool,
     platform: Platform
 ) -> Vec<Vec<String>> {
-    if action.names_flatpak() {
+    if action.names_others() {
         return Vec::new();
     }
     let zoi = zoi.to_string_lossy().into_owned();
@@ -1648,7 +1648,7 @@ fn ask_first(
 ///
 /// Returns why Zoi has no plan: the action would fail for that too.
 pub fn plan(action: &Action, choices: &Choices) -> Result<Option<Planned>> {
-    ensure!(!action.names_flatpak(), NOT_ZOI);
+    ensure!(!action.names_others(), NOT_ZOI);
     let Some(arguments) = plan::arguments(action, choices) else {
         return Ok(None);
     };
@@ -1673,7 +1673,7 @@ pub fn run(
     stopper: &Stopper,
     say: &(dyn Fn(Said) + Sync)
 ) -> Result<Vec<String>> {
-    ensure!(!action.names_flatpak(), NOT_ZOI);
+    ensure!(!action.names_others(), NOT_ZOI);
     let (registries, _) = registries();
     let system_databases = utils::get_system_data_dir().join("pkgs/db");
     let synced = registries.iter().all(|r| {
