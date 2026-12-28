@@ -56,7 +56,8 @@ fn entry(app: App<'_>) -> Software {
         installed: Vec::new(),
         orphan: false,
         flatpaks: app.offers,
-        copies: app.copies
+        copies: app.copies,
+        snap: None
     }
 }
 

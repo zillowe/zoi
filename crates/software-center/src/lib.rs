@@ -36,6 +36,7 @@ pub mod reads;
 pub mod rights;
 mod same;
 pub mod settings;
+pub mod snap;
 pub mod testing;
 pub mod theme;
 pub mod timer;

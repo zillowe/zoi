@@ -5,6 +5,8 @@
 pub mod fake;
 #[cfg(target_os = "linux")]
 mod flatpaks;
+#[cfg(target_os = "linux")]
+pub mod snapd;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -209,7 +211,8 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
                 app_id: Some(format!("org.example.{name}")),
                 provides: Vec::new(),
                 flatpaks: Vec::new(),
-                copies: Vec::new()
+                copies: Vec::new(),
+                snap: None
             }
         })
         .collect()

@@ -538,7 +538,7 @@ fn inline(node: Node<'_, '_>) -> String {
 }
 
 /// `text` with the characters Markdown gives a meaning escaped.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '*' | '_' | '`' | '[' | ']' | '<' | '\\' | '#') {

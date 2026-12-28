@@ -570,7 +570,8 @@ fn software(
         app_id,
         provides,
         flatpaks: Vec::new(),
-        copies: Vec::new()
+        copies: Vec::new(),
+        snap: None
     }
 }
 
@@ -652,7 +653,8 @@ fn orphans(
             app_id: None,
             provides: Vec::new(),
             flatpaks: Vec::new(),
-            copies: Vec::new()
+            copies: Vec::new(),
+            snap: None
         });
     }
     found

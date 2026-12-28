@@ -10,6 +10,7 @@ use crate::flatpak::same;
 pub use crate::model::Origin;
 use crate::model::{Category, Kind, Software};
 use crate::same::plain;
+use crate::snap;
 
 /// How many lists a catalogue remembers: the front page has two, and one is
 /// what the user looks at next.
@@ -62,6 +63,8 @@ pub struct Catalogue {
     words: Vec<Words>,
     /// Whether Flatpak has any of it.
     flatpaks: bool,
+    /// Whether any of it is an installed snap.
+    snaps: bool,
     /// Where each source is in `software`.
     by_source: HashMap<String, usize>,
     /// The lists made last, as places in `software`. They stay right for as
@@ -148,7 +151,7 @@ pub struct Filter {
 
 impl Filter {
     /// Whether `software` passes.
-    fn allows(self, software: &Software) -> bool {
+    pub(crate) fn allows(self, software: &Software) -> bool {
         self.kind.is_none_or(|k| software.kind == k)
             && self
                 .category
@@ -166,6 +169,10 @@ impl Filter {
                 Origin::Flatpak => {
                     !software.flatpaks.is_empty() || !software.copies.is_empty()
                 }
+                Origin::Snap if self.installed => {
+                    software.snap_here().is_some()
+                }
+                Origin::Snap => software.snap.is_some()
             })
     }
 }
@@ -189,7 +196,7 @@ impl Catalogue {
                     .or_insert(i);
             }
         }
-        // What is a Flatpak too is found by that as well.
+        // What is a Flatpak or a snap too is found by that as well.
         for (i, one) in software.iter().enumerate() {
             let ids =
                 one.flatpaks.iter().map(|offer| &offer.reference.id).chain(
@@ -199,6 +206,9 @@ impl Catalogue {
                 by_source
                     .entry(format!("{}{id}", same::PREFIX))
                     .or_insert(i);
+            }
+            if let Some(snap) = &one.snap {
+                by_source.entry(snap::source_of(&snap.name)).or_insert(i);
             }
         }
         let categories = Category::ALL
@@ -212,6 +222,7 @@ impl Catalogue {
             flatpaks: software
                 .iter()
                 .any(|s| !s.flatpaks.is_empty() || !s.copies.is_empty()),
+            snaps: software.iter().any(|s| s.snap.is_some()),
             software,
             by_source,
             lists: RefCell::default(),
@@ -224,6 +235,12 @@ impl Catalogue {
     #[must_use]
     pub fn has_flatpaks(&self) -> bool {
         self.flatpaks
+    }
+
+    /// Whether any of it is an installed snap.
+    #[must_use]
+    pub fn has_snaps(&self) -> bool {
+        self.snaps
     }
 
     /// Everything, by title.
@@ -242,17 +259,21 @@ impl Catalogue {
 
     /// The software with the package name `name` (`btop`, `main/btop` or
     /// `#zoidberg@main/btop`, with a version or without), also by its main
-    /// part (`zoi:main`), as application catalogues name it.
+    /// part (`zoi:main`), as application catalogues name it. A snap is not
+    /// found by its name alone: it need not be the same software.
     #[must_use]
     pub fn named(&self, name: &str) -> Option<&Software> {
         self.get(name)
             .or_else(|| {
                 self.software
                     .iter()
+                    .filter(|s| !s.is_snap())
                     .find(|s| s.name == name || s.short_source() == name)
             })
             .or_else(|| {
-                self.software.iter().find(|s| same_package(name, &s.source))
+                self.software
+                    .iter()
+                    .find(|s| !s.is_snap() && same_package(name, &s.source))
             })
             .or_else(|| {
                 self.software.iter().find(|s| {
@@ -271,11 +292,13 @@ impl Catalogue {
         let is_it = |other: &String| plain(other) == id;
         let all = &self.software;
         all.iter()
-            .find(|s| {
+            .filter(|s| {
                 s.app_id.as_ref().is_some_and(is_it)
                     || s.flatpaks.iter().any(|o| is_it(&o.reference.id))
                     || s.copies.iter().any(|c| is_it(&c.installed.reference.id))
             })
+            // Anybody can give a snap an ID.
+            .min_by_key(|s| s.is_snap())
             .or_else(|| all.iter().find(|s| s.provides.iter().any(is_it)))
     }
 
@@ -382,13 +405,15 @@ impl Catalogue {
     /// changes every round. The same day gives everyone the same one.
     ///
     /// `only` limits it to the packages it names, when it names any that are
-    /// on offer with a screenshot. What only Flatpak has is featured when it
+    /// on offer with a screenshot. What Zoi does not have is featured when it
     /// is named (`flatpak:org.gimp.GIMP`).
     #[must_use]
     pub fn featured(&self, day: u64, only: &[String]) -> Option<&Software> {
         let is_named = |s: &Software| {
             only.iter().any(|n| {
-                *n == s.name || *n == s.short_source() || *n == s.source
+                *n == s.source
+                    || (!s.is_snap()
+                        && (*n == s.name || *n == s.short_source()))
             })
         };
         let shown: Vec<_> = self
@@ -493,8 +518,9 @@ fn score(
     }
     // Of two that fit as well, the one Zoi has.
     total += match software.origin() {
-        Origin::Zoi => 1,
-        Origin::Flatpak => 0
+        Origin::Zoi => 2,
+        Origin::Flatpak => 1,
+        Origin::Snap => 0
     };
     Some(total)
 }

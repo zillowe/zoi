@@ -9,6 +9,7 @@ use zoi_core::utils::shell_quote;
 
 use crate::flatpak::{Installation, Offer, OnDisk, Order, Ref, same};
 use crate::form::Target;
+use crate::snap::{self, Snap};
 
 /// Where a picture is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -36,7 +37,9 @@ pub enum Origin {
     /// Zoi's registries.
     Zoi,
     /// Flatpak's remotes.
-    Flatpak
+    Flatpak,
+    /// Canonical's Snap Store.
+    Snap
 }
 
 impl Origin {
@@ -45,6 +48,8 @@ impl Origin {
     pub fn of(source: &str) -> Self {
         if source.starts_with(same::PREFIX) {
             Self::Flatpak
+        } else if source.starts_with(snap::PREFIX) {
+            Self::Snap
         } else {
             Self::Zoi
         }
@@ -253,7 +258,10 @@ pub struct Software {
     /// these.
     pub flatpaks: Vec<Offer>,
     /// The copies Flatpak installed, which are not among `installed`.
-    pub copies: Vec<OnDisk>
+    pub copies: Vec<OnDisk>,
+    /// The snap of it that is installed, or that the store has of an entry
+    /// that is nothing but a snap.
+    pub snap: Option<Box<Snap>>
 }
 
 impl Software {
@@ -296,6 +304,18 @@ impl Software {
         self.origin() == Origin::Flatpak
     }
 
+    /// Whether only the Snap Store has it.
+    #[must_use]
+    pub fn is_snap(&self) -> bool {
+        self.origin() == Origin::Snap
+    }
+
+    /// The snap of it that is installed.
+    #[must_use]
+    pub fn snap_here(&self) -> Option<&Snap> {
+        self.snap.as_deref().filter(|snap| snap.is_here())
+    }
+
     /// What Flatpak offers of it where it is not installed yet.
     pub fn free_offers(&self) -> impl Iterator<Item = &Offer> {
         self.flatpaks.iter().filter(|offer| {
@@ -316,14 +336,16 @@ impl Software {
                 .any(|one| one.installed.reference == *reference)
     }
 
-    /// Whether it is installed, by Zoi or by Flatpak.
+    /// Whether it is installed, by whichever of them.
     #[must_use]
     pub fn is_here(&self) -> bool {
-        self.is_installed() || !self.copies.is_empty()
+        self.is_installed()
+            || !self.copies.is_empty()
+            || self.snap_here().is_some()
     }
 
-    /// Whether it is, or can be, installed in `scope`, by whichever of the
-    /// two.
+    /// Whether it is, or can be, installed in `scope`, by whichever of them.
+    /// Snaps are always there for everyone.
     #[must_use]
     pub fn goes_to(&self, scope: Scope) -> bool {
         if self.is_here() {
@@ -332,28 +354,31 @@ impl Software {
                     .copies
                     .iter()
                     .any(|c| c.installed.installation.scope() == scope)
+                || (scope == Scope::System && self.snap_here().is_some())
         } else {
             self.allows(scope)
                 || self
                     .flatpaks
                     .iter()
                     .any(|offer| offer.installation.scope() == scope)
+                || (scope == Scope::System && self.snap.is_some())
         }
     }
 
-    /// What starts it: Zoi's copy, else Flatpak's.
+    /// What starts it: Zoi's copy, else Flatpak's, else the snap.
     #[must_use]
     pub fn starts(&self) -> Option<&Launch> {
         self.launch
             .as_ref()
             .or_else(|| self.copies.iter().find_map(|c| c.launch.as_ref()))
+            .or_else(|| self.snap.as_ref()?.launch())
     }
 
     /// The package as Zoi's documentation writes it (`main/btop`), or the ID
-    /// of what only Flatpak has.
+    /// of what only Flatpak has, or the name of a snap.
     #[must_use]
     pub fn short_source(&self) -> String {
-        if self.is_flatpak() {
+        if !self.is_from_zoi() {
             return self.name.clone();
         }
         let sub = self

@@ -1,0 +1,320 @@
+//! A made-up snapd: a socket in a temporary directory that answers as snapd
+//! does, as told, and notes what it was asked. It changes nothing.
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::snap::Place;
+
+/// How it answers a question.
+#[derive(Debug, Clone)]
+pub enum Reply {
+    /// With this.
+    Result(Value),
+    /// With this, in many small pieces.
+    Pieces(Value),
+    /// With a problem: its kind and its words.
+    Problem(&'static str, &'static str),
+    /// With exactly these bytes.
+    Raw(Vec<u8>),
+    /// With a body that never ends, as fast as it is read.
+    Endless,
+    /// With a body of which a byte comes now and then.
+    Dripping,
+    /// Not at all.
+    Silent
+}
+
+/// A made-up snapd. It is gone when this is dropped.
+pub struct Snapd {
+    /// Where its files are.
+    dir: TempDir,
+    /// The questions it was asked, as `/v2/find?q=krita`.
+    asked: Arc<Mutex<Vec<String>>>
+}
+
+/// What it says of itself, with `AppArmor` as Parlex's kernel has it if
+/// `apparmor`, else as with `SELinux`.
+#[must_use]
+pub fn system(version: &str, apparmor: bool) -> Value {
+    let mut parts = json!({
+        "confinement-options": ["classic", "devmode"],
+        "seccomp": ["kernel:allow", "bpf-argument-filtering"]
+    });
+    if apparmor && let Some(parts) = parts.as_object_mut() {
+        parts.insert(
+            "apparmor".to_string(),
+            json!([
+                "kernel:caps",
+                "kernel:dbus",
+                "kernel:domain",
+                "kernel:file",
+                "kernel:mount",
+                "kernel:namespaces",
+                "kernel:network_v8",
+                "kernel:ptrace",
+                "kernel:signal",
+                "parser:unsafe",
+                "support-level:partial",
+                "policy:default"
+            ])
+        );
+    }
+    json!({
+        "series": "16",
+        "version": version,
+        "on-classic": true,
+        "locations": {
+            "snap-mount-dir": "/nonexistent/snap",
+            "snap-bin-dir": "/nonexistent/snap/bin"
+        },
+        "confinement": "partial",
+        "sandbox-features": parts
+    })
+}
+
+/// Krita, as the store has it.
+#[must_use]
+pub fn krita() -> Value {
+    json!({
+        "id": "1", "name": "krita", "type": "app", "status": "available",
+        "title": "Krita", "summary": "Digital painting, creative freedom",
+        "description": "Krita is a *full-featured* painting studio.\n\n - \
+                        Brushes\n - Layers\n\n![x](https://example.org/x.png)",
+        "version": "5.3.1", "revision": "142", "confinement": "strict",
+        "grade": "stable", "license": "GPL-3.0",
+        "publisher": {
+            "id": "2", "username": "krita", "display-name": "Krita Foundation",
+            "validation": "verified"
+        },
+        "website": "https://krita.org",
+        "links": {"source": ["https://invent.kde.org/graphics/krita"]},
+        "common-ids": ["org.example.krita"],
+        "categories": [{"name": "art-and-design", "featured": true}],
+        "icon": "https://example.org/krita.png",
+        "media": [
+            {"type": "icon", "url": "https://example.org/krita.png"},
+            {"type": "screenshot", "url": "https://example.org/banner_1.png"},
+            {"type": "screenshot", "url": "https://example.org/1.png",
+             "width": 1280, "height": 720}
+        ],
+        "download-size": 181_000_000,
+        "something-new": {"that": ["nobody", "knows"]}
+    })
+}
+
+/// An editor without a sandbox, from somebody nobody checked.
+#[must_use]
+pub fn editor() -> Value {
+    json!({
+        "name": "swift-edit", "type": "app", "status": "available",
+        "title": "Swift Edit", "summary": "An editor for code",
+        "description": "", "version": "2.1", "confinement": "classic",
+        "license": "unset", "download-size": 64_000_000,
+        "publisher": {
+            "username": "ada", "display-name": "Ada", "validation": "unproven"
+        },
+        "categories": [{"name": "development"}],
+        "channels": {
+            "latest/edge": {"version": "3.0-dev", "confinement": "devmode"},
+            "latest/stable": {"version": "2.1", "confinement": "classic"},
+            "1.x/stable": {"version": "1.9", "confinement": "classic"}
+        },
+        "tracks": ["latest", "1.x"]
+    })
+}
+
+/// What is installed: a player, one that is turned off, and what those need.
+#[must_use]
+pub fn installed() -> Value {
+    json!([
+        {
+            "name": "tune-box", "type": "app", "status": "active",
+            "title": "Tune Box", "summary": "Play your music",
+            "description": "Play your music.", "version": "4.2",
+            "confinement": "strict", "devmode": false,
+            "license": "MIT", "tracking-channel": "latest/stable",
+            "installed-size": 92_000_000,
+            "publisher": {
+                "username": "tunes", "display-name": "The Tunes team",
+                "validation": "starred"
+            },
+            "apps": [
+                {"snap": "tune-box", "name": "helper", "daemon": "simple"},
+                {"snap": "tune-box", "name": "tune-box",
+                 "desktop-file": "/nonexistent/tune-box_tune-box.desktop"}
+            ]
+        },
+        {
+            "name": "old-tool", "type": "app", "status": "installed",
+            "summary": "An old tool", "description": "", "version": "0.1",
+            "confinement": "strict", "devmode": true
+        },
+        {
+            "name": "core24", "type": "base", "status": "active",
+            "summary": "Runtime environment", "description": "",
+            "version": "20261201", "confinement": "strict"
+        }
+    ])
+}
+
+/// What it answers when everything is well: `path` is what it was asked.
+#[must_use]
+pub fn well(path: &str) -> Reply {
+    Reply::Result(match path {
+        "/v2/system-info" => system("2.78", false),
+        "/v2/snaps" => installed(),
+        "/v2/changes?select=in-progress" => json!([]),
+        "/v2/find?name=swift-edit" => json!([editor()]),
+        "/v2/find?name=krita" => json!([krita()]),
+        path if path.starts_with("/v2/find?q=") => json!([krita(), editor()]),
+        _ => return Reply::Problem("", "not found")
+    })
+}
+
+/// The head of an answer whose body is in pieces.
+const IN_PIECES: &str = "HTTP/1.1 200 OK\r\nContent-Type: \
+                         application/json\r\nTransfer-Encoding: \
+                         chunked\r\n\r\n";
+
+/// Sends `body` as an answer with `status`.
+fn send(stream: &mut UnixStream, status: u16, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} OK\r\nContent-Type: \
+         application/json\r\nContent-Length: {}\r\nConnection: \
+         close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// Sends `piece` as one of an answer in pieces; whether it went out.
+fn send_piece(stream: &mut UnixStream, piece: &[u8]) -> bool {
+    let mut out = format!("{:x}\r\n", piece.len()).into_bytes();
+    out.extend_from_slice(piece);
+    out.extend_from_slice(b"\r\n");
+    stream.write_all(&out).is_ok()
+}
+
+/// Answers with `reply`, until the other side hangs up.
+fn answer(stream: &mut UnixStream, reply: Reply) {
+    let envelope = |result: &Value| {
+        json!({
+            "type": "sync", "status-code": 200, "status": "OK",
+            "result": result
+        })
+        .to_string()
+    };
+    match reply {
+        Reply::Result(result) => send(stream, 200, &envelope(&result)),
+        Reply::Pieces(result) => {
+            let _ = stream.write_all(IN_PIECES.as_bytes());
+            for piece in envelope(&result).as_bytes().chunks(7) {
+                send_piece(stream, piece);
+            }
+            send_piece(stream, b"");
+        }
+        Reply::Problem(kind, words) => {
+            let body = json!({
+                "type": "error", "status-code": 400, "status": "Bad Request",
+                "result": {"message": words, "kind": kind}
+            });
+            send(stream, 400, &body.to_string());
+        }
+        Reply::Raw(bytes) => {
+            let _ = stream.write_all(&bytes);
+        }
+        Reply::Endless => {
+            let _ = stream.write_all(IN_PIECES.as_bytes());
+            let piece = vec![b' '; 64 * 1024];
+            while send_piece(stream, &piece) {}
+        }
+        Reply::Dripping => {
+            let _ = stream.write_all(IN_PIECES.as_bytes());
+            while send_piece(stream, b" ") {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Reply::Silent => {
+            // Until the other side has had enough.
+            let mut rest = String::new();
+            let _ = BufReader::new(stream).read_line(&mut rest);
+        }
+    }
+}
+
+/// Reads a question; its path.
+fn question(stream: &UnixStream) -> Option<String> {
+    let mut lines = BufReader::new(stream).lines();
+    let first = lines.next()?.ok()?;
+    for line in lines {
+        if line.ok()?.is_empty() {
+            break;
+        }
+    }
+    first.split(' ').nth(1).map(ToString::to_string)
+}
+
+impl Snapd {
+    /// One that answers what `replies` says to each question.
+    ///
+    /// # Panics
+    ///
+    /// Panics when there can be no socket.
+    #[must_use]
+    pub fn new(
+        replies: impl Fn(&str) -> Reply + Send + Sync + 'static
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("a directory");
+        let listener =
+            UnixListener::bind(dir.path().join("socket")).expect("a socket");
+        let asked = Arc::<Mutex<Vec<String>>>::default();
+        let (notes, replies) = (Arc::clone(&asked), Arc::new(replies));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (notes, replies) =
+                    (Arc::clone(&notes), Arc::clone(&replies));
+                std::thread::spawn(move || {
+                    let Some(path) = question(&stream) else {
+                        return;
+                    };
+                    let reply = replies(&path);
+                    notes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(path);
+                    answer(&mut stream, reply);
+                });
+            }
+        });
+        Self { dir, asked }
+    }
+
+    /// Where it is. It is given three seconds for everything.
+    #[must_use]
+    pub fn place(&self) -> Place {
+        let patience = Duration::from_secs(3);
+        Place {
+            socket: self.dir.path().join("socket"),
+            programs: vec![self.dir.path().join("snapd")],
+            changes: self.dir.path().join("sequence"),
+            rules: self.dir.path().join("abi-5.0"),
+            soon: patience,
+            later: patience
+        }
+    }
+
+    /// What it was asked, in order.
+    #[must_use]
+    pub fn asked(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
