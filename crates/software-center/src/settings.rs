@@ -46,6 +46,9 @@ pub struct Settings {
     pub scope: Scope,
     /// Whose software is chosen first when both have it.
     pub prefers: Prefers,
+    /// Whether what is searched for is also sent to the Snap Store, where
+    /// there is snapd.
+    pub snaps: bool,
     /// Whether it was offered to have the terminal find the commands that
     /// are installed for the user.
     pub told_of_terminal: bool
@@ -57,6 +60,7 @@ impl Default for Settings {
             appearance: Appearance::Desktop,
             scope: Scope::User,
             prefers: Prefers::Zoi,
+            snaps: true,
             told_of_terminal: false
         }
     }
@@ -96,6 +100,7 @@ mod tests {
             appearance: Appearance::Light,
             scope: Scope::System,
             prefers: Prefers::Flatpak,
+            snaps: false,
             told_of_terminal: true
         };
         settings.save(&path).expect("saved");

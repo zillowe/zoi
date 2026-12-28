@@ -3,13 +3,17 @@
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::snap::Place;
+use crate::app::SoftwareCenter;
+use crate::model::Launch;
+use crate::pages::snap::Search;
+use crate::snap::{Found, Known, Place, Sandbox, Snap, System, answers};
 
 /// How it answers a question.
 #[derive(Debug, Clone)]
@@ -161,6 +165,36 @@ pub fn installed() -> Value {
             "version": "20261201", "confinement": "strict"
         }
     ])
+}
+
+/// The snaps in `list`, below a directory that is not there if `here`.
+fn snaps(list: Value, here: bool) -> Vec<Snap> {
+    let mounts = here.then(|| Path::new("/nonexistent/snap"));
+    answers::snaps(list, mounts).unwrap_or_default()
+}
+
+/// What is known where it is well, with this sandbox.
+#[must_use]
+pub fn known(sandbox: Sandbox) -> Known {
+    let mut snaps = snaps(installed(), true);
+    if let Some(here) = snaps.first_mut().and_then(|s| s.here.as_mut()) {
+        here.launch =
+            Some(Launch::Entry("tune-box_tune-box.desktop".to_string()));
+    }
+    Known {
+        found: Found::Ready(System {
+            version: "2.78".to_string(),
+            sandbox
+        }),
+        snaps,
+        ..Known::default()
+    }
+}
+
+/// Has the store find Krita and the editor for what `center` searches for.
+pub fn find(center: &mut SoftwareCenter) {
+    center.snaps.search = Some(Search::new(center.query.clone()));
+    center.learn_store(Ok(snaps(json!([krita(), editor()]), false)));
 }
 
 /// What it answers when everything is well: `path` is what it was asked.

@@ -169,6 +169,27 @@ place, runtime and SDK. Where *flatpak* refuses something because of parental
 controls, a list of what is allowed, or a source that wants a login, which the
 window does not offer, the window says so in words.
 
+Since Zoi 1.43.0 it also shows, on Linux, the snaps of Canonical's Snap Store,
+where *snapd* 2.60 or newer runs. It asks *snapd* over */run/snapd.socket*, and
+does not need the *snap*(8) command. Installed snaps are among the other
+software. The store has no list that could be kept on the computer, so what is
+searched for is sent to it: 0.6 seconds after the last key, from two characters
+on, and not when the lists are limited to Zoi or Flatpak. What it finds is below
+everything else, under *From the Snap Store*. *Search the Snap Store too* under
+Snap in Sources turns that off. The name of a snap is also sent when its page is
+opened. A snap with
+the same application ID as something from Zoi or Flatpak is on the page of that,
+which keeps its own words and pictures. One with several applications in it has a
+page of its own.
+
+The Snap tab in Sources says whether snaps can be used, and what to do when
+*snapd* is missing, turned off, too old or still being set up. It also says what
+the sandbox of snaps is worth on this computer. Without a complete *AppArmor*,
+such as on systems with *SELinux*, a snap can read the user's files even when
+the store calls it strict. When it is not clear, the window says that too. A
+_classic_ snap has no sandbox anywhere, and one for _devmode_ is meant for
+testing.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.
@@ -357,11 +378,13 @@ _LINK_::
 /usr/share/zoi-software-center/config.yaml::
   The distribution's set-up: the window's name and logo, the featured
   applications and the rows of the front page. The first one found is used,
-  and every setting is optional.
+  and every setting is optional. Since Zoi 1.43.0 an installed snap can be
+  featured as _snap:NAME_.
 
 ~/.config/zoi-software-center/settings.json::
   The window's own settings, such as its theme: `desktop`, `light`, `dark` or
-  `night` (pure black) as `appearance`.
+  `night` (pure black) as `appearance`. Since Zoi 1.43.0, `snaps` is `false`
+  when the Snap Store is not searched (default: `true`).
 
 ~/.cache/zoi-software-center::
   Downloaded icons and screenshots, what Flatpak's remotes offer, and the updates that were told of.
@@ -378,4 +401,5 @@ See what can be updated::
 
 == See also
 
-*zoi*(1), *zoi-lua*(5), *zoid*(8), *flatpak*(1)
+*zoi*(1), *zoi-lua*(5), *zoid*(8), *flatpak*(1),
+*snap*(8)

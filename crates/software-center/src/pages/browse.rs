@@ -15,8 +15,7 @@ use crate::app::{Load, PAGE, SoftwareCenter, View};
 use crate::catalogue::{Filter, List, Order, Origin};
 use crate::look::{Holder, Holders};
 use crate::model::{Kind, Software};
-use crate::pages::flatpak::remote_of;
-use crate::pages::{empty, loading, page_title, sources};
+use crate::pages::{empty, from_of, loading, page_title, sources};
 use crate::theme;
 use crate::widgets::{
     Look, button, column, grid, heading, icon, link, list, pill, pills, row,
@@ -51,12 +50,23 @@ pub fn scope_tag(name: IconName, label: impl Into<SharedString>) -> AnyElement {
 
 impl SoftwareCenter {
     /// A row of a list.
-    fn software_row(
+    pub(super) fn software_row(
         &self,
         software: &Software,
         cx: &mut Context<Self>
     ) -> AnyElement {
+        self.row_to(software, &software.source, cx)
+    }
+
+    /// A row of a list for `software` that leads to the page of `target`.
+    pub(super) fn row_to(
+        &self,
+        software: &Software,
+        target: &str,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let source = software.source.clone();
+        let target = target.to_string();
         let (place, label) = place_of(software);
         let ticked = self.chosen.as_ref().map(|c| c.contains(&source));
         let picked = source.clone();
@@ -137,15 +147,15 @@ impl SoftwareCenter {
             .when(software.orphan, |r| {
                 r.child(scope_tag(IconName::Unlink, "From no source"))
             })
-            .when(software.is_flatpak(), |r| {
-                r.child(scope_tag(IconName::Blocks, remote_of(software)))
-            })
+            .children(
+                from_of(software).map(|(name, from)| scope_tag(name, from))
+            )
             .child(scope_tag(place, label))
             // While some are chosen, only that is done here.
             .when(ticked.is_none(), |r| {
                 r.child(self.state_button(software, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.go(View::Details(source.clone()), cx);
+                        this.go(View::Details(target.clone()), cx);
                     }))
             })
             .test_support()
@@ -164,6 +174,8 @@ impl SoftwareCenter {
             move |this, _: &bool, _, cx| {
                 this.filter = filter;
                 this.shown = PAGE;
+                // It may be limited to what the store is not asked for.
+                this.look_in_store(cx);
                 cx.notify();
             }
         ))
@@ -204,35 +216,32 @@ impl SoftwareCenter {
         ]
     }
 
-    /// The choice of where software is from, once Flatpak has any.
+    /// The choice of where software is from, once others than Zoi have any.
     fn render_origins(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.catalogue.ready()?.has_flatpaks() {
+        let has_flatpaks = self.catalogue.ready()?.has_flatpaks();
+        let has_snaps = self.offers_snaps();
+        if !has_flatpaks && !has_snaps {
             return None;
         }
         let of = |from| Filter {
             from,
             ..self.filter
         };
-        Some(
-            row()
-                .mb(px(16.))
-                .child(pills([
-                    self.filter_pill("from-all", "Every source", of(None), cx),
-                    self.filter_pill(
-                        "from-zoi",
-                        "Zoi",
-                        of(Some(Origin::Zoi)),
-                        cx
-                    ),
-                    self.filter_pill(
-                        "from-flatpak",
-                        "Flatpak",
-                        of(Some(Origin::Flatpak)),
-                        cx
-                    )
-                ]))
-                .into_any_element()
-        )
+        let all = [
+            ("from-all", "Every source", None, true),
+            ("from-zoi", "Zoi", Some(Origin::Zoi), true),
+            (
+                "from-flatpak",
+                "Flatpak",
+                Some(Origin::Flatpak),
+                has_flatpaks
+            ),
+            ("from-snap", "Snap", Some(Origin::Snap), has_snaps)
+        ]
+        .into_iter()
+        .filter(|(.., is_there)| *is_there)
+        .map(|(id, label, from, _)| self.filter_pill(id, label, of(from), cx));
+        Some(row().mb(px(16.)).child(pills(all)).into_any_element())
     }
 
     /// The choices above a list.
@@ -314,6 +323,7 @@ impl SoftwareCenter {
             order
         });
         let count = found.len();
+        let in_store = self.found_in_store(&found);
         found.truncate(self.shown);
 
         let counted = |what: &str| match count {
@@ -342,13 +352,20 @@ impl SoftwareCenter {
         let content = if nothing {
             match &self.view {
                 // What is found below takes its place.
-                View::Search if self.looked().is_some() => {
+                View::Search
+                    if self.looked().is_some() || self.is_only_store() =>
+                {
                     div().into_any_element()
                 }
                 View::Search => column()
                     .child(empty(
                         IconName::Search,
-                        "Nothing found",
+                        // The store has a part of its own below.
+                        if self.snaps.search.is_some() {
+                            "Your other sources have nothing"
+                        } else {
+                            "Nothing found"
+                        },
                         "Try fewer or other words, or look in Everything. A \
                          package can also have another name than its command.",
                         Some(self.look_button(cx))
@@ -407,6 +424,7 @@ impl SoftwareCenter {
                 )
             })
             .children(self.render_within(nothing, cx))
+            .children(self.render_store(&in_store, cx))
             .into_any_element()
     }
 

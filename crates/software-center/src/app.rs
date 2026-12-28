@@ -44,6 +44,7 @@ use crate::opening::{self, APPSTREAM, Opening};
 use crate::pages::flatpak::rights::addition;
 use crate::pages::review::listed;
 use crate::pages::settings::set_up_terminal;
+use crate::pages::snap::Snaps;
 use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
 use crate::plan::Planned;
@@ -53,7 +54,7 @@ use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
 use crate::upkeep::{self, Place, Upkeep};
 use crate::zoi::{self, Knowledge, Offered, Source};
-use crate::{rights, theme, timer};
+use crate::{rights, snap, theme, timer};
 
 /// How much of a long list is shown at first, and added at a time.
 pub const PAGE: usize = 60;
@@ -467,6 +468,8 @@ pub struct SoftwareCenter {
     pub flatpak: Arc<Known>,
     /// Whether Flatpak has been looked at.
     flatpak_read: bool,
+    /// What is known of snaps.
+    pub snaps: Snaps,
     /// Where it comes from.
     pub sources: Vec<Source>,
     /// The extensions of Zoi on offer.
@@ -656,6 +659,7 @@ impl SoftwareCenter {
             own: Arc::default(),
             flatpak: Arc::default(),
             flatpak_read: false,
+            snaps: Snaps::new(live),
             sources: Vec::new(),
             extensions: Vec::new(),
             updates: Load::Loading,
@@ -812,22 +816,32 @@ impl SoftwareCenter {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(WATCH).await;
-                let Ok(flatpak) =
-                    this.update(cx, |this, _| Arc::clone(&this.flatpak))
-                else {
+                let Ok((flatpak, snaps)) = this.update(cx, |this, _| {
+                    (Arc::clone(&this.flatpak), this.snaps.watched())
+                }) else {
                     return;
                 };
-                let (now, is_old) = cx
+                let (now, is_old, snaps_are_old) = cx
                     .background_spawn(async move {
-                        (zoi::last_changes(), flatpak.is_old())
+                        let snaps_are_old = snaps
+                            .is_some_and(|(place, mark)| place.mark() != mark);
+                        (zoi::last_changes(), flatpak.is_old(), snaps_are_old)
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     // After a job of its own it reads everything anyway.
-                    if this.jobs.is_empty() && this.seen != now {
+                    if !this.jobs.is_empty() {
+                        return;
+                    }
+                    if this.seen != now {
                         this.reload(cx);
-                    } else if this.jobs.is_empty() && is_old {
+                        return;
+                    }
+                    if is_old {
                         this.look_at_flatpak(cx);
+                    }
+                    if snaps_are_old {
+                        this.look_at_snaps(cx);
                     }
                 });
                 if alive.is_err() {
@@ -882,6 +896,7 @@ impl SoftwareCenter {
         self.look_for_zoi(cx);
         self.look_after(cx);
         self.look_at_flatpak(cx);
+        self.look_at_snaps(cx);
         let cache = self.options.cache.clone();
         cx.spawn(async move |this, cx| {
             let (read, personal, reads) = cx
@@ -1073,7 +1088,8 @@ impl SoftwareCenter {
         }
     }
 
-    /// Makes one catalogue of what Zoi and Flatpak have.
+    /// Makes one catalogue of what Zoi and Flatpak have, and of the snaps
+    /// that are installed.
     pub(crate) fn list_all(&mut self) {
         let own = self.own.to_vec();
         let software = match &self.brought {
@@ -1082,6 +1098,7 @@ impl SoftwareCenter {
             }
             None => same::merge(own, &self.flatpak)
         };
+        let software = snap::merge(software, self.snaps.installed());
         let catalogue = Catalogue::new(software);
         let found = self
             .wanted
@@ -1112,11 +1129,15 @@ impl SoftwareCenter {
             }
         }
         self.catalogue = Load::Ready(catalogue);
+        self.join_store();
     }
 
-    /// The software `source` names.
+    /// The software `source` names, also a snap that was found in the store.
     pub fn software(&self, source: &str) -> Option<&Software> {
-        self.catalogue.ready()?.get(source)
+        self.catalogue
+            .ready()?
+            .get(source)
+            .or_else(|| self.snaps.seen(source))
     }
 
     /// Whether `part` is `source`, or a sub-package of it that is not listed
@@ -1223,6 +1244,8 @@ impl SoftwareCenter {
         self.look_at_data(cx);
         self.look_inside(cx);
         self.look_after(cx);
+        self.look_at_snap(cx);
+        self.look_in_store(cx);
         cx.notify();
     }
 
@@ -1322,6 +1345,7 @@ impl SoftwareCenter {
             }
             (true, _) => {}
         }
+        self.look_in_store(cx);
         cx.notify();
     }
 

@@ -518,7 +518,7 @@ impl Told {
 
 /// The snaps in the list `told`; the pictures of installed ones are below
 /// `mounts`.
-pub(super) fn snaps(
+pub(crate) fn snaps(
     told: Value,
     mounts: Option<&Path>
 ) -> serde_json::Result<Vec<Snap>> {

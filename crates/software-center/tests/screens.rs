@@ -862,6 +862,8 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     });
     #[cfg(target_os = "linux")]
     run_flatpak(&mut shots);
+    #[cfg(target_os = "linux")]
+    run_snap(&mut shots);
 }
 
 /// Renders what is about Flatpak.
@@ -1314,6 +1316,81 @@ fn run_flatpak(shots: &mut Shots) {
             &[],
             true
         );
+    }
+}
+
+/// Renders what is about snaps.
+#[cfg(target_os = "linux")]
+fn run_snap(shots: &mut Shots) {
+    use zoi_software_center::snap::{Found, Known, Sandbox};
+    use zoi_software_center::testing::snapd;
+
+    let wide = 1180.;
+    let search = |c: &mut SoftwareCenter,
+                  window: &mut Window,
+                  cx: &mut Context<SoftwareCenter>,
+                  words: &'static str| {
+        c.learn_snaps(snapd::known(Sandbox::Little));
+        c.search.update(cx, |search, cx| {
+            search.set_value(words, window, cx);
+        });
+        c.query = words.to_string();
+        c.go(View::Search, cx);
+        snapd::find(c);
+    };
+    shots.shot("05c-search-snap", wide, move |c, window, cx| {
+        search(c, window, cx, "edit");
+    });
+    shots.shot("05d-search-only-snap", wide, move |c, window, cx| {
+        search(c, window, cx, "paint nothing");
+    });
+    shots.shot("05e-search-snap-offline", wide, move |c, window, cx| {
+        search(c, window, cx, "edit");
+        c.learn_store(Err(zoi_software_center::snap::Trouble::Offline));
+    });
+    for (name, source, sandbox) in [
+        ("02q-details-snap-classic", "snap:swift-edit", Sandbox::Full),
+        ("02r-details-snap-here", "snap:tune-box", Sandbox::Nearly),
+        ("02s-details-snap-selinux", "snap:tune-box", Sandbox::Little),
+        (
+            "02t-details-snap-too",
+            "#zoidberg@main/krita",
+            Sandbox::Little
+        )
+    ] {
+        shots.shot_after(
+            name,
+            wide,
+            move |c, window, cx| {
+                search(c, window, cx, "edit");
+                c.learn_snaps(snapd::known(sandbox));
+                c.go(View::Details(source.to_string()), cx);
+            },
+            &[],
+            true
+        );
+    }
+    shots.shot("06c-installed-snap", wide, |c, window, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Little));
+        c.go_top(View::Installed, window, cx);
+    });
+    let states = [
+        ("09m-sources-snap", snapd::known(Sandbox::Little)),
+        ("09n-sources-snap-apparmor", snapd::known(Sandbox::Nearly)),
+        ("09o-sources-no-snap", Known::default()),
+        (
+            "09p-sources-snap-off",
+            Known {
+                found: Found::Off,
+                ..Known::default()
+            }
+        )
+    ];
+    for (name, known) in states {
+        shots.shot(name, wide, move |c, window, cx| {
+            c.learn_snaps(known.clone());
+            c.go_top(View::Sources(sources::Tab::Snap), window, cx);
+        });
     }
 }
 

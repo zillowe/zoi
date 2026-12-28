@@ -1,5 +1,6 @@
 //! Where software comes from, and what is trusted: a tab for the registries,
-//! one for the keys, one for Zoi's extensions, and one for Flatpak.
+//! one for the keys, one for Zoi's extensions, one for Flatpak, and one for
+//! snaps.
 
 use std::path::Path;
 
@@ -26,7 +27,7 @@ use crate::widgets::{
     Look, button, column, heading, link, list, panel, row, text, well
 };
 use crate::zoi::Source;
-use crate::{flatpak, theme};
+use crate::{flatpak, snap, theme};
 
 /// The tabs of the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,16 +40,19 @@ pub enum Tab {
     /// Extensions of Zoi.
     Extensions,
     /// Where Flatpak gets applications from.
-    Flatpak
+    Flatpak,
+    /// Canonical's Snap Store.
+    Snap
 }
 
 impl Tab {
     /// Every tab with its name, in the order they are shown.
-    pub const ALL: [(Self, &'static str); 4] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::Registries, "Registries"),
         (Self::Keys, "Keys"),
         (Self::Extensions, "Extensions"),
-        (Self::Flatpak, "Flatpak")
+        (Self::Flatpak, "Flatpak"),
+        (Self::Snap, "Snap")
     ];
 }
 
@@ -651,6 +655,7 @@ impl SoftwareCenter {
         };
         match tab {
             Tab::Registries => {}
+            Tab::Snap => return title.into_any_element(),
             Tab::Flatpak => {
                 return title
                     .children(self.remote_buttons(cx))
@@ -704,11 +709,15 @@ impl SoftwareCenter {
         if !flatpak::SUPPORTED {
             all.retain(|(tab, _)| *tab != Tab::Flatpak);
         }
+        if !snap::SUPPORTED {
+            all.retain(|(tab, _)| *tab != Tab::Snap);
+        }
         let content = match tab {
             Tab::Registries => self.render_registries(cx),
             Tab::Keys => self.render_keys(cx),
             Tab::Extensions => self.render_extensions(cx),
-            Tab::Flatpak => self.render_remotes(cx)
+            Tab::Flatpak => self.render_remotes(cx),
+            Tab::Snap => self.render_snaps(cx)
         };
         column()
             .child(self.sources_title(tab, cx))

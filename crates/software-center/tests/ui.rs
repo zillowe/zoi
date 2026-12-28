@@ -4,6 +4,9 @@
 #[cfg(target_os = "linux")]
 #[path = "ui/flatpaks.rs"]
 mod flatpaks;
+#[cfg(target_os = "linux")]
+#[path = "ui/snaps.rs"]
+mod snaps;
 
 use anyhow::anyhow;
 use gpui_kit::base::Root;

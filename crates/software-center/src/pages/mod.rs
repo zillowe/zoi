@@ -13,6 +13,7 @@ pub mod manual;
 pub mod review;
 pub mod settings;
 pub mod setup;
+pub mod snap;
 pub mod sources;
 pub mod system;
 pub mod terminal;
@@ -35,7 +36,7 @@ use zoi_core::progress::Phase;
 
 use crate::app::{Closing, Load, SoftwareCenter, View};
 use crate::form::Target;
-use crate::model::{Kind, Software};
+use crate::model::{Kind, Origin, Software};
 use crate::pages::flatpak::remote_of;
 use crate::theme;
 use crate::widgets::{
@@ -608,6 +609,10 @@ impl SoftwareCenter {
                     .into_any_element()
             };
         }
+        // Snaps are only shown for now.
+        if software.is_snap() {
+            return div().into_any_element();
+        }
         button(id, "Get", Look::Get)
             .aria_label(format!("Get {}", software.title))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -679,16 +684,10 @@ impl SoftwareCenter {
                                 .min_w_0()
                                 .truncate()
                             )
-                            .when(software.is_flatpak(), |r| {
-                                r.child(
-                                    text(
-                                        remote_of(software),
-                                        12.5,
-                                        theme::muted_foreground()
-                                    )
+                            .children(from_of(software).map(|(_, from)| {
+                                text(from, 12.5, theme::muted_foreground())
                                     .flex_shrink_0()
-                                )
-                            })
+                            }))
                     )
                     .child(
                         text(
@@ -707,6 +706,23 @@ impl SoftwareCenter {
             }))
             .test_support()
             .into_any_element()
+    }
+}
+
+/// Where `software` is from, with an icon, when it is not from Zoi.
+fn from_of(software: &Software) -> Option<(IconName, String)> {
+    match software.origin() {
+        Origin::Zoi => None,
+        Origin::Flatpak => Some((IconName::Blocks, remote_of(software))),
+        Origin::Snap => {
+            let snap = software.snap.as_ref();
+            // Only one from a file has no publisher.
+            let from = match snap.and_then(|s| s.publisher.as_ref()) {
+                Some(_) => "Snap Store",
+                None => "Snap file"
+            };
+            Some((IconName::Package, from.to_string()))
+        }
     }
 }
 

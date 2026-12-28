@@ -26,6 +26,7 @@ use napled::prelude::Button;
 use zoi_core::types::Scope;
 
 pub(super) use self::leftovers::{group, whose};
+pub(super) use self::remotes::{Missing, install_command};
 use self::versions::with_branch;
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::flatpak::permissions::Sandbox;

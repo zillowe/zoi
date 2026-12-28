@@ -15,15 +15,16 @@ use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
 use crate::app::{Dialog, SoftwareCenter, View};
-use crate::model::{Action, Kind, Purpose, Software, Task};
+use crate::model::{Action, Kind, Origin, Purpose, Software, Task};
 use crate::pages::flatpak::{flatpak_facts, flatpak_origin};
+use crate::pages::snap::{snap_facts, snap_origin};
 use crate::pages::terminal::Topic;
 use crate::pages::{empty, loading};
-use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, icon, link, panel, row, size, terminal_note,
     text
 };
+use crate::{snap, theme};
 
 /// How tall the screenshots are.
 const SHOTS: f32 = 290.;
@@ -78,6 +79,9 @@ impl SoftwareCenter {
                 .size(Size::Lg)
                 .disabled(true)
                 .into_any_element();
+        }
+        if software.is_snap() {
+            return Self::snap_actions(software, cx);
         }
         let Some(copy) = software.installed.first() else {
             return if software.copies.is_empty() {
@@ -190,6 +194,8 @@ impl SoftwareCenter {
     ) -> AnyElement {
         let (mark, color, from) = if software.is_flatpak() {
             flatpak_origin(software)
+        } else if software.is_snap() {
+            snap_origin(software)
         } else if software.orphan {
             (
                 IconName::Unlink,
@@ -387,6 +393,7 @@ impl SoftwareCenter {
         facts.extend(
             flatpak_facts(software)
                 .into_iter()
+                .chain(snap_facts(software))
                 .map(|(label, value)| Self::fact(label, plain(value)))
         );
         if let Some(bytes) = software.download_size {
@@ -396,10 +403,10 @@ impl SoftwareCenter {
             facts.push(Self::fact("Size on disk", plain(size(bytes))));
         }
         facts.push(Self::fact("License", plain(license(&software.license))));
-        let named = if software.is_flatpak() {
-            "App ID"
-        } else {
-            "Package"
+        let named = match software.origin() {
+            Origin::Zoi => "Package",
+            Origin::Flatpak => "App ID",
+            Origin::Snap => "Snap"
         };
         facts.push(Self::fact(named, plain(software.short_source())));
         if let Some(url) = software.website.clone() {
@@ -509,6 +516,9 @@ impl SoftwareCenter {
             return loading("Reading what is on offer…");
         }
         let Some(software) = self.software(source).cloned() else {
+            if let Some(name) = snap::name_in(source) {
+                return self.render_unknown_snap(name);
+            }
             return empty(
                 IconName::Package,
                 "No longer on offer",
@@ -594,6 +604,7 @@ impl SoftwareCenter {
                     .child(facts)
             )
             .children(self.render_flatpaks(&software, cx))
+            .children(self.render_snap(&software, cx))
             .children(self.render_add_ons(&software, cx))
             .children(self.render_installed(&software, cx))
             .into_any_element()
