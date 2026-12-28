@@ -257,7 +257,9 @@ impl Installer {
     }
 
     /// The size and compression of zram.
-    fn zram_fields(&self) -> AnyElement {
+    fn zram_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let memory =
+            zoios_installer::config::hibernation_gib(self.facts.memory_kib);
         column()
             .mt(px(12.))
             .w(px(560.))
@@ -273,6 +275,25 @@ impl Installer {
                         "Compression",
                         self.select_field("zram-algorithm")
                     )))
+            )
+            .child(
+                row().child(
+                    button(
+                        "zram-as-ram",
+                        format!("As large as the RAM ({memory} GiB)")
+                    )
+                    .on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.set_value(
+                                "zram-size",
+                                &memory.to_string(),
+                                window,
+                                cx
+                            );
+                            cx.notify();
+                        }
+                    ))
+                )
             )
             .child(hint(
                 "The size is how much memory it can take in; compressed, that \
@@ -446,6 +467,13 @@ impl Installer {
                                     )
                                 ),
                                 (
+                                    Swap::ZramAndFile,
+                                    choice(
+                                        "zram and a swap file",
+                                        "The file is used once zram is full."
+                                    )
+                                ),
+                                (
                                     Swap::None,
                                     choice("No swap", "Nothing is set up.")
                                 ),
@@ -466,7 +494,7 @@ impl Installer {
                         )
                         .mt(px(18.))
                     )
-                    .when(swap == Swap::Zram, |c| c.child(self.zram_fields()))
+                    .when(swap.has_zram(), |c| c.child(self.zram_fields(cx)))
                     .when(swap != Swap::None, |c| {
                         c.child(
                             div().mt(px(14.)).w(px(560.)).child(
@@ -487,7 +515,7 @@ impl Installer {
                             )
                         )
                     })
-                    .when(swap == Swap::File || hibernate, |c| {
+                    .when(draft.config.has_swap_file(), |c| {
                         c.child(
                             column()
                                 .mt(px(12.))
@@ -1019,7 +1047,7 @@ impl Installer {
                     draft.config.swap_size_gib = None;
                 }
                 let mut zram = draft.config.zram.unwrap_or_default();
-                if draft.config.swap == Swap::Zram {
+                if draft.config.swap.has_zram() {
                     zram.size_gib = match zram_size.trim() {
                         "" => None,
                         typed => Some(

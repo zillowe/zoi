@@ -889,7 +889,14 @@ impl Installer {
         if let Some(first) = errors.first() {
             return Err(format!("Fix these first: {first}"));
         }
-        draft.config.disk = Some(DiskConfig::Manual(layout));
+        let disk = DiskConfig::Manual(layout);
+        if disk
+            .root_filesystem()
+            .is_some_and(|f| f != Filesystem::Btrfs)
+        {
+            draft.config.btrfs_scrub = None;
+        }
+        draft.config.disk = Some(disk);
         Ok(())
     }
 }

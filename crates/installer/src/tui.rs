@@ -626,6 +626,63 @@ fn countdown(screen: &mut Screen, what: &str, seconds: u64) -> Result<bool> {
     }
 }
 
+/// Asks how large zram is, now `current`, on a machine with `memory` GiB of
+/// RAM. `Some(None)` is the default, and `None` when left.
+#[allow(clippy::option_option)]
+fn ask_zram_size(
+    screen: &mut Screen,
+    current: Option<u64>,
+    memory: u64
+) -> Result<Option<Option<u64>>> {
+    let options = [
+        "Half the RAM, up to 8 GiB".to_string(),
+        format!("As large as the RAM ({memory} GiB)"),
+        "Another size".to_string()
+    ];
+    let index = match current {
+        None => 0,
+        Some(gib) if gib == memory => 1,
+        Some(_) => 2
+    };
+    let chosen = select(
+        screen,
+        "zram size",
+        &format!(
+            "This computer has {memory} GiB of RAM. The size is how much \
+             memory zram can take in; compressed, that uses about a third of \
+             it."
+        ),
+        &options,
+        index
+    )?;
+    match chosen {
+        None => return Ok(None),
+        Some(0) => return Ok(Some(None)),
+        Some(1) => return Ok(Some(Some(memory))),
+        Some(_) => {}
+    }
+    let Some(size) = input(
+        screen,
+        "zram size (GiB)",
+        &format!("This computer has {memory} GiB of RAM."),
+        &current.unwrap_or(memory).to_string(),
+        false
+    )?
+    else {
+        return Ok(None);
+    };
+    let size = size.trim();
+    if let Some(gib) = size.parse().ok().filter(|g| *g > 0) {
+        return Ok(Some(Some(gib)));
+    }
+    message(
+        screen,
+        "zram size",
+        &format!("'{size}' is not a size of 1 GiB or more.")
+    )?;
+    Ok(None)
+}
+
 /// Asks a yes/no question; Esc is no.
 fn confirm(screen: &mut Screen, question: &str) -> Result<bool> {
     let options = ["No".to_string(), "Yes".to_string()];
@@ -1476,7 +1533,12 @@ impl Guided<'_> {
                 match c.swap_size_gib.filter(|_| c.has_swap_file()) {
                     _ if c.hibernate => format!(
                         "{}swap file, {} GiB, to hibernate",
-                        if c.swap == Swap::Zram { "zram, " } else { "" },
+                        if c.swap.has_zram() { "zram, " } else { "" },
+                        c.swap_file_gib(hardware::memory_kib()).unwrap_or(1)
+                    ),
+                    _ if c.swap == Swap::ZramAndFile => format!(
+                        "zram ({}), and a swap file, {} GiB",
+                        c.zram.unwrap_or_default().label(),
                         c.swap_file_gib(hardware::memory_kib()).unwrap_or(1)
                     ),
                     Some(gib) => format!("swap file, {gib} GiB"),
@@ -1798,9 +1860,12 @@ impl Guided<'_> {
                 }
             }
             Item::Swap => {
-                let kinds = [Swap::Zram, Swap::File, Swap::None];
+                let kinds =
+                    [Swap::Zram, Swap::ZramAndFile, Swap::File, Swap::None];
                 let options = [
                     "zram: compressed swap in RAM".to_string(),
+                    "zram and a swap file, which is used once zram is full"
+                        .to_string(),
                     "A swap file on the root filesystem (on btrfs, in its own \
                      subvolume)"
                         .to_string(),
@@ -1814,7 +1879,7 @@ impl Guided<'_> {
                     && let Some(kind) = kinds.get(i)
                 {
                     self.config.swap = *kind;
-                    if *kind == Swap::Zram {
+                    if kind.has_zram() {
                         self.edit_zram(screen)?;
                     }
                     self.config.hibernate = *kind != Swap::None
@@ -2690,6 +2755,9 @@ impl Guided<'_> {
         }
         if filesystem == Filesystem::Btrfs {
             self.edit_snapshots(screen)?;
+            self.edit_scrub(screen)?;
+        } else {
+            self.config.btrfs_scrub = None;
         }
         let others: Vec<&disk::Disk> =
             disks.iter().filter(|d| d.path != chosen.path).collect();
@@ -3101,7 +3169,14 @@ impl Guided<'_> {
                 first_uses(self.config, &details, bootloader, layout.as_ref());
             match self.assign_partitions(screen, &details, current)? {
                 Assigned::Done(done) => {
-                    self.config.disk = Some(DiskConfig::Manual(done));
+                    let disk = DiskConfig::Manual(done);
+                    let filesystem = disk.root_filesystem();
+                    self.config.disk = Some(disk);
+                    if filesystem == Some(Filesystem::Btrfs) {
+                        self.edit_scrub(screen)?;
+                    } else {
+                        self.config.btrfs_scrub = None;
+                    }
                     return Ok(());
                 }
                 Assigned::Cfdisk(kept) => {
@@ -3652,6 +3727,24 @@ impl Guided<'_> {
         Ok(())
     }
 
+    /// Asks whether a btrfs disk is checked for damaged data every month.
+    fn edit_scrub(&mut self, screen: &mut Screen) -> Result<()> {
+        let options = ["Yes".to_string(), "No".to_string()];
+        let current = usize::from(self.config.btrfs_scrub == Some(false));
+        if let Some(i) = select(
+            screen,
+            "Check the disk for damaged data every month?",
+            "Reads everything on it while the computer has nothing else to \
+             do, and finds silent damage. On one disk it usually cannot \
+             repair files: keep backups.",
+            &options,
+            current
+        )? {
+            self.config.btrfs_scrub = (i == 1).then_some(false);
+        }
+        Ok(())
+    }
+
     /// Adds, changes and removes user accounts.
     fn edit_users(&mut self, screen: &mut Screen) -> Result<()> {
         loop {
@@ -3830,33 +3923,13 @@ impl Guided<'_> {
     /// Asks for the size and compression of zram.
     fn edit_zram(&mut self, screen: &mut Screen) -> Result<()> {
         let current = self.config.zram.unwrap_or_default();
-        let memory = hardware::memory_kib().div_ceil(1024 * 1024);
-        let Some(size) = input(
+        let Some(size_gib) = ask_zram_size(
             screen,
-            "zram size (GiB)",
-            &format!(
-                "How much memory it can take in; compressed, that uses about \
-                 a third of it. Empty: half the RAM ({memory} GiB here), up \
-                 to 8 GiB."
-            ),
-            &current.size_gib.map_or_else(String::new, |g| g.to_string()),
-            false
+            current.size_gib,
+            crate::config::hibernation_gib(hardware::memory_kib())
         )?
         else {
             return Ok(());
-        };
-        let size_gib = match size.trim() {
-            "" => None,
-            typed => {
-                let Some(gib) = typed.parse().ok().filter(|g| *g > 0) else {
-                    return message(
-                        screen,
-                        "zram size",
-                        &format!("'{typed}' is not a size of 1 GiB or more.")
-                    );
-                };
-                Some(gib)
-            }
         };
         let options: Vec<String> = ZramAlgorithm::ALL
             .iter()

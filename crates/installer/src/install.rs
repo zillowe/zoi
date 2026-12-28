@@ -24,7 +24,7 @@ use zoi_system::config::AccessControl;
 
 use crate::config::{
     CONFIG_FILE, Credentials, DiskConfig, Filesystem, Firewall, InstallConfig,
-    Network, Swap
+    Network
 };
 use crate::disk::{self, Layout};
 use crate::distro::Distro;
@@ -355,7 +355,7 @@ fn seed_files(
     target: &Path,
     wifi: bool
 ) -> Result<()> {
-    if config.swap == Swap::Zram {
+    if config.swap.has_zram() {
         runner.write(
             &in_target(target, "/etc/systemd/zram-generator.conf"),
             &config.zram.unwrap_or_default().generator_conf(),
@@ -1545,7 +1545,7 @@ fn install_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::StaticNetwork;
+    use crate::config::{StaticNetwork, Swap};
 
     #[test]
     fn an_offline_set_has_a_package_when_it_has_its_archive() {
@@ -1985,7 +1985,7 @@ esac
             timeout: None,
             uki: false
         });
-        config.swap = Swap::File;
+        config.swap = Swap::ZramAndFile;
         config.swap_size_gib = Some(2);
         config.hibernate = true;
         config.firewall = Firewall::Ufw;
@@ -2020,6 +2020,7 @@ esac
             "mkfs.ext4 -F -L root /dev/vdz2",
             "system distro build --target",
             "grub-install --target=i386-pc /dev/vdz",
+            "etc/systemd/zram-generator.conf",
             "/mnt/swapfile bs=1M count=2048",
             "mkswap ",
             "etc/zoi/system.lua (600)",

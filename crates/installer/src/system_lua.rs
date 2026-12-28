@@ -10,8 +10,7 @@ use std::fmt::Write as _;
 use zoi_system::dns::Dns;
 
 use crate::config::{
-    Bootloader, Credentials, Firewall, Firmware, InstallConfig, Network, Swap,
-    User
+    Bootloader, Credentials, Firewall, Firmware, InstallConfig, Network, User
 };
 use crate::disk::Layout;
 use crate::distro::Distro;
@@ -164,7 +163,7 @@ pub fn packages(
         }
         None => {}
     }
-    if config.swap == Swap::Zram {
+    if config.swap.has_zram() {
         add_all(&mut list, distro.feature("zram"));
     }
     match &config.network {
@@ -231,8 +230,9 @@ pub fn services(
         add_all(&mut list, profile.services.iter().cloned());
     }
     // A monthly scrub of a btrfs root (`-` is `/`, escaped), which finds
-    // corrupted data while a good copy may still exist.
-    if layout.root_fstype == "btrfs" {
+    // corrupted data while a good copy may still exist. It reads the whole
+    // filesystem, so every subvolume.
+    if layout.root_fstype == "btrfs" && config.btrfs_scrub != Some(false) {
         add_all(&mut list, ["btrfs-scrub@-.timer".to_string()]);
     }
     // The same for a ZFS pool, and the daemon that reports its errors.
@@ -928,6 +928,16 @@ mod tests {
                 .is_some_and(|s| s.enable),
             "a btrfs root is scrubbed\n{lua}"
         );
+        config.btrfs_scrub = Some(false);
+        let units = services(&config, &distro, &layout(), &extras);
+        assert!(!units.iter().any(|u| u.contains("scrub")), "{units:?}");
+        config.btrfs_scrub = Some(true);
+        let ext4 = Layout {
+            root_fstype: "ext4".to_string(),
+            ..layout()
+        };
+        let units = services(&config, &distro, &ext4, &extras);
+        assert!(!units.iter().any(|u| u.contains("scrub")), "{units:?}");
         assert!(read.services.get("iwd.service").is_some_and(|s| s.enable));
         assert_eq!(read.filesystems.len(), 2);
         // The distribution has SELinux on, and the keys were enrolled.

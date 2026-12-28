@@ -19,7 +19,8 @@ use zoios_installer::beside::DiskDetails;
 use zoios_installer::cleanup;
 use zoios_installer::config::{
     Credentials, DiskConfig, Filesystem, Firewall, InstallConfig, ManualLayout,
-    ManualMount, ManualPartition, Network, SecureBootSetup, Shrink, Unlock
+    ManualMount, ManualPartition, Network, SecureBootSetup, Shrink, Swap,
+    Unlock, hibernation_gib
 };
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
@@ -1189,9 +1190,52 @@ fn hibernation_brings_a_swap_file_as_large_as_the_memory(
     assert!(config.hibernate);
     assert_eq!(config.swap_file_gib(memory), Some(memory >> 20));
     opened.update(cx, |i, window, cx| i.open_page(Page::Swap, window, cx));
-    opened.click(cx, card("swap", 2));
+    opened.click(cx, card("swap", 3));
     opened.click(cx, "done");
     assert!(!opened.read(cx, |i| i.config.hibernate));
+}
+
+#[gpui_kit::test]
+fn zram_as_large_as_the_memory_goes_with_a_swap_file(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Swap, window, cx));
+    opened.click(cx, card("swap", 2));
+    opened.click(cx, "zram-as-ram");
+    opened.update(cx, |i, window, cx| {
+        i.set_value("swap-size", "8", window, cx);
+    });
+    opened.click(cx, "done");
+    let (config, memory) =
+        opened.read(cx, |i| (i.config.clone(), i.facts.memory_kib));
+    assert_eq!(config.swap, Swap::ZramAndFile);
+    assert!(!config.hibernate);
+    assert_eq!(config.swap_file_gib(memory), Some(8));
+    let size = config.zram.and_then(|z| z.size_gib);
+    assert_eq!(size, Some(hibernation_gib(memory)));
+}
+
+#[gpui_kit::test]
+fn the_monthly_check_can_be_turned_off_on_btrfs(cx: &mut TestAppContext) {
+    let (config, credentials) = testing::complete(&distro());
+    let opened =
+        open(cx, options(false), testing::facts(), config, credentials);
+    let scrub = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.read(cx, |i| i.config.btrfs_scrub)
+    };
+    assert_eq!(scrub(&opened, cx), None);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+        i.toggle_btrfs_scrub(cx);
+    });
+    opened.click(cx, "done");
+    assert_eq!(scrub(&opened, cx), Some(false));
+    // Another filesystem has no such check.
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+        i.destination_choice("filesystem", "ext4", cx);
+    });
+    opened.click(cx, "done");
+    assert_eq!(scrub(&opened, cx), None);
 }
 
 #[gpui_kit::test]

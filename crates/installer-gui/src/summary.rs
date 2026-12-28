@@ -322,7 +322,7 @@ pub fn value(
         Page::Swap => match config.swap {
             _ if config.hibernate => format!(
                 "{}Swap file, {} GiB, to hibernate",
-                if config.swap == Swap::Zram {
+                if config.swap.has_zram() {
                     "zram · "
                 } else {
                     ""
@@ -335,6 +335,11 @@ pub fn value(
             ),
             Swap::File => format!(
                 "Swap file, {} GiB",
+                config.swap_file_gib(facts.memory_kib).unwrap_or(1)
+            ),
+            Swap::ZramAndFile => format!(
+                "zram · {}, and a swap file, {} GiB",
+                config.zram.unwrap_or_default().label(),
                 config.swap_file_gib(facts.memory_kib).unwrap_or(1)
             ),
             Swap::None => "None".to_string()

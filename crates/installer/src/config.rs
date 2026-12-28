@@ -69,7 +69,8 @@ pub struct InstallConfig {
     /// resume from it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hibernate: bool,
-    /// The size and compression of zram, when that is the swap. Unset: half
+    /// The size and compression of zram, when that is (part of) the swap.
+    /// Unset: half
     /// the RAM, at most 8 GiB, with zstd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zram: Option<Zram>,
@@ -141,6 +142,10 @@ pub struct InstallConfig {
     /// snapshots. Unset keeps Zoi's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<SnapshotPolicy>,
+    /// Read all of a btrfs `/`'s filesystem once a month to find damaged
+    /// data (`btrfs-scrub@-.timer`). Unset: yes, with `/` on btrfs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btrfs_scrub: Option<bool>,
     /// Shell commands run in the live system before anything is changed, in
     /// order (kickstart's `%pre`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -390,6 +395,17 @@ impl ManualMount {
 }
 
 impl DiskConfig {
+    /// The filesystem `/` gets, when it is known: not one mounted or kept.
+    #[must_use]
+    pub fn root_filesystem(&self) -> Option<Filesystem> {
+        match self {
+            Self::Manual(manual) => {
+                manual.at(ManualMount::Root).and_then(|p| p.filesystem)
+            }
+            _ => self.layout().map(|d| d.filesystem)
+        }
+    }
+
     /// The layout options, when the installer lays out a disk (erased, or
     /// its free space).
     #[must_use]
@@ -1132,6 +1148,9 @@ pub enum Swap {
     /// A swap file: `/swapfile`, or on btrfs `/swap/swapfile` in an `@swap`
     /// subvolume (so snapshots leave it out).
     File,
+    /// Both: the swap file is used once zram is full.
+    #[serde(rename = "zram-and-file")]
+    ZramAndFile,
     /// No swap.
     None
 }
@@ -1143,8 +1162,22 @@ impl Swap {
         match self {
             Self::Zram => "zram (compressed, in RAM)",
             Self::File => "swap file",
+            Self::ZramAndFile => "zram and a swap file",
             Self::None => "none"
         }
+    }
+
+    /// Whether zram is (part of) it.
+    #[must_use]
+    pub fn has_zram(self) -> bool {
+        matches!(self, Self::Zram | Self::ZramAndFile)
+    }
+
+    /// Whether a swap file is (part of) it, hibernation aside
+    /// ([`InstallConfig::has_swap_file`]).
+    #[must_use]
+    pub fn has_file(self) -> bool {
+        matches!(self, Self::File | Self::ZramAndFile)
     }
 }
 
@@ -1164,11 +1197,14 @@ pub struct Zram {
 }
 
 impl Zram {
-    /// zram-generator's configuration.
+    /// zram-generator's configuration. The priority is its default, written
+    /// out: a swap file has none in `/etc/fstab`, which the kernel takes for
+    /// less than any given, so zram is filled first.
     #[must_use]
     pub fn generator_conf(self) -> String {
         format!(
-            "[zram0]\nzram-size = {}\ncompression-algorithm = {}\n",
+            "[zram0]\nzram-size = {}\ncompression-algorithm = \
+             {}\nswap-priority = 100\n",
             self.size_gib.map_or_else(
                 || "min(ram / 2, 8192)".to_string(),
                 |gib| gib.saturating_mul(1024).to_string()
@@ -1297,13 +1333,7 @@ pub(crate) const F2FS_HIBERNATION: &str =
 /// Why a system on `disk` cannot hibernate, if so. It has to find its swap
 /// file where it was, and the disk as it left it.
 fn no_hibernation(disk: &DiskConfig) -> Option<&'static str> {
-    let filesystem = match disk {
-        DiskConfig::Manual(manual) => {
-            manual.at(ManualMount::Root).and_then(|p| p.filesystem)
-        }
-        _ => disk.layout().map(|d| d.filesystem)
-    };
-    if filesystem == Some(Filesystem::F2fs) {
+    if disk.root_filesystem() == Some(Filesystem::F2fs) {
         return Some(F2FS_HIBERNATION);
     }
     // Writing the image to a swap file that a snapshot shares changes the
@@ -1515,6 +1545,7 @@ impl InstallConfig {
             services: Vec::new(),
             registries: Vec::new(),
             snapshots: None,
+            btrfs_scrub: None,
             pre_commands: Vec::new(),
             custom_commands: Vec::new(),
             error_commands: Vec::new(),
@@ -1721,7 +1752,7 @@ impl InstallConfig {
     /// Whether the new system has a swap file: its swap, or to hibernate.
     #[must_use]
     pub fn has_swap_file(&self) -> bool {
-        self.swap == Swap::File || self.hibernate
+        self.swap.has_file() || self.hibernate
     }
 
     /// The time zone, locale, keymap and services that cannot be the name of
@@ -2006,10 +2037,21 @@ impl InstallConfig {
                 "the swap file needs a size of 1 GiB or more".to_string()
             );
         }
-        if self.swap == Swap::Zram
+        if self.swap.has_zram()
             && self.zram.is_some_and(|z| z.size_gib == Some(0))
         {
             problems.push("zram needs a size of 1 GiB or more".to_string());
+        }
+        if self.btrfs_scrub == Some(true)
+            && self
+                .disk
+                .as_ref()
+                .and_then(DiskConfig::root_filesystem)
+                .is_some_and(|f| f != Filesystem::Btrfs)
+        {
+            problems.push(
+                "the monthly check of the disk needs / on btrfs".to_string()
+            );
         }
         if !self.firewall.is_default() && !Firewall::offered(distro) {
             problems.push(format!(
@@ -2891,6 +2933,78 @@ mod tests {
     }
 
     #[test]
+    fn zram_goes_with_a_swap_file_without_hibernation() {
+        let distro = Distro::example();
+        let (config, credentials) = complete(&distro);
+        let read = |swap: serde_json::Value| -> InstallConfig {
+            let mut saved = serde_json::to_value(&config).expect("json");
+            let all = saved.as_object_mut().expect("an object");
+            all.extend(swap.as_object().expect("an object").clone());
+            serde_json::from_value(saved).expect("reads")
+        };
+        let both = read(serde_json::json!({
+            "swap": "zram-and-file", "swap_size_gib": 8,
+            "zram": {"size_gib": 16}
+        }));
+        assert_eq!(both.swap, Swap::ZramAndFile);
+        assert!(both.swap.has_zram() && both.has_swap_file());
+        assert!(!both.hibernate);
+        assert_eq!(both.swap_file_gib(16 << 20), Some(8));
+        assert_eq!(both.problems(&credentials, &distro, true), [""; 0]);
+        let mut empty = both;
+        empty.zram = Some(Zram {
+            size_gib: Some(0),
+            ..Zram::default()
+        });
+        empty.swap_size_gib = Some(0);
+        let all = empty.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("zram needs a size"), "{all}");
+        assert!(all.contains("the swap file needs a size"), "{all}");
+
+        // What earlier installers wrote means what it did.
+        for (swap, zram, file) in [
+            (serde_json::json!({"swap": "zram"}), true, None),
+            (serde_json::json!({"swap": "file"}), false, Some(8)),
+            (serde_json::json!({"swap": "none"}), false, None),
+            (
+                serde_json::json!({"swap": "zram", "hibernate": true}),
+                true,
+                Some(16)
+            )
+        ] {
+            let old = read(swap.clone());
+            assert_eq!(old.swap.has_zram(), zram, "{swap}");
+            assert_eq!(old.swap_file_gib(16 << 20), file, "{swap}");
+            let new = serde_json::to_value(&old).expect("json");
+            assert_eq!(new.get("swap"), swap.get("swap"));
+            assert_eq!(new.get("btrfs_scrub"), None);
+        }
+    }
+
+    #[test]
+    fn the_monthly_check_needs_btrfs() {
+        let distro = Distro::example();
+        let (mut config, credentials) = complete(&distro);
+        let refused = |config: &InstallConfig| {
+            config
+                .problems(&credentials, &distro, true)
+                .iter()
+                .any(|p| p.contains("monthly check"))
+        };
+        for (filesystem, scrub, wrong) in [
+            (Filesystem::Btrfs, Some(true), false),
+            (Filesystem::Ext4, None, false),
+            (Filesystem::Ext4, Some(false), false),
+            (Filesystem::Ext4, Some(true), true)
+        ] {
+            let disk = config.disk.as_mut().and_then(DiskConfig::layout_mut);
+            disk.expect("a disk").filesystem = filesystem;
+            config.btrfs_scrub = scrub;
+            assert_eq!(refused(&config), wrong, "{filesystem:?} {scrub:?}");
+        }
+    }
+
+    #[test]
     fn tpm2_unlocking_needs_encryption_and_the_distros_support() {
         let mut distro = Distro::example();
         assert!(distro.features.contains_key("fido2"));
@@ -3037,14 +3151,15 @@ mod tests {
         assert_eq!(
             Zram::default().generator_conf(),
             "[zram0]\nzram-size = min(ram / 2, 8192)\ncompression-algorithm = \
-             zstd\n"
+             zstd\nswap-priority = 100\n"
         );
         let zram: Zram =
             serde_json::from_str(r#"{"size_gib": 4, "algorithm": "lzo-rle"}"#)
                 .expect("zram");
         assert_eq!(
             zram.generator_conf(),
-            "[zram0]\nzram-size = 4096\ncompression-algorithm = lzo-rle\n"
+            "[zram0]\nzram-size = 4096\ncompression-algorithm = \
+             lzo-rle\nswap-priority = 100\n"
         );
         let distro = Distro::example();
         let (mut config, credentials) = complete(&distro);

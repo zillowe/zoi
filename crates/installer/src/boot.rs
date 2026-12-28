@@ -90,9 +90,7 @@ pub fn with_chosen_params(
 #[must_use]
 pub fn with_swap_params(params: &str, swap: crate::config::Swap) -> String {
     let off = "zswap.enabled=0";
-    if swap == crate::config::Swap::Zram
-        && !params.split_whitespace().any(|word| word == off)
-    {
+    if swap.has_zram() && !params.split_whitespace().any(|word| word == off) {
         format!("{params} {off}").trim_start().to_string()
     } else {
         params.to_string()
@@ -1016,6 +1014,10 @@ mod tests {
         );
         assert_eq!(
             with_swap_params("rw zswap.enabled=0", Swap::Zram),
+            "rw zswap.enabled=0"
+        );
+        assert_eq!(
+            with_swap_params("rw", Swap::ZramAndFile),
             "rw zswap.enabled=0"
         );
         // zswap stays on in front of a swap file, where it saves disk I/O.

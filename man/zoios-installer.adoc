@@ -227,7 +227,8 @@ erased does not come back. Commands of the configuration run again.
   was made for; a mismatch is warned about), *hostname*, *timezone*,
   *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *kernel*
   (a kernel the distribution offers, by name; default its own), *swap*
-  (*zram*, the default; *file*; or *none*), *swap_size_gib* (the swap
+  (*zram*, the default; *file*; *zram-and-file*, since Zoi 1.44.0, whose
+  file is used once zram is full; or *none*), *swap_size_gib* (the swap
   file's size; default as much as the RAM, 1 to 8 GiB), *zram* (optional:
   `{"size_gib": 4, "algorithm": "lz4"}`, how much memory zram takes in,
   default half the RAM up to 8 GiB, and *zstd*, the default, *lz4* or
@@ -246,7 +247,9 @@ erased does not come back. Commands of the configuration run again.
   as the *snapshots* setting of the new system's _/etc/zoi/config.yaml_ when
   _/_ is btrfs with _/.snapshots_; unset keeps Zoi's default; the
   installation then ends with a snapshot of the new system, except with
-  *off*) and
+  *off*), *btrfs_scrub* (since Zoi 1.44.0: whether everything on a btrfs _/_'s
+  filesystem is read once a month to find damaged data; default true, and
+  only for btrfs) and
   *offline_packages* (optional: install offline from this package set, an
   absolute path or `LABEL=<label>[/<folder>]`, see *Offline
   installation*), *drivers* (optional: a folder of firmware and kernel

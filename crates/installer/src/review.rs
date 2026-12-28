@@ -906,6 +906,20 @@ pub fn snapshot_policy_label(policy: SnapshotPolicy) -> &'static str {
     }
 }
 
+/// What the review says of the monthly check of a btrfs `/`; `mirrored` with
+/// a second copy of everything.
+fn scrub_line(config: &InstallConfig, mirrored: bool) -> String {
+    match (config.btrfs_scrub, mirrored) {
+        (Some(false), _) => "Monthly check for damaged data: no".to_string(),
+        (_, true) => "Monthly check for damaged data: yes; it repairs files \
+                      from the other disk"
+            .to_string(),
+        (_, false) => "Monthly check for damaged data: yes; it usually cannot \
+                       repair files"
+            .to_string()
+    }
+}
+
 /// An SSH public key short enough for a line: its type, the end of its data
 /// and its comment.
 #[must_use]
@@ -1159,6 +1173,12 @@ fn manual_lines(
         lines.extend(key_lines(config));
     } else {
         lines.push(NOT_ENCRYPTED.to_string());
+    }
+    if manual
+        .at(crate::config::ManualMount::Root)
+        .is_some_and(|p| p.filesystem == Some(Filesystem::Btrfs))
+    {
+        lines.push(scrub_line(config, false));
     }
     lines
 }
@@ -1449,6 +1469,10 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
                     "Snapshots of / (into @snapshots): {}",
                     snapshot_policy_label(config.snapshots.unwrap_or_default())
                 ));
+                lines.push(scrub_line(
+                    config,
+                    whole.raid == Some(crate::config::RaidLevel::BtrfsRaid1)
+                ));
             }
             if whole.encrypt {
                 lines.push(format!(
@@ -1714,10 +1738,10 @@ pub fn review(
         match config.swap_file_gib(machine.memory_kib) {
             Some(gib) => format!(
                 "{}a {gib} GiB swap file{}{}",
-                if config.swap == Swap::Zram {
-                    "zram, and "
-                } else {
-                    ""
+                match config.zram {
+                    _ if !config.swap.has_zram() => String::new(),
+                    Some(zram) => format!("zram ({}), and ", zram.label()),
+                    None => "zram, and ".to_string()
                 },
                 match config.disk.as_ref().and_then(DiskConfig::layout) {
                     Some(d) if d.filesystem == Filesystem::Btrfs => {
@@ -2033,6 +2057,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("@swap (/swap)"), "{text}");
+        config.swap = Swap::ZramAndFile;
+        config.swap_size_gib = Some(8);
+        config.btrfs_scrub = Some(false);
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        for wanted in [
+            "Swap: zram, and a 8 GiB swap file at /swap/swapfile",
+            "Monthly check for damaged data: no"
+        ] {
+            assert!(text.contains(wanted), "{wanted}\n{text}");
+        }
     }
 
     #[test]
@@ -2251,6 +2286,7 @@ mod tests {
             "the rest  /, btrfs in LUKS2",
             "@libvirt (/var/lib/libvirt/images); zstd compression",
             "Snapshots of / (into @snapshots): before system changes and",
+            "Monthly check for damaged data: yes",
             "Bootloader: systemd-boot, menu timeout 3 s",
             "root: locked",
             "zaid (groups: wheel)",

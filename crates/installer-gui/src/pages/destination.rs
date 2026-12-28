@@ -1409,6 +1409,17 @@ impl Installer {
             .into_any_element()
     }
 
+    /// Turns the monthly check of a btrfs disk on or off in the draft.
+    pub fn toggle_btrfs_scrub(&mut self, cx: &mut Context<Self>) {
+        self.change_draft(
+            |draft| {
+                let on = draft.config.btrfs_scrub != Some(false);
+                draft.config.btrfs_scrub = on.then_some(false);
+            },
+            cx
+        );
+    }
+
     /// The filesystem, encryption, other disks and layout preview.
     fn render_layout_options(
         &self,
@@ -1418,6 +1429,10 @@ impl Installer {
         let btrfs = ui.filesystem == Filesystem::Btrfs;
         let zfs = ui.filesystem == Filesystem::Zfs;
         let separate = ui.separate_home;
+        let scrub = self
+            .draft
+            .as_ref()
+            .is_none_or(|d| d.config.btrfs_scrub != Some(false));
         let filesystem_panel = panel()
             .flex_1()
             .min_w_0()
@@ -1439,6 +1454,21 @@ impl Installer {
                             "Snapshots of /",
                             self.select_field("snapshots")
                         )))
+                )
+                .child(
+                    check_row(
+                        "btrfs-scrub",
+                        "Check the disk every month",
+                        "Finds silent damage while the computer has nothing \
+                         else to do. On one disk it usually cannot repair \
+                         files: keep backups.",
+                        scrub
+                    )
+                    .on_change(cx.listener(
+                        |this, _, _, cx| {
+                            this.toggle_btrfs_scrub(cx);
+                        }
+                    ))
                 )
             })
             .when(zfs, |p| {
@@ -2333,6 +2363,8 @@ impl Installer {
                 .find(|(p, _)| Some(format!("{p:?}")) == snapshots)
                 .map(|(p, _)| *p)
                 .or(draft.config.snapshots);
+        } else {
+            draft.config.btrfs_scrub = None;
         }
         let beside = ui.mode == DiskMode::Beside;
         let hidden_boot = whole.hides_boot_from_grub();
