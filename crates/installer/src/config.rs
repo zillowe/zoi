@@ -99,6 +99,10 @@ pub struct InstallConfig {
     /// distribution offers ([`crate::hardening`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hardening: Vec<String>,
+    /// What the new system shows while it starts, by name, from those the
+    /// distribution offers ([`crate::boot_screen`]). Unset: the profile's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_screen: Option<String>,
     /// Which firmware to install.
     #[serde(default)]
     pub firmware: Firmware,
@@ -1499,6 +1503,7 @@ impl InstallConfig {
                 .unwrap_or_default(),
             app_groups: Vec::new(),
             hardening: Vec::new(),
+            boot_screen: None,
             firmware: Firmware::default(),
             users: Vec::new(),
             root_ssh_keys: Vec::new(),
@@ -2191,6 +2196,7 @@ impl InstallConfig {
         if known_profile {
             problems.extend(self.hardening_problems(distro));
         }
+        problems.extend(self.boot_screen_problem(distro));
         if let Some(spec) = &self.offline_packages
             && !crate::offline::valid_spec(spec)
         {

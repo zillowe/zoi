@@ -1539,6 +1539,9 @@ pub fn review(
             config.access_control(distro).label()
         ));
     }
+    if let Some(screen) = config.boot_screen(distro) {
+        boot.push(format!("Boot screen: {}", screen.title()));
+    }
     if !config.hardening.is_empty() {
         boot.push(format!(
             "Privacy and security: {}",

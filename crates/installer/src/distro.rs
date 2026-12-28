@@ -59,6 +59,9 @@ pub struct Distro {
     /// Privacy and security options, each on its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hardening: Vec<crate::hardening::Hardening>,
+    /// What a starting system can show, to choose one of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_screens: Vec<crate::boot_screen::BootScreen>,
     /// The kernels to choose from (none: the base packages bring one).
     #[serde(default)]
     pub kernels: Vec<Kernel>,
@@ -126,6 +129,10 @@ pub struct Profile {
     /// `kernel_params`, for every bootloader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernel_params: Vec<String>,
+    /// The name of the boot screen its systems have unless another is chosen
+    /// (one of [`Distro::boot_screens`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_screen: Option<String>,
     /// How its systems' boot menu shows (unset: visible, for `timeout`
     /// seconds). `hidden` shows it on a key press, and after a boot that
     /// failed: `bootloader({ menu = "hidden" })`.
@@ -335,6 +342,9 @@ impl Distro {
                 distro.id
             ));
         }
+        if let Some(problem) = distro.boot_screens_problem() {
+            return Err(anyhow!(problem));
+        }
         Ok(distro)
     }
 
@@ -469,8 +479,9 @@ impl Distro {
     /// packages, every kernel, the packages of `profiles` (its default
     /// profile when empty), every installer feature's (filesystems,
     /// bootloaders, encryption, networking, ...), every privacy and security
-    /// option's, and all firmware, so any choice in the installer can be made
-    /// offline. All but ZFS and Stratis, which have to be added by name.
+    /// option's, every boot screen's, and all firmware, so any choice in the
+    /// installer can be made offline. All but ZFS and Stratis, which have to be
+    /// added by name.
     ///
     /// # Errors
     ///
@@ -510,6 +521,9 @@ impl Distro {
         }
         for option in &self.hardening {
             add(&option.packages);
+        }
+        for screen in &self.boot_screens {
+            add(&screen.packages);
         }
         add(&self.firmware.all);
         for packages in self
@@ -796,7 +810,9 @@ mod tests {
             "@core/limine",
             "@core/linux/firmware",
             "@core/linux/firmware:intel",
-            "@core/intel-ucode"
+            "@core/intel-ucode",
+            "@main/example/plymouth-theme",
+            "@main/bootvine:boot-screen"
         ] {
             assert!(all.contains(&wanted.to_string()), "{wanted}: {all:?}");
         }

@@ -857,9 +857,9 @@ pub(crate) fn defaulted_access_control_checked(
     ))
 }
 
-/// Leaves out the application groups and the privacy and security options
-/// chosen in `config` whose packages are not `available`: the registries, or
-/// an offline package set, may not carry them (yet). Returns the
+/// Leaves out the application groups, the privacy and security options and
+/// the boot screen chosen in `config` whose packages are not `available`: the
+/// registries, or an offline package set, may not carry them (yet). Returns the
 /// configuration without them, and what to tell about each; `None` when
 /// there are none, or when not even the distribution's own packages are
 /// found, as nothing is known about the others then.
@@ -891,6 +891,13 @@ pub(crate) fn without_unpublished(
             fewer.hardening.retain(|name| *name != option.name);
             tell(option.title(), &package);
         }
+    }
+    if config.boot_screen.is_some()
+        && let Some(screen) = config.boot_screen(distro)
+        && let Some(package) = missing(&screen.packages)
+    {
+        fewer.boot_screen = None;
+        tell(screen.title(), &package);
     }
     (!left_out.is_empty() && missing(&distro.base_packages).is_none())
         .then_some((fewer, left_out))
@@ -945,11 +952,23 @@ fn not_installable(
     }
 }
 
+/// A choice the system can be installed without.
+#[derive(Clone, Copy)]
+enum Optional {
+    /// An application group.
+    Group,
+    /// A privacy and security option.
+    Hardening,
+    /// A boot screen other than the profile's.
+    Screen
+}
+
 /// Finds out what of `config` can be installed, before anything is erased:
 /// `check` tells why the packages of a configuration cannot be, or `None`.
 ///
-/// Returns `None` if all of it can. Else the application groups and the
-/// privacy and security options that cannot are left out, and with
+/// Returns `None` if all of it can. Else the application groups, the
+/// privacy and security options and the boot screen chosen (for the
+/// profile's) that cannot are left out, and with
 /// `defaulted` (nobody asked for its access control) that is replaced by the
 /// distribution's next; returned with what to tell about each.
 ///
@@ -971,6 +990,13 @@ fn without_uninstallable(
     let mut fewer = config.clone();
     fewer.app_groups.clear();
     fewer.hardening.clear();
+    // One without packages, the boot's messages, is no reason.
+    let screen = config
+        .boot_screen(distro)
+        .filter(|s| config.boot_screen.is_some() && !s.packages.is_empty());
+    if screen.is_some() {
+        fewer.boot_screen = None;
+    }
     let mut left_out = Vec::new();
     if let Some(first) = check(&fewer)? {
         let current = config.access_control(distro);
@@ -1007,16 +1033,18 @@ fn without_uninstallable(
         .app_groups
         .iter()
         .filter(|group| config.app_groups.contains(&group.name))
-        .map(|group| (true, &group.name, group.title()));
+        .map(|group| (Optional::Group, &group.name, group.title()));
     let options = config
         .hardening_chosen(distro)
-        .map(|option| (false, &option.name, option.title()));
-    for (is_group, name, title) in groups.chain(options) {
+        .map(|option| (Optional::Hardening, &option.name, option.title()));
+    let screen =
+        screen.map(|screen| (Optional::Screen, &screen.name, screen.title()));
+    for (kind, name, title) in screen.into_iter().chain(groups).chain(options) {
         let mut more = fewer.clone();
-        if is_group {
-            more.app_groups.push(name.clone());
-        } else {
-            more.hardening.push(name.clone());
+        match kind {
+            Optional::Group => more.app_groups.push(name.clone()),
+            Optional::Hardening => more.hardening.push(name.clone()),
+            Optional::Screen => more.boot_screen = Some(name.clone())
         }
         match check(&more)? {
             None => fewer = more,
@@ -1567,6 +1595,15 @@ mod tests {
         );
         assert!(!units.iter().any(|u| u.starts_with("virt")), "{units:?}");
 
+        let screen = "@main/bootvine:boot-screen";
+        config.choose_boot_screen(&distro, "bootvine");
+        let (fewer, left_out) =
+            without_unpublished(&distro, &config, |p| p != screen)
+                .expect("the boot screen is missing");
+        assert_eq!(fewer.boot_screen, None, "the profile's");
+        assert_eq!(fewer.app_groups, config.app_groups);
+        assert!(left_out.join("").contains("Bootvine is left out"));
+
         assert!(without_unpublished(&distro, &config, |_| true).is_none());
         // Without package lists, nothing is known about these either.
         assert!(without_unpublished(&distro, &config, |_| false).is_none());
@@ -1617,6 +1654,25 @@ mod tests {
         assert_eq!(fewer.hardening, ["devices"]);
         assert_eq!(fewer.access_control, config.access_control);
         assert_eq!(left_out.len(), 2, "{left_out:?}");
+
+        // Another boot screen gives way to the profile's.
+        config.choose_boot_screen(&distro, "bootvine");
+        let (fewer, left_out) =
+            find(&config, true, &["@main/bootvine:boot-screen"])
+                .expect("the rest")
+                .expect("the boot screen is missing");
+        assert_eq!(fewer.boot_screen, None);
+        assert_eq!(fewer.app_groups, config.app_groups);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        let (fewer, _) = find(&config, true, &missing)
+            .expect("the rest")
+            .expect("two are missing");
+        assert_eq!(fewer.boot_screen.as_deref(), Some("bootvine"));
+        // The boot's messages need no package, unlike the profile's screen.
+        config.choose_boot_screen(&distro, "none");
+        let theme = "@main/example/plymouth-theme";
+        assert!(find(&config, true, &[theme]).expect("none").is_none());
+        config.boot_screen = None;
 
         // A default gives way, a choice does not.
         let selinux = distro.feature("selinux");

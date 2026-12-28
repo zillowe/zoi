@@ -1246,6 +1246,32 @@ fn privacy_and_security_options_are_turned_on(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_boot_screen_is_chosen_and_the_profiles_is_kept_otherwise(
+    cx: &mut TestAppContext
+) {
+    let opened = open_fresh(cx);
+    let at = |i: &Installer, name: &str| {
+        i.distro()
+            .boot_screens
+            .iter()
+            .position(|s| s.name == name)
+            .expect("it is offered")
+    };
+    for (name, kept) in [("bootvine", Some("bootvine")), ("none", None)] {
+        opened.update(cx, |i, window, cx| {
+            i.open_page(Page::BootScreen, window, cx);
+        });
+        let position = opened.read(cx, |i| at(i, name));
+        opened.click(cx, card("boot-screen", position));
+        opened.click(cx, "done");
+        assert_eq!(
+            opened.read(cx, |i| i.config.boot_screen.clone()).as_deref(),
+            kept
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn root_can_have_ssh_keys(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     let [key, _] = SSH_KEYS;

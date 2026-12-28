@@ -51,6 +51,8 @@ pub enum Page {
     AccessControl,
     /// Privacy and security options.
     Hardening,
+    /// What the starting system shows.
+    BootScreen,
     /// Which firewall.
     Firewall,
     /// The network and host name.
@@ -85,6 +87,7 @@ impl Page {
             Self::SecureBoot => "Secure Boot",
             Self::AccessControl => "Access control",
             Self::Hardening => "Privacy & security",
+            Self::BootScreen => "Boot screen",
             Self::Firewall => "Firewall",
             Self::Network => "Network & hostname",
             Self::Root => "Root account",
@@ -114,6 +117,7 @@ impl Page {
             Self::SecureBoot => "tile-secure-boot",
             Self::AccessControl => "tile-access-control",
             Self::Hardening => "tile-hardening",
+            Self::BootScreen => "tile-boot-screen",
             Self::Firewall => "tile-firewall",
             Self::Network => "tile-network",
             Self::Root => "tile-root",
@@ -162,6 +166,9 @@ pub fn groups(distro: &Distro, facts: &Facts, advanced: bool) -> Vec<Group> {
     }
     if !distro.hardening.is_empty() {
         system.push(Page::Hardening);
+    }
+    if !distro.boot_screens.is_empty() {
+        system.push(Page::BootScreen);
     }
     system.push(Page::Network);
     let mut users = vec![Page::Root, Page::Users];
@@ -373,6 +380,10 @@ pub fn value(
                 config.hardening_titles(distro).join(" · ")
             }
         }
+        Page::BootScreen => config
+            .boot_screen(distro)
+            .map(|s| s.title().to_string())
+            .unwrap_or_default(),
         Page::Firewall => config.firewall.name().to_string(),
         Page::Network => format!(
             "{} · {}{}",

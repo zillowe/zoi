@@ -17,6 +17,8 @@ pub mod autologin;
 pub mod beside;
 /// The new system's bootloader, initramfs and kernel command line.
 pub mod boot;
+/// What a starting system shows.
+pub mod boot_screen;
 /// Closing what an installation that stopped left open.
 pub mod cleanup;
 /// The installation's configuration and credentials.

@@ -55,7 +55,8 @@ pub fn kernel_params(layout: &Layout) -> String {
 }
 
 /// `params` (the kernel command line) followed by the parameters of `config`'s
-/// profile and of its privacy and security options that it does not have yet.
+/// profile, its boot screen and its privacy and security options that it does
+/// not have yet.
 #[must_use]
 pub fn with_chosen_params(
     params: &str,
@@ -64,11 +65,17 @@ pub fn with_chosen_params(
 ) -> String {
     let mut words: Vec<&str> = params.split_whitespace().collect();
     let profile = distro.profile(&config.profile);
-    for param in profile.iter().flat_map(|p| p.kernel_params.iter()).chain(
-        config
-            .hardening_chosen(distro)
-            .flat_map(|h| &h.kernel_params)
-    ) {
+    let screen = config.boot_screen(distro);
+    for param in profile
+        .iter()
+        .flat_map(|p| &p.kernel_params)
+        .chain(screen.iter().flat_map(|s| &s.kernel_params))
+        .chain(
+            config
+                .hardening_chosen(distro)
+                .flat_map(|h| &h.kernel_params)
+        )
+    {
         if !words.contains(&param.as_str()) {
             words.push(param);
         }

@@ -619,6 +619,7 @@ fn run(dir: PathBuf) {
         ("21-bootloader", Page::Bootloader),
         ("22-access-control", Page::AccessControl),
         ("22b-hardening", Page::Hardening),
+        ("22c-boot-screen", Page::BootScreen),
         ("23-root", Page::Root)
     ];
     for (name, page) in pages {

@@ -199,6 +199,9 @@ pub fn packages(
     {
         add_all(&mut list, distro.feature("ssh"));
     }
+    if let Some(screen) = config.boot_screen(distro) {
+        add_all(&mut list, screen.packages.iter().cloned());
+    }
     for group in &distro.app_groups {
         if config.app_groups.contains(&group.name) {
             add_all(&mut list, group.packages.iter().cloned());

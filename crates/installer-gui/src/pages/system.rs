@@ -314,6 +314,50 @@ impl Installer {
             .into_any_element()
     }
 
+    /// The boot screen page.
+    fn render_boot_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.draft else {
+            return div().into_any_element();
+        };
+        let current = draft
+            .config
+            .boot_screen(self.distro())
+            .map(|s| s.name.clone());
+        let cards = self
+            .distro()
+            .boot_screens
+            .iter()
+            .map(|s| {
+                let card = choice(s.title().to_string(), s.description.clone());
+                (s.name.clone(), card)
+            })
+            .collect();
+        column()
+            .child(Self::heading(
+                "Boot screen",
+                "What the computer shows while it starts. It can be changed \
+                 later as well."
+            ))
+            .child(
+                choices(
+                    "boot-screen",
+                    "Boot screen",
+                    cards,
+                    |name| Some(name) == current.as_ref(),
+                    |this, name: String, cx| {
+                        let distro = this.distro().clone();
+                        this.change_draft(
+                            |d| d.config.choose_boot_screen(&distro, &name),
+                            cx
+                        );
+                    },
+                    cx
+                )
+                .mt(px(18.))
+            )
+            .into_any_element()
+    }
+
     /// The firewall page.
     fn render_firewall(
         current: Firewall,
@@ -541,6 +585,7 @@ impl Installer {
                     .into_any_element()
             }
             Page::Hardening => self.render_hardening(cx),
+            Page::BootScreen => self.render_boot_screen(cx),
             Page::Firewall => Self::render_firewall(
                 draft.config.firewall,
                 draft.config.runs_ssh(self.distro()),

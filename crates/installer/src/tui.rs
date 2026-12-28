@@ -930,6 +930,9 @@ enum Item {
     AccessControl,
     /// Privacy and security options (when the distribution has some).
     Hardening,
+    /// What the starting system shows (when the distribution lets one
+    /// choose).
+    BootScreen,
     /// Kernel (when the distribution offers several).
     Kernel,
     /// Host name.
@@ -1301,6 +1304,7 @@ impl Guided<'_> {
             Item::SecureBoot,
             Item::AccessControl,
             Item::Hardening,
+            Item::BootScreen,
             Item::Kernel,
             Item::Hostname,
             Item::Root,
@@ -1345,6 +1349,9 @@ impl Guided<'_> {
         }
         if self.distro.hardening.is_empty() {
             items.retain(|i| *i != Item::Hardening);
+        }
+        if self.distro.boot_screens.is_empty() {
+            items.retain(|i| *i != Item::BootScreen);
         }
         if !Firewall::offered(self.distro) {
             items.retain(|i| *i != Item::Firewall);
@@ -1510,6 +1517,11 @@ impl Guided<'_> {
                 } else {
                     c.hardening_titles(self.distro).join(", ")
                 }
+            ),
+            Item::BootScreen => (
+                "Boot screen",
+                c.boot_screen(self.distro)
+                    .map_or_else(unset, |s| s.title().to_string())
             ),
             Item::Kernel => (
                 "Kernel",
@@ -1955,6 +1967,29 @@ impl Guided<'_> {
                     let Some(option) = offered.get(i) else { break };
                     self.config.toggle_hardening(&option.name);
                     current = i;
+                }
+            }
+            Item::BootScreen => {
+                let offered = &self.distro.boot_screens;
+                let options: Vec<String> =
+                    offered.iter().map(|s| s.title().to_string()).collect();
+                let details: Vec<String> =
+                    offered.iter().map(|s| s.description.clone()).collect();
+                let current = self.config.boot_screen(self.distro);
+                if let Some(picked) = select_explained(
+                    screen,
+                    "Boot screen",
+                    "What the computer shows while it starts.",
+                    &options,
+                    &details,
+                    offered
+                        .iter()
+                        .position(|s| Some(s) == current)
+                        .unwrap_or(0)
+                )?
+                .and_then(|i| offered.get(i))
+                {
+                    self.config.choose_boot_screen(self.distro, &picked.name);
                 }
             }
             Item::Kernel => {

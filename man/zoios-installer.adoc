@@ -268,7 +268,9 @@ erased does not come back. Commands of the configuration run again.
   the distribution's application groups to add; each must be offered with the
   profile), *hardening* (the names of the distribution's privacy and security
   options to turn on, see *hardening* under the distribution file; one that
-  cannot work with the other choices is an error), *first_boot_user* (default false: the first user is made by
+  cannot work with the other choices is an error), *boot_screen* (optional:
+  the name of the distribution's boot screen to install, see *boot_screens*
+  under the distribution file; absent, the profile's), *first_boot_user* (default false: the first user is made by
   whoever starts the computer first; not together with *users*), *domain*
   (optional: the Active Directory domain to join, as `{"name":
   "ad.example.org", "user": "Administrator", "computer_ou": null}`; the
@@ -570,7 +572,8 @@ Its keys:
   simple installation calls it; *desktop*, the desktop it installs as
   *XDG_CURRENT_DESKTOP* names it (`KDE`), listed first and suggested on a
   live system running it; *network*,
-  *kernel_params*, *boot_menu* (`hidden`) and *bootloader*
+  *kernel_params*, *boot_screen* (the name of one of *boot_screens*, which it
+  has to name when there are any), *boot_menu* (`hidden`) and *bootloader*
   (`systemd-boot`, `grub` or `limine`), the bootloader chosen unless the
   user picks one (unset: systemd-boot on UEFI, GRUB on BIOS). It yields
   when it cannot boot the machine: systemd-boot needs UEFI, an encrypted
@@ -603,6 +606,14 @@ Its keys:
   installers advise against it. It is left out, with a warning, when the
   registries do not have its packages. An offline package set has the packages
   of all of them that the registries have.
+*boot_screens*::
+  What the new system can show while it starts, a list of `{name, title,
+  description, packages, kernel_params}`. The installers show *title* (else
+  the name) and *description*, with the profile's *boot_screen* chosen; without
+  any, there is no such choice. The one chosen adds its *packages*, and its
+  *kernel_params* after the profile's. One other than the profile's gives way
+  to it, with a warning, when the registries do not have its packages. An
+  offline package set has the packages of all of them.
 *kernels*::
   A list of `{name, description, packages}`: the kernels to choose from.
   With more than one, the menu has a *Kernel* choice. The first package is
