@@ -11225,7 +11225,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-audit"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -11236,7 +11236,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-cli"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -11291,7 +11291,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-common"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -11301,7 +11301,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-core"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "clap_complete",
@@ -11343,7 +11343,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-daemon"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "async-io",
@@ -11366,7 +11366,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-db"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -11379,7 +11379,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-deps"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11393,7 +11393,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-hooks"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11408,7 +11408,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-install"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11445,7 +11445,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-lua"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "ar",
@@ -11474,7 +11474,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-media"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "async-io",
  "hex",
@@ -11497,7 +11497,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-mini"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -11509,7 +11509,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-package"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11544,7 +11544,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-plugins"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11565,7 +11565,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-project"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "clap_complete",
@@ -11586,7 +11586,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-purl"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "purl",
@@ -11597,7 +11597,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-resolver"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11620,7 +11620,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-rs"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11636,7 +11636,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-sandbox"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "nix",
@@ -11646,7 +11646,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-software-center"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -11683,7 +11683,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-sync"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11710,7 +11710,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-system"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -11742,7 +11742,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-telemetry"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "dotenvy",
@@ -11757,7 +11757,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-tests"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -11812,7 +11812,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-transaction"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11828,7 +11828,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-uninstall"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -11846,7 +11846,7 @@ dependencies = [
 
 [[package]]
 name = "zoios-installer"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -11873,7 +11873,7 @@ dependencies = [
 
 [[package]]
 name = "zoios-installer-gui"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -11888,7 +11888,7 @@ dependencies = [
 
 [[package]]
 name = "zoios-media-writer"
-version = "1.41.0"
+version = "1.42.0"
 dependencies = [
  "anyhow",
  "clap",
