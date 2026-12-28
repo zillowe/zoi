@@ -1,88 +1,12 @@
-//! Which of Zoi's packages and Flatpak's applications are the same.
-//!
-//! They are when they have the same ID, or one says that it goes by the
-//! other's. Names are no help: Ardour 6, 7 and 8 are all called Ardour. Where
-//! more than one would fit, none is: two entries that are one application are
-//! better than one that is two.
-
-use std::collections::{HashMap, HashSet};
+//! One list of Zoi's packages and Flatpak's applications, where those that
+//! are the same (see `crate::same`) are one entry.
 
 use super::known::{App, Known};
 use crate::model::{Kind, Software};
+use crate::same::{Names, pairs};
 
 /// What an entry that only Flatpak has starts its source with.
 pub const PREFIX: &str = "flatpak:";
-
-/// An ID as it is compared: some have capitals or `.desktop` in only one of
-/// the two.
-pub(crate) fn plain(id: &str) -> String {
-    let id = id.to_lowercase();
-    id.strip_suffix(".desktop").unwrap_or(&id).to_string()
-}
-
-/// The pairs `(a, b)` in `all` whose sides are in no other pair.
-fn only_ones(all: &HashSet<(usize, usize)>) -> Vec<(usize, usize)> {
-    let mut left: HashMap<usize, usize> = HashMap::new();
-    let mut right: HashMap<usize, usize> = HashMap::new();
-    for (a, b) in all {
-        *left.entry(*a).or_default() += 1;
-        *right.entry(*b).or_default() += 1;
-    }
-    all.iter()
-        .filter(|(a, b)| left.get(a) == Some(&1) && right.get(b) == Some(&1))
-        .copied()
-        .collect()
-}
-
-/// The places in `software` and `apps` of those that are the same.
-fn pairs(software: &[Software], apps: &[App<'_>]) -> HashMap<usize, usize> {
-    let mut packages: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, one) in software.iter().enumerate() {
-        if let Some(id) = &one.app_id {
-            packages.entry(plain(id)).or_default().push(index);
-        }
-    }
-    let ids: Vec<String> = apps.iter().map(|app| plain(app.id)).collect();
-    let same: HashSet<(usize, usize)> = ids
-        .iter()
-        .enumerate()
-        .flat_map(|(app, id)| {
-            packages
-                .get(id)
-                .into_iter()
-                .flatten()
-                .map(move |p| (*p, app))
-        })
-        .collect();
-    let mut found: HashMap<usize, usize> =
-        only_ones(&same).into_iter().collect();
-    // What shares its ID with several is not guessed at either.
-    let known: HashSet<usize> = same.iter().map(|(p, _)| *p).collect();
-    let taken: HashSet<usize> = same.iter().map(|(_, app)| *app).collect();
-    let by_id: HashMap<&str, usize> = ids
-        .iter()
-        .enumerate()
-        .map(|(index, id)| (id.as_str(), index))
-        .collect();
-    let mut called = HashSet::new();
-    for (index, one) in software.iter().enumerate() {
-        for id in &one.provides {
-            if let Some(app) = by_id.get(plain(id).as_str()) {
-                called.insert((index, *app));
-            }
-        }
-    }
-    for (app, one) in apps.iter().enumerate() {
-        for id in &one.about.provides {
-            for package in packages.get(&plain(id)).into_iter().flatten() {
-                called.insert((*package, app));
-            }
-        }
-    }
-    called.retain(|(p, app)| !known.contains(p) && !taken.contains(app));
-    found.extend(only_ones(&called));
-    found
-}
 
 /// The entry of an application that only Flatpak has.
 fn entry(app: App<'_>) -> Software {
@@ -141,10 +65,14 @@ fn entry(app: App<'_>) -> Software {
 #[must_use]
 pub fn merge(mut software: Vec<Software>, known: &Known) -> Vec<Software> {
     let apps = known.apps();
-    let pairs: HashMap<usize, usize> = pairs(&software, &apps)
-        .into_iter()
-        .map(|(package, app)| (app, package))
+    let names: Vec<Names<'_>> = apps
+        .iter()
+        .map(|app| Names {
+            id: Some(app.id),
+            provides: &app.about.provides
+        })
         .collect();
+    let pairs = pairs(&software, &names);
     for (index, app) in apps.into_iter().enumerate() {
         let Some(one) = pairs
             .get(&index)

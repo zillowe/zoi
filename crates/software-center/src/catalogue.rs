@@ -8,6 +8,7 @@ use zoi_system::edit::same_package;
 
 use crate::flatpak::same;
 use crate::model::{Category, Kind, Software};
+use crate::same::plain;
 
 /// How many lists a catalogue remembers: the front page has two, and one is
 /// what the user looks at next.
@@ -274,8 +275,8 @@ impl Catalogue {
     /// that.
     #[must_use]
     pub fn with_id(&self, id: &str) -> Option<&Software> {
-        let id = same::plain(id);
-        let is_it = |other: &String| same::plain(other) == id;
+        let id = plain(id);
+        let is_it = |other: &String| plain(other) == id;
         let all = &self.software;
         all.iter()
             .find(|s| {
