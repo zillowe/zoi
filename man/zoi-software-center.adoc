@@ -119,6 +119,17 @@ button that moves to the new one, with its settings and files. Maintenance keeps
 runtimes that nothing needs, as *flatpak pin* does, and lists those that are
 kept.
 
+Since Zoi 1.42.0 the page of an installed application from *flatpak* tells how
+much it keeps in *~/.var/app*, opens that folder, and deletes it when asked.
+Everybody on a computer has their own there, also of an application that is for
+everyone. *Keep a copy* makes one in a file, _ID-DATE.tar.zst_ unless it gets
+another name, that only the user can read. All is in it but the *cache* folder,
+sockets and extended attributes. *Bring back* puts such a copy in the place of
+what the application has now, also on another PC, after telling when and from
+which version it was made. It is unpacked and checked first, and only takes the
+place of the other when it is whole; until then nothing is changed. None of
+this is done while the application runs.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

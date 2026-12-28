@@ -2,8 +2,10 @@
 //! `testing`, and saves each as a PNG in `$ZOI_SCREENS_DIR` (nothing is
 //! rendered without it). `$ZOI_SCREENS_PICTURES` is a folder of icons
 //! (`ico/<name>.png`) and screenshots (`img/<name>.webp`); without it there
-//! are none. With `$ZOI_SCREENS_LIVE` (a distribution's config.yaml, or
-//! empty for none) it shows what this user's registries really hold instead,
+//! are none. `$ZOI_SCREENS_ONLY` names the pages to render, with commas
+//! between them (`02p-versions,07h-updates-held`). With
+//! `$ZOI_SCREENS_LIVE` (a distribution's config.yaml, or empty for none) it
+//! shows what this user's registries really hold instead,
 //! and prints what looks wrong in it; nothing is changed. It needs GPUI's
 //! offscreen renderer (WGPU, so a Vulkan driver such as Mesa's lavapipe) and
 //! the main thread: it is a test target without the standard harness.
@@ -129,6 +131,10 @@ impl Shots {
         presses: &[(&'static str, &'static str)],
         end: bool
     ) {
+        let only = std::env::var("ZOI_SCREENS_ONLY").unwrap_or_default();
+        if !only.is_empty() && !only.split(',').any(|one| one == name) {
+            return;
+        }
         for (theme, appearance) in [
             ("dark", Appearance::Dark),
             ("light", Appearance::Light),

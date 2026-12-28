@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use libflatpak::glib;
 use zoi_software_center::flatpak::bundle::{Bundle, Room};
 use zoi_software_center::flatpak::change::Mark;
+use zoi_software_center::flatpak::data::{Label, kept, read_label};
 use zoi_software_center::flatpak::holding::Notes;
 use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::overrides::{
@@ -533,6 +534,28 @@ fn stay_with_the_old_name(flatpak: &Flatpak) {
     }
     let canvas = name("app", "Canvas", "stable");
     assert!(!is_there(flatpak, &canvas, &system));
+}
+
+/// The data of Paint, which does not run, is kept, deleted and brought back.
+fn keep_the_data(flatpak: &Flatpak, dir: &Path) {
+    let id = "org.example.Paint";
+    let home = dir.join("home/.var/app");
+    let own = home.join(id).join("config");
+    std::fs::create_dir_all(&own).expect("a folder");
+    std::fs::write(own.join("settings"), "dark").expect("a file");
+    let stopper = Stopper::default();
+    let copy = dir.join("Paint.tar.zst");
+    flatpak
+        .keep_data(&Label::new(id, None, 1), &home, &copy, &stopper, &|_| {})
+        .expect("it is kept");
+    flatpak.clear_data(id, &home).expect("it is deleted");
+    assert_eq!(kept(id, &home).expect("it is told"), None);
+    let label = read_label(&copy).expect("a label");
+    flatpak
+        .bring_data(&label, &home, &copy, &stopper, &|_| {})
+        .expect("it is back");
+    let settings = std::fs::read_to_string(own.join("settings"));
+    assert_eq!(settings.expect("the settings"), "dark");
 }
 
 /// What the user holds is not said to be updated.
@@ -1194,6 +1217,7 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     live_with_a_neighbour(&flatpak, dir, &address);
     change_rights(&flatpak);
     take_files_back(&flatpak, dir);
+    keep_the_data(&flatpak, dir);
     go_back(&flatpak, dir);
     use_branches(&flatpak, dir);
     keep_a_runtime(&flatpak);

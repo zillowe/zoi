@@ -496,6 +496,9 @@ pub struct SoftwareCenter {
     pub listing: bool,
     /// Whether those are fetched next time however new they are.
     pub fetch_lists: bool,
+    /// How many bytes of settings and files the Flatpak with this ID keeps,
+    /// if any.
+    pub data: Option<(String, Load<Option<u64>>)>,
     /// The versions the open page lists.
     pub builds: Load<Vec<Build>>,
     /// What the open page tells an application may do.
@@ -661,6 +664,7 @@ impl SoftwareCenter {
             add_ons_open: None,
             listing: false,
             fetch_lists: false,
+            data: None,
             builds: Load::Loading,
             rights: Load::Loading,
             rights_everyone: false,
@@ -977,6 +981,7 @@ impl SoftwareCenter {
                 let known = Arc::new(Known { details, ..known });
                 this.learn_flatpak(Arc::clone(&known));
                 this.go_on_after_reading(cx);
+                this.look_at_data(cx);
                 this.asking = known.found.ready().is_some();
                 this.listing = this.asking;
                 cx.notify();
@@ -1200,6 +1205,7 @@ impl SoftwareCenter {
             self.look_at_rights(cx);
         }
         self.look_at_builds(cx);
+        self.look_at_data(cx);
         self.look_inside(cx);
         self.look_after(cx);
         cx.notify();
@@ -2156,6 +2162,18 @@ impl SoftwareCenter {
             flatpak::Change::DeleteData { id } => {
                 return format!("Deleting the data of {id}");
             }
+            flatpak::Change::ClearData { id } => {
+                let title = self.title_of_id(id);
+                return format!("Deleting the data of {title}");
+            }
+            flatpak::Change::KeepData { label, .. } => {
+                let title = self.title_of_id(&label.id);
+                return format!("Copying the data of {title}");
+            }
+            flatpak::Change::BringData { label, .. } => {
+                let title = self.title_of_id(&label.id);
+                return format!("Bringing back the data of {title}");
+            }
             flatpak::Change::Answer { id, says, .. } => {
                 let does = if says.is_some() {
                     "Keeping your answer to"
@@ -2611,6 +2629,7 @@ impl SoftwareCenter {
         }
         if changed {
             self.look_at_rights(cx);
+            self.look_at_data(cx);
         }
         self.leave_if_done(cx);
         cx.notify();
@@ -2768,6 +2787,13 @@ impl SoftwareCenter {
                 for source in sources {
                     self.listed(source, !removes);
                 }
+            }
+            Action::Flatpak(Order {
+                change: flatpak::Change::KeepData { label, to },
+                ..
+            }) => {
+                let title = self.title_of_id(&label.id);
+                self.over(Self::tell_of_copy(&title, &to));
             }
             _ => {}
         }

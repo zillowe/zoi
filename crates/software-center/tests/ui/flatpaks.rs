@@ -5,6 +5,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{ElementId, SharedString, TestAppContext, point, px};
 use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
+use zoi_software_center::flatpak::data::Label;
 use zoi_software_center::flatpak::holding::Loose;
 use zoi_software_center::flatpak::links::{File, Link};
 use zoi_software_center::flatpak::permissions::Sandbox;
@@ -1425,4 +1426,64 @@ fn a_runtime_is_kept_and_let_go(cx: &mut TestAppContext) {
             "flatpak pin --user --remove 'org.example.*'"
         ]
     );
+}
+
+#[gpui_kit::test]
+fn the_data_of_a_flatpak_is_deleted_and_brought_back(cx: &mut TestAppContext) {
+    let id = "org.example.Mail";
+    let opened = open_mail(cx, |_| {});
+    // Nobody knows yet whether there is any.
+    assert!(!shows(&opened, cx, "flatpak-data-delete".into()));
+    let set = |cx: &mut TestAppContext, bytes| {
+        opened.update(cx, |c, _, cx| {
+            c.data = Some((id.to_string(), Load::Ready(bytes)));
+            c.scroll.scroll_to_bottom();
+            cx.notify();
+        });
+    };
+    set(cx, None);
+    assert!(shows(&opened, cx, "flatpak-data-bring".into()));
+    assert!(!shows(&opened, cx, "flatpak-data-keep".into()));
+    set(cx, Some(52_000_000));
+    assert!(shows(&opened, cx, "flatpak-data-open".into()));
+    assert!(shows(&opened, cx, "flatpak-data-keep".into()));
+    opened.click(cx, "flatpak-data-delete");
+    opened.click(cx, "confirm");
+    let clear = flatpak::Change::ClearData { id: id.to_string() };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(clear.into())]);
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+
+    let label = Label::new(id, Some("2.3".to_string()), 1_700_000_000);
+    let from = std::path::PathBuf::from("/home/ada/Mail.tar.zst");
+    let ask = |cx: &mut TestAppContext, id: &str| {
+        let read = Ok((label.clone(), from.clone()));
+        opened.update(cx, |c, _, cx| c.ask_to_bring_back(id, read, cx));
+    };
+    // It is of another one.
+    ask(cx, "org.example.Local");
+    assert!(matches!(dialog(&opened, cx), Some(Dialog::Failure(_))));
+    opened.update(cx, |c, _, cx| c.close_dialog(cx));
+    ask(cx, id);
+    opened.click(cx, "confirm");
+    let bring = flatpak::Change::BringData {
+        label: Box::new(label.clone()),
+        from: from.clone()
+    };
+    assert_eq!(opened.actions(cx), [Action::Flatpak(bring.into())]);
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+    assert_eq!(dialog(&opened, cx), None);
+
+    // It says where a copy went.
+    let keep = flatpak::Change::KeepData {
+        label: Box::new(label.clone()),
+        to: from.clone()
+    };
+    opened.update(cx, |c, _, cx| {
+        c.start(Action::Flatpak(keep.into()), cx);
+        c.finish(Ok(Vec::new()), cx);
+    });
+    let Some(Dialog::Output { log, .. }) = dialog(&opened, cx) else {
+        panic!("it does not say so");
+    };
+    assert_eq!(log.first().map(String::as_str), from.to_str());
 }

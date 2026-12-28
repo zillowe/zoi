@@ -327,6 +327,20 @@ impl Flatpak {
                 let dir = data_dir().context("There is no home folder")?;
                 self.delete_data(id, &dir).map(|()| Vec::new())
             }
+            Change::ClearData { id } => {
+                let dir = data_dir().context("There is no home folder")?;
+                self.clear_data(id, &dir).map(|()| Vec::new())
+            }
+            Change::KeepData { label, to } => {
+                let dir = data_dir().context("There is no home folder")?;
+                self.keep_data(label, &dir, to, stopper, say)
+                    .map(|()| Vec::new())
+            }
+            Change::BringData { label, from } => {
+                let dir = data_dir().context("There is no home folder")?;
+                self.bring_data(label, &dir, from, stopper, say)
+                    .map(|()| Vec::new())
+            }
             change => self
                 .run(change, stopper, say, &mut |_| false)
                 .map(|outcome| outcome.printed)

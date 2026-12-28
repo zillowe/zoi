@@ -14,6 +14,7 @@ pub mod answers;
 pub mod asking;
 pub mod bundle;
 pub mod change;
+pub mod data;
 pub mod documents;
 pub mod holding;
 pub mod index;

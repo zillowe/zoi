@@ -1,5 +1,6 @@
 //! What can be changed with Flatpak, and doing it.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -10,6 +11,7 @@ use zoi_core::utils::shell_quote;
 use super::answers::is_key;
 use super::asking::can_stop;
 use super::bundle::Bundle;
+use super::data::Label;
 use super::protocol::{Message, Reply, Request};
 use super::repo::Repo;
 use super::versions::{is_commit, is_pattern};
@@ -139,6 +141,25 @@ pub enum Change {
         /// Its ID.
         id: String
     },
+    /// Delete what an installed application kept.
+    ClearData {
+        /// Its ID.
+        id: String
+    },
+    /// Make a copy of what an application kept.
+    KeepData {
+        /// What the copy says of itself.
+        label: Box<Label>,
+        /// The file it is in then.
+        to: PathBuf
+    },
+    /// Bring back a copy of what an application kept.
+    BringData {
+        /// What it says of itself.
+        label: Box<Label>,
+        /// The file.
+        from: PathBuf
+    },
     /// Have the desktop keep an answer to an application, or ask again.
     Answer {
         /// The ID of the application.
@@ -168,8 +189,11 @@ impl Change {
             Self::Remove { from, .. }
             | Self::RemoveRemote { from, .. }
             | Self::RemoveUnused { from, .. } => from,
-            // Both are the user's own.
+            // These are the user's own.
             Self::DeleteData { .. }
+            | Self::ClearData { .. }
+            | Self::KeepData { .. }
+            | Self::BringData { .. }
             | Self::ResetPermissions { .. }
             | Self::Answer { .. } => &Installation::User,
             Self::Update { at, .. }
@@ -206,6 +230,9 @@ impl Change {
             | Self::RemoveRemote { .. }
             | Self::TurnRemote { .. }
             | Self::DeleteData { .. }
+            | Self::ClearData { .. }
+            | Self::KeepData { .. }
+            | Self::BringData { .. }
             | Self::Answer { .. }
             | Self::ResetPermissions { .. } => &[]
         }
@@ -227,15 +254,20 @@ impl Change {
     pub fn id(&self) -> Option<&str> {
         match self {
             Self::DeleteData { id }
+            | Self::ClearData { id }
             | Self::ResetPermissions { id }
             | Self::Answer { id, .. } => Some(id),
+            Self::KeepData { label, .. } | Self::BringData { label, .. } => {
+                Some(&label.id)
+            }
             _ => None
         }
     }
 
     /// The arguments `flatpak` does the same with, for people who want to do
-    /// it in a terminal. Only what an application was allowed is forgotten
-    /// with them here too: the library has nothing for that.
+    /// it in a terminal; none where it has nothing for it. Only what an
+    /// application was allowed is forgotten with them here too: the library has
+    /// nothing for that.
     #[must_use]
     pub fn arguments(&self) -> Vec<String> {
         let place = self.installation().option();
@@ -304,6 +336,9 @@ impl Change {
             Self::DeleteData { id } | Self::ResetPermissions { id } => {
                 return vec!["permission-reset".to_string(), id.clone()];
             }
+            Self::ClearData { .. }
+            | Self::KeepData { .. }
+            | Self::BringData { .. } => return Vec::new(),
             _ => {}
         }
         let command = match self {
@@ -405,6 +440,9 @@ impl Change {
                 on: *on
             },
             Self::DeleteData { .. }
+            | Self::ClearData { .. }
+            | Self::KeepData { .. }
+            | Self::BringData { .. }
             | Self::ResetPermissions { .. }
             | Self::Mark { .. }
             | Self::StartWith { .. }

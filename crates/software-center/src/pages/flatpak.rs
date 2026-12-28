@@ -3,6 +3,7 @@
 
 mod addons;
 mod bundle;
+mod data;
 mod leftovers;
 mod remotes;
 mod review;
@@ -574,6 +575,7 @@ impl SoftwareCenter {
         rows.extend(self.version_rows(&software.copies, cx));
         if let Some(copy) = software.copies.first() {
             let id = &copy.installed.reference.id;
+            rows.extend(self.data_rows(software, copy, cx));
             rows.push(self.render_reset(&software.title, id, cx));
         }
         for (at, copy) in software.copies.iter().enumerate() {

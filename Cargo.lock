@@ -11666,6 +11666,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "wayland-client",
  "wayland-protocols",
@@ -11678,6 +11679,7 @@ dependencies = [
  "zoi-sync",
  "zoi-system",
  "zoi-telemetry",
+ "zstd",
 ]
 
 [[package]]
