@@ -178,8 +178,8 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         };
         install::preflight::check_graph(
             &to_install,
-            false,
-            &MultiProgress::new()
+            &crate::pkg::local::get_installed_packages()?,
+            false
         )?;
     }
 

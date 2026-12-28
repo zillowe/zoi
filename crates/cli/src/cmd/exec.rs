@@ -94,11 +94,7 @@ pub fn run(
     )?;
 
     // What `zoi install` checks, `zoi exec` checks.
-    let m_check = MultiProgress::new();
-    if !verbose {
-        m_check.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-    }
-    install::preflight::check_graph(&graph, false, &m_check)?;
+    install::preflight::check_graph(&graph, &installed_manifests, false)?;
 
     let mut install_plan =
         install::plan::create_install_plan(&graph.nodes, None, false)?;

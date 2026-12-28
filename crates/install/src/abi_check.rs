@@ -162,15 +162,16 @@ pub fn planned_breaks_with<S: std::hash::BuildHasher>(
     out
 }
 
-/// The installed packages `graph` would break (see
+/// The packages of `installed`, all there are, that `graph` would break (see
 /// [`planned_breaks_with`]).
 #[must_use]
-pub fn planned_breaks(graph: &DependencyGraph) -> Vec<PlannedBreak> {
-    let installed =
-        zoi_resolver::local::get_installed_packages().unwrap_or_default();
+pub fn planned_breaks(
+    graph: &DependencyGraph,
+    installed: &[InstallManifest]
+) -> Vec<PlannedBreak> {
     let foreign = !zoi_core::utils::is_zoios()
         && zoi_core::sysroot::get_sysroot().is_none();
-    planned_breaks_with(&graph.nodes, &installed, |name| {
+    planned_breaks_with(&graph.nodes, installed, |name| {
         foreign && crate::compat::host_has_library(name)
     })
 }

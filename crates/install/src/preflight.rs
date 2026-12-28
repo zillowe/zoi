@@ -1,13 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::IsTerminal as _;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use indicatif::MultiProgress;
-use rayon::prelude::*;
 use zoi_core::progress::{Code, Details, KnownProblem};
 use zoi_core::{types, utils};
 use zoi_db as db;
@@ -158,6 +154,73 @@ pub fn get_conflicts(
     Ok(conflict_messages)
 }
 
+/// The name of the package the `conflicts` entry `entry` is about, to find
+/// what [`conflict_entry_matches`] may match without trying every package.
+fn entry_name(entry: &str) -> Option<&str> {
+    let target = entry.split_once(':').map_or(entry, |(target, _)| target);
+    match target.strip_prefix('@') {
+        Some(qualified) => qualified.rsplit_once('/').map(|(_, name)| name),
+        None => Some(target)
+    }
+}
+
+/// Things by a name: that of a package, or of a program.
+type ByName<'a, T> = HashMap<&'a str, Vec<T>>;
+
+/// `items` by their names.
+fn by_name<'a, T>(
+    items: impl IntoIterator<Item = (&'a str, T)>
+) -> ByName<'a, T> {
+    let mut named = ByName::new();
+    for (name, item) in items {
+        named.entry(name).or_default().push(item);
+    }
+    named
+}
+
+/// What `named` has under `name`.
+fn named<'n, T>(
+    named: &'n ByName<'_, T>,
+    name: &str
+) -> impl Iterator<Item = &'n T> {
+    named.get(name).into_iter().flatten()
+}
+
+/// The installed build (sub-)package `sub` of `pkg` takes the place of.
+fn earlier_build<'a>(
+    pkg: &types::Package,
+    sub: Option<&str>,
+    installed: &ByName<'_, &'a types::InstallManifest>
+) -> Option<&'a types::InstallManifest> {
+    named(installed, &pkg.name)
+        .copied()
+        .find(|p| is_earlier_build(pkg, sub, p))
+}
+
+/// The pairs of `packages` (the first one first) of which one has a
+/// `conflicts` entry with the other's name: the only ones that can declare a
+/// conflict.
+fn declaring_pairs(
+    packages: &[(&types::Package, Option<&str>)]
+) -> BTreeSet<(usize, usize)> {
+    let names = by_name(
+        packages
+            .iter()
+            .enumerate()
+            .map(|(index, (pkg, _))| (pkg.name.as_str(), index))
+    );
+    let mut pairs = BTreeSet::new();
+    for (index, (pkg, _)) in packages.iter().enumerate() {
+        let entries = pkg.conflicts.iter().flatten();
+        for name in entries.filter_map(|entry| entry_name(entry)) {
+            for &other in named(&names, name).filter(|other| **other != index) {
+                pairs.insert((index.min(other), index.max(other)));
+            }
+        }
+    }
+    pairs
+}
+
 /// Whether one of the `conflicts` entries `entries` names `pkg` with
 /// sub-package `sub`.
 fn declares_conflict(
@@ -169,6 +232,22 @@ fn declares_conflict(
         .unwrap_or_default()
         .iter()
         .any(|entry| conflict_entry_matches(entry, &pkg.repo, &pkg.name, sub))
+}
+
+/// Whether one of the `conflicts` entries `entries` names the installed
+/// `manifest`.
+fn names_installed(
+    entries: Option<&[String]>,
+    manifest: &types::InstallManifest
+) -> bool {
+    entries.unwrap_or_default().iter().any(|entry| {
+        conflict_entry_matches(
+            entry,
+            &manifest.repo,
+            &manifest.name,
+            manifest.sub_package.as_deref()
+        )
+    })
 }
 
 /// The conflicts `packages` declare (`conflicts`, either way) that `--yes`
@@ -183,86 +262,77 @@ fn declared_conflicts(
     packages: &[(&types::Package, Option<&str>)],
     installed: &[types::InstallManifest]
 ) -> BTreeSet<String> {
-    let build_of = |pkg: &types::Package, sub: Option<&str>| {
-        installed.iter().find(|p| is_earlier_build(pkg, sub, p))
-    };
     let in_conflict = |a: &types::InstallManifest,
                        b: &types::InstallManifest| {
-        let names = |from: &types::InstallManifest,
-                     to: &types::InstallManifest| {
-            from.conflicts.iter().flatten().any(|entry| {
-                conflict_entry_matches(
-                    entry,
-                    &to.repo,
-                    &to.name,
-                    to.sub_package.as_deref()
-                )
-            })
-        };
-        names(a, b) || names(b, a)
+        names_installed(a.conflicts.as_deref(), b)
+            || names_installed(b.conflicts.as_deref(), a)
     };
+    let new = replaced_packages(packages);
+    let builds = by_name(installed.iter().map(|p| (p.name.as_str(), p)));
+    // The installed packages that get no new build, by their name and by the
+    // names their `conflicts` have.
+    let staying = by_name(
+        installed
+            .iter()
+            .filter(|p| !is_replaced(p, &new))
+            .map(|p| (p.name.as_str(), p))
+    );
+    let naming = by_name(staying.values().flatten().copied().flat_map(|p| {
+        let entries = p.conflicts.iter().flatten();
+        entries.filter_map(move |entry| Some((entry_name(entry)?, p)))
+    }));
     let mut lines = BTreeSet::new();
-    for (i, (pkg, sub)) in packages.iter().enumerate() {
-        let this = display_name(&pkg.name, *sub);
-        let replaced =
-            crate::pkg_install::replaced_manifests(pkg, *sub, pkg.scope);
-        let old = build_of(pkg, *sub);
-        for other in installed {
+    for (pkg, sub) in packages {
+        let entries = pkg.conflicts.iter().flatten();
+        let others = entries
+            .filter_map(|entry| entry_name(entry))
+            .flat_map(|name| named(&staying, name))
+            .chain(named(&naming, &pkg.name));
+        for &other in others {
             let other_sub = other.sub_package.as_deref();
-            let gets_new_build = packages
-                .iter()
-                .any(|(new, new_sub)| is_earlier_build(new, *new_sub, other));
-            if gets_new_build
+            if !(names_installed(pkg.conflicts.as_deref(), other)
+                || declares_conflict(other.conflicts.as_deref(), pkg, *sub))
                 || (other.name == pkg.name && other_sub == *sub)
-                || replaced.iter().any(|r| {
-                    r.scope == other.scope
-                        && r.repo == other.repo
-                        && r.name == other.name
-                        && r.sub_package == other.sub_package
-                })
-                || old.is_some_and(|old| in_conflict(old, other))
+                || earlier_build(pkg, *sub, &builds)
+                    .is_some_and(|old| in_conflict(old, other))
+                || (other.scope == pkg.scope
+                    && !crate::pkg_install::replaced_among(
+                        pkg,
+                        *sub,
+                        &std::iter::once(other)
+                    )
+                    .is_empty())
             {
                 continue;
             }
-            let named = pkg.conflicts.iter().flatten().any(|entry| {
-                conflict_entry_matches(
-                    entry,
-                    &other.repo,
-                    &other.name,
-                    other_sub
-                )
-            });
-            if named || declares_conflict(other.conflicts.as_deref(), pkg, *sub)
-            {
-                let other = display_name(&other.name, other_sub);
-                lines.insert(format!(
-                    "'{this}' conflicts with the installed package '{other}' \
-                     (remove it first: zoi uninstall {other})"
-                ));
-            }
-        }
-        for (other, other_sub) in packages.iter().skip(i + 1) {
-            if (other.name == pkg.name && other.repo == pkg.repo)
-                || !(declares_conflict(
-                    pkg.conflicts.as_deref(),
-                    other,
-                    *other_sub
-                ) || declares_conflict(
-                    other.conflicts.as_deref(),
-                    pkg,
-                    *sub
-                ))
-                || old
-                    .zip(build_of(other, *other_sub))
-                    .is_some_and(|(old, other)| in_conflict(old, other))
-            {
-                continue;
-            }
+            let other = display_name(&other.name, other_sub);
             lines.insert(format!(
-                "'{this}' conflicts with '{}', which is being installed too",
-                display_name(&other.name, *other_sub)
+                "'{}' conflicts with the installed package '{other}' (remove \
+                 it first: zoi uninstall {other})",
+                display_name(&pkg.name, *sub)
             ));
         }
+    }
+    for (first, second) in declaring_pairs(packages) {
+        let (Some((a, a_sub)), Some((b, b_sub))) =
+            (packages.get(first), packages.get(second))
+        else {
+            continue;
+        };
+        if (a.name == b.name && a.repo == b.repo)
+            || !(declares_conflict(a.conflicts.as_deref(), b, *b_sub)
+                || declares_conflict(b.conflicts.as_deref(), a, *a_sub))
+            || earlier_build(a, *a_sub, &builds)
+                .zip(earlier_build(b, *b_sub, &builds))
+                .is_some_and(|(a, b)| in_conflict(a, b))
+        {
+            continue;
+        }
+        lines.insert(format!(
+            "'{}' conflicts with '{}', which is being installed too",
+            display_name(&a.name, *a_sub),
+            display_name(&b.name, *b_sub)
+        ));
     }
     lines
 }
@@ -298,36 +368,48 @@ fn refuse_declared_conflicts(
 pub fn get_transaction_conflicts(
     packages: &[(&types::Package, Option<&str>)]
 ) -> Vec<String> {
+    let programs =
+        by_name(packages.iter().enumerate().flat_map(|(index, (pkg, _))| {
+            let bins = pkg.bins.iter().flatten();
+            bins.map(move |bin| (bin.as_str(), index))
+        }));
+    // In the order of the packages, whatever they conflict about.
+    let mut pairs = declaring_pairs(packages);
+    for owners in programs.values() {
+        for (i, &first) in owners.iter().enumerate() {
+            let others = owners.iter().skip(i + 1);
+            pairs.extend(others.map(|&second| (first, second)));
+        }
+    }
     let mut messages = Vec::new();
-    for (i, (a, a_sub)) in packages.iter().enumerate() {
-        for (b, b_sub) in packages.iter().skip(i + 1) {
-            if a.name == b.name && a.repo == b.repo {
-                continue;
-            }
-            let a_name = display_name(&a.name, *a_sub);
-            let b_name = display_name(&b.name, *b_sub);
-            if declares_conflict(a.conflicts.as_deref(), b, *b_sub)
-                || declares_conflict(b.conflicts.as_deref(), a, *a_sub)
-            {
-                messages.push(format!(
-                    "Packages '{a_name}' and '{b_name}' conflict and are both \
-                     being installed."
-                ));
-            }
-            let shared: Vec<&String> = a
-                .bins
-                .iter()
-                .flatten()
-                .filter(|bin| {
-                    b.bins.iter().flatten().any(|other| other == *bin)
-                })
-                .collect();
-            for bin in shared {
-                messages.push(format!(
-                    "Binary '{bin}' is provided by both '{a_name}' and \
-                     '{b_name}', which are both being installed."
-                ));
-            }
+    for (first, second) in pairs {
+        let (Some((a, a_sub)), Some((b, b_sub))) =
+            (packages.get(first), packages.get(second))
+        else {
+            continue;
+        };
+        if a.name == b.name && a.repo == b.repo {
+            continue;
+        }
+        let a_name = display_name(&a.name, *a_sub);
+        let b_name = display_name(&b.name, *b_sub);
+        if declares_conflict(a.conflicts.as_deref(), b, *b_sub)
+            || declares_conflict(b.conflicts.as_deref(), a, *a_sub)
+        {
+            messages.push(format!(
+                "Packages '{a_name}' and '{b_name}' conflict and are both \
+                 being installed."
+            ));
+        }
+        let shared =
+            a.bins.iter().flatten().filter(|bin| {
+                b.bins.iter().flatten().any(|other| other == *bin)
+            });
+        for bin in shared {
+            messages.push(format!(
+                "Binary '{bin}' is provided by both '{a_name}' and \
+                 '{b_name}', which are both being installed."
+            ));
         }
     }
     messages
@@ -498,27 +580,6 @@ pub fn check_zoios_compliance_for(
     }
 }
 
-/// Checks for conflicts between packages to be installed (each with the
-/// sub-package being installed, if any) and existing ones.
-///
-/// `yes` does not accept a declared conflict (see [`declared_conflicts`]):
-/// that is an error.
-///
-/// # Errors
-///
-/// Returns an error if the user aborts the operation after being warned about
-/// conflicts, or if installed packages cannot be retrieved.
-pub fn check_for_conflicts(
-    packages_to_install: &[(&types::Package, Option<&str>)],
-    yes: bool
-) -> Result<()> {
-    let installed_packages = zoi_resolver::local::get_installed_packages()?;
-    if yes {
-        refuse_declared_conflicts(packages_to_install, &installed_packages)?;
-    }
-    confirm_conflicts(packages_to_install, &installed_packages, yes)
-}
-
 /// The conflicts of `packages` with each other and with `installed`.
 ///
 /// # Errors
@@ -565,18 +626,14 @@ fn confirm_conflicts(
     Ok(())
 }
 
-/// The packages an install replaces, by name.
-type ReplacedPackages<'a> = HashMap<&'a str, Vec<&'a InstallNode>>;
+/// Packages an install brings, by name.
+type ReplacedPackages<'a> = ByName<'a, (&'a types::Package, Option<&'a str>)>;
 
-/// `nodes` by the name of their package.
+/// `packages` by their names, for [`is_replaced`].
 fn replaced_packages<'a>(
-    nodes: impl Iterator<Item = &'a InstallNode>
+    packages: &[(&'a types::Package, Option<&'a str>)]
 ) -> ReplacedPackages<'a> {
-    let mut by_name = ReplacedPackages::new();
-    for node in nodes {
-        by_name.entry(&node.pkg.name).or_default().push(node);
-    }
-    by_name
+    by_name(packages.iter().map(|new| (new.0.name.as_str(), *new)))
 }
 
 /// Whether one of `replaced` takes the place of the installed `manifest`.
@@ -584,47 +641,22 @@ fn is_replaced(
     manifest: &types::InstallManifest,
     replaced: &ReplacedPackages<'_>
 ) -> bool {
-    replaced
-        .get(manifest.name.as_str())
-        .into_iter()
-        .flatten()
-        .any(|node| {
-            is_earlier_build(&node.pkg, node.sub_package.as_deref(), manifest)
-        })
+    named(replaced, &manifest.name)
+        .any(|(pkg, sub)| is_earlier_build(pkg, *sub, manifest))
 }
 
-/// The installed packages that no package of `graphs` replaces with a new
-/// build: the ones still there, as they are, once all of `graphs` are
-/// installed.
+/// The installed packages that none of `packages` replaces with a new build:
+/// the ones still there, as they are, once all of `packages` are installed.
 fn untouched_packages(
-    graphs: &[&crate::resolver::DependencyGraph],
-    installed: Vec<types::InstallManifest>
+    packages: &[(&types::Package, Option<&str>)],
+    installed: &[types::InstallManifest]
 ) -> Vec<types::InstallManifest> {
-    let nodes = graphs.iter().flat_map(|graph| graph.nodes.values());
-    let replaced = replaced_packages(nodes);
+    let replaced = replaced_packages(packages);
     installed
-        .into_iter()
+        .iter()
         .filter(|p| !is_replaced(p, &replaced))
+        .cloned()
         .collect()
-}
-
-/// The conflicts of the new builds in `graphs`, which are all installed by
-/// one update, with each other and with the installed packages the update
-/// leaves alone. What the old build of an updated package had does not
-/// count: a program may move from one package to another.
-///
-/// # Errors
-///
-/// Returns an error if installed packages cannot be retrieved.
-pub fn upgrade_conflicts(
-    graphs: &[&crate::resolver::DependencyGraph]
-) -> Result<Vec<String>> {
-    let untouched = untouched_packages(
-        graphs,
-        zoi_resolver::local::get_installed_packages()?
-    );
-    let conflicts = collect_conflicts(&packages_of(graphs), &untouched)?;
-    Ok(conflicts.into_iter().collect())
 }
 
 /// Every package of `graphs` with its sub-package, for the conflict checks.
@@ -644,11 +676,11 @@ fn new_conflicts(
     packages: &[(&types::Package, Option<&str>)],
     installed: &[types::InstallManifest]
 ) -> BTreeSet<String> {
+    let builds = by_name(installed.iter().map(|p| (p.name.as_str(), p)));
     let before: Vec<(types::Package, Option<&str>)> = packages
         .iter()
         .filter_map(|(pkg, sub)| {
-            let old =
-                installed.iter().find(|p| is_earlier_build(pkg, *sub, p))?;
+            let old = earlier_build(pkg, *sub, &builds)?;
             Some((
                 types::Package {
                     name: old.name.clone(),
@@ -671,10 +703,11 @@ fn new_conflicts(
         .collect()
 }
 
-/// The conflict checks of [`check_graph`] for an update that installs
-/// several graphs, together: package conflicts (see [`upgrade_conflicts`])
-/// and file conflicts, each asked about once for the whole update. Files
-/// that move between two packages of the update are not conflicts.
+/// The conflict check of [`check_graph`] for an update that installs several
+/// graphs, together: the conflicts of the new builds with each other and
+/// with the packages in `installed` that the update leaves alone, asked about
+/// once. What the old build of an updated package had does not count: a
+/// program may move from one package to another.
 ///
 /// `yes` does not accept a conflict that is new with the update, between
 /// two packages of it or a declared one with another installed package: that
@@ -682,21 +715,15 @@ fn new_conflicts(
 ///
 /// # Errors
 ///
-/// Returns an error if the user declines, or if installed packages cannot be
-/// retrieved.
+/// Returns an error if the user declines.
 pub fn check_upgrade_conflicts(
     graphs: &[&crate::resolver::DependencyGraph],
-    yes: bool,
-    m: &MultiProgress
+    installed: &[types::InstallManifest],
+    yes: bool
 ) -> Result<()> {
-    let installed = zoi_resolver::local::get_installed_packages()?;
-    let nodes: Vec<&InstallNode> = graphs
-        .iter()
-        .flat_map(|graph| graph.nodes.values())
-        .collect();
-    let moving = replaced_files(&nodes, &installed);
+    let packages = packages_of(graphs);
     if yes {
-        let new = new_conflicts(&packages_of(graphs), &installed);
+        let new = new_conflicts(&packages, installed);
         if !new.is_empty() {
             return Err(anyhow!(
                 "Packages of this update conflict with each other, which \
@@ -705,53 +732,20 @@ pub fn check_upgrade_conflicts(
                 new.into_iter().collect::<Vec<_>>().join("\n- ")
             ));
         }
-        refuse_declared_conflicts(&packages_of(graphs), &installed)?;
+        refuse_declared_conflicts(&packages, installed)?;
     }
-    confirm_conflicts(
-        &packages_of(graphs),
-        &untouched_packages(graphs, installed.clone()),
-        yes
-    )?;
-    confirm_file_conflicts(&nodes, &installed, &moving, yes, m)
-}
-
-/// The files of the old builds of `nodes`, as absolute paths.
-fn replaced_files(
-    nodes: &[&InstallNode],
-    installed: &[types::InstallManifest]
-) -> HashSet<String> {
-    let replaced = replaced_packages(nodes.iter().copied());
-    installed
-        .iter()
-        .filter(|p| is_replaced(p, &replaced))
-        .flat_map(expanded_files)
-        .collect()
-}
-
-/// The files `manifest` records, as absolute paths.
-fn expanded_files(manifest: &types::InstallManifest) -> Vec<String> {
-    let version_dir = zoi_resolver::local::get_package_version_dir(
-        manifest.scope,
-        &manifest.registry_handle,
-        &manifest.repo,
-        &manifest.name,
-        &manifest.store_version()
-    )
-    .unwrap_or_default();
-    manifest
-        .installed_files
-        .iter()
-        .filter_map(|file| {
-            utils::expand_placeholders(file, &version_dir, manifest.scope).ok()
-        })
-        .collect()
+    confirm_conflicts(&packages, &untouched_packages(&packages, installed), yes)
 }
 
 /// Every check an installation makes before downloading: conflicts with
-/// installed packages and within the graph, the policy, `ZoiOS`-only
-/// packages on another system, allowed scopes, security advisories and
-/// file conflicts. Every way of installing (`zoi install`, `exec`, `shell
-/// -p`, `dev`) runs these, so none installs what another refuses.
+/// the packages in `installed` and within the graph, the policy,
+/// `ZoiOS`-only packages on another system, allowed scopes and security
+/// advisories. Every way of installing (`zoi install`, `exec`, `shell -p`,
+/// `dev`) runs these, so none installs what another refuses.
+///
+/// None of them uses the network. Files that are in the way are found once
+/// the archives are here, before the first package is installed (see
+/// [`crate::file_conflicts`]).
 ///
 /// # Errors
 ///
@@ -759,25 +753,16 @@ fn expanded_files(manifest: &types::InstallManifest) -> Vec<String> {
 /// the user declines a conflict or advisory prompt.
 pub fn check_graph(
     graph: &crate::resolver::DependencyGraph,
-    yes: bool,
-    m: &MultiProgress
+    installed: &[types::InstallManifest],
+    yes: bool
 ) -> Result<()> {
-    let packages: Vec<(&types::Package, Option<&str>)> = graph
-        .nodes
-        .values()
-        .map(|n| (&n.pkg, n.sub_package.as_deref()))
-        .collect();
-    check_for_conflicts(&packages, yes).map_err(|e| Code::Conflict.mark(e))?;
-    check_refusals(graph)?;
-    check_for_vulnerabilities(graph, yes)?;
-    check_file_conflicts(graph, yes, m).map_err(|e| Code::FileConflict.mark(e))
+    check_packages(graph, installed, installed, yes)
 }
 
 /// [`check_graph`] for an install that updates installed packages first:
 /// `graph` has the packages of both. They are checked against each other and
 /// against the installed packages that stay as they are, so neither what a
-/// replaced build declared or owned counts, nor is anything of its new build
-/// missed.
+/// replaced build declared counts, nor is anything of its new build missed.
 ///
 /// # Errors
 ///
@@ -785,45 +770,57 @@ pub fn check_graph(
 /// the user declines a conflict or advisory prompt.
 pub fn check_graph_with_updates(
     graph: &crate::resolver::DependencyGraph,
-    yes: bool,
-    m: &MultiProgress
+    installed: &[types::InstallManifest],
+    yes: bool
 ) -> Result<()> {
-    let installed = zoi_resolver::local::get_installed_packages()?;
+    let untouched = untouched_packages(&packages_of(&[graph]), installed);
+    check_packages(graph, installed, &untouched, yes)
+}
+
+/// The checks of [`check_graph`], of which the one for conflicts looks at the
+/// `others` among the packages in `installed`.
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+fn check_packages(
+    graph: &crate::resolver::DependencyGraph,
+    installed: &[types::InstallManifest],
+    others: &[types::InstallManifest],
+    yes: bool
+) -> Result<()> {
     let packages = packages_of(&[graph]);
     if yes {
-        refuse_declared_conflicts(&packages, &installed)
+        refuse_declared_conflicts(&packages, installed)
             .map_err(|e| Code::Conflict.mark(e))?;
     }
-    let untouched = untouched_packages(&[graph], installed.clone());
-    confirm_conflicts(&packages, &untouched, yes)
+    confirm_conflicts(&packages, others, yes)
         .map_err(|e| Code::Conflict.mark(e))?;
-    check_refusals(graph)?;
-    check_for_vulnerabilities(graph, yes)?;
-    let nodes: Vec<&InstallNode> = graph.nodes.values().collect();
-    let moving = replaced_files(&nodes, &installed);
-    confirm_file_conflicts(&nodes, &installed, &moving, yes, m)
-        .map_err(|e| Code::FileConflict.mark(e))
+    check_refusals(graph, installed)?;
+    check_for_vulnerabilities(graph, installed, yes)
 }
 
 /// The checks of [`check_graph`] that refuse a graph outright, without a
-/// prompt or any download: the policy, `ZoiOS`-only packages on another
-/// system, allowed scopes and locks on what it replaces. A dry run makes these,
-/// so it never reports a plan the real install would refuse.
+/// prompt: the policy, `ZoiOS`-only packages on another system, allowed scopes
+/// and locks on what it replaces of the packages in `installed`. A dry run
+/// makes these, so it never reports a plan the real install would refuse.
 ///
 /// # Errors
 ///
 /// Returns an error naming the first check that refused the graph.
-pub fn check_refusals(graph: &crate::resolver::DependencyGraph) -> Result<()> {
+pub fn check_refusals(
+    graph: &crate::resolver::DependencyGraph,
+    installed: &[types::InstallManifest]
+) -> Result<()> {
     check_policy_compliance(graph)?;
     // Before the scope check: a ZoiOS package on another system is the
     // reason a system-only package (filesystem) is in the graph.
     check_zoios_compliance(graph)?;
     check_scope_compliance(graph)?;
-    let installed = zoi_resolver::local::get_installed_packages()?;
     match graph
         .nodes
         .values()
-        .find_map(|node| replaces_locked(node, &installed))
+        .find_map(|node| replaces_locked(node, installed))
     {
         Some(reason) => Err(Code::Conflict.mark(anyhow!(reason))),
         None => Ok(())
@@ -1290,21 +1287,21 @@ pub fn known_problems(builds: &[NewBuild<'_>]) -> KnownProblems {
     known
 }
 
-/// Checks the dependency graph for known security vulnerabilities (see
+/// Checks the dependency graph for known security vulnerabilities, with the
+/// packages in `installed` installed (see
 /// [`check_builds_for_vulnerabilities`]).
 ///
 /// # Errors
 ///
-/// Returns an error in the cases named there, or if the installed packages
-/// cannot be read.
+/// Returns an error in the cases named there.
 pub fn check_for_vulnerabilities(
     graph: &crate::resolver::DependencyGraph,
+    installed: &[types::InstallManifest],
     yes: bool
 ) -> Result<()> {
-    let installed = zoi_resolver::local::get_installed_packages()?;
     let builds: Vec<NewBuild<'_>> =
         graph.nodes.values().map(NewBuild::from).collect();
-    check_builds_for_vulnerabilities(&builds, &installed, yes)
+    check_builds_for_vulnerabilities(&builds, installed, yes)
 }
 
 /// The known security problems that `builds` bring: those the builds in
@@ -1487,309 +1484,5 @@ fn vulnerable(problems: &[KnownProblem]) -> anyhow::Error {
     )
 }
 
-/// Performs pre-emptive conflict detection against the filesystem, from the
-/// published file lists, to ask before anything is downloaded. With `yes`
-/// nothing is asked; [`crate::file_conflicts::check_prepared`] decides then.
-///
-/// # Errors
-///
-/// Returns an error if the user aborts the operation after being warned about
-/// file conflicts, or if installed packages cannot be retrieved.
-///
-/// # Panics
-///
-/// Panics if the internal `all_conflicts` mutex is poisoned.
-pub fn check_file_conflicts(
-    graph: &crate::resolver::DependencyGraph,
-    yes: bool,
-    m: &MultiProgress
-) -> Result<()> {
-    let installed_packages = zoi_resolver::local::get_installed_packages()?;
-    let nodes: Vec<&InstallNode> = graph.nodes.values().collect();
-    confirm_file_conflicts(&nodes, &installed_packages, &HashSet::new(), yes, m)
-}
-
-/// [`check_file_conflicts`] for `nodes`, with the packages in
-/// `installed_packages` installed. The files in `moving` (absolute paths)
-/// are free to take.
-///
-/// # Errors
-///
-/// Returns an error if the user declines to overwrite the files.
-fn confirm_file_conflicts(
-    nodes: &[&InstallNode],
-    installed_packages: &[types::InstallManifest],
-    moving: &HashSet<String>,
-    yes: bool,
-    m: &MultiProgress
-) -> Result<()> {
-    // The list has no contents, so it cannot tell a file that would be lost
-    // from an identical one. Once the archives are here
-    // `file_conflicts::check_prepared` can, and refuses with `yes`.
-    if yes {
-        return Ok(());
-    }
-    let all_conflicts = Mutex::new(HashSet::new());
-
-    nodes.par_iter().try_for_each(|node| {
-        let sub_package_to_check = node.sub_package.as_deref();
-
-        // `installed_files` records placeholder-form paths such as
-        // `${usrroot}/usr/bin/zoi`, while the conflicts reported below are
-        // real filesystem paths. Comparing the two directly never matches, so
-        // a reinstall looked like a conflict against its own files. The
-        // recorded paths are expanded here so the comparison is like for like.
-        // The package's own earlier install, and the packages it replaces
-        // (`replaces`), whose files it takes over.
-        let replaces: Vec<zoi_resolver::moved::PackageMatcher> = node
-            .pkg
-            .replaces_for(sub_package_to_check)
-            .iter()
-            .filter_map(|e| zoi_resolver::moved::PackageMatcher::parse(e).ok())
-            .collect();
-        let owned_files: HashSet<String> = installed_packages
-            .iter()
-            .filter(|p| {
-                is_earlier_build(&node.pkg, sub_package_to_check, p)
-                    || replaces.iter().any(|m| {
-                        m.names(
-                            &p.registry_handle,
-                            Some(&p.repo),
-                            &p.name,
-                            p.sub_package.as_deref()
-                        ) && crate::pubgrub::version_in_range(
-                            &p.version,
-                            m.version_req.as_deref()
-                        )
-                    })
-            })
-            .flat_map(expanded_files)
-            .collect();
-
-        let mut conflicts_for_this_pkg = Vec::new();
-
-        if let Ok(Some(info)) = crate::util::find_prebuilt_info(node) {
-            let file_list = db::get_package_files_from_db(
-                &node.registry_handle,
-                &node.pkg.name,
-                node.sub_package.as_deref(),
-                &node.pkg.repo
-            )
-            .unwrap_or(None)
-            .or_else(|| {
-                info.files_url.as_ref().and_then(|files_url| {
-                    crate::util::get_remote_file_list(files_url).ok()
-                })
-            });
-
-            if let Some(list) = file_list {
-                if let Ok(conflicts) = get_conflicts_from_list(
-                    list,
-                    &node.pkg,
-                    sub_package_to_check
-                ) {
-                    conflicts_for_this_pkg.extend(conflicts);
-                }
-            } else {
-                let archive_filename =
-                    info.final_url.split('/').next_back().unwrap_or_default();
-                let Ok(archive_cache_root) =
-                    zoi_core::cache::get_archive_cache_root()
-                else {
-                    return Ok(());
-                };
-                let archive_path = archive_cache_root.join(archive_filename);
-
-                if archive_path.exists()
-                    && let Ok(conflicts) = get_file_conflicts_from_archive(
-                        &archive_path,
-                        &node.pkg,
-                        sub_package_to_check
-                    )
-                {
-                    conflicts_for_this_pkg.extend(conflicts);
-                }
-            }
-        }
-
-        for conflict in conflicts_for_this_pkg {
-            if !owned_files.contains(&conflict)
-                && !moving.contains(&conflict)
-                && !zoi_core::overwrite::allows(Path::new(&conflict))
-            {
-                all_conflicts
-                    .lock()
-                    .expect("Failed to lock all_conflicts Mutex")
-                    .insert(format!(
-                        "File '{}' from package '{}' already exists on \
-                         filesystem.",
-                        conflict, node.pkg.name
-                    ));
-            }
-        }
-
-        Ok::<(), anyhow::Error>(())
-    })?;
-
-    let conflicts = all_conflicts
-        .into_inner()
-        .expect("Failed to get inner value from Mutex");
-    if !conflicts.is_empty() {
-        m.println(format!("\n{}", "File Conflict Detected:".red().bold()))?;
-        for msg in &conflicts {
-            m.println(format!("- {msg}"))?;
-        }
-        if !utils::ask_for_confirmation(
-            "\nDo you want to overwrite these files and continue with the \
-             installation?",
-            false
-        ) {
-            return Err(anyhow!(
-                "Operation aborted by user due to file conflicts."
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-/// Returns a list of files that would conflict with the system.
-///
-/// # Errors
-///
-/// Returns an error if the user home directory cannot be determined.
-pub fn get_conflicts_from_list(
-    list: Vec<String>,
-    pkg: &types::Package,
-    sub_package_to_check: Option<&str>
-) -> Result<Vec<String>> {
-    let mut conflicts = Vec::new();
-    let sub_prefix = if let Some(sub) = sub_package_to_check {
-        format!("data/{sub}/")
-    } else {
-        "data/".to_string()
-    };
-
-    for path_in_archive in list {
-        if !path_in_archive.starts_with(&sub_prefix) {
-            continue;
-        }
-
-        let rel_to_data = &path_in_archive[sub_prefix.len()..];
-        let dest_path = if let Some(stripped) =
-            rel_to_data.strip_prefix("usrroot/")
-        {
-            if pkg.scope != types::Scope::System {
-                continue;
-            }
-            Some(zoi_core::sysroot::apply_sysroot(
-                PathBuf::from("/").join(stripped)
-            ))
-        } else if let Some(stripped) = rel_to_data.strip_prefix("usrhome/") {
-            utils::get_target_user_home().map(|h| h.join(stripped))
-        } else {
-            None
-        };
-
-        if let Some(p) = dest_path
-            && p.exists()
-            && p.is_file()
-        {
-            conflicts.push(p.to_string_lossy().to_string());
-        }
-    }
-
-    Ok(conflicts)
-}
-
-/// Returns a list of files that would conflict with the system by inspecting an
-/// archive.
-///
-/// Only legacy `data/` archives are checked here (pooled archives are
-/// checked as they are installed). The archive's entry list is read
-/// without unpacking anything.
-///
-/// # Errors
-///
-/// Returns an error if the archive cannot be read.
-pub fn get_file_conflicts_from_archive(
-    archive_path: &Path,
-    pkg: &types::Package,
-    sub_package_to_check: Option<&str>
-) -> Result<Vec<String>> {
-    use std::fs::File;
-    use std::path::Component;
-
-    use tar::Archive;
-    use zstd::stream::read::Decoder as ZstdDecoder;
-
-    let file = File::open(archive_path)?;
-    let decoder = ZstdDecoder::new(file)?;
-    let mut archive = Archive::new(decoder);
-
-    let sub = sub_package_to_check.filter(|s| !s.is_empty());
-    let root_dest = zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
-    let home_dest = utils::get_target_user_home();
-    let mut seen = std::collections::HashSet::new();
-    let mut root_conflicts = Vec::new();
-    let mut home_conflicts = Vec::new();
-    for entry in archive.entries()? {
-        let entry = entry?;
-        let entry_type = entry.header().entry_type();
-        // What unpacking would have made a regular file.
-        if !entry_type.is_file() && !entry_type.is_hard_link() {
-            continue;
-        }
-        let path = entry.path()?.into_owned();
-        let mut parts = Vec::new();
-        let mut escapes = false;
-        for component in path.components() {
-            match component {
-                Component::Normal(part) => parts.push(part.to_os_string()),
-                Component::ParentDir => escapes = true,
-                _ => {}
-            }
-        }
-        // A pooled archive: its files are checked as it is installed, and
-        // nothing under `data/` would be installed from it.
-        if parts.first().is_some_and(|p| p == "pool") {
-            return Ok(Vec::new());
-        }
-        if escapes || !seen.insert(parts.clone()) {
-            continue;
-        }
-        let mut parts = parts.into_iter();
-        if parts.next().is_none_or(|p| p != "data") {
-            continue;
-        }
-        if let Some(sub) = sub
-            && parts.next().is_none_or(|p| p != sub)
-        {
-            continue;
-        }
-        let Some(area) = parts.next() else {
-            continue;
-        };
-        let relative: PathBuf = parts.collect();
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        if area == "usrroot" && pkg.scope == types::Scope::System {
-            let dest_path = root_dest.join(&relative);
-            if dest_path.exists() {
-                root_conflicts.push(dest_path.to_string_lossy().to_string());
-            }
-        } else if area == "usrhome"
-            && let Some(home_dest) = &home_dest
-        {
-            let dest_path = home_dest.join(&relative);
-            if dest_path.exists() {
-                home_conflicts.push(dest_path.to_string_lossy().to_string());
-            }
-        }
-    }
-
-    let mut conflicts = root_conflicts;
-    conflicts.append(&mut home_conflicts);
-    Ok(conflicts)
-}
+#[cfg(test)]
+mod tests;

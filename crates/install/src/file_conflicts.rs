@@ -29,7 +29,7 @@ use crate::installer::PreparedNode;
 use crate::pipeline::Gate;
 use crate::pkg_install::{
     IncomingFile, expand_pooled_path, narrow_backup_to_subs,
-    normalize_backup_entry, replaced_manifests, retained_module_marker
+    normalize_backup_entry, replaced_among, retained_module_marker
 };
 use crate::resolver::InstallNode;
 use crate::stale_files;
@@ -373,17 +373,18 @@ fn find_conflicts(
     // the transaction replaces, whose files are free to take.
     let mut others: HashMap<PathBuf, Vec<String>> = HashMap::new();
     let mut released: HashSet<PathBuf> = HashSet::new();
+    let mut installed = local::get_installed_packages()?;
     let replaced: Vec<Vec<types::InstallManifest>> = incoming
         .iter()
         .map(|package| {
-            replaced_manifests(
-                &package.node.pkg,
-                package.node.sub_package.as_deref(),
-                package.node.pkg.scope
-            )
+            let pkg = &package.node.pkg;
+            let own = installed.iter().filter(|m| m.scope == pkg.scope);
+            replaced_among(pkg, package.node.sub_package.as_deref(), &own)
+                .into_iter()
+                .cloned()
+                .collect()
         })
         .collect();
-    let mut installed = local::get_installed_packages()?;
     installed.extend(crate::split::lost(&installed));
     for manifest in installed {
         let successors: Vec<usize> = incoming
@@ -624,6 +625,19 @@ fn incoming_files(
     Ok(incoming)
 }
 
+/// The path of an archive's entry in its parts, if it stays in the archive.
+fn parts_of(path: &Path) -> Option<Vec<String>> {
+    path.components()
+        .filter(|c| !matches!(c, Component::CurDir | Component::RootDir))
+        .map(|component| match component {
+            Component::Normal(part) => {
+                Some(part.to_string_lossy().into_owned())
+            }
+            _ => None
+        })
+        .collect()
+}
+
 /// [`incoming_files`] for an archive with a `data/` directory instead of a
 /// pool.
 ///
@@ -649,22 +663,15 @@ fn legacy_incoming_files(
     let file = fs::File::open(archive)?;
     let decoder = zstd::stream::read::Decoder::new(file)?;
     let mut incoming = Vec::new();
+    // What the files hold, for the hard links to them that follow.
+    let mut digests: HashMap<Vec<String>, String> = HashMap::new();
     for entry in tar::Archive::new(decoder).entries()? {
         let mut entry = entry?;
-        if !entry.header().entry_type().is_file() {
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_hard_link() || kind.is_symlink()) {
             continue;
         }
-        let parts: Option<Vec<String>> = entry
-            .path()?
-            .components()
-            .filter(|c| !matches!(c, Component::CurDir | Component::RootDir))
-            .map(|component| match component {
-                Component::Normal(part) => {
-                    Some(part.to_string_lossy().into_owned())
-                }
-                _ => None
-            })
-            .collect();
+        let parts = parts_of(&entry.path()?);
         let Some((data, rest)) = parts.as_deref().and_then(<[_]>::split_first)
         else {
             continue;
@@ -693,13 +700,31 @@ fn legacy_incoming_files(
         let Some((tracked, path)) = place else {
             continue;
         };
-        let (_, hex) =
-            hash::calculate_reader_hash(&mut entry, hash::DEFAULT_ALGORITHM)?;
+        let target = entry.link_name()?.map(std::borrow::Cow::into_owned);
+        let digest = if kind.is_file() {
+            let (_, hex) = hash::calculate_reader_hash(
+                &mut entry,
+                hash::DEFAULT_ALGORITHM
+            )?;
+            Some(hash::format_digest(hash::DEFAULT_ALGORITHM, &hex))
+        } else if kind.is_hard_link() {
+            target
+                .as_deref()
+                .and_then(parts_of)
+                .and_then(|parts| digests.get(&parts).cloned())
+        } else {
+            None
+        };
+        if let (Some(parts), Some(digest)) = (&parts, &digest) {
+            digests.insert(parts.clone(), digest.clone());
+        }
         incoming.push(IncomingFile {
             tracked,
             path,
-            link_target: None,
-            digest: Some(hash::format_digest(hash::DEFAULT_ALGORITHM, &hex)),
+            link_target: target
+                .filter(|_| kind.is_symlink())
+                .map(|target| target.to_string_lossy().into_owned()),
+            digest,
             backup: false
         });
     }

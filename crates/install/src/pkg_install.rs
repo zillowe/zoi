@@ -339,7 +339,8 @@ fn check_alias_collisions(
     Ok(())
 }
 
-/// Lists the files under `source_dir` as they would land under `dest_dir`,
+/// Lists the files and links under `source_dir` as they would land under
+/// `dest_dir`,
 /// tracked under `placeholder_root` (`${usrroot}` or `${usrhome}`).
 fn incoming_files_from_dir(
     source_dir: &Path,
@@ -352,14 +353,18 @@ fn incoming_files_from_dir(
         .filter_map(std::result::Result::ok)
         .skip(1)
     {
-        if !entry.file_type().is_file() {
+        let is_link = entry.file_type().is_symlink();
+        if !is_link && !entry.file_type().is_file() {
             continue;
         }
         let relative_path = entry.path().strip_prefix(source_dir)?;
         let path = dest_dir.join(relative_path);
+        let link_target = is_link
+            .then(|| fs::read_link(entry.path()))
+            .transpose()?
+            .map(|target| target.to_string_lossy().into_owned());
         // Only needed to compare it with what is there.
-        let digest = path
-            .is_file()
+        let digest = (!is_link && path.is_file())
             .then(|| zoi_core::hash::file_digest(entry.path()).ok())
             .flatten();
         incoming.push(IncomingFile {
@@ -370,7 +375,7 @@ fn incoming_files_from_dir(
                 )
             ),
             path,
-            link_target: None,
+            link_target,
             digest,
             backup: false
         });
@@ -3105,19 +3110,31 @@ pub(crate) fn replaced_manifests(
     sub: Option<&str>,
     scope: types::Scope
 ) -> Vec<types::InstallManifest> {
-    let entries = metadata.replaces_for(sub);
-    if entries.is_empty() {
+    if metadata.replaces_for(sub).is_empty() {
         return Vec::new();
     }
     let installed =
         local::get_installed_manifests_in_scope(scope).unwrap_or_default();
-    entries
+    replaced_among(metadata, sub, &installed.iter())
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// [`replaced_manifests`] among `installed`, those of one scope.
+pub(crate) fn replaced_among<'a>(
+    metadata: &types::Package,
+    sub: Option<&str>,
+    installed: &(impl Iterator<Item = &'a types::InstallManifest> + Clone)
+) -> Vec<&'a types::InstallManifest> {
+    metadata
+        .replaces_for(sub)
         .iter()
         .filter_map(|e| zoi_resolver::moved::PackageMatcher::parse(e).ok())
         .flat_map(|matcher| {
             installed
-                .iter()
-                .filter(move |m| {
+                .clone()
+                .filter(|m| {
                     matcher.names(
                         &m.registry_handle,
                         Some(&m.repo),
@@ -3128,7 +3145,6 @@ pub(crate) fn replaced_manifests(
                         matcher.version_req.as_deref()
                     )
                 })
-                .cloned()
                 .collect::<Vec<_>>()
         })
         .collect()

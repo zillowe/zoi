@@ -2362,10 +2362,9 @@ fn run_update_single_logic(
         yes
     )?;
     refuse_outdated(&outdated.iter().collect::<Vec<_>>())?;
-    let broken = install::requirements::broken_requirements(
-        &graph.nodes,
-        &local::get_installed_packages()?
-    );
+    let installed = local::get_installed_packages()?;
+    let broken =
+        install::requirements::broken_requirements(&graph.nodes, &installed);
     if !broken.is_empty() {
         return Err(Code::Dependencies.mark(anyhow!(
             "{}.\nUse 'zoi update --all': it updates packages together, and \
@@ -2376,7 +2375,7 @@ fn run_update_single_logic(
 
     // A new build that drops a library installed packages need breaks
     // them; name them before anything changes.
-    let breaks = install::abi_check::planned_breaks(&graph);
+    let breaks = install::abi_check::planned_breaks(&graph, &installed);
     if dry_run && !breaks.is_empty() {
         eprintln!("{}", broken_warning(&breaks));
     } else {
@@ -2384,13 +2383,11 @@ fn run_update_single_logic(
     }
 
     if !dry_run {
-        let m_for_conflict_check = MultiProgress::new();
         install::preflight::check_upgrade_conflicts(
             &[&graph],
-            yes,
-            &m_for_conflict_check
+            &installed,
+            yes
         )?;
-        let _ = m_for_conflict_check.clear();
         for node in graph.nodes.values() {
             if !install::util::display_updates(&node.pkg, yes)? {
                 return Err(anyhow!("Update aborted by user."));
@@ -2400,7 +2397,7 @@ fn run_update_single_logic(
         // ZoiOS-only dependencies the host provides are not installed.
         install::preflight::check_zoios_compliance(&graph)?;
         install::preflight::check_scope_compliance(&graph)?;
-        install::preflight::check_for_vulnerabilities(&graph, yes)?;
+        install::preflight::check_for_vulnerabilities(&graph, &installed, yes)?;
     }
 
     let install_plan =
@@ -2410,7 +2407,7 @@ fn run_update_single_logic(
             nodes: &graph.nodes,
             actions: &install_plan
         }],
-        &local::get_installed_packages()?
+        &installed
     )?;
     if !dry_run {
         println!("{} Checking available disk space...", "::".bold().blue());
@@ -4052,8 +4049,10 @@ fn download_upgrades(mut groups: Vec<UpgradeGroup>, yes: bool) -> Result<()> {
     // what that would refuse is refused while somebody is.
     if yes {
         let all = all_nodes(&groups);
-        install::preflight::check_for_vulnerabilities(&all, yes)?;
-        accept_broken(&install::abi_check::planned_breaks(&all), yes)?;
+        let installed = local::get_installed_packages()?;
+        install::preflight::check_for_vulnerabilities(&all, &installed, yes)?;
+        let breaks = install::abi_check::planned_breaks(&all, &installed);
+        accept_broken(&breaks, yes)?;
     }
     for group in &mut groups {
         group.plan_installs()?;
@@ -4459,19 +4458,16 @@ fn all_nodes(groups: &[UpgradeGroup]) -> install::resolver::DependencyGraph {
 }
 
 /// Makes the checks of an install over everything `groups` install:
-/// conflicts (among the updates too), the policy, scopes, advisories, files
-/// of other packages, libraries installed packages still need, and the disk
-/// space.
+/// conflicts (among the updates too), the policy, scopes, advisories,
+/// libraries installed packages still need, and the disk space. The files of
+/// other packages are checked once the archives are here (see
+/// [`check_files`]).
 ///
 /// # Errors
 ///
 /// Returns an error naming what refuses the update, or when the user
 /// declines a question.
-fn check_upgrades(
-    groups: &[UpgradeGroup],
-    yes: bool,
-    m: &MultiProgress
-) -> Result<()> {
+fn check_upgrades(groups: &[UpgradeGroup], yes: bool) -> Result<()> {
     println!("{} Looking for conflicts...", "::".bold().blue());
     let graphs: Vec<&install::resolver::DependencyGraph> =
         groups.iter().map(|group| &group.update.graph).collect();
@@ -4492,13 +4488,14 @@ fn check_upgrades(
         })
         .collect();
     refuse_outdated(&outdated)?;
-    install::preflight::check_upgrade_conflicts(&graphs, yes, m)
+    let installed = local::get_installed_packages()?;
+    install::preflight::check_upgrade_conflicts(&graphs, &installed, yes)
         .map_err(|e| Code::Conflict.mark(e))?;
 
     let all = all_nodes(groups);
-    install::preflight::check_refusals(&all)?;
-    install::preflight::check_for_vulnerabilities(&all, yes)?;
-    let breaks = install::abi_check::planned_breaks(&all);
+    install::preflight::check_refusals(&all, &installed)?;
+    install::preflight::check_for_vulnerabilities(&all, &installed, yes)?;
+    let breaks = install::abi_check::planned_breaks(&all, &installed);
     accept_broken(&breaks, yes)?;
     println!("{} Checking available disk space...", "::".bold().blue());
     check_space(groups.iter().map(|group| &group.update))
@@ -4750,7 +4747,7 @@ fn apply_upgrades(
     }
 
     let m = MultiProgress::new();
-    check_upgrades(&groups, yes, &m)?;
+    check_upgrades(&groups, yes)?;
     let work: Vec<_> = groups
         .iter()
         .map(|group| (&group.update.graph, &group.update.plan))

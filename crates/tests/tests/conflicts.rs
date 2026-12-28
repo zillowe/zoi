@@ -1,76 +1,12 @@
 //! Integration tests for package conflict detection and resolution.
 
 use std::fs;
+use std::path::Path;
 
 use tempfile::tempdir;
-use zoi::pkg::install::preflight::get_conflicts_from_list;
 use zoi::pkg::types::{Package, Scope};
 
 mod common;
-
-#[test]
-fn test_get_conflicts_from_list_detects_existing_files() {
-    let mut ctx = common::TestContextGuard::acquire();
-    let tmp = tempdir().expect("Failed to create temp dir");
-    let root = tmp.path().to_path_buf();
-
-    let home = root.join("home");
-    fs::create_dir_all(&home).expect("unwrap failed");
-    ctx.set_env_var("HOME", home.clone());
-
-    let conflicting_file = home.join("existing_config.txt");
-    fs::write(&conflicting_file, "old content").expect("unwrap failed");
-
-    let pkg = Package {
-        name: "test-pkg".to_string(),
-        scope: Scope::User,
-        ..Default::default()
-    };
-
-    let file_list = vec![
-        "data/usrhome/existing_config.txt".to_string(),
-        "data/usrhome/new_file.txt".to_string(),
-    ];
-
-    let conflicts = get_conflicts_from_list(file_list, &pkg, None)
-        .expect("Should not fail to check conflicts");
-
-    assert_eq!(conflicts.len(), 1);
-    assert_eq!(
-        conflicts
-            .first()
-            .expect("Value should exist in test")
-            .as_str(),
-        conflicting_file.to_string_lossy().to_string()
-    );
-}
-
-#[test]
-fn test_get_conflicts_from_list_ignores_different_scopes() {
-    let _ctx = common::TestContextGuard::acquire();
-    let tmp = tempdir().expect("Failed to create temp dir");
-    let root = tmp.path().to_path_buf();
-
-    common::TestContextGuard::set_sysroot(root.clone());
-
-    let sys_file = root.join("etc/system_config.txt");
-    fs::create_dir_all(sys_file.parent().expect("unwrap failed"))
-        .expect("unwrap failed");
-    fs::write(&sys_file, "system content").expect("unwrap failed");
-
-    let pkg = Package {
-        name: "test-pkg".to_string(),
-        scope: Scope::User,
-        ..Default::default()
-    };
-
-    let file_list = vec!["data/usrroot/etc/system_config.txt".to_string()];
-
-    let conflicts = get_conflicts_from_list(file_list, &pkg, None)
-        .expect("Should not fail to check conflicts");
-
-    assert_eq!(conflicts.len(), 0);
-}
 
 /// `package_files` records paths in placeholder form, such as
 /// `${usrroot}/usr/bin/zoi`. `get_other_owners` is queried with real
@@ -331,4 +267,186 @@ end
     fs::remove_file(&vi).expect("remove");
     std::os::unix::fs::symlink("vim", &vi).expect("symlink");
     install().expect("the same link is no conflict");
+}
+
+/// Writes an archive of the package `tool` 1.0.0 with `entries`, a path and
+/// its content each. `link` is a hard link to the last of them.
+fn write_archive(path: &Path, entries: &[(&str, &[u8])], link: Option<&str>) {
+    let file = fs::File::create(path).expect("create archive");
+    let encoder = zstd::stream::write::Encoder::new(file, 0)
+        .expect("zstd encoder")
+        .auto_finish();
+    let mut builder = tar::Builder::new(encoder);
+    for (entry, content) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, entry, *content)
+            .expect("append file");
+    }
+    if let (Some(link), Some((target, _))) = (link, entries.last()) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        header.set_mode(0o644);
+        builder
+            .append_link(&mut header, link, target)
+            .expect("append link");
+    }
+    builder.into_inner().expect("finish archive");
+}
+
+/// Nothing is downloaded any more to look for files in the way before the
+/// archives are here. They are found then, whatever the archive looks like and
+/// whether the transaction is checked as a whole or each package before it is
+/// placed: the user is asked (nobody answers here), and `--yes` refuses.
+#[test]
+fn files_in_the_way_are_asked_about_before_they_are_overwritten() {
+    const RECIPE: &str = r#"
+metadata({
+    name = "tool",
+    repo = "core",
+    version = "1.0.0",
+    description = "test",
+    maintainer = { name = "test", email = "test" },
+    types = { "pre-compiled" }
+})
+"#;
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path().join("home"));
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path().join("db"));
+    common::TestContextGuard::set_sysroot(tmp.path().join("root"));
+    let recipe = ("tool.pkg.lua", RECIPE.as_bytes());
+
+    let new = b"the package's".as_slice();
+    let hash = zoi_core::hash::bytes_digest(new);
+    let mapping = zoi_core::types::ScopeMapping {
+        files: vec![zoi_core::types::MappedFile {
+            dest: "${usrhome}/.config/tool.conf".to_string(),
+            hash: hash.clone(),
+            mode: 0o644,
+            mtime: None,
+            owner: None,
+            group: None,
+            capabilities: None
+        }],
+        ..Default::default()
+    };
+    let manifest = serde_json::to_vec(&zoi_core::types::PooledZpaManifest {
+        version: "2".to_string(),
+        pool: [(
+            hash.clone(),
+            zoi_core::types::PoolFileEntry {
+                size: new.len() as u64
+            }
+        )]
+        .into(),
+        mappings: [(
+            String::new(),
+            zoi_core::types::SubPackageMapping {
+                scopes: [(Scope::User, mapping)].into(),
+                ..Default::default()
+            }
+        )]
+        .into()
+    })
+    .expect("manifest");
+    let pooled = tmp.path().join("pooled.zpa");
+    let object = format!("pool/{hash}");
+    write_archive(
+        &pooled,
+        &[
+            recipe,
+            ("manifest.json", manifest.as_slice()),
+            (object.as_str(), new)
+        ],
+        None
+    );
+    let old = tmp.path().join("old.zpa");
+    write_archive(
+        &old,
+        &[recipe, ("data/usrhome/.config/tool.conf", new)],
+        None
+    );
+    let linked = tmp.path().join("linked.zpa");
+    write_archive(
+        &linked,
+        &[recipe, ("data/usrhome/.config/other.conf", new)],
+        Some("data/usrhome/.config/tool.conf")
+    );
+
+    let node = zoi_install::resolver::InstallNode {
+        pkg: Package {
+            name: "tool".to_string(),
+            repo: "core".to_string(),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        },
+        version: "1.0.0".to_string(),
+        revision: "1".to_string(),
+        sub_package: None,
+        repo_type: "official".to_string(),
+        description: String::new(),
+        reason: zoi::pkg::types::InstallReason::Direct,
+        source: "tool".to_string(),
+        registry_handle: "local".to_string(),
+        chosen_options: Vec::new(),
+        chosen_optionals: Vec::new(),
+        dependencies: Vec::new(),
+        git_sha: None
+    };
+    let config = zoi_core::utils::get_target_user_home()
+        .expect("home")
+        .join(".config");
+    fs::create_dir_all(&config).expect("mkdir");
+    let conf = config.join("tool.conf");
+    fs::write(&conf, "the user's").expect("write");
+
+    for archive in [pooled, old, linked] {
+        let prepared = zoi_install::installer::PreparedNode {
+            archive_path: archive.clone(),
+            install_method: "pre-compiled".to_string(),
+            is_build: false,
+            signature_verified: false
+        };
+        for (yes, expected) in
+            [(false, "aborted by user"), (true, "--yes does not accept")]
+        {
+            let checked = zoi_install::file_conflicts::check_prepared(
+                [(&node, &prepared)],
+                yes
+            );
+            let placed = zoi_install::pkg_install::run(
+                &archive,
+                Some(Scope::User),
+                "local",
+                Some("1.0.0"),
+                yes,
+                None,
+                false,
+                None
+            )
+            .map(|_| ());
+            for result in [checked, placed] {
+                let error = format!(
+                    "{:#}",
+                    result.expect_err("the file would be overwritten")
+                );
+                assert!(
+                    error.contains(expected),
+                    "{} {error}",
+                    archive.display()
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(&conf).expect("still there"),
+                "the user's",
+                "{}",
+                archive.display()
+            );
+        }
+    }
 }

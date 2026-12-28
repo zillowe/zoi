@@ -197,28 +197,6 @@ pub fn verify_file_hash(
     Ok(result)
 }
 
-/// Fetches a list of files from a remote registry.
-///
-/// # Errors
-///
-/// Returns an error if the list of files cannot be fetched from the remote
-/// registry.
-pub fn get_remote_file_list(url: &str) -> Result<Vec<String>> {
-    if zoi_core::offline::is_offline() {
-        return Ok(Vec::new());
-    }
-    let resp = get_text_from_candidate_urls(
-        &cache::mirror_candidate_urls(url),
-        "files list"
-    )?;
-
-    Ok(resp
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect())
-}
-
 /// Fetches the expected hash for a file from a remote source.
 ///
 /// # Errors

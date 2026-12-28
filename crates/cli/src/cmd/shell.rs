@@ -923,11 +923,7 @@ pub fn enter_ephemeral_shell(
     )?;
 
     // What `zoi install` checks, `zoi shell -p` checks.
-    let m_check = indicatif::MultiProgress::new();
-    if !verbose {
-        m_check.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-    }
-    install::preflight::check_graph(&graph, false, &m_check)?;
+    install::preflight::check_graph(&graph, &installed_manifests, false)?;
 
     let mut install_plan =
         install::plan::create_install_plan(&graph.nodes, None, false)?;

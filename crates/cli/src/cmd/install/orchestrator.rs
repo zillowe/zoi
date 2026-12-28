@@ -2252,7 +2252,9 @@ impl<'a> Orchestrator<'a> {
         let kept_manifests = local::keep_manifests();
         // New builds that drop a library installed packages were linked
         // against would leave those unable to start: say so now.
-        let breaks = zoi_install::abi_check::planned_breaks(checked);
+        let installed = local::get_installed_packages()?;
+        let breaks =
+            zoi_install::abi_check::planned_breaks(checked, &installed);
         if !breaks.is_empty() {
             eprintln!(
                 "{} These changes break installed packages:\n{}",
@@ -2262,7 +2264,6 @@ impl<'a> Orchestrator<'a> {
         }
         // Neither may a new build be one that an installed package does not
         // accept. `--force` and a lockfile ask for exactly these builds.
-        let installed = local::get_installed_packages()?;
         let mut broken = zoi_install::requirements::broken_requirements(
             &checked.nodes,
             &installed
@@ -2368,33 +2369,21 @@ impl<'a> Orchestrator<'a> {
         if !options.plan_json {
             println!("{} Looking for conflicts...", "::".bold().blue());
         }
-        let packages_to_install: Vec<(&types::Package, Option<&str>)> = graph
-            .nodes
-            .values()
-            .map(|n| (&n.pkg, n.sub_package.as_deref()))
-            .collect();
-
         if options.dry_run {
             // A dry run must not report a plan the install would refuse.
-            preflight::check_refusals(checked)?;
+            preflight::check_refusals(checked, &installed)?;
         } else {
-            for (pkg, _) in &packages_to_install {
-                if !util::display_updates(pkg, options.yes)? {
+            for node in graph.nodes.values() {
+                if !util::display_updates(&node.pkg, options.yes)? {
                     return Err(anyhow!("Installation aborted by user."));
                 }
-            }
-            let m_for_conflict_check = MultiProgress::new();
-            if options.plan_json {
-                m_for_conflict_check
-                    .set_draw_target(indicatif::ProgressDrawTarget::hidden());
             }
             let check = if with_updates.is_some() {
                 preflight::check_graph_with_updates
             } else {
                 preflight::check_graph
             };
-            check(checked, options.yes, &m_for_conflict_check)?;
-            let _ = m_for_conflict_check.clear();
+            check(checked, &installed, options.yes)?;
         }
         drop(kept_manifests);
 
