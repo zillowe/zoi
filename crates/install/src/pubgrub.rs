@@ -830,7 +830,7 @@ pub struct ZoiDependencyProvider {
     /// The detected requirements already warned about, so a solve that
     /// runs again does not repeat them.
     warned_requirements: RefCell<FxHashSet<String>>,
-    /// The warnings about requirements no known package provides, by the
+    /// The warnings about requirements no package records as provided, by the
     /// package that has them, held until the resolution is done: a
     /// package the host turns out to provide itself is not installed, so
     /// its warnings are dropped (see
@@ -858,6 +858,22 @@ const LIBRARY_FILE: &str = "file:";
 /// [`db::find_pkgconfig_file_providers`]).
 const PKGCONFIG_FILE: &str = "pcfile:";
 
+/// Like [`LIBRARY_FILE`], for the packages whose recipe lists a library in
+/// its `provides` (see [`db::find_declared_library_providers`]).
+const LIBRARY_NAME: &str = "name:";
+
+/// Who has a library or pkg-config file that no package records as provided
+/// (see [`ZoiDependencyProvider::unrecorded_provider`]).
+enum Unrecorded {
+    /// The package that needs it, or one its recipe declares, required or
+    /// not: only the record is missing.
+    Declared,
+    /// This package (`@core/foo`), which the recipe does not declare.
+    Undeclared(String),
+    /// No package known.
+    Unknown
+}
+
 /// The handles of the configured registries, the default one first.
 fn registry_handles() -> Vec<String> {
     let Ok(config) = zoi_core::config::read_config() else {
@@ -870,6 +886,17 @@ fn registry_handles() -> Vec<String> {
         .map(|registry| registry.handle.clone())
         .filter(|handle| !handle.is_empty())
         .collect()
+}
+
+/// The solver package for the package `row` of the registry `handle`.
+fn provider_name(handle: &str, row: &db::CapabilityProvider) -> PkgName {
+    PkgName {
+        name: row.name.clone(),
+        sub_package: row.sub_package.clone(),
+        repo: row.repo.clone(),
+        registry: handle.to_string(),
+        explicit_source: None
+    }
 }
 
 /// The capabilities the installed packages provide: what their archives
@@ -1715,6 +1742,32 @@ impl ZoiDependencyProvider {
             .is_ok_and(|versions| versions.iter().any(|v| range.contains(v)))
     }
 
+    /// The sub-packages whose dependencies in `runtime` a request for
+    /// `package` stands for: its own, or the default ones of a split package
+    /// requested whole. `None` alone when there are none.
+    fn requested_subs(
+        &self,
+        runtime: &types::DependencyGroup,
+        package: &PkgName,
+        version: &str
+    ) -> Vec<Option<String>> {
+        match (&package.sub_package, runtime) {
+            (Some(sub), _) => vec![Some(sub.clone())],
+            (None, types::DependencyGroup::Complex(group))
+                if group
+                    .sub_packages
+                    .as_ref()
+                    .is_some_and(|m| !m.is_empty()) =>
+            {
+                self.default_subs(package, version)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            }
+            _ => vec![None]
+        }
+    }
+
     /// The recommended dependencies of `package` (its sub-packages', for a
     /// split package requested whole, as for [`Self::resolve_for_package`]).
     fn recommends_for(
@@ -1726,24 +1779,8 @@ impl ZoiDependencyProvider {
         let Some(runtime) = &deps.runtime else {
             return Vec::new();
         };
-        let subs = match &package.sub_package {
-            Some(sub) => vec![Some(sub.clone())],
-            None => match runtime {
-                types::DependencyGroup::Complex(c)
-                    if c.sub_packages
-                        .as_ref()
-                        .is_some_and(|m| !m.is_empty()) =>
-                {
-                    self.default_subs(package, version)
-                        .into_iter()
-                        .map(Some)
-                        .collect()
-                }
-                _ => vec![None]
-            }
-        };
         let mut out: Vec<String> = Vec::new();
-        for sub in subs {
+        for sub in self.requested_subs(runtime, package, version) {
             for dep in runtime.resolve_recommends(sub.as_deref()) {
                 if !out.contains(&dep) {
                     out.push(dep);
@@ -2466,6 +2503,8 @@ impl ZoiDependencyProvider {
                 db::find_library_file_providers(&handle, file)
             } else if let Some(name) = capability.strip_prefix(PKGCONFIG_FILE) {
                 db::find_pkgconfig_file_providers(&handle, name)
+            } else if let Some(name) = capability.strip_prefix(LIBRARY_NAME) {
+                db::find_declared_library_providers(&handle, name)
             } else {
                 db::find_capability_providers(&handle, capability)
             };
@@ -2519,6 +2558,10 @@ impl ZoiDependencyProvider {
                     self.providers_of(&format!("{PKGCONFIG_FILE}{name}"));
                 by_file = true;
             }
+            // One that did record what it provides does not provide this as
+            // far as it knows, so it is not pulled in for it (see
+            // `unrecorded_provider`).
+            providers.retain(|(_, row)| !row.recorded);
         }
         let unknown = std::collections::BTreeSet::new();
         let versions = if by_file {
@@ -2586,13 +2629,130 @@ impl ZoiDependencyProvider {
         }
     }
 
-    /// Warns, once per package and requirement, that no known package
-    /// provides `req`, which `package` (its files `by`) needs.
+    /// The packages the runtime dependencies `deps` of `package` name,
+    /// required or not (`optional`, `options`, `recommends`), with those of
+    /// the sub-packages of its own that it requires.
+    fn declared_packages(
+        &self,
+        deps: &types::Dependencies,
+        package: &PkgName,
+        version: &str
+    ) -> Vec<resolve::PackageRequest> {
+        let Some(runtime) = &deps.runtime else {
+            return Vec::new();
+        };
+        let requests = |entries: &[String]| -> Vec<resolve::PackageRequest> {
+            entries
+                .iter()
+                .flat_map(|entry| zoi_deps::dependency_terms(entry))
+                .filter_map(|term| {
+                    let dep = zoi_deps::parse_dependency_string(&term).ok()?;
+                    (dep.manager == "zoi")
+                        .then(|| resolve::parse_source_string(dep.package).ok())
+                        .flatten()
+                })
+                .collect()
+        };
+        let mut subs: Vec<String> = self
+            .requested_subs(runtime, package, version)
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut groups = vec![runtime];
+        let mut out = Vec::new();
+        let mut next = 0;
+        while let Some(group) = groups.pop() {
+            let required = requests(group.required());
+            for request in &required {
+                if package.is_named_by(request)
+                    && let Some(sub) = &request.sub_package
+                    && !subs.contains(sub)
+                {
+                    subs.push(sub.clone());
+                }
+            }
+            out.extend(required);
+            out.extend(requests(group.optional()));
+            out.extend(requests(group.recommends()));
+            for options in group.options() {
+                out.extend(requests(&options.depends));
+            }
+            if let types::DependencyGroup::Complex(all) = runtime
+                && let Some(groups_of_subs) = &all.sub_packages
+            {
+                groups.extend(
+                    subs.iter()
+                        .skip(next)
+                        .filter_map(|sub| groups_of_subs.get(sub))
+                );
+            }
+            next = subs.len();
+        }
+        out
+    }
+
+    /// Who has what `package` needs for `req`, which no package records as
+    /// provided: its archive may have been built before builds recorded it,
+    /// or the library be one they do not record. Found by the `provides` of
+    /// the recipes and by the file lists, when they are loaded. Nothing is
+    /// installed because of it: `declared`, the package's declared
+    /// dependencies, say whether that package is needed or optional.
+    fn unrecorded_provider(
+        &self,
+        package: &PkgName,
+        version: &str,
+        declared: Option<&types::Dependencies>,
+        req: &zoi_core::autodeps::Requirement
+    ) -> Unrecorded {
+        let mut found = Vec::new();
+        if let Some(name) = req.key.strip_prefix(zoi_core::autodeps::SO_PREFIX)
+        {
+            found = self.providers_of(&format!("{LIBRARY_NAME}{name}"));
+            found.extend(self.providers_of(&format!("{LIBRARY_FILE}{name}")));
+        } else if let Some(name) =
+            req.key.strip_prefix(zoi_core::autodeps::PKGCONFIG_PREFIX)
+        {
+            found = self.providers_of(&format!("{PKGCONFIG_FILE}{name}"));
+        }
+        if found.is_empty() {
+            return Unrecorded::Unknown;
+        }
+        let declared = declared.map_or_else(Vec::new, |deps| {
+            self.declared_packages(deps, package, version)
+        });
+        if found.iter().any(|(handle, row)| {
+            let name = provider_name(handle, row);
+            name == *package
+                || declared.iter().any(|dep| name.is_part_named_by(dep))
+        }) {
+            return Unrecorded::Declared;
+        }
+        found
+            .iter()
+            .filter(|(_, row)| row.public)
+            .min_by_key(|(handle, row)| self.provider_place(handle, row))
+            .map_or(Unrecorded::Unknown, |(_, row)| {
+                let sub = row
+                    .sub_package
+                    .as_ref()
+                    .filter(|sub| *sub != "main")
+                    .map_or_else(String::new, |sub| format!(":{sub}"));
+                Unrecorded::Undeclared(format!(
+                    "@{}/{}{sub}",
+                    row.repo, row.name
+                ))
+            })
+    }
+
+    /// Warns, once per package and requirement, that no package records that
+    /// it provides `req`, which `package` (its files `by`) needs: `has_it`
+    /// is the one that has it all the same, if one is known.
     fn warn_unknown_provider(
         &self,
         package: &PkgName,
         req: &zoi_core::autodeps::Requirement,
-        by: &[&str]
+        by: &[&str],
+        has_it: Option<&str>
     ) {
         let key = format!("{package} {}", req.key);
         if !self.warned_requirements.borrow_mut().insert(key)
@@ -2605,14 +2765,21 @@ impl ZoiDependencyProvider {
             Some(file) => format!("{package} ({file})"),
             None => package.to_string()
         };
+        let what = req.describe();
+        let message = match has_it {
+            Some(provider) => format!(
+                "{who} needs {what}; {provider} has it, but the recipe of {} \
+                 does not declare it",
+                package.name
+            ),
+            None => format!(
+                "{who} needs {what}, which no known package provides; \
+                 continuing because its declared dependencies are used"
+            )
+        };
         self.unknown_provider_warnings.borrow_mut().push((
             package.clone(),
-            format!(
-                "{} {who} needs {}, which no known package provides; \
-                 continuing because its declared dependencies are used",
-                "Warning:".yellow().bold(),
-                req.describe()
-            )
+            format!("{} {message}", "Warning:".yellow().bold())
         ));
     }
 
@@ -2644,13 +2811,7 @@ impl ZoiDependencyProvider {
         handle: &str,
         row: &db::CapabilityProvider
     ) -> (u8, usize, usize, String, String, bool, Option<String>) {
-        let name = PkgName {
-            name: row.name.clone(),
-            sub_package: row.sub_package.clone(),
-            repo: row.repo.clone(),
-            registry: handle.to_string(),
-            explicit_source: None
-        };
+        let name = provider_name(handle, row);
         let repos = resolve::registry_dir(handle)
             .ok()
             .and_then(|dir| resolve::repo_order(&dir))
@@ -2717,6 +2878,7 @@ impl ZoiDependencyProvider {
     /// libraries meet needs nothing. Among several providers, one from the
     /// same package (another sub-package of its build) is taken, else an
     /// installed one, else the first by [`Self::provider_place`] that fits.
+    /// `declared` are the package's declared dependencies.
     ///
     /// # Errors
     ///
@@ -2726,6 +2888,7 @@ impl ZoiDependencyProvider {
         &self,
         package: &PkgName,
         version: &str,
+        declared: Option<&types::Dependencies>,
         deps: &mut FxHashMap<PkgName, Ranges<SemVersion>>
     ) -> Result<(), ZoiSolverError> {
         let Some(detected) = self.detected_deps_for(package, version) else {
@@ -2790,10 +2953,24 @@ impl ZoiDependencyProvider {
                 // the package installs with its declared dependencies. A
                 // known provider lacking a needed symbol version or version
                 // is a real incompatibility, always an error.
-                let known = !self.providers_of(&req.key).is_empty();
-                if !known && !self.strict_auto_deps {
-                    self.warn_unknown_provider(package, &req, &by);
-                    continue;
+                let mut has_it = None;
+                if self.providers_of(&req.key).is_empty() {
+                    match self
+                        .unrecorded_provider(package, version, declared, &req)
+                    {
+                        Unrecorded::Declared => continue,
+                        Unrecorded::Undeclared(name) => has_it = Some(name),
+                        Unrecorded::Unknown => {}
+                    }
+                    if !self.strict_auto_deps {
+                        self.warn_unknown_provider(
+                            package,
+                            &req,
+                            &by,
+                            has_it.as_deref()
+                        );
+                        continue;
+                    }
                 }
                 let needed = if req.symbol_versions.is_empty() {
                     req.describe()
@@ -2813,14 +2990,21 @@ impl ZoiDependencyProvider {
                             .join(", ")
                     )
                 };
+                let files = if by.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (for {})", by.join(", "))
+                };
+                if let Some(provider) = has_it {
+                    return Err(ZoiSolverError::Dependency(format!(
+                        "{package} needs {needed}{files}; {provider} has it, \
+                         but the recipe of {} does not declare it",
+                        package.name
+                    )));
+                }
                 return Err(ZoiSolverError::Dependency(format!(
-                    "{package} needs {needed}{}, but no package in the synced \
-                     registries provides it{}",
-                    if by.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (for {})", by.join(", "))
-                    },
+                    "{package} needs {needed}{files}, but no package in the \
+                     synced registries provides it{}",
                     if zoi_core::utils::is_zoios() {
                         ""
                     } else {
@@ -2888,7 +3072,7 @@ impl ZoiDependencyProvider {
     ///
     /// Returns an error if a dependency cannot be read or resolved, or an
     /// `options` group needs a choice that cannot be asked for.
-    fn dependencies_of(
+    pub fn dependencies_of(
         &self,
         package: &PkgName,
         version: &SemVersion
@@ -2945,6 +3129,7 @@ impl ZoiDependencyProvider {
 
         let mut package_deps: Option<types::DependenciesV2> = None;
         let mut recommends: Vec<String> = Vec::new();
+        let mut declared: Option<types::Dependencies> = None;
 
         if let Some(spec) = project_spec
             && spec.version.as_ref().is_none_or(|v| {
@@ -2980,6 +3165,7 @@ impl ZoiDependencyProvider {
                 recommends =
                     self.recommends_for(v1_deps, package, &version_str);
             }
+            declared = Some(v1_deps.clone());
         }
 
         if package_deps.is_none() {
@@ -3058,6 +3244,7 @@ impl ZoiDependencyProvider {
                 if !self.options.no_recommends {
                     recommends = self.recommends_for(&d, package, &version_str);
                 }
+                declared = Some(d);
             }
         }
 
@@ -3135,7 +3322,12 @@ impl ZoiDependencyProvider {
             }
         }
         self.add_recommends(&recommends, package, &mut deps);
-        self.add_detected_requirements(package, &version_str, &mut deps)?;
+        self.add_detected_requirements(
+            package,
+            &version_str,
+            declared.as_ref(),
+            &mut deps
+        )?;
 
         self.deps_cache
             .borrow_mut()

@@ -7,11 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rustc_hash::FxHashMap;
 use tempfile::{TempDir, tempdir};
 use zoi::pkg::install::resolver::{DependencyGraph, resolve_dependency_graph};
 use zoi::pkg::{config, db, local, types};
 use zoi_core::autodeps::{DepFilter, DetectedDeps};
 use zoi_install::abi_check::PlannedBreak;
+use zoi_install::pubgrub::{PkgName, SemVersion, ZoiDependencyProvider};
 use zoi_package::autodeps::{Scan, finalize, scan};
 
 mod common;
@@ -329,6 +331,102 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// Adds `pkg` to the repository `core` as a sync does: its recipe, its
+    /// row, its entry in the index of recipes and, when `published`, the
+    /// hash of its archive.
+    fn publish(&self, pkg: &types::Package, published: bool) {
+        self.add(&pkg.name, pkg.detected_deps.clone().unwrap_or_default());
+        let pkg = types::Package {
+            repo: "core".to_string(),
+            version: Some("1.0.0".to_string()),
+            ..pkg.clone()
+        };
+        let conn = db::open_connection("autoreg").expect("db");
+        let id = db::update_package(&conn, &pkg, "autoreg", None, None, None)
+            .expect("row");
+        if published {
+            db::set_package_hash(&conn, id, "00ff").expect("hash");
+        }
+        let mut entries: Vec<db::IndexCacheEntry> = db::load_index_cache(&conn)
+            .expect("index")
+            .into_values()
+            .collect();
+        entries.push(db::IndexCacheEntry {
+            path: format!("core/{0}/{0}.pkg.lua", pkg.name),
+            fingerprint: String::new(),
+            package_json: serde_json::to_string(&pkg).expect("json"),
+            files: None,
+            sizes: None,
+            hash: None,
+            subs: Vec::new(),
+            complete: true,
+            fetched_at: 0
+        });
+        db::store_index_cache(&conn, &entries).expect("store");
+        db::close_cached_connections();
+    }
+
+    /// Adds `toolkit`, which has `libzoitk.so` (a library its build did not
+    /// record), and `app`, which needs it and declares `runtime`.
+    fn unrecorded_toolkit(&self, runtime: types::ComplexDependencyGroup) {
+        self.publish(
+            &types::Package {
+                name: "toolkit".to_string(),
+                provides: Some(vec!["libzoitk.so".to_string()]),
+                detected_deps: Some(detected(&["so:libzoiother.so.1"], &[])),
+                ..Default::default()
+            },
+            true
+        );
+        self.publish(
+            &types::Package {
+                name: "app".to_string(),
+                dependencies: Some(types::Dependencies {
+                    runtime: Some(types::DependencyGroup::Complex(runtime)),
+                    build: None,
+                    test: None
+                }),
+                detected_deps: Some(detected(&[], &["so:libzoitk.so"])),
+                ..Default::default()
+            },
+            true
+        );
+    }
+}
+
+/// What the solver warns about for `name` 1.0.0 of the repository `core`, or
+/// the error it stops with.
+fn warnings(name: &str) -> Result<Vec<String>, String> {
+    let provider = ZoiDependencyProvider::new(
+        FxHashMap::default(),
+        Vec::new(),
+        Some(types::Scope::User),
+        true,
+        true,
+        false,
+        None,
+        None
+    )
+    .expect("provider");
+    let package = PkgName {
+        name: name.to_string(),
+        sub_package: None,
+        repo: "core".to_string(),
+        registry: "autoreg".to_string(),
+        explicit_source: None
+    };
+    let version = SemVersion::parse("1.0.0").expect("version");
+    provider
+        .dependencies_of(&package, &version)
+        .map_err(|e| e.to_string())?;
+    Ok(provider
+        .take_unknown_provider_warnings()
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect())
+}
+
 /// Resolves `sources` into the user scope.
 fn resolve(sources: &[&str]) -> anyhow::Result<DependencyGraph> {
     let sources: Vec<String> =
@@ -543,6 +641,120 @@ fn an_unknown_provider_is_a_warning_by_default() {
 
     let graph = resolve(&["app"]).expect("installs with its declared deps");
     assert_eq!(names(&graph), ["app"]);
+    let message = warnings("app").expect("only a warning").join("");
+    assert!(
+        message.contains("libzoinowhere.so.3, which no known package"),
+        "{message}"
+    );
+}
+
+/// A library a declared package has, although no build recorded it, is no
+/// reason to warn, nor to install a package that is optional.
+#[test]
+fn a_declared_provider_without_a_record_is_silent() {
+    let toolkit = || vec!["zoi:@core/toolkit: the graphical parts".to_string()];
+    let optional = types::ComplexDependencyGroup {
+        optional: toolkit(),
+        ..Default::default()
+    };
+    let required = types::ComplexDependencyGroup {
+        required: toolkit(),
+        ..Default::default()
+    };
+    for (runtime, expected) in
+        [(optional, vec!["app"]), (required, vec!["app", "toolkit"])]
+    {
+        let mut ctx = common::TestContextGuard::acquire();
+        let reg = registry(&mut ctx);
+        reg.unrecorded_toolkit(runtime);
+        // Strict mode is about what is missing, and nothing is.
+        for strict in ["0", "1"] {
+            ctx.set_env_var("ZOI_STRICT_AUTO_DEPS", strict);
+            assert_eq!(warnings("app"), Ok(Vec::new()), "strict: {strict}");
+            let graph = resolve(&["app"]).expect("resolves");
+            assert_eq!(names(&graph), expected, "strict: {strict}");
+        }
+    }
+}
+
+/// A package that has the library but that the recipe does not declare is
+/// named, and not installed either.
+#[test]
+fn an_undeclared_provider_without_a_record_is_named() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.unrecorded_toolkit(types::ComplexDependencyGroup::default());
+    ctx.set_env_var("ZOI_STRICT_AUTO_DEPS", "0");
+    let found = warnings("app").expect("only a warning");
+    assert_eq!(found.len(), 1, "{found:?}");
+    let message = found.join("");
+    assert!(message.contains("libzoitk.so; @core/toolkit has it"));
+    assert!(!message.contains("no known package"), "{message}");
+    assert_eq!(names(&resolve(&["app"]).expect("resolves")), ["app"]);
+
+    ctx.set_env_var("ZOI_STRICT_AUTO_DEPS", "1");
+    let message = warnings("app").expect_err("not declared");
+    assert!(message.contains("@core/toolkit has it"), "{message}");
+}
+
+/// The file list of a package that recorded what it provides tells who has a
+/// library, and does not make it a dependency.
+#[test]
+fn a_file_list_names_the_provider_without_a_record() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    ctx.set_env_var("ZOI_STRICT_AUTO_DEPS", "0");
+    reg.add("toolkit", detected(&["so:libzoiother.so.1"], &[]));
+    reg.add("app", detected(&[], &["so:libzoitk.so"]));
+    reg.add("other", detected(&[], &["so:libzoiplugin.so"]));
+    let conn = db::open_connection("autoreg").expect("db");
+    let id = db::get_package_id(&conn, "toolkit", None, "core", "autoreg")
+        .expect("row");
+    db::index_package_files(
+        &conn,
+        id,
+        &[
+            "${usrroot}/usr/lib/libzoitk.so".to_string(),
+            "${usrroot}/usr/lib/toolkit/libzoitk.so".to_string(),
+            "${usrroot}/usr/lib/toolkit/libzoiplugin.so".to_string()
+        ]
+    )
+    .expect("files");
+    db::close_cached_connections();
+
+    let message = warnings("app").expect("only a warning").join("");
+    assert!(message.contains("@core/toolkit has it"), "{message}");
+    assert_eq!(names(&resolve(&["app"]).expect("resolves")), ["app"]);
+    // Nobody else's program finds a library in a directory of its own.
+    let message = warnings("other").expect("only a warning").join("");
+    assert!(message.contains("no known package provides"), "{message}");
+}
+
+/// A recipe names its libraries without a version. That says enough for an
+/// archive that recorded nothing, not for one that recorded other versions,
+/// and nothing at all without an archive.
+#[test]
+fn a_versioned_library_needs_more_than_its_plain_name() {
+    let unknown = |recorded: Option<DetectedDeps>, published: bool| {
+        let mut ctx = common::TestContextGuard::acquire();
+        let reg = registry(&mut ctx);
+        ctx.set_env_var("ZOI_STRICT_AUTO_DEPS", "0");
+        reg.publish(
+            &types::Package {
+                name: "libv".to_string(),
+                provides: Some(vec!["libzoiv.so".to_string()]),
+                detected_deps: recorded,
+                ..Default::default()
+            },
+            published
+        );
+        reg.add("app", detected(&[], &["so:libzoiv.so.1"]));
+        let message = warnings("app").expect("only a warning").join("");
+        message.contains("no known package provides")
+    };
+    assert!(!unknown(None, true));
+    assert!(unknown(Some(detected(&["so:libzoiv.so.2"], &[])), true));
+    assert!(unknown(None, false));
 }
 
 #[test]

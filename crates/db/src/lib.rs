@@ -1063,7 +1063,14 @@ pub struct CapabilityProvider {
     /// The package's version.
     pub version: Option<String>,
     /// The version the capability is provided in (`pkgconfig:`), if any.
-    pub capability_version: Option<String>
+    pub capability_version: Option<String>,
+    /// Whether the package's build recorded what it provides and needs. One
+    /// that did, but is only found by a file or by its recipe's `provides`,
+    /// lacks a record of this capability.
+    pub recorded: bool,
+    /// Whether programs find the file without help: a library directly in a
+    /// library directory, not a private one in a directory of its own.
+    pub public: bool
 }
 
 /// The package rows of registry `registry_handle` that provide
@@ -1090,10 +1097,97 @@ pub fn find_capability_providers(
             name: row.get(1)?,
             sub_package: row.get(2)?,
             version: row.get(3)?,
-            capability_version: row.get(4)?
+            capability_version: row.get(4)?,
+            recorded: true,
+            public: true
         })
     })?;
     Ok(rows.filter_map(std::result::Result::ok).collect())
+}
+
+/// The packages of registry `registry_handle` with a published archive whose
+/// recipe lists the library `file_name` in its `provides` (or
+/// `sub_provides`), for a library no build recorded: by that very name
+/// (`libfoo.so`, one without a soname), or, when the archive was built
+/// before builds recorded what they provide, without its version
+/// (`libfoo.so` for `libfoo.so.2`).
+///
+/// This reads every recipe the last sync indexed, so it is only for
+/// requirements that nothing else answers.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn find_declared_library_providers(
+    registry_handle: &str,
+    file_name: &str
+) -> Result<Vec<CapabilityProvider>> {
+    let Some((stem, _)) = file_name.split_once(".so") else {
+        return Ok(Vec::new());
+    };
+    let unversioned = format!("{stem}.so");
+    let exact = file_name.to_string();
+    let conn = read_connection(registry_handle)?;
+    let mut recipes = conn.prepare_cached(
+        "SELECT package_json FROM index_cache WHERE instr(package_json, ?1) > \
+         0 OR instr(package_json, ?2) > 0"
+    )?;
+    let packages: Vec<types::Package> = recipes
+        .query_map(
+            params![
+                serde_json::to_string(&exact)?,
+                serde_json::to_string(&unversioned)?
+            ],
+            |row| row.get::<_, String>(0)
+        )?
+        .filter_map(std::result::Result::ok)
+        .filter_map(|json| serde_json::from_str(&json).ok())
+        .collect();
+    let mut archive = conn.prepare_cached(
+        "SELECT version, COALESCE(detected_deps, '') NOT IN ('', '{}') FROM \
+         packages WHERE name = ?1 AND repo = ?2 AND sub_package IS ?3 AND \
+         COALESCE(archive_hash, '') <> '' LIMIT 1"
+    )?;
+    let mut found = Vec::new();
+    for pkg in &packages {
+        let subs: Vec<Option<&String>> = match &pkg.sub_packages {
+            Some(subs) if !subs.is_empty() => subs.iter().map(Some).collect(),
+            _ => vec![None]
+        };
+        for sub in subs {
+            let provides = sub
+                .and_then(|sub| pkg.sub_provides.as_ref()?.get(sub))
+                .or(pkg.provides.as_ref());
+            let lists = |name: &String| {
+                provides.is_some_and(|provides| provides.contains(name))
+            };
+            let by_name = lists(&exact);
+            if !by_name && !lists(&unversioned) {
+                continue;
+            }
+            let row: Option<(Option<String>, bool)> = archive
+                .query_row(params![pkg.name, pkg.repo, sub], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            // What an archive recorded says which versions it has.
+            if let Some((version, recorded)) = row
+                && (by_name || !recorded)
+            {
+                found.push(CapabilityProvider {
+                    repo: pkg.repo.clone(),
+                    name: pkg.name.clone(),
+                    sub_package: sub.cloned(),
+                    version,
+                    capability_version: None,
+                    recorded,
+                    public: true
+                });
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The package rows of registry `registry_handle` whose file lists hold a
@@ -1152,20 +1246,39 @@ fn find_file_providers(
     let pattern = format!("{prefix}{}{}", escape(name), escape(suffix));
     let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT p.repo, p.name, p.sub_package, p.version FROM \
+        "SELECT p.repo, p.name, p.sub_package, p.version, \
+         COALESCE(p.detected_deps, '') NOT IN ('', '{}'), f.path FROM \
          package_files f JOIN packages p ON p.id = f.package_id WHERE f.path \
          LIKE ?1 ESCAPE '\\' ORDER BY p.repo, p.name, p.sub_package"
     )?;
     let rows = stmt.query_map(params![pattern], |row| {
+        let path: String = row.get(5)?;
         Ok(CapabilityProvider {
             repo: row.get(0)?,
             name: row.get(1)?,
             sub_package: row.get(2)?,
             version: row.get(3)?,
-            capability_version: None
+            capability_version: None,
+            recorded: row.get(4)?,
+            public: !suffix.is_empty()
+                || zoi_core::autodeps::loader_file_name(&path).is_some()
         })
     })?;
-    Ok(rows.filter_map(std::result::Result::ok).collect())
+    // A package can have the file in several directories.
+    let mut found: Vec<CapabilityProvider> = Vec::new();
+    for row in rows.filter_map(std::result::Result::ok) {
+        match found.last_mut() {
+            Some(last)
+                if last.repo == row.repo
+                    && last.name == row.name
+                    && last.sub_package == row.sub_package =>
+            {
+                last.public |= row.public;
+            }
+            _ => found.push(row)
+        }
+    }
+    Ok(found)
 }
 
 /// What the archive of `repo/name` (sub-package `sub_package`) in registry

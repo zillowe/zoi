@@ -225,7 +225,7 @@ If `true`, Zoi will not attempt to connect to the network. It will rely entirely
 
 ### `strict_auto_deps`
 
-Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-dependencies) (a shared library or pkg-config package a build needs) that no known package provides stops the install. By default Zoi warns and continues with the package's declared dependencies, so packages keep installing while a registry is being rebuilt. A provider that lacks a symbol version the package needs is always an error. `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
+Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-dependencies) (a shared library or pkg-config package a build needs) that no known package provides stops the install. By default Zoi warns and continues with the package's declared dependencies, so packages keep installing while a registry is being rebuilt. A provider that lacks a symbol version the package needs is always an error. A library that no package records, but that a package the recipe declares is known to have, does not stop it (since Zoi 1.42.0). `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
 
 - **Type:** `boolean`
 - **Default:** `false`
