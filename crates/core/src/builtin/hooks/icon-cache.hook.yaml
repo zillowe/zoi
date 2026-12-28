@@ -11,6 +11,10 @@ action:
   exec: |
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
       for dir in /usr/share/icons/* /usr/local/share/icons/*; do
-        [ -d "$dir" ] && [ -f "$dir/index.theme" ] && gtk-update-icon-cache -q -t -f "$dir"
+        # No theme there is no failure: without /usr/local/share/icons, the
+        # last "$dir" is the pattern itself.
+        if [ -f "$dir/index.theme" ]; then
+          gtk-update-icon-cache -q -t -f "$dir"
+        fi
       done
     fi
