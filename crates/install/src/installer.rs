@@ -2139,6 +2139,11 @@ fn install_prepared(
             cmd.arg("--whole-json").arg(whole_file.path());
         }
 
+        // It writes the manifest: hooks of the package run without a question
+        // only if that says so.
+        if prepared.signature_verified {
+            cmd.arg("--signature-verified");
+        }
         if live.is_some_and(Live::is_condensed) {
             cmd.arg("--condensed");
         } else if live.is_some_and(Live::is_shown) {

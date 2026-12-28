@@ -176,6 +176,9 @@ pub struct ElevateInstallNodeCommand {
     /// transaction
     #[arg(long)]
     pub files_checked: bool,
+    /// The signature of the archive was verified by the caller
+    #[arg(long)]
+    pub signature_verified: bool,
     /// The caller shows one line for all packages: print only what is worth
     /// keeping
     #[arg(long)]

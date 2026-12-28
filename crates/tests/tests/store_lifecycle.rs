@@ -921,6 +921,7 @@ fn the_install_helper_records_the_owner_of_files() {
     .expect("write");
     zoi::pkg::helper::elevate_install_node(
         &zoi::cmd::helper::ElevateInstallNodeCommand {
+            signature_verified: true,
             condensed: false,
             verbose: false,
             node_json: input.path().to_path_buf(),
@@ -934,6 +935,12 @@ fn the_install_helper_records_the_owner_of_files() {
         }
     )
     .expect("installs");
+    // Else its hooks would be asked about, or left out without a terminal.
+    let manifest =
+        zoi::pkg::local::is_package_installed("owned", None, None, Scope::User)
+            .expect("the store")
+            .expect("it is installed");
+    assert!(manifest.signature_verified);
 
     let owners = || {
         let conn = zoi::pkg::db::open_connection("local").expect("database");

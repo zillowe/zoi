@@ -214,7 +214,7 @@ pub fn elevate_install_node(
         )?
     };
 
-    let manifest = manifest::create_manifest(
+    let mut manifest = manifest::create_manifest(
         pkg,
         node.reason.clone(),
         node.dependencies.clone(),
@@ -228,6 +228,7 @@ pub fn elevate_install_node(
         file_digests
     )?;
 
+    manifest.signature_verified = cmd.signature_verified;
     local::write_manifest(&manifest)?;
     crate::pkg::install::installer::persist_package_source(
         &manifest,
@@ -316,11 +317,11 @@ pub fn activate_services(
 pub fn elevate_uninstall(
     cmd: &crate::cmd::helper::ElevateUninstallCommand
 ) -> Result<()> {
-    let content = read_temp_input(&cmd.manifest_json)?;
-    let manifest: types::InstallManifest = serde_json::from_str(&content)?;
     if cmd.condensed {
         zoi_core::screen::condense();
     }
+    let content = read_temp_input(&cmd.manifest_json)?;
+    let manifest: types::InstallManifest = serde_json::from_str(&content)?;
     crate::pkg::uninstall::remove_installed(
         &manifest,
         cmd.activate.as_deref(),
