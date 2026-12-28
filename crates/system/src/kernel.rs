@@ -2511,6 +2511,20 @@ fn regenerate_with(
                 // The menu must not get to the disk before what it names,
                 // also what packages and their hooks wrote.
                 zoi_core::atomic::sync_filesystems(&[root.join(BOOT_DIR)]);
+                let newest = menu
+                    .iter()
+                    .filter(|kernel| kernel.initrd.is_some())
+                    .map(|kernel| kernel.version.as_str())
+                    .max_by(|a, b| compare_kernel_versions(a, b));
+                if let Some(newest) = newest
+                    && let Err(e) = bootloader
+                        .kernels_changed(&report.initramfs_rebuilt, newest)
+                {
+                    report.warnings.push(format!(
+                        "The boot menu stays hidden at the first start of \
+                         kernel {newest}: {e:#}"
+                    ));
+                }
                 written = write_menu(
                     root,
                     bootloader.as_ref(),
@@ -2703,6 +2717,37 @@ pub fn refresh_boot_setup(root: &Path) -> Option<Result<SyncReport>> {
         "::".bold().blue()
     );
     Some(rebuild_all_in(root, &configured_boot(root)))
+}
+
+/// Ends the time Limine's hidden menu is shown for a changed kernel when
+/// `running`, which started, is that kernel: writes `limine.conf` again, and
+/// its copies on a mirror's other disks. Returns what became of the kernel,
+/// and what else is worth telling.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be written. The menu is then still
+/// shown, and the next start tries again.
+pub fn confirm_shown_menu(
+    root: &Path,
+    running: &str
+) -> Result<(crate::limine::Trial, Vec<String>)> {
+    use crate::limine::{Trial, boot_id, confirm_shown, hide_menu};
+
+    let trial = confirm_shown(root, running, &boot_id())?;
+    let Trial::Booted(version) = &trial else {
+        return Ok((trial, Vec::new()));
+    };
+    let boot = menu_settings(root)?;
+    let bootloader =
+        crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())?;
+    hide_menu(root)?;
+    if let Err(e) = bootloader.refresh() {
+        crate::limine::show_menu_until(root, version, "")?;
+        return Err(e.context("The boot menu could not be hidden again"));
+    }
+    let notes = copy_checked_esp(root, &boot);
+    Ok((trial, notes))
 }
 
 /// Brings Limine's own files up to its package
@@ -3917,6 +3962,49 @@ mod tests {
             assert_eq!(fs::read_to_string(&image).expect("kept"), "signed");
             assert_eq!(entry_names(root.path()), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_menu_shown_for_a_kernel_is_hidden_once_it_started() {
+        use crate::limine::{Trial, menu_shown_for, show_menu_until};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let config = root.join("boot/limine/limine.conf");
+        fs::create_dir_all(root.join("boot/limine")).expect("mkdir");
+        fs::create_dir_all(root.join("etc/zoi")).expect("mkdir");
+        fs::write(
+            root.join("etc/zoi/system.lua"),
+            "bootloader({ type = \"limine\", menu = \"hidden\" })\n"
+        )
+        .expect("system.lua");
+        fs::write(&config, "").expect("limine.conf");
+        let read = || fs::read_to_string(&config).expect("limine.conf");
+        let settings = menu_settings(root).expect("settings");
+        let refresh = || {
+            crate::boot::detect_bootloader_in(
+                root,
+                settings.bootloader.as_ref()
+            )
+            .and_then(|b| b.refresh())
+            .expect("refresh");
+        };
+        show_menu_until(root, "6.12.0-1", "earlier").expect("shown");
+        refresh();
+        assert!(read().contains("timeout: 5\nquiet: no\n"), "{}", read());
+
+        let (trial, _) = confirm_shown_menu(root, "6.11.0-1").expect("judged");
+        assert_eq!(trial, Trial::Failed("6.12.0-1".to_string()));
+        refresh();
+        assert!(read().contains("timeout: 5\n"), "{}", read());
+
+        let (trial, notes) =
+            confirm_shown_menu(root, "6.12.0-1").expect("judged");
+        assert_eq!(trial, Trial::Booted("6.12.0-1".to_string()));
+        assert_eq!(notes, Vec::<String>::new());
+        assert!(read().contains("timeout: 1\nquiet: yes\n"), "{}", read());
+        assert_eq!(menu_shown_for(root), None);
     }
 
     #[test]

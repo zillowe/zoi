@@ -1632,20 +1632,43 @@ fn print_livepatch_status(status: &zoi_system::livepatch::Status) {
     }
 }
 
-/// `zoi system boot confirm`: ends a new kernel's trial with Limine.
+/// `zoi system boot confirm`: ends a new kernel's trial with Limine, or with
+/// BIOS the time its hidden menu is shown for it.
 ///
 /// # Errors
 ///
-/// Returns an error if the machine did not boot with UEFI, or the default
-/// entry cannot be changed.
+/// Returns an error if there is neither, or the default entry or the menu
+/// cannot be changed.
 fn confirm_boot(root: &std::path::Path) -> Result<()> {
     use zoi_system::limine::{LoaderVariables, Trial, confirm, running_kernel};
 
+    let running = running_kernel()
+        .ok_or_else(|| anyhow!("cannot tell which kernel is running"))?;
+    if zoi_system::limine::menu_shown_for(root).is_some() {
+        let (trial, notes) =
+            zoi_system::kernel::confirm_shown_menu(root, &running)?;
+        match trial {
+            Trial::None => println!(
+                "The boot menu is shown until the new kernel has started."
+            ),
+            Trial::Booted(version) => println!(
+                "{} {version} started: the boot menu is hidden again.",
+                "Success:".green()
+            ),
+            Trial::Failed(version) => eprintln!(
+                "{} the new kernel {version} did not start: the boot menu is \
+                 shown for 5 seconds until it does.",
+                "Warning:".yellow()
+            )
+        }
+        for note in notes {
+            eprintln!("{} {note}", "Warning:".yellow());
+        }
+        return Ok(());
+    }
     let variables = LoaderVariables::of_this_machine().ok_or_else(|| {
         anyhow!("only machines started with UEFI try a new kernel")
     })?;
-    let running = running_kernel()
-        .ok_or_else(|| anyhow!("cannot tell which kernel is running"))?;
     match confirm(root, &variables, &running)? {
         Trial::None => println!("No kernel is on trial."),
         Trial::Booted(version) => println!(

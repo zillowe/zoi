@@ -33,6 +33,10 @@ const TRIAL_FILE: &str = "var/lib/zoi/limine-trial";
 /// The line added to it once the kernel is known not to have booted.
 const TRIAL_FAILED: &str = "failed";
 
+/// The line of a kernel for which the hidden menu is shown until it has
+/// started, where Limine has no variables to try it once (BIOS).
+const MENU_SHOWN: &str = "menu shown";
+
 /// The BLAKE2B hashes of the Limine files the boot partition's were made
 /// from.
 const FILES_STAMP: &str = "var/lib/zoi/limine-files";
@@ -355,8 +359,13 @@ pub fn start_trial(
         fs::create_dir_all(parent)?;
     }
     install_confirm_unit(root)?;
-    fs::write(&record, format!("{version}\n{fallback}\n"))
-        .with_context(|| format!("writing {}", record.display()))?;
+    // On the disk before the variables: without it, a kernel that boots
+    // would never become the default.
+    zoi_core::atomic::write(
+        &record,
+        format!("{version}\n{fallback}\n"),
+        0o644
+    )?;
     // The way back comes first: a failure in between is harmless.
     variables.set("LoaderEntryDefault", &entry_path(fallback)?)?;
     variables.boot_once(title)
@@ -408,8 +417,86 @@ pub fn confirm(
     if text.lines().any(|line| line == TRIAL_FAILED) {
         return Ok(Trial::None);
     }
-    fs::write(&record, format!("{text}{TRIAL_FAILED}\n"))
-        .with_context(|| format!("writing {}", record.display()))?;
+    zoi_core::atomic::write(&record, format!("{text}{TRIAL_FAILED}\n"), 0o644)?;
+    Ok(Trial::Failed(version))
+}
+
+/// This boot, as the kernel names it.
+pub(crate) fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|id| id.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Has the hidden menu shown until the kernel `version`, whose files changed
+/// during the boot `boot`, has started ([`confirm_shown`]). `limine.conf` is
+/// for the caller to write.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be written.
+pub(crate) fn show_menu_until(
+    root: &Path,
+    version: &str,
+    boot: &str
+) -> Result<()> {
+    install_confirm_unit(root)?;
+    zoi_core::atomic::write(
+        &root.join(TRIAL_FILE),
+        format!("{version}\n{MENU_SHOWN}\nboot {boot}\n"),
+        0o644
+    )
+}
+
+/// The kernel the hidden menu is shown for, if it is.
+#[must_use]
+pub fn menu_shown_for(root: &Path) -> Option<String> {
+    let text = fs::read_to_string(root.join(TRIAL_FILE)).ok()?;
+    let mut lines = text.lines();
+    let version = lines.next()?.to_string();
+    lines.any(|line| line == MENU_SHOWN).then_some(version)
+}
+
+/// Hides the menu again at the next write of `limine.conf`.
+///
+/// # Errors
+///
+/// Returns an error if the record cannot be removed.
+pub(crate) fn hide_menu(root: &Path) -> Result<()> {
+    let record = root.join(TRIAL_FILE);
+    fs::remove_file(&record)
+        .with_context(|| format!("removing {}", record.display()))
+}
+
+/// Judges a kernel the menu is shown for by `running`, the kernel that
+/// started in the boot `boot`, as [`confirm`] does. The boot in which its
+/// files changed says nothing about them. [`Trial::Booted`] leaves the record
+/// for [`hide_menu`].
+///
+/// # Errors
+///
+/// Returns an error if the record cannot be changed.
+pub(crate) fn confirm_shown(
+    root: &Path,
+    running: &str,
+    boot: &str
+) -> Result<Trial> {
+    let Some(version) = menu_shown_for(root) else {
+        return Ok(Trial::None);
+    };
+    let record = root.join(TRIAL_FILE);
+    let text = fs::read_to_string(&record)
+        .with_context(|| format!("reading {}", record.display()))?;
+    if text.lines().any(|line| line == format!("boot {boot}")) {
+        return Ok(Trial::None);
+    }
+    if version == running {
+        return Ok(Trial::Booted(version));
+    }
+    if text.lines().any(|line| line == TRIAL_FAILED) {
+        return Ok(Trial::None);
+    }
+    zoi_core::atomic::write(&record, format!("{text}{TRIAL_FAILED}\n"), 0o644)?;
     Ok(Trial::Failed(version))
 }
 
@@ -442,8 +529,7 @@ fn install_confirm_unit(root: &Path) -> Result<()> {
     fs::create_dir_all(&wants)
         .with_context(|| format!("creating {}", wants.display()))?;
     let unit = units.join(CONFIRM_UNIT);
-    fs::write(&unit, confirm_unit())
-        .with_context(|| format!("writing {}", unit.display()))?;
+    zoi_core::atomic::write(&unit, confirm_unit(), 0o644)?;
     let link = wants.join(CONFIRM_UNIT);
     if link.symlink_metadata().is_err() {
         #[cfg(unix)]
@@ -541,11 +627,28 @@ pub fn update_files(
     }
     // Before anything is replaced.
     bios_disk(&installed)?;
-    copy_if_changed(&stage, &installed)?;
-    let disk = install_stages(&installed)?;
+    let disk = replace_stages(&stage, &installed, install_stages)?;
     record_current(root, &stage)?;
     updated.push(format!("{} and {disk}", installed.display()));
     Ok(updated)
+}
+
+/// Replaces `installed` with `stage`, both a `limine-bios.sys`, and has
+/// `install` write the disk's first stages. When that fails, the old file
+/// comes back: the stages on the disk only read their own.
+fn replace_stages(
+    stage: &Path,
+    installed: &Path,
+    install: impl FnOnce(&Path) -> Result<String>
+) -> Result<String> {
+    let old = fs::read(installed)
+        .with_context(|| format!("reading {}", installed.display()))?;
+    copy_if_changed(stage, installed)?;
+    install(installed).or_else(|e| {
+        zoi_core::atomic::write(installed, old, 0o644)
+            .with_context(|| format!("{e:#}, and putting the old file back"))?;
+        Err(e)
+    })
 }
 
 /// Writes Limine's BIOS stages to the disk `installed` (its
@@ -572,6 +675,10 @@ pub(crate) fn install_stages(installed: &Path) -> Result<String> {
              boot"
         );
     }
+    // It does not wait for the disk itself, and the stages there have to
+    // match `limine-bios.sys`. They are written, so failing is no reason to
+    // put the old one back.
+    let _ = fs::File::open(&disk).and_then(|file| file.sync_all());
     Ok(disk)
 }
 
@@ -758,6 +865,37 @@ mod tests {
     }
 
     #[test]
+    fn a_shown_menu_waits_for_its_kernel_to_start() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let judge = |running: &str, boot: &str| {
+            confirm_shown(root, running, boot).expect("judged")
+        };
+        assert_eq!(judge("7.2-1", "a"), Trial::None);
+        show_menu_until(root, "7.2-1", "a").expect("shown");
+        assert_eq!(menu_shown_for(root).as_deref(), Some("7.2-1"));
+        let unit = root.join("etc/systemd/system").join(CONFIRM_UNIT);
+        assert!(unit.is_file());
+        // Only its initramfs changed: it runs, but did not start with it.
+        assert_eq!(judge("7.2-1", "a"), Trial::None);
+        // Another one started. Told once, and the menu stays.
+        assert_eq!(judge("7.1-1", "b"), Trial::Failed("7.2-1".to_string()));
+        assert_eq!(judge("7.1-1", "c"), Trial::None);
+        assert_eq!(menu_shown_for(root).as_deref(), Some("7.2-1"));
+        assert_eq!(judge("7.2-1", "d"), Trial::Booted("7.2-1".to_string()));
+        hide_menu(root).expect("hidden");
+        assert_eq!(menu_shown_for(root), None);
+
+        // A trial with EFI variables is none of these.
+        let vars = tempfile::tempdir().expect("temp dir");
+        let variables = LoaderVariables::in_dir(vars.path());
+        start_trial(root, &variables, "7.3-1", "P 7.3", "P 7.2")
+            .expect("trial");
+        assert_eq!(menu_shown_for(root), None);
+        assert_eq!(judge("7.3-1", "e"), Trial::None);
+    }
+
+    #[test]
     fn the_executable_follows_the_package() {
         let root = tempfile::tempdir().expect("temp dir");
         let share = root.path().join("usr/share/limine");
@@ -783,6 +921,28 @@ mod tests {
         assert!(is_current(root.path(), &pristine));
         fs::write(&pristine, "Limine 3").expect("newer");
         assert!(!is_current(root.path(), &pristine));
+    }
+
+    #[test]
+    fn a_failed_bios_install_keeps_the_file_its_stages_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (stage, installed) = (
+            dir.path().join("new.sys"),
+            dir.path().join("limine-bios.sys")
+        );
+        fs::write(&stage, "Limine 2").expect("new");
+        fs::write(&installed, "Limine 1").expect("old");
+        let read = || fs::read_to_string(&installed).expect("file");
+        let failed = replace_stages(&stage, &installed, |_| {
+            assert_eq!(read(), "Limine 2");
+            bail!("no room")
+        });
+        assert_eq!(failed.expect_err("failed").to_string(), "no room");
+        assert_eq!(read(), "Limine 1");
+        let disk =
+            replace_stages(&stage, &installed, |_| Ok("/dev/vda".to_string()));
+        assert_eq!(disk.expect("installed"), "/dev/vda");
+        assert_eq!(read(), "Limine 2");
     }
 
     #[test]

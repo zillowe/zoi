@@ -1157,7 +1157,8 @@ an entry id such as zoios-6.12.1-1) at the next boot only. GRUB gets
 btrfs), systemd-boot *bootctl set-oneshot*, Limine on UEFI the EFI
 variable *LoaderEntryOneShot*. Both accept *--root* (*once*: GRUB only).
 *boot confirm*:: Make the running kernel the default if it was on trial
-with Limine, which tries a new kernel once; run at boot by
+with Limine, which tries a new kernel once, or, on BIOS, hide the menu again
+that is shown until a changed kernel has started; run at boot by
 *zoi-limine-boot-success.service*.
 *kernel list*:: List the kernels in /boot with their size: installed, or kept
 from an earlier update, and which one is running.

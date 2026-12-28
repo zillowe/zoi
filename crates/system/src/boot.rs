@@ -145,6 +145,20 @@ pub trait BootloaderManager {
         Ok(())
     }
 
+    /// Told which kernels got a new image or initramfs (`changed`), before
+    /// the menu with `newest` as its newest kernel is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be written.
+    fn kernels_changed(
+        &self,
+        _changed: &[String],
+        _newest: &str
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Replaces the snapshot entries with `entries` (none removes them
     /// all). They are listed after the kernels, never as the default.
     ///
@@ -2020,11 +2034,18 @@ impl Limine {
     }
 
     /// The options Zoi sets itself, before the user's: the hidden menu
-    /// (`quiet`: Limine waits a second for a key) and the theme's, which an
-    /// option of the user's own replaces.
+    /// (`quiet`: Limine waits a second for a key; shown for five while a
+    /// changed kernel has not started, see [`Limine::shows_changed`]) and the
+    /// theme's, which an option of the user's own replaces.
     fn settings(&self, preamble: &str) -> Result<String> {
         let mut settings = String::new();
-        if self.menu_hidden {
+        if self.shows_changed(preamble)
+            && crate::limine::menu_shown_for(&self.root).is_some()
+        {
+            // Limine takes the first line of a name: also `quiet: no` is
+            // needed, before one of the user's own.
+            settings.push_str("timeout: 5\nquiet: no\n");
+        } else if self.menu_hidden {
             settings.push_str("timeout: 1\nquiet: yes\n");
         }
         if let Some(theme) =
@@ -2174,6 +2195,42 @@ impl Limine {
         self.write_parts(&config)
     }
 
+    /// Whether the menu is one Zoi hides, and shows while a changed kernel
+    /// has not started. Not with `tries = 0`, a signed boot chain, or a
+    /// `preamble` in which the user decides what starts.
+    fn shows_changed(&self, preamble: &str) -> bool {
+        self.menu_hidden
+            && self.trials
+            && self.signing.is_none()
+            && !chooses_default(preamble)
+    }
+
+    /// Has the menu shown until `newest`, the kernel it starts, has started,
+    /// when it is one of the `changed`. Forgets a kernel it was shown for
+    /// that is no longer the one it starts.
+    fn show_until_started(
+        &self,
+        changed: &[String],
+        newest: &str
+    ) -> Result<()> {
+        let config = self.read_config()?;
+        if self.shows_changed(&config.preamble)
+            && changed.iter().any(|version| version == newest)
+        {
+            return crate::limine::show_menu_until(
+                &self.root,
+                newest,
+                &crate::limine::boot_id()
+            );
+        }
+        if crate::limine::menu_shown_for(&self.root)
+            .is_some_and(|version| version != newest)
+        {
+            crate::limine::hide_menu(&self.root)?;
+        }
+        Ok(())
+    }
+
     /// Tries the newest of `entries` once when it is new since `before`
     /// (the versions listed until now), on the running system with UEFI. A
     /// `default_entry` or `remember_last_entry` of the user's own decides
@@ -2186,11 +2243,7 @@ impl Limine {
     ) -> Result<()> {
         if !self.trials
             || self.root != Path::new("/")
-            || crate::limine::global_options(preamble)
-                .iter()
-                .any(|(k, _)| {
-                    k == "default_entry" || k == "remember_last_entry"
-                })
+            || chooses_default(preamble)
         {
             return Ok(());
         }
@@ -2218,6 +2271,14 @@ impl Limine {
             &self.root, &variables, version, title, fallback
         )
     }
+}
+
+/// Whether the options in `preamble` of a `limine.conf`, the user's, decide
+/// which entry starts.
+fn chooses_default(preamble: &str) -> bool {
+    crate::limine::global_options(preamble)
+        .iter()
+        .any(|(k, _)| k == "default_entry" || k == "remember_last_entry")
 }
 
 /// The PARTUUID of the partition holding `path`.
@@ -2381,6 +2442,16 @@ impl BootloaderManager for Limine {
 
         config.kernels = Some(remaining.concat());
         self.write_parts(&config)
+    }
+
+    fn kernels_changed(&self, changed: &[String], newest: &str) -> Result<()> {
+        // With UEFI a new kernel is tried once instead.
+        if self.root != Path::new("/")
+            || Path::new("/sys/firmware/efi").exists()
+        {
+            return Ok(());
+        }
+        self.show_until_started(changed, newest)
     }
 
     fn refresh(&self) -> Result<()> {
@@ -3808,6 +3879,86 @@ mod tests {
         // Nothing changes without a reason.
         mgr.refresh().expect("refresh again");
         assert_eq!(fs::read_to_string(&config).expect("config"), content);
+    }
+
+    /// Without EFI variables, the hidden menu is shown until the changed
+    /// kernel it starts has started.
+    #[test]
+    fn limine_shows_its_hidden_menu_for_a_changed_kernel() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let config = root.join("boot/limine/limine.conf");
+        fs::create_dir_all(root.join("boot/limine")).expect("mkdir");
+        let own = "timeout: 9\nquiet: yes\n";
+        fs::write(&config, own).expect("limine.conf");
+        let manager = || Limine::new(&config, None).with_root(root);
+        let hidden = || manager().with_menu_hidden(true);
+        let changed = |versions: &[&str]| -> Vec<String> {
+            versions.iter().map(|v| (*v).to_string()).collect()
+        };
+        let read = || fs::read_to_string(&config).expect("config");
+        let is_hidden = || {
+            read().starts_with(&format!(
+                "{SETTINGS_MARKER}\ntimeout: 1\nquiet: \
+                 yes\n{SETTINGS_END_MARKER}\n{own}"
+            ))
+        };
+        let entries = [entry("6.9.0"), entry("6.12.0")];
+
+        // An older kernel that changed is not the one that starts.
+        hidden()
+            .show_until_started(&changed(&["6.9.0"]), "6.12.0")
+            .expect("told");
+        hidden().install_entries(&entries).expect("install");
+        let before = read();
+        assert!(is_hidden(), "{before}");
+
+        hidden()
+            .show_until_started(&changed(&["6.12.0"]), "6.12.0")
+            .expect("told");
+        hidden().install_entries(&entries).expect("install");
+        let shown = read();
+        assert!(
+            shown.starts_with(&format!(
+                "{SETTINGS_MARKER}\ntimeout: 5\nquiet: \
+                 no\n{SETTINGS_END_MARKER}\n{own}"
+            )),
+            "{shown}"
+        );
+        // Nothing changed since, and it has not started yet.
+        hidden()
+            .show_until_started(&[], "6.12.0")
+            .expect("told again");
+        hidden().refresh().expect("refresh");
+        assert_eq!(read(), shown);
+
+        // Once it has, the file is as before.
+        crate::limine::hide_menu(root).expect("hide");
+        hidden().refresh().expect("refresh");
+        assert_eq!(read(), before);
+
+        // Removed before it started: the menu starts another one.
+        hidden()
+            .show_until_started(&changed(&["6.12.0"]), "6.12.0")
+            .expect("told");
+        hidden().show_until_started(&[], "6.9.0").expect("told");
+        assert_eq!(crate::limine::menu_shown_for(root), None);
+
+        // Not a menu that is shown anyway, with `tries = 0`, or when the
+        // user chooses what starts.
+        let mut without_tries = hidden();
+        without_tries.trials = false;
+        for limine in [manager(), without_tries] {
+            limine
+                .show_until_started(&changed(&["6.12.0"]), "6.12.0")
+                .expect("told");
+            assert_eq!(crate::limine::menu_shown_for(root), None);
+        }
+        fs::write(&config, "default_entry: 2\n").expect("limine.conf");
+        hidden()
+            .show_until_started(&changed(&["6.12.0"]), "6.12.0")
+            .expect("told");
+        assert_eq!(crate::limine::menu_shown_for(root), None);
     }
 
     #[test]
