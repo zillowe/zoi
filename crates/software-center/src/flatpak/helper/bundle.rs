@@ -96,7 +96,8 @@ pub(super) fn tell(channel: &Channel, path: &str) -> Result<(), glib::Error> {
             successor: None,
             metadata: bundle.metadata().map(|metadata| {
                 String::from_utf8_lossy(&metadata).into_owned()
-            })
+            }),
+            latest: None
         },
         address: source.address,
         signed: source.signed,

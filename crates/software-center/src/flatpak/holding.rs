@@ -706,7 +706,8 @@ mod tests {
                     commit: commit.to_string(),
                     size: 0,
                     runtime: None,
-                    end_of_life: None
+                    end_of_life: None,
+                    latest: None
                 }],
                 masked: masked
                     .iter()

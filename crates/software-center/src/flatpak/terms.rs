@@ -304,7 +304,7 @@ impl Flatpak {
             Change::InstallBundle { bundle, .. } => {
                 self.install_bundle(&order.change, bundle, stopper, say)
             }
-            Change::Update { references, at } => {
+            Change::Update { references, at, .. } => {
                 self.update(order, references, at, stopper, say)
             }
             Change::Remove {

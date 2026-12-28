@@ -355,7 +355,7 @@ fn flatpak_updates(actions: &[Action]) -> Vec<(Installation, Vec<String>)> {
         .iter()
         .filter_map(|action| match action {
             Action::Flatpak(Order {
-                change: flatpak::Change::Update { references, at },
+                change: flatpak::Change::Update { references, at, .. },
                 ..
             }) => Some((
                 at.clone(),
@@ -447,7 +447,7 @@ fn flatpaks_updates_do_not_need_zois(cx: &mut TestAppContext) {
         });
         assert!(shows(&opened, cx, "update-all".into()));
         assert_eq!(shows(&opened, cx, "unchecked".into()), failed);
-        assert!(!shows(&opened, cx, "download-updates".into()));
+        assert!(shows(&opened, cx, "download-updates".into()));
     }
     // Nor do Zoi's need Flatpak's.
     let opened = open(cx);
@@ -1055,7 +1055,8 @@ fn with_radio(mut known: flatpak::Known) -> flatpak::Known {
         commit: "0123456789ab".to_string(),
         size: 1,
         runtime: None,
-        end_of_life: None
+        end_of_life: None,
+        latest: None
     });
     known
 }
@@ -1585,4 +1586,35 @@ fn flatpak_is_looked_after_in_maintenance(cx: &mut TestAppContext) {
             "flatpak repair --user --dry-run"
         ]
     );
+}
+
+#[gpui_kit::test]
+fn flatpaks_updates_are_downloaded_for_later(cx: &mut TestAppContext) {
+    let opened = open_updates(cx);
+    opened.update(cx, |c, _, cx| {
+        c.updates = Load::Ready(Vec::new());
+        cx.notify();
+    });
+    assert!(!opened.read(cx, SoftwareCenter::is_downloaded));
+    opened.click(cx, "download-updates");
+    let downloads = commands(&opened, cx);
+    assert_eq!(downloads.len(), 2, "{downloads:?}");
+    for command in &downloads {
+        assert!(command.contains("--no-deploy"), "{command}");
+    }
+    // Flatpak says so of each once it did.
+    opened.update(cx, |c, _, cx| {
+        let mut known = testing::outdated_flatpaks(None);
+        for one in &mut known.state.installed {
+            let newest = if one.reference.app {
+                "22fb0db6b875"
+            } else {
+                "cd34ef56ab12"
+            };
+            one.latest = Some(newest.to_string());
+        }
+        c.learn_flatpak(known.into());
+        cx.notify();
+    });
+    assert!(opened.read(cx, SoftwareCenter::is_downloaded));
 }

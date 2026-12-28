@@ -13,7 +13,7 @@ use zoi_core::types::Scope;
 use super::change::Outcome;
 use super::index::Details;
 use super::permissions::{Allowed, Permissions};
-use super::protocol::{Doing, Message, Step};
+use super::protocol::{Doing, Message, Part, Step};
 use super::terms::{Changed, Need};
 use super::{
     Change, Flatpak, Installation, Installed, Known, Order, Ref, Terms, same
@@ -56,6 +56,8 @@ pub struct Newer {
     pub download: Option<u64>,
     /// The runtime that it brings, with about how many bytes that is.
     pub brings: Option<(Ref, u64)>,
+    /// Whether it was downloaded already.
+    pub is_here: bool,
     /// What takes its place, when it goes by another name now.
     pub becomes: Option<Ref>
 }
@@ -87,7 +89,23 @@ impl Newer {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         let brought = self.brings.as_ref().map_or(0, |(_, bytes)| *bytes);
-        self.download.unwrap_or_default().saturating_add(brought)
+        self.own_bytes().saturating_add(brought)
+    }
+
+    /// The same without the runtime.
+    fn own_bytes(&self) -> u64 {
+        self.download.filter(|_| !self.is_here).unwrap_or_default()
+    }
+
+    /// How much there is to do for it. What comes along for the first time
+    /// has to be looked for, which needs the network.
+    #[must_use]
+    pub fn part(&self) -> Part {
+        if self.is_here && self.brings.is_none() && self.becomes.is_none() {
+            Part::Install
+        } else {
+            Part::Whole
+        }
     }
 
     /// Whom it is installed for.
@@ -138,7 +156,7 @@ impl Outdated {
     /// downloaded once.
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        let own = self.all().filter_map(|one| one.download);
+        let own = self.all().map(Newer::own_bytes);
         let mut brought: Vec<(&Installation, &Ref, u64)> = self
             .apps
             .iter()
@@ -154,22 +172,48 @@ impl Outdated {
     }
 
     /// The updates that `wanted` picks, one change for each installation,
-    /// those for everyone first.
+    /// those for everyone first. What was downloaded before is one of its
+    /// own, which needs no network.
     pub fn changes(&self, wanted: impl Fn(&Newer) -> bool) -> Vec<Change> {
-        let mut changes: Vec<(Installation, Vec<Ref>)> = Vec::new();
-        for one in self.all().filter(|one| wanted(one)) {
+        self.split(|one| wanted(one).then(|| one.part()))
+    }
+
+    /// Downloading what is not here yet, to be installed later.
+    #[must_use]
+    pub fn downloads(&self) -> Vec<Change> {
+        // One that goes by another name is asked about when it is installed.
+        self.split(|one| {
+            (!one.is_here && one.becomes.is_none()).then_some(Part::Download)
+        })
+    }
+
+    /// A change for each installation and part that `part` puts something in,
+    /// those for everyone first.
+    fn split(&self, part: impl Fn(&Newer) -> Option<Part>) -> Vec<Change> {
+        let mut changes: Vec<(&Installation, Part, Vec<Ref>)> = Vec::new();
+        for one in self.all() {
+            let Some(part) = part(one) else {
+                continue;
+            };
             let reference = one.reference.clone();
-            match changes.iter_mut().find(|(at, _)| *at == one.installation) {
-                Some((_, references)) => references.push(reference),
+            let same = changes.iter_mut().find(|(at, other, _)| {
+                **at == one.installation && *other == part
+            });
+            match same {
+                Some((_, _, references)) => references.push(reference),
                 None => {
-                    changes.push((one.installation.clone(), vec![reference]));
+                    changes.push((&one.installation, part, vec![reference]));
                 }
             }
         }
-        changes.sort_by_key(|(at, _)| *at == Installation::User);
+        changes.sort_by_key(|(at, ..)| **at == Installation::User);
         changes
             .into_iter()
-            .map(|(at, references)| Change::Update { references, at })
+            .map(|(at, part, references)| Change::Update {
+                references,
+                at: at.clone(),
+                part
+            })
             .collect()
     }
 
@@ -407,6 +451,10 @@ impl Known {
             commit: new.commit.clone(),
             download: new.download,
             brings,
+            is_here: one
+                .latest
+                .as_ref()
+                .is_some_and(|latest| is_same_build(latest, &new.commit)),
             becomes
         }
     }
@@ -528,6 +576,16 @@ impl Flatpak {
         stopper: &Stopper,
         say: &(dyn Fn(Said) + Sync)
     ) -> Result<Vec<String>> {
+        if matches!(&order.change, Change::Update { part, .. }
+            if *part == Part::Download)
+        {
+            // Nothing may do more until it is installed, which asks.
+            return self
+                .run(&order.change, stopper, say, &mut |asked| {
+                    matches!(asked, Message::Ready(_))
+                })
+                .map(|outcome| outcome.printed);
+        }
         say(Said::Line("Looking at what the updates may do".to_string()));
         let mut judge = Judge {
             references,
@@ -717,7 +775,8 @@ mod tests {
             Order {
                 change: Change::Update {
                     references: vec![gimp()],
-                    at: Installation::System
+                    at: Installation::System,
+                    part: Part::Whole
                 },
                 terms
             }
@@ -784,6 +843,49 @@ mod tests {
             );
             assert_eq!(outdated.changes(|one| !one.reference.app).len(), 1);
             assert_eq!(outdated.changes(|_| false), []);
+        }
+
+        #[test]
+        fn what_was_downloaded_is_installed_without_the_network() {
+            let mut outdated = outdated(&fake());
+            let parts = |changes: Vec<Change>| -> Vec<(String, Part)> {
+                let part = |change: &Change| match change {
+                    Change::Update { part, .. } => *part,
+                    _ => panic!("{change:?}")
+                };
+                changes
+                    .iter()
+                    .map(|one| (one.arguments().join(" "), part(one)))
+                    .collect()
+            };
+            let downloads = parts(outdated.downloads());
+            let [(command, Part::Download)] = downloads.as_slice() else {
+                panic!("{downloads:?}");
+            };
+            assert!(command.contains(" --no-deploy "), "{command}");
+
+            // The runtime is here, and what GIMP needs is not.
+            for one in outdated.apps.iter_mut().chain(&mut outdated.runtimes) {
+                one.is_here = true;
+            }
+            assert_eq!(outdated.downloads(), []);
+            assert_eq!(outdated.bytes(), 380_000_000);
+            let mut changes = parts(outdated.changes(|_| true));
+            changes.sort_by_key(|(_, part)| *part == Part::Install);
+            let [(whole, Part::Whole), (here, Part::Install)] =
+                changes.as_slice()
+            else {
+                panic!("{changes:?}");
+            };
+            assert!(whole.contains("org.gimp.GIMP"), "{whole}");
+            assert!(here.contains(" --no-pull "), "{here}");
+
+            // Another name is asked about when it is installed.
+            for one in &mut outdated.apps {
+                one.is_here = false;
+                one.becomes = Some(gimp());
+            }
+            assert_eq!(outdated.downloads(), []);
         }
 
         #[test]

@@ -440,7 +440,8 @@ impl SoftwareCenter {
     ) -> Button {
         let change = Change::Update {
             references: vec![newer.reference.clone()],
-            at: newer.installation.clone()
+            at: newer.installation.clone(),
+            part: newer.part()
         };
         // It takes its data along.
         let label = newer.becomes.as_ref().map_or_else(

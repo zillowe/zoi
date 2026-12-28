@@ -12,7 +12,7 @@ use libflatpak::{
 };
 
 use super::channel::Channel;
-use crate::protocol::{Doing, Message, Step};
+use crate::protocol::{Doing, Message, Part, Step};
 
 /// How often Flatpak tells how far it is, in milliseconds.
 const OFTEN: u32 = 200;
@@ -332,14 +332,18 @@ fn parts(
     Ok(parts)
 }
 
-/// Updates `references`, or has the only one be the build `commit`.
+/// Updates `references`, or has the only one be the build `commit`, or does
+/// only a `part` of that.
 pub(super) fn update(
     channel: &Rc<Channel>,
     place: &Installation,
     references: &[String],
-    commit: Option<&str>
+    commit: Option<&str>,
+    part: Part
 ) -> Result<(), glib::Error> {
     run(channel, place, references, true, |work| {
+        work.set_no_deploy(part == Part::Download);
+        work.set_no_pull(part == Part::Install);
         for reference in references {
             let one = Ref::parse(reference)?;
             let there = place.installed_ref(

@@ -90,6 +90,7 @@ fn about_installed(one: &InstalledRef, channel: &Channel) -> Option<Thing> {
         reference: text(one.format_ref())?,
         commit: text(one.commit())?,
         origin: text(one.origin()),
+        latest: text(one.latest_commit()),
         download: None,
         size: one.installed_size(),
         runtime,
@@ -138,7 +139,8 @@ fn about_offered(one: &RemoteRef) -> Option<Thing> {
         runtime: metadata.as_ref().and_then(runtime_in),
         ended: text(one.eol()),
         successor: text(one.eol_rebase()),
-        metadata: None
+        metadata: None,
+        latest: None
     })
 }
 

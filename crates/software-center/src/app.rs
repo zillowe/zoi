@@ -24,6 +24,7 @@ use crate::failure::{Around, Failure, Step, Tried};
 use crate::flatpak::change::Mark;
 use crate::flatpak::links::{Link, Wish};
 use crate::flatpak::permissions::Sandbox;
+use crate::flatpak::protocol::Part;
 use crate::flatpak::repo::Repo;
 use crate::flatpak::source::Facts;
 use crate::flatpak::updates::{Want, Wanted};
@@ -2165,6 +2166,10 @@ impl SoftwareCenter {
             }
             flatpak::Change::Remove { .. }
             | flatpak::Change::RemoveRemote { .. } => "Removing",
+            flatpak::Change::Update {
+                part: Part::Download,
+                ..
+            } => "Downloading",
             flatpak::Change::Update { .. } => "Updating",
             flatpak::Change::Move { .. } => "Moving",
             flatpak::Change::Go { .. } => "Changing the version of",
@@ -3107,17 +3112,22 @@ impl SoftwareCenter {
                 cx
             );
         }
+        for change in self.outdated.downloads() {
+            self.start(Action::Flatpak(change.into()), cx);
+        }
     }
 
     /// Whether every update that is shown was downloaded.
     pub fn is_downloaded(&self) -> bool {
-        self.updates.ready().is_some_and(|all| {
-            all.iter().all(|update| {
-                self.downloaded.iter().any(|(source, to)| {
-                    *source == update.source && *to == update.to
+        let are_here = self.outdated.downloads().is_empty();
+        are_here
+            && self.updates.ready().is_some_and(|all| {
+                all.iter().all(|update| {
+                    self.downloaded.iter().any(|(source, to)| {
+                        *source == update.source && *to == update.to
+                    })
                 })
             })
-        })
     }
 
     /// Installs the updates that `wanted` picks, the system's first.

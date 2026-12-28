@@ -11,7 +11,7 @@ use crate::flatpak::care::{Care, Past, Tongues};
 use crate::flatpak::index::{Details, Offering};
 use crate::flatpak::leftovers::{Data, Leftovers};
 use crate::flatpak::permissions::Permissions;
-use crate::flatpak::protocol::More;
+use crate::flatpak::protocol::{More, Part};
 use crate::flatpak::updates::Want;
 use crate::flatpak::{
     Coming, EndOfLife, Flatpak, Found as Looked, Installation, Known, OnDisk,
@@ -139,7 +139,8 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
                 commit: "01eacaf5a764".to_string(),
                 size: 131_000_000,
                 runtime: runtime.clone(),
-                end_of_life: None
+                end_of_life: None,
+                latest: None
             },
             from: from.map(|_| "Flathub".to_string()),
             from_file: from.is_none(),
@@ -272,7 +273,8 @@ pub fn leftovers() -> Leftovers {
             commit: "fe65dc43ba21".to_string(),
             size: 1_900_000_000,
             runtime: None,
-            end_of_life: None
+            end_of_life: None,
+            latest: None
         }
     });
     Leftovers {
@@ -407,7 +409,8 @@ pub fn flatpaks_with_add_ons(pictures: Option<&Path>) -> Known {
             commit: "77aa88bb99cc".to_string(),
             size: 7_100_000,
             runtime: None,
-            end_of_life: None
+            end_of_life: None,
+            latest: None
         });
     }
     let metadata = include_str!("../../tests/data/flatpak-mail-metadata.txt");
@@ -452,7 +455,8 @@ pub fn wanted() -> (Vec<Want>, Order) {
     };
     let order = Order::from(crate::flatpak::Change::Update {
         references: vec![gimp, mail],
-        at: Installation::User
+        at: Installation::User,
+        part: Part::Whole
     });
     (vec![want], order)
 }

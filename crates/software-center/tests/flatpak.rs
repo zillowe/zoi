@@ -943,6 +943,62 @@ fn live_with_a_file(flatpak: &Flatpak, dir: &Path, address: &str) {
     remove(flatpak, &paint, &at);
 }
 
+/// Downloads an update of Paint, and installs it later without the network.
+fn download_first(flatpak: &Flatpak, dir: &Path) {
+    let paint = name("app", "Paint", "stable");
+    let user = Installation::User;
+    make(dir, &["paint", "3.1", "shared=ipc;"]);
+    carry_out(flatpak, &order(flatpak, &paint, &user));
+    let before = paint_at(flatpak, &user).commit;
+    make(dir, &["paint", "3.2", "filesystems=home;"]);
+    let outdated = look(flatpak, dir).outdated();
+    let downloads = outdated.downloads();
+    let [download] = downloads.as_slice() else {
+        panic!("{downloads:?}");
+    };
+    // It is not used yet, so nothing is asked about it.
+    carry_out(flatpak, &Order::from(download.clone()));
+    assert_eq!(paint_at(flatpak, &user).commit, before);
+    let outdated = look(flatpak, dir).outdated();
+    assert_eq!(outdated.downloads(), []);
+    assert_eq!(outdated.bytes(), 0);
+    let changes = outdated.changes(|_| true);
+    let [change] = changes.as_slice() else {
+        panic!("{changes:?}");
+    };
+    let args = change.arguments();
+    assert!(args.contains(&"--no-pull".to_string()), "{args:?}");
+
+    without_a_network(flatpak, || {
+        let update = agreed(flatpak, Order::from(change.clone()));
+        carry_out(flatpak, &update);
+    });
+    assert_ne!(paint_at(flatpak, &user).commit, before);
+    assert!(look(flatpak, dir).outdated().is_empty());
+    remove(flatpak, &paint, &user);
+    remove_unused(flatpak, &user);
+}
+
+/// Does `what` while nobody answers for the user's remote.
+fn without_a_network(flatpak: &Flatpak, what: impl FnOnce()) {
+    let remotes = flatpak.read().remotes;
+    let remote = remotes
+        .iter()
+        .find(|one| {
+            one.name == "tests" && one.installation == Installation::User
+        })
+        .expect("the remote");
+    let ask = |url: &str| {
+        let url = format!("--url={url}");
+        flatpak
+            .ask(&["remote-modify", "--user", &url, "tests"])
+            .expect("another address");
+    };
+    ask("http://127.0.0.1:9/");
+    what();
+    ask(&remote.url);
+}
+
 /// Has the helper begin to install `bundle` with its updates from `source`,
 /// and cancels that when it asks.
 fn cancel_a_file(flatpak: &Flatpak, dir: &Path, bundle: &Bundle, source: &str) {
@@ -1377,6 +1433,7 @@ fn a_real_flatpak_does_what_the_window_asks_for() {
     live_with_paint(&flatpak, dir, &Installation::System, host);
     share_the_runtime(&flatpak);
     keep_to_a_language(&flatpak, dir);
+    download_first(&flatpak, dir);
     cancel(&flatpak);
     leave(&flatpak, dir);
     live_with_a_file(&flatpak, dir, &address);

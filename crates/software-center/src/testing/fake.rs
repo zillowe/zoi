@@ -112,7 +112,8 @@ fn things(rows: &str, installed: bool) -> Vec<Message> {
                 runtime: cell(),
                 ended: cell(),
                 successor: cell(),
-                metadata: None
+                metadata: None,
+                latest: None
             }))
         })
         .collect()
@@ -291,7 +292,8 @@ impl Fake {
             runtime,
             ended: None,
             successor: None,
-            metadata: Some(metadata.to_string())
+            metadata: Some(metadata.to_string()),
+            latest: None
         };
         self.tells(r#"{"about""#, vec![Message::Thing(Box::new(thing))]);
     }

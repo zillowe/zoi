@@ -169,8 +169,10 @@ runtimes and add-ons in one row for each of the user and everyone. What is held
 with *flatpak mask* is left out. Since Zoi 1.42.0 one that was held after
 it was listed is named as not updated, instead of being passed over. An application whose new version may do more
 than the installed one, or that goes by another name now, is asked about before
-anything is updated. Updates of *flatpak* cannot be downloaded to be installed
-later, and it does not say which of them fix security problems.
+anything is updated. *flatpak* does not say which of them fix security problems.
+Since Zoi 1.42.0 its updates can be downloaded to be installed later too. What
+an update may do is asked about when it is installed, and one that brings a new
+runtime, or goes by another name now, still needs the network then.
 
 Installed also lists what none of the sources in use offers any more. There,
 and in the lists of software, several packages can be selected and removed or

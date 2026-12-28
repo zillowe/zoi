@@ -11,6 +11,7 @@ use zoi_core::pin::LockKind;
 use zoi_core::types::Scope;
 
 use crate::app::{Load, SoftwareCenter};
+use crate::flatpak::protocol::Part;
 use crate::flatpak::{Change, Newer, updates};
 use crate::model::{Action, Purpose, Task, Update, scope_name};
 use crate::pages::chores::Press;
@@ -246,14 +247,16 @@ impl SoftwareCenter {
             title: newer.title.clone(),
             mark,
             tag: Some(("Flatpak", theme::muted_foreground())),
-            note: note_of(newer),
+            note: note_of(newer)
+                .or_else(|| newer.is_here.then(|| "Downloaded".to_string())),
             versions: (newer.from.clone(), newer.to.clone()),
             bytes: Some(newer.bytes()).filter(|bytes| *bytes > 0),
             busy: self.is_updating(newer),
             does: vec![Action::Flatpak(
                 Change::Update {
                     references: vec![newer.reference.clone()],
-                    at: newer.installation.clone()
+                    at: newer.installation.clone(),
+                    part: newer.part()
                 }
                 .into()
             )]
@@ -487,24 +490,27 @@ impl SoftwareCenter {
                     .into_any_element()
             ));
         }
-        let downloading = self.jobs.iter().any(|job| {
-            matches!(job.action, Action::Update { download: true, .. })
+        let downloading = self.jobs.iter().any(|job| match &job.action {
+            Action::Update { download, .. } => *download,
+            Action::Flatpak(order) => matches!(
+                order.change,
+                Change::Update {
+                    part: Part::Download,
+                    ..
+                }
+            ),
+            _ => false
         });
         let done = self.is_downloaded();
         rows.push(setting(
             "Download now, install later",
-            match (done, self.outdated.is_empty()) {
-                (true, true) => {
-                    "They are downloaded. Installing them needs no connection."
-                }
-                (true, false) => {
-                    "They are downloaded, but not those from Flatpak."
-                }
-                (false, true) => "Nothing is changed until you install them.",
-                (false, false) => {
-                    "Nothing is changed until you install them. Not for those \
-                     from Flatpak."
-                }
+            if done && self.outdated.all().any(|one| one.brings.is_some()) {
+                "They are downloaded. Those from Flatpak that bring a runtime \
+                 still need a connection."
+            } else if done {
+                "They are downloaded. Installing them needs no connection."
+            } else {
+                "Nothing is changed until you install them."
             },
             button(
                 "download-updates",
@@ -811,7 +817,7 @@ impl SoftwareCenter {
                     true
                 ))
             })
-            .when(!updates.is_empty(), |page| {
+            .when(!updates.is_empty() || !self.outdated.is_empty(), |page| {
                 page.child(self.render_ways(&updates, cx))
             })
             .children(self.render_held_back())
@@ -852,6 +858,7 @@ mod tests {
             commit: String::new(),
             download: None,
             brings: None,
+            is_here: false,
             becomes: None
         };
         assert_eq!(note_of(&newer), None);

@@ -13,7 +13,7 @@ use super::asking::can_stop;
 use super::bundle::Bundle;
 use super::care::Languages;
 use super::data::Label;
-use super::protocol::{Message, Reply, Request};
+use super::protocol::{Message, Part, Reply, Request};
 use super::repo::Repo;
 use super::source::Setting;
 use super::versions::{is_commit, is_pattern};
@@ -85,7 +85,9 @@ pub enum Change {
         /// What.
         references: Vec<Ref>,
         /// Where.
-        at: Installation
+        at: Installation,
+        /// How much of that is done.
+        part: Part
     },
     /// Go to another build of something, and hold it there.
     Go {
@@ -437,6 +439,14 @@ impl Change {
             Self::Go { commit, .. } => {
                 args.push(format!("--commit={commit}"));
             }
+            Self::Update { part, .. } => {
+                let how = match part {
+                    Part::Whole => None,
+                    Part::Download => Some("--no-deploy".to_string()),
+                    Part::Install => Some("--no-pull".to_string())
+                };
+                args.extend(how);
+            }
             _ => {}
         }
         args.extend(self.references().iter().map(ToString::to_string));
@@ -480,15 +490,17 @@ impl Change {
                 signed: bundle.signed,
                 alone: *alone
             },
-            Self::Update { .. } => Request::Update {
+            Self::Update { part, .. } => Request::Update {
                 at,
                 references,
-                commit: None
+                commit: None,
+                part: *part
             },
             Self::Go { commit, .. } => Request::Update {
                 at,
                 references,
-                commit: Some(commit.clone())
+                commit: Some(commit.clone()),
+                part: Part::Whole
             },
             Self::Remove { .. } => Request::Remove {
                 at,
@@ -747,7 +759,8 @@ mod tests {
         );
         let update = Change::Update {
             references: two(),
-            at: Installation::User
+            at: Installation::User,
+            part: Part::Whole
         };
         assert_eq!(
             update.arguments().join(" "),
@@ -949,7 +962,8 @@ mod tests {
         for references in [odd, Vec::new()] {
             let update = Change::Update {
                 references,
-                at: Installation::User
+                at: Installation::User,
+                part: Part::Whole
             };
             assert!(!update.is_valid(), "{update:?}");
         }
@@ -1092,7 +1106,8 @@ mod tests {
             let fake = Fake::new();
             let wrong = Change::Update {
                 references: Vec::new(),
-                at: Installation::User
+                at: Installation::User,
+                part: Part::Whole
             };
             let _ = fake.flatpak();
             let before = fake.asked().len();

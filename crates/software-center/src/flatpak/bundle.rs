@@ -481,7 +481,8 @@ mod tests {
                 runtime: None,
                 ended: None,
                 successor: None,
-                metadata: Some(METADATA.to_string())
+                metadata: Some(METADATA.to_string()),
+                latest: None
             },
             address: Some(URL.to_string()),
             signed: true,
@@ -584,7 +585,8 @@ mod tests {
                     commit: commit.to_string(),
                     size: 1,
                     runtime: None,
-                    end_of_life: None
+                    end_of_life: None,
+                    latest: None
                 })
                 .into_iter()
                 .collect(),

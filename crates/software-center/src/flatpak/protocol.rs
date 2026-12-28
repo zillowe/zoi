@@ -37,6 +37,32 @@ pub enum Place {
     Named(String)
 }
 
+/// How much of an update is done.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Part {
+    /// All of it.
+    #[default]
+    Whole,
+    /// It is only downloaded, to be installed later.
+    Download,
+    /// What was downloaded is installed, without the network.
+    Install
+}
+
+impl Part {
+    /// Whether it is [`Self::Whole`].
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde calls it like this"
+    )]
+    fn is_whole(&self) -> bool {
+        *self == Self::Whole
+    }
+}
+
 /// What the helper is to do. Refs are whole ones, such as
 /// `app/org.gimp.GIMP/x86_64/stable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +189,10 @@ pub enum Request {
         /// The build to go to, which can be an older one, instead of the
         /// newest. There is only one thing then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        commit: Option<String>
+        commit: Option<String>,
+        /// How much of it is done.
+        #[serde(default, skip_serializing_if = "Part::is_whole")]
+        part: Part
     },
     /// Remove what is named.
     Remove {
@@ -258,7 +287,11 @@ pub struct Thing {
     pub successor: Option<String>,
     /// Its metadata, for [`Request::About`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<String>
+    pub metadata: Option<String>,
+    /// The checksum of the newest build that was downloaded of it, when it
+    /// is installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>
 }
 
 /// What a `.flatpak` file has in it.

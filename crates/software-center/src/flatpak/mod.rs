@@ -220,7 +220,9 @@ pub struct Installed {
     /// The runtime an application needs.
     pub runtime: Option<Ref>,
     /// Set when nobody looks after it any more.
-    pub end_of_life: Option<EndOfLife>
+    pub end_of_life: Option<EndOfLife>,
+    /// The newest build that was downloaded of it.
+    pub latest: Option<String>
 }
 
 /// What Flatpak has.
@@ -586,6 +588,7 @@ fn read_installed(
         reference: Ref::parse(&thing.reference)?,
         installation: installation.clone(),
         end_of_life: end_of_life(&thing),
+        latest: thing.latest,
         origin: thing.origin.unwrap_or_default(),
         commit: thing.commit,
         size: thing.size,
@@ -660,7 +663,8 @@ mod tests {
                 runtime: None,
                 ended: ended.map(ToString::to_string),
                 successor: successor.map(ToString::to_string),
-                metadata: None
+                metadata: None,
+                latest: None
             })
         };
         let new = Some("app/org.gnome.Manuals/x86_64/stable");

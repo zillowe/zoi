@@ -384,7 +384,8 @@ mod tests {
             commit: "b2".repeat(32),
             size: 0,
             runtime: None,
-            end_of_life: None
+            end_of_life: None,
+            latest: None
         };
         let coming = fake
             .flatpak()
