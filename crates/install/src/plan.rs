@@ -196,6 +196,69 @@ pub fn missing_offline<S: std::hash::BuildHasher>(
     missing_offline_with(nodes, plan, file_is_here)
 }
 
+/// The bytes of the archives a plan needs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadSize {
+    /// Those to download.
+    pub download: u64,
+    /// Those that are here already (see [`reuses_archive`]).
+    pub here: u64
+}
+
+impl DownloadSize {
+    /// Adds up what `actions` download. An archive several of them need
+    /// counts once. With `fresh`, cached ones are downloaded again.
+    pub fn of<'a>(
+        actions: impl IntoIterator<Item = &'a InstallAction>,
+        fresh: bool
+    ) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let mut size = Self::default();
+        for action in actions {
+            let InstallAction::DownloadAndInstall(details) = action else {
+                continue;
+            };
+            if !seen.insert(details.info.final_url.as_str()) {
+                continue;
+            }
+            let bytes = if reuses_archive(details, fresh) {
+                &mut size.here
+            } else {
+                &mut size.download
+            };
+            *bytes = bytes.saturating_add(details.download_size);
+        }
+        size
+    }
+
+    /// What to add behind the size of the download, if anything is here
+    /// already: ` (310.57 MiB already downloaded)`.
+    #[must_use]
+    pub fn note(&self) -> String {
+        if self.here == 0 {
+            return String::new();
+        }
+        format!(
+            " ({} already downloaded)",
+            zoi_core::utils::format_bytes(self.here)
+        )
+    }
+}
+
+/// Whether installing uses the archive of `details` that is here instead of
+/// downloading it. With `fresh` (`--force`), one from the cache is
+/// downloaded again if that is possible; one in a pkg-dir never is.
+#[must_use]
+pub fn reuses_archive(details: &PrebuiltDetails, fresh: bool) -> bool {
+    archive_file_name(details).is_some_and(|file| {
+        if fresh && !zoi_core::offline::is_offline() {
+            zoi_core::pkgdir::find_in_pkg_dirs(file).is_some()
+        } else {
+            file_is_here(file)
+        }
+    })
+}
+
 /// Whether the archive `file` is in a pkg-dir or the archive cache.
 pub(crate) fn file_is_here(file: &str) -> bool {
     zoi_core::pkgdir::find_in_pkg_dirs(file).is_some()

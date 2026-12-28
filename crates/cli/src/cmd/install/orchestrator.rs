@@ -2492,15 +2492,20 @@ impl<'a> Orchestrator<'a> {
             &[
                 zoi_install::space::SpacePlan {
                     nodes: &graph.nodes,
-                    actions: &done
+                    actions: &done,
+                    fresh: options.force
                 },
                 zoi_install::space::SpacePlan {
                     nodes: &updates.nodes,
-                    actions: &update_plan
+                    actions: &update_plan,
+                    fresh: false
                 }
             ],
             &local::get_installed_packages()?
         )?;
+
+        let download_size =
+            plan::DownloadSize::of(done.values(), options.force);
 
         if options.plan_json {
             let mut packages = Vec::new();
@@ -2536,7 +2541,7 @@ impl<'a> Orchestrator<'a> {
             }
 
             let (choices, extras) = offers_json(&graph, options.all_optional)?;
-            let plan_data = json!({
+            let mut plan_data = json!({
                 "dry_run": options.dry_run,
                 "frozen": options.frozen,
                 "retry_attempts": options.retry,
@@ -2561,6 +2566,16 @@ impl<'a> Orchestrator<'a> {
                 "extras": extras,
                 "non_zoi_dependencies": non_zoi_deps,
             });
+            if download_size.here > 0
+                && let Some(totals) = plan_data
+                    .get_mut("totals")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                totals.insert(
+                    "already_downloaded_bytes".to_string(),
+                    json!(download_size.here)
+                );
+            }
             ux::emit_plan_json_v1("install", plan_data)?;
             return Ok(Outcome::Planned);
         }
@@ -2711,10 +2726,11 @@ impl<'a> Orchestrator<'a> {
             println!(" {}", dep_list.join("  "));
         }
 
-        if total_download_size > 0 {
+        if download_size != plan::DownloadSize::default() {
             println!(
-                "\nTotal Download Size:  {}",
-                zoi_core::utils::format_bytes(total_download_size)
+                "\nTotal Download Size:  {}{}",
+                zoi_core::utils::format_bytes(download_size.download),
+                download_size.note()
             );
         }
         if total_installed_size > 0 {
@@ -2745,7 +2761,7 @@ impl<'a> Orchestrator<'a> {
                     )
                     .row(
                         "Download size",
-                        zoi_core::utils::format_bytes(total_download_size)
+                        zoi_core::utils::format_bytes(download_size.download)
                     )
                     .row(
                         "Installed size",

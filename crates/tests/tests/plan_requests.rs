@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tempfile::{TempDir, tempdir};
 use zoi_core::progress::Code;
 use zoi_core::types::{InstallReason, Package};
-use zoi_install::plan::{InstallAction, PrebuiltDetails, create_install_plan};
+use zoi_install::plan::{
+    DownloadSize, InstallAction, PrebuiltDetails, create_install_plan
+};
 use zoi_install::published::{CarefulLookup, unpublished_downloads};
 use zoi_install::resolver::{DependencyGraph, InstallNode};
 
@@ -399,4 +401,48 @@ fn an_index_that_is_out_of_date_is_told_at_the_download() {
     let error = format!("{error:#}");
     assert!(error.contains("Run 'zoi sync'"), "{error}");
     assert_eq!(unpublished_downloads(&all, &plan), ["tool 1.0-2 (testreg)"]);
+}
+
+/// The total before the question is what is downloaded, not what the cache
+/// or a package directory has.
+#[test]
+fn archives_that_are_here_are_not_part_of_the_download() {
+    let fixture = Fixture::new(archives(&[]));
+    let names = ["one", "two", "three"];
+    fixture.index(&names, new_name);
+    let all = nodes(&names);
+    let mut plan = create_install_plan(&all, None, false).expect("plan");
+    // The same archive for a second entry.
+    if let Some(action) = plan.get("one").cloned() {
+        plan.insert("one-again".to_string(), action);
+    }
+    let size = |fresh: bool| {
+        let size = DownloadSize::of(plan.values(), fresh);
+        (size.download, size.here)
+    };
+    assert_eq!(size(false), (300, 0));
+    assert_eq!(DownloadSize::of(plan.values(), false).note(), "");
+
+    let cache = zoi_core::cache::get_archive_cache_root().expect("cache");
+    fs::create_dir_all(&cache).expect("mkdir");
+    fs::write(cache.join(new_name("one")), "one").expect("write");
+    fs::write(cache.join(format!("{}.part", new_name("two"))), "t")
+        .expect("write");
+    assert_eq!(size(false), (200, 100), "a part is not the archive");
+    assert_eq!(
+        DownloadSize::of(plan.values(), false).note(),
+        " (100 B already downloaded)"
+    );
+    // Forced, the cached archive is downloaded again...
+    assert_eq!(size(true), (300, 0));
+
+    // ...but never one from a package directory.
+    let dir = tempdir().expect("tempdir");
+    fs::write(dir.path().join(new_name("two")), "two").expect("write");
+    common::TestContextGuard::set_pkg_dirs(vec![dir.path().to_path_buf()]);
+    assert_eq!(size(false), (100, 200));
+    assert_eq!(size(true), (200, 100));
+
+    fs::write(cache.join(new_name("three")), "three").expect("write");
+    assert_eq!(size(false), (0, 300));
 }

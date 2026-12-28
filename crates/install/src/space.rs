@@ -46,7 +46,9 @@ pub struct SpacePlan<'a> {
     /// The packages, by graph node ID.
     pub nodes: &'a HashMap<String, InstallNode>,
     /// What is done for each; a node without an action takes no space.
-    pub actions: &'a HashMap<String, InstallAction>
+    pub actions: &'a HashMap<String, InstallAction>,
+    /// Whether archives in the cache are downloaded again (`--force`).
+    pub fresh: bool
 }
 
 /// What one directory has to hold.
@@ -292,11 +294,9 @@ fn collect_needs(
             let size = match action {
                 InstallAction::DownloadAndInstall(details) => {
                     let url = details.info.final_url.as_str();
-                    let cached = url
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| cache_dir.join(name).exists());
-                    if !cached && downloads.insert(url) {
+                    if !crate::plan::reuses_archive(details, plan.fresh)
+                        && downloads.insert(url)
+                    {
                         let need = needs.entry(cache_dir.clone()).or_default();
                         need.added =
                             need.added.saturating_add(details.download_size);

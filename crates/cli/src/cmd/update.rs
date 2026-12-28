@@ -2405,7 +2405,8 @@ fn run_update_single_logic(
     let space = install::space::file_system_needs(
         &[install::space::SpacePlan {
             nodes: &graph.nodes,
-            actions: &install_plan
+            actions: &install_plan,
+            fresh: false
         }],
         &installed
     )?;
@@ -2561,11 +2562,12 @@ fn run_update_single_logic(
         }
     }
 
-    let down_str = zoi_core::utils::format_bytes(total_download_size);
+    let size = install::plan::DownloadSize::of(install_plan.values(), false);
+    let down_str = zoi_core::utils::format_bytes(size.download);
     let net_str = zoi_core::utils::format_size_diff(total_installed_size_diff);
 
     if !plan_json {
-        println!("\nTotal Download Size: {down_str:>10}");
+        println!("\nTotal Download Size: {down_str:>10}{}", size.note());
         println!("Net Upgrade Size:    {net_str:>10}");
         install::space::print(&space);
     }
@@ -3508,13 +3510,25 @@ fn run_update_all_logic(
     }
 
     let (download_size, net_size) = total_sizes(&candidates, &dependencies);
-    let down_str = zoi_core::utils::format_bytes(download_size);
-    let net_str = zoi_core::utils::format_size_diff(net_size);
-    println!("\nTotal Download Size: {down_str:>10}");
-    println!("Net Upgrade Size:    {net_str:>10}");
     for group in &mut resolved.groups {
         group.plan_installs()?;
     }
+    let size = if resolved.groups.is_empty() {
+        // Not resolved (yet), so there is only what the index says.
+        install::plan::DownloadSize {
+            download: download_size,
+            here: 0
+        }
+    } else {
+        install::plan::DownloadSize::of(
+            resolved.groups.iter().flat_map(|g| g.update.plan.values()),
+            false
+        )
+    };
+    let down_str = zoi_core::utils::format_bytes(size.download);
+    let net_str = zoi_core::utils::format_size_diff(net_size);
+    println!("\nTotal Download Size: {down_str:>10}{}", size.note());
+    println!("Net Upgrade Size:    {net_str:>10}");
     install::space::print(&space_needs(
         resolved.groups.iter().map(|group| &group.update)
     )?);
@@ -3984,7 +3998,8 @@ fn space_needs<'a>(
     let plans: Vec<install::space::SpacePlan<'_>> = updates
         .map(|update| install::space::SpacePlan {
             nodes: &update.graph.nodes,
-            actions: &update.plan
+            actions: &update.plan,
+            fresh: false
         })
         .collect();
     install::space::file_system_needs(&plans, &local::get_installed_packages()?)
