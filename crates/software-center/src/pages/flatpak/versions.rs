@@ -60,7 +60,8 @@ fn about(build: &Build, at: usize, is_here: bool) -> String {
         says.push("Installed".to_string());
     }
     if at == 0 {
-        says.push("The newest".to_string());
+        let newest = if is_here { "the newest" } else { "The newest" };
+        says.push(newest.to_string());
     }
     if !build.date.is_empty() {
         says.push(minute(&build.date).to_string());
@@ -643,6 +644,10 @@ mod tests {
         assert_eq!(
             about(&build, 1, true),
             "Installed, 2026-12-01 10:20, a1a1a1a1a1a1"
+        );
+        assert_eq!(
+            about(&build, 0, true),
+            "Installed, the newest, 2026-12-01 10:20, a1a1a1a1a1a1"
         );
         assert_eq!(
             about(&build, 0, false),
