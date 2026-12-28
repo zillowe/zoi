@@ -335,7 +335,7 @@ fn label_below(root: &Path, start: &str) -> Result<()> {
     let mut left_out: HashSet<PathBuf> = unlabelled
         .into_iter()
         .chain(crate::snapshot::subvolumes_in(root))
-        .chain(listed.lines().map(|line| PathBuf::from(line.trim())))
+        .chain(listed_apart(&listed, Path::new(start)))
         // setfiles refuses one that does not exist.
         .filter(|dir| dir.is_absolute() && below(root, dir).is_dir())
         .collect();
@@ -374,6 +374,17 @@ fn label_below(root: &Path, start: &str) -> Result<()> {
             .rfind(|line| !line.trim().is_empty())
             .unwrap_or("setfiles failed")
     ))
+}
+
+/// The directories `listed` (`fixfiles_exclude_dirs`) says to leave alone when
+/// the files below `start` are labelled: not `start` itself, or what it is in.
+/// `/.snapshots` can be listed, but Zoi's records there need their labels.
+fn listed_apart(listed: &str, start: &Path) -> Vec<PathBuf> {
+    listed
+        .lines()
+        .map(|line| PathBuf::from(line.trim()))
+        .filter(|dir| !start.starts_with(dir))
+        .collect()
 }
 
 /// What is mounted in a system, as paths in it.
@@ -803,6 +814,14 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
         };
         let found = once_each(Path::new("/"), dirs, device);
         assert_eq!(shown(&found), ["/home", "/var"]);
+    }
+
+    #[test]
+    fn what_is_labelled_is_not_left_out() {
+        let listed = "/.snapshots\n /home/.snapshots \n\n";
+        let apart = |start: &str| listed_apart(listed, Path::new(start));
+        assert_eq!(shown(&apart("/")), ["/.snapshots", "/home/.snapshots"]);
+        assert_eq!(shown(&apart("/.snapshots")), ["/home/.snapshots"]);
     }
 
     #[test]
