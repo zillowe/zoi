@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{SharedString, TestAppContext};
 use zoi_core::progress::{Cancel, Event, Line, Phase};
-use zoi_software_center::app::{Dialog, Load, View};
+use zoi_software_center::app::{Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::catalogue::Origin;
 use zoi_software_center::model::Action;
 use zoi_software_center::pages::snap::PAUSE;
@@ -49,10 +49,12 @@ fn wait(cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-/// What the store was asked, of all that `snapd` was.
+/// What the store was asked, of all that `snapd` was, but for updates.
 fn asked_store(snapd: &Snapd) -> Vec<String> {
     let mut asked = snapd.asked();
-    asked.retain(|path| path.starts_with("/v2/find"));
+    asked.retain(|path| {
+        path.starts_with("/v2/find") && !path.contains("select=refresh")
+    });
     asked
 }
 
@@ -327,6 +329,14 @@ fn install(name: &str, agreed: Confinement) -> Action {
     })
 }
 
+/// What updates `name` with this agreed to.
+fn update(name: &str, agreed: Confinement) -> Action {
+    Action::Snap(Order::Update {
+        name: name.to_string(),
+        agreed
+    })
+}
+
 /// What removes `name`.
 fn remove(name: &str, purge: bool) -> Action {
     Action::Snap(Order::Remove {
@@ -468,6 +478,68 @@ fn removing_a_snap_says_what_becomes_of_its_files(cx: &mut TestAppContext) {
     opened.click(cx, "snap-purge");
     opened.click(cx, "confirm");
     assert_eq!(opened.actions(cx), [remove("tune-box", true)]);
+}
+
+#[gpui_kit::test]
+fn snaps_are_updated_too(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let before = opened.read(cx, SoftwareCenter::count_updates);
+    opened.update(cx, |c, _, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Full));
+        snapd::find_newer(c);
+        cx.notify();
+    });
+    assert_eq!(opened.read(cx, SoftwareCenter::count_updates), before + 2);
+    opened.click(cx, "place-updates");
+    opened.click(cx, "only-snap:tune-box");
+    let player = update("tune-box", Confinement::Strict);
+    assert_eq!(opened.actions(cx), std::slice::from_ref(&player));
+
+    // One that wants to do more is asked about.
+    opened.click(cx, "only-snap:old-tool");
+    assert!(is_there(&opened, cx, "snap-warning"));
+    opened.update(cx, |c, _, cx| c.start_reviewed(cx));
+    assert_eq!(opened.actions(cx).len(), 1);
+    opened.click(cx, "snap-agree");
+    opened.click(cx, "confirm");
+    assert_eq!(
+        opened.actions(cx),
+        [player, update("old-tool", Confinement::Classic)]
+    );
+}
+
+#[gpui_kit::test]
+fn updating_everything_includes_snaps(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Full));
+        snapd::find_newer(c);
+        c.update_all(cx);
+    });
+    let actions = opened.actions(cx);
+    let player = update("tune-box", Confinement::Strict);
+    assert_eq!(actions.last(), Some(&player));
+    // The other one waits for an answer, and is not among them.
+    assert!(actions.iter().all(|action| {
+        !matches!(action, Action::Snap(order) if order.name() == "old-tool")
+    }));
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Snap { order, .. }) if order.name() == "old-tool"
+    ));
+
+    // Ticked by itself it is only that one.
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Full));
+        snapd::find_newer(c);
+        cx.notify();
+    });
+    opened.click(cx, "place-updates");
+    opened.click(cx, "choose");
+    opened.click(cx, "pick-snap:tune-box");
+    opened.click(cx, "update-picked");
+    assert_eq!(opened.actions(cx), [player]);
 }
 
 #[gpui_kit::test]

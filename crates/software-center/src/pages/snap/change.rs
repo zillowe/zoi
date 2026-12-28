@@ -15,7 +15,9 @@ use crate::pages::dialogs::{line, sheet};
 use crate::pages::flatpak::{Way, grave, in_short, told};
 use crate::pages::review::{boxed, warning};
 use crate::snap::sandbox::Words;
-use crate::snap::{Confinement, Order, Publisher, Snap, Standing};
+use crate::snap::{
+    Confinement, Newer, Order, Publisher, Snap, Standing, Trouble
+};
 use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, link, notice, scrolling, size, text
@@ -109,6 +111,49 @@ impl SoftwareCenter {
         .detach();
     }
 
+    /// Asks the store for newer versions of the installed snaps.
+    pub(super) fn look_for_newer_snaps(&mut self, cx: &mut Context<Self>) {
+        self.snaps.asking = false;
+        let snaps = self.snaps.installed().to_vec();
+        let (Some(place), true) = (
+            self.snaps.place.clone(),
+            self.snaps.system().is_some() && !snaps.is_empty()
+        ) else {
+            return;
+        };
+        self.snaps.asking = true;
+        let round = self.snaps.round;
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { place.newer(&snaps) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.snaps.round == round {
+                    this.learn_newer(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Takes in which snaps have a newer version.
+    pub fn learn_newer(&mut self, found: Result<Vec<Newer>, Trouble>) {
+        self.snaps.asking = false;
+        self.snaps.unasked = None;
+        match found {
+            Ok(newer) => self.snaps.newer = newer,
+            // What was known before may still be so.
+            Err(why) => self.snaps.unasked = Some(why.to_string())
+        }
+    }
+
+    /// The newer version there is of the snap of `software`.
+    pub fn newer_snap(&self, software: &Software) -> Option<&Newer> {
+        let name = &software.snap_here()?.name;
+        self.snaps.newer.iter().find(|newer| newer.name == *name)
+    }
+
     /// The way to install the snap of `software`, when there is one that is
     /// not installed.
     pub(in crate::pages) fn snap_way(
@@ -148,7 +193,14 @@ impl SoftwareCenter {
                 .ready()
                 .filter(|snap| snap.is_finished())
                 .map(|snap| snap.confinement),
-            Order::Update { .. } => None,
+            Order::Update { name, .. } => Some(
+                self.snaps
+                    .newer
+                    .iter()
+                    .find(|newer| newer.name == *name)
+                    .and_then(|newer| newer.asks)
+                    .unwrap_or(Confinement::Strict)
+            ),
             Order::Remove { .. } => Some(Confinement::Strict)
         }
     }
@@ -178,7 +230,61 @@ impl SoftwareCenter {
         }
     }
 
+    /// Updates the snaps that `wanted` picks, each by itself. Those that
+    /// want to do more than before are asked about, one after the other.
+    /// `together` is whether they are a part of updating everything.
+    pub(crate) fn update_snaps(
+        &mut self,
+        wanted: impl Fn(&Newer) -> bool,
+        together: bool,
+        cx: &mut Context<Self>
+    ) {
+        let (ask, go): (Vec<Newer>, Vec<Newer>) = self
+            .snaps
+            .newer
+            .iter()
+            .filter(|newer| wanted(newer) && !self.is_busy(&newer.row()))
+            .cloned()
+            .partition(|newer| newer.asks.is_some());
+        for newer in go {
+            let action = Action::Snap(newer.order());
+            self.start(action.clone(), cx);
+            for job in &mut self.jobs {
+                job.together |= together && job.action == action;
+            }
+        }
+        for newer in ask {
+            let dialog = Dialog::Snap {
+                source: newer.row(),
+                order: newer.order()
+            };
+            self.show_over(dialog, cx);
+        }
+    }
+
+    /// Updates the snap `name`, or asks about it.
+    pub(crate) fn update_snap(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.update_snaps(|newer| newer.name == name, false, cx);
+    }
+
     // MARK: buttons
+
+    /// The button that updates the snap `newer` is about.
+    pub(in crate::pages) fn update_snap_button(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        newer: &Newer,
+        look: Look,
+        cx: &mut Context<Self>
+    ) -> Button {
+        let name = newer.name.clone();
+        button(id, "Update", look)
+            .aria_label(format!("Update {}", newer.title))
+            .disabled(self.is_busy(&newer.row()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update_snap(&name, cx);
+            }))
+    }
 
     /// The button that asks whether the installed `snap` of the software
     /// `source` is to go.
@@ -216,7 +322,9 @@ impl SoftwareCenter {
             Order::Install { .. } => {
                 self.render_snap_install(software, order, cx)
             }
-            Order::Update { .. } => None,
+            Order::Update { name, .. } => {
+                self.render_snap_update(name, order, cx)
+            }
             Order::Remove { name, purge } => {
                 Self::render_snap_remove(software, name, *purge, cx)
             }
@@ -384,6 +492,58 @@ impl SoftwareCenter {
                     !self.is_agreed(order),
                     cx
                 ))
+                .test_support()
+                .into_any_element()
+        )
+    }
+
+    /// Updating the snap `name` by `order`, which wants to do more than
+    /// before.
+    fn render_snap_update(
+        &self,
+        name: &str,
+        order: &Order,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        let newer = self.snaps.newer.iter().find(|one| one.name == name);
+        let asks = self.asks_for(order)?;
+        let title = newer.map_or(name, |newer| &newer.title);
+        let title = format!("Update {title}?");
+        let words = self
+            .snaps
+            .system()
+            .map(|system| system.sandbox)
+            .unwrap_or_default()
+            .words(asks);
+        let about = newer.map_or_else(String::new, |newer| {
+            format!(
+                "Version {} wants to do more than {}, which you have now. You \
+                 keep that one until you agree.",
+                newer.to, newer.from
+            )
+        });
+        Some(
+            sheet(490.)
+                .id("question")
+                .role(Role::AlertDialog)
+                .aria_label(SharedString::from(title.clone()))
+                .child(heading(title, 19.))
+                .child(
+                    text(about, 14.5, theme::muted_foreground())
+                        .mt(px(8.))
+                        .mb(px(6.))
+                )
+                .child(sandbox(words))
+                .children(Self::render_agree(order, asks, cx))
+                .child(
+                    Self::render_go_on(
+                        "Update",
+                        Look::Primary,
+                        !self.is_agreed(order),
+                        cx
+                    )
+                    .mt(px(18.))
+                )
                 .test_support()
                 .into_any_element()
         )

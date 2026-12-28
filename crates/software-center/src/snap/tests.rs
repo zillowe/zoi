@@ -769,6 +769,42 @@ fn a_snapd_that_starts_anew_is_waited_for() {
 }
 
 #[test]
+fn newer_versions_are_found_and_what_they_want() {
+    let snapd = Snapd::new(snapd::well);
+    let place = snapd.place();
+    let known = place.read();
+    let newer = place.newer(&known.snaps).expect("the store");
+    let [tunes, tool] = newer.as_slice() else {
+        panic!("{newer:?}");
+    };
+    assert_eq!((tunes.from.as_str(), tunes.to.as_str()), ("4.2", "4.3"));
+    assert_eq!(tunes.asks, None);
+    assert_eq!(tool.asks, Some(Confinement::Classic));
+    let told = place.to_tell().expect("the store");
+    assert_eq!(
+        told.first().map(|update| update.source.as_str()),
+        Some("snap:tune-box")
+    );
+    // One that was classic before was agreed to then.
+    let was = |confinement| {
+        let snap = told_snap(confinement, "1");
+        Newer::of(&snap, &told_snap("classic", "2")).asks
+    };
+    assert_eq!(was("classic"), None);
+    assert_eq!(was("strict"), Some(Confinement::Classic));
+    // Without snaps the store is not asked.
+    let before = snapd.asked().len();
+    assert_eq!(place.newer(&[]), Ok(Vec::new()));
+    assert_eq!(snapd.asked().len(), before);
+}
+
+/// Krita with this confinement and version.
+fn told_snap(confinement: &str, version: &str) -> Snap {
+    let more = json!({"confinement": confinement, "version": version});
+    told(snapd::krita(), &more).expect("a snap")
+}
+
+#[test]
 fn a_test_version_is_told_apart() {
     for (channel, finished) in [
         (json!("latest/stable"), true),

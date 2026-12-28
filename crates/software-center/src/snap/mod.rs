@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 pub use self::answers::{
     Channel, Confinement, Here, Publisher, Snap, Standing, is_name
 };
-pub use self::change::Order;
+pub use self::change::{Newer, Order};
 pub use self::client::Trouble;
 pub use self::sandbox::Sandbox;
 use crate::launch::is_ready;

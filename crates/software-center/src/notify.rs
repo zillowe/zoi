@@ -5,22 +5,23 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 
 use crate::app::Options;
-use crate::flatpak::{Known, same, updates};
-use crate::model::{Action, Choices, Update, scope_name};
+use crate::flatpak::{Known, updates};
+use crate::model::{Action, Choices, Origin, Update, scope_name};
 use crate::process::Stopper;
+use crate::snap::Place;
 use crate::{APP_ID, timer, zoi};
 
 /// The most updates named in a notification.
 const NAMED: usize = 3;
 
-/// How long Flatpak may still take once Zoi has answered.
+/// How long Flatpak and snapd may still take once Zoi has answered.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What the user was told last.
@@ -62,29 +63,21 @@ fn key(update: &Update) -> String {
     )
 }
 
-/// Whether `key` names an update of Flatpak's.
-fn is_flatpaks(key: &str) -> bool {
-    key.split_once(' ')
-        .is_some_and(|(_, source)| source.starts_with(same::PREFIX))
+/// Whose update `key` names.
+fn origin_of(key: &str) -> Origin {
+    Origin::of(key.split_once(' ').map_or(key, |(_, source)| source))
 }
 
 /// What to remember of having told of `updates`. What was `told` before of
-/// Zoi's or of Flatpak's stays where that could not be looked at now: it is
-/// not told again tomorrow.
+/// those that could not be `asked` now stays: it is not told again tomorrow.
 fn remembered(
     updates: &[Update],
     told: &[String],
-    has_zois: bool,
-    has_flatpaks: bool
+    asked: &[Origin]
 ) -> Vec<String> {
     let mut keys: Vec<String> = updates.iter().map(key).collect();
     for old in told {
-        let was_looked_at = if is_flatpaks(old) {
-            has_flatpaks
-        } else {
-            has_zois
-        };
-        if !was_looked_at && !keys.contains(old) {
+        if !asked.contains(&origin_of(old)) && !keys.contains(old) {
             keys.push(old.clone());
         }
     }
@@ -100,6 +93,20 @@ fn ask_flatpak(options: &Options) -> Receiver<Vec<Update>> {
         let updates = Known::read(&cache).newest().outdated().to_tell();
         // Nobody waits any more, perhaps.
         let _ = tell.send(updates);
+    });
+    told
+}
+
+/// Has snapd look for updates, beside everything else too. Nothing comes when
+/// it could not.
+fn ask_snapd() -> Receiver<Vec<Update>> {
+    let (tell, told) = channel();
+    std::thread::spawn(move || {
+        if crate::snap::SUPPORTED
+            && let Ok(updates) = Place::default().to_tell()
+        {
+            let _ = tell.send(updates);
+        }
     });
     told
 }
@@ -121,14 +128,16 @@ fn names(updates: &[&Update]) -> String {
 }
 
 /// The title and text that tell of `updates`, security fixes first, or
-/// `None` when each was `told` before. Flatpak's runtimes are counted, but
-/// are no reason to tell: they have new builds all the time.
+/// `None` when each was `told` before. Flatpak's runtimes and snaps are
+/// counted, but are no reason to tell: the first have new builds all the
+/// time, and snapd updates the others by itself.
 fn message(updates: &[Update], told: &[String]) -> Option<(String, String)> {
     let runtimes = updates::runtimes(Scope::System);
-    if updates
-        .iter()
-        .all(|u| u.source == runtimes || told.contains(&key(u)))
-    {
+    if updates.iter().all(|u| {
+        u.source == runtimes
+            || Origin::of(&u.source) == Origin::Snap
+            || told.contains(&key(u))
+    }) {
         return None;
     }
     let (fixes, others): (Vec<&Update>, Vec<&Update>) =
@@ -198,8 +207,8 @@ fn call(method: &str, arguments: &[&str]) -> Result<()> {
 }
 
 /// Looks for updates and tells the user of them, unless the system tells
-/// already or they were told today. What Flatpak does not answer in time is
-/// left out, and neither it nor Zoi hides the updates of the other.
+/// already or they were told today. What Flatpak or snapd do not answer in
+/// time is left out, and none of them hides the updates of the others.
 ///
 /// # Errors
 ///
@@ -213,7 +222,10 @@ pub fn run(options: &Options) -> Result<()> {
     }
     // Nothing is fetched when nobody can be told.
     call("GetServerInformation", &[])?;
-    let flatpak = ask_flatpak(options);
+    let others = [
+        (Origin::Flatpak, ask_flatpak(options)),
+        (Origin::Snap, ask_snapd())
+    ];
     let refresh = Action::Refresh { scope: Scope::User };
     // One registry that is gone must not hide the updates of the others.
     let synced =
@@ -224,9 +236,18 @@ pub fn run(options: &Options) -> Result<()> {
         Ok(found) => (found.updates, None),
         Err(e) => (Vec::new(), Some(e))
     };
-    let flatpaks = flatpak.recv_timeout(PATIENCE).ok();
-    let has_flatpaks = flatpaks.is_some();
-    updates.extend(flatpaks.into_iter().flatten());
+    let mut asked = Vec::new();
+    if failed.is_none() {
+        asked.push(Origin::Zoi);
+    }
+    let until = Instant::now() + PATIENCE;
+    for (origin, told) in others {
+        let left = until.saturating_duration_since(Instant::now());
+        if let Ok(found) = told.recv_timeout(left) {
+            asked.push(origin);
+            updates.extend(found);
+        }
+    }
     let Some((title, text)) = message(&updates, &told.updates) else {
         return failed.map_or_else(|| synced.map(|_| ()), Err);
     };
@@ -253,11 +274,14 @@ pub fn run(options: &Options) -> Result<()> {
             "-1"
         ]
     )?;
-    let has_zois = failed.is_none();
     Told {
         // Zoi's are looked for again today when that did not work.
-        day: if has_zois { options.day } else { told.day },
-        updates: remembered(&updates, &told.updates, has_zois, has_flatpaks)
+        day: if failed.is_none() {
+            options.day
+        } else {
+            told.day
+        },
+        updates: remembered(&updates, &told.updates, &asked)
     }
     .save(&path)?;
     failed.map_or(Ok(()), Err)
@@ -334,17 +358,35 @@ mod tests {
     fn what_could_not_be_looked_at_is_not_told_again() {
         let mut blanket = update("blanket", false);
         blanket.source = "flatpak:org.example.Blanket/stable--user".into();
-        let (zois, flatpaks) = (key(&update("a", false)), key(&blanket));
-        assert!(is_flatpaks(&flatpaks) && !is_flatpaks(&zois));
-        let told = [zois.clone(), flatpaks.clone()];
-        let after = |has_zois, has_flatpaks| {
-            remembered(&[], &told, has_zois, has_flatpaks)
-        };
-        assert_eq!(after(true, true), [] as [String; 0]);
-        assert_eq!(after(true, false), [flatpaks]);
-        assert_eq!(after(false, true), [zois]);
+        let mut player = update("tune-box", false);
+        player.source = "snap:tune-box".to_string();
+        let told = [&update("a", false), &blanket, &player].map(key);
+        let all = [Origin::Zoi, Origin::Flatpak, Origin::Snap];
+        assert_eq!(told.each_ref().map(|key| origin_of(key)), all);
+        assert_eq!(remembered(&[], &told, &all), [] as [String; 0]);
+        for (one, key) in all.iter().zip(&told) {
+            let asked: Vec<Origin> =
+                all.into_iter().filter(|other| other != one).collect();
+            assert_eq!(
+                remembered(&[], &told, &asked),
+                std::slice::from_ref(key)
+            );
+        }
         let new = [update("a", false), update("b", false)];
-        assert_eq!(remembered(&new, &told, false, true).len(), 2);
+        let asked = [Origin::Flatpak, Origin::Snap];
+        assert_eq!(remembered(&new, &told, &asked).len(), 2);
+    }
+
+    #[test]
+    fn snaps_alone_are_not_told_of() {
+        let mut player = update("Tune Box", false);
+        player.source = "snap:tune-box".to_string();
+        let mut all = vec![player];
+        assert_eq!(message(&all, &[]), None);
+        all.push(update("a", false));
+        let (title, text) = message(&all, &[]).expect("a message");
+        assert_eq!(title, "2 updates are available");
+        assert_eq!(text, "Tune Box and a");
     }
 
     #[test]

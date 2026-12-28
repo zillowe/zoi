@@ -1179,7 +1179,9 @@ impl SoftwareCenter {
 
     /// How many updates there are, Zoi's and Flatpak's.
     pub fn count_updates(&self) -> usize {
-        self.updates.ready().map_or(0, Vec::len) + self.outdated.count()
+        self.updates.ready().map_or(0, Vec::len)
+            + self.outdated.count()
+            + self.snaps.newer.len()
     }
 
     /// The application featured today.
@@ -3148,7 +3150,8 @@ impl SoftwareCenter {
             .collect()
     }
 
-    /// Updates everything: the system first, then the user's.
+    /// Updates everything: the system first, then the user's, then what
+    /// Flatpak and snapd have.
     pub fn update_all(&mut self, cx: &mut Context<Self>) {
         for scope in self.outdated_scopes() {
             self.start(Action::update_all(scope), cx);
@@ -3161,6 +3164,7 @@ impl SoftwareCenter {
                 job.together |= job.action == action;
             }
         }
+        self.update_snaps(|_| true, true, cx);
     }
 
     /// Updates those of Flatpak's that `wanted` picks.
@@ -3182,6 +3186,11 @@ impl SoftwareCenter {
         };
         self.update_some(|update| is_it(&update.source, update.scope), cx);
         self.update_flatpaks(|newer| is_it(&newer.row(), newer.scope()), cx);
+        self.update_snaps(
+            |newer| is_it(&newer.row(), Scope::System),
+            false,
+            cx
+        );
     }
 
     /// Downloads every update, to be installed later.

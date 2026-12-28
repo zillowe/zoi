@@ -7,9 +7,11 @@ use std::time::Instant;
 use anyhow::Result;
 use serde_json::{Value, json};
 use zoi_core::progress::{Cancel, Event, Line, Phase};
+use zoi_core::types::Scope;
 
 use super::answers::{self, Doings};
-use super::{Confinement, Place, Trouble, client, is_name};
+use super::{Confinement, Known, Place, Snap, Trouble, client, is_name};
+use crate::model::Update;
 use crate::process::{Cancelled, Said, Stopper};
 
 /// The steps of a removal that cannot be undone: they delete the snap's
@@ -144,6 +146,75 @@ fn option(agreed: Confinement) -> Option<&'static str> {
         Confinement::Strict => None,
         Confinement::Classic => Some("--classic"),
         Confinement::Devmode => Some("--devmode")
+    }
+}
+
+/// A newer version of an installed snap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Newer {
+    /// The snap's name.
+    pub name: String,
+    /// The name people see.
+    pub title: String,
+    /// The installed version.
+    pub from: String,
+    /// The new one.
+    pub to: String,
+    /// Bytes to download, if known.
+    pub download: Option<u64>,
+    /// What has to be agreed to first, if anything: it has no sandbox any
+    /// more, or is meant for testing.
+    pub asks: Option<Confinement>
+}
+
+impl Newer {
+    /// `new`, which is newer than `old`.
+    #[must_use]
+    pub fn of(old: &Snap, new: &Snap) -> Self {
+        let asks = match new.confinement {
+            Confinement::Strict => None,
+            // snapd remembers that this was allowed.
+            Confinement::Classic if old.confinement == Confinement::Classic => {
+                None
+            }
+            other => Some(other)
+        };
+        Self {
+            name: old.name.clone(),
+            title: old.title.clone(),
+            from: old.version.clone(),
+            to: new.version.clone(),
+            download: new.download,
+            asks
+        }
+    }
+
+    /// What names it in lists.
+    #[must_use]
+    pub fn row(&self) -> String {
+        super::source_of(&self.name)
+    }
+
+    /// What updates it, with nothing agreed to.
+    #[must_use]
+    pub fn order(&self) -> Order {
+        Order::Update {
+            name: self.name.clone(),
+            agreed: Confinement::Strict
+        }
+    }
+
+    /// It, for a notification.
+    fn to_tell(&self) -> Update {
+        Update {
+            source: self.row(),
+            title: self.title.clone(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            download_size: self.download.unwrap_or_default(),
+            scope: Scope::System,
+            security: false
+        }
     }
 }
 
@@ -360,6 +431,50 @@ impl Place {
                 Err(_) => return Err(Trouble::Lost.into())
             }
             std::thread::sleep(self.pause);
+        }
+    }
+
+    /// The newer versions of the installed `snaps`, without those that are
+    /// held. snapd asks the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the store could not be asked.
+    pub fn newer(&self, snaps: &[Snap]) -> Result<Vec<Newer>, Trouble> {
+        // Without any there is nothing to ask for.
+        if snaps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let found = match self.find(("select", "refresh")) {
+            Err(Trouble::Already) => Vec::new(),
+            found => found?
+        };
+        Ok(snaps
+            .iter()
+            .filter_map(|old| {
+                let new = found.iter().find(|new| new.name == old.name)?;
+                Some(Newer::of(old, new))
+            })
+            .collect())
+    }
+
+    /// The newer versions there are, for a notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns why that could not be found out where there is a snapd.
+    pub fn to_tell(&self) -> Result<Vec<Update>, Trouble> {
+        let known: Known = self.read();
+        if let Some(why) = known.unread {
+            return Err(Trouble::Said(why));
+        }
+        match &known.found {
+            super::Found::Failing(why) => Err(Trouble::Said(why.clone())),
+            _ => Ok(self
+                .newer(&known.snaps)?
+                .iter()
+                .map(Newer::to_tell)
+                .collect())
         }
     }
 }

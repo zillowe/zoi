@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use crate::app::SoftwareCenter;
 use crate::model::Launch;
 use crate::pages::snap::Search;
-use crate::snap::{Found, Known, Place, Sandbox, Snap, System, answers};
+use crate::snap::{Found, Known, Newer, Place, Sandbox, Snap, System, answers};
 
 /// How it answers a question.
 #[derive(Debug, Clone)]
@@ -203,6 +203,35 @@ pub fn find(center: &mut SoftwareCenter) {
     center.learn_store(Ok(snaps(json!([krita(), editor()]), false)));
 }
 
+/// The newer versions of what is installed: the player's, and one of the tool
+/// that wants to run without a sandbox.
+#[must_use]
+pub fn newer() -> Value {
+    json!([
+        {
+            "name": "tune-box", "type": "app", "status": "available",
+            "title": "Tune Box", "version": "4.3", "confinement": "strict",
+            "channel": "latest/stable", "download-size": 31_000_000
+        },
+        {
+            "name": "old-tool", "type": "app", "status": "available",
+            "version": "0.2", "confinement": "classic",
+            "channel": "latest/stable", "download-size": 2_000_000
+        }
+    ])
+}
+
+/// Has the store tell `center` of those.
+pub fn find_newer(center: &mut SoftwareCenter) {
+    let new = snaps(newer(), false);
+    let found = center.snaps.installed().iter().filter_map(|old| {
+        let new = new.iter().find(|new| new.name == old.name)?;
+        Some(Newer::of(old, new))
+    });
+    let found = found.collect();
+    center.learn_newer(Ok(found));
+}
+
 /// Has the store say of the snap `told` what the dialog of `center` asks.
 pub fn offer(center: &mut SoftwareCenter, told: &Value) {
     center.snaps.offer = snaps(json!([told]), false)
@@ -259,6 +288,7 @@ pub fn well(path: &str) -> Reply {
         "/v2/system-info" => system("2.78", false),
         "/v2/snaps" => installed(),
         "/v2/changes?select=in-progress" => json!([]),
+        "/v2/find?select=refresh" => newer(),
         "/v2/find?name=swift-edit" => json!([editor()]),
         "/v2/find?name=krita" => json!([krita()]),
         path if path.starts_with("/v2/find?q=") => json!([krita(), editor()]),

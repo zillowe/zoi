@@ -17,6 +17,7 @@ use crate::model::{Action, Purpose, Task, Update, scope_name};
 use crate::pages::chores::Press;
 use crate::pages::setup::setting;
 use crate::pages::{empty, loading, page_title};
+use crate::snap::{self, Confinement};
 use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, icon, link, list, notice, row, size, text,
@@ -191,7 +192,13 @@ impl SoftwareCenter {
                     .on_click(cx.listener(
                         move |this, _, _, cx| {
                             for action in &does {
-                                this.start(action.clone(), cx);
+                                match action {
+                                    // Some are asked about first.
+                                    Action::Snap(order) => {
+                                        this.update_snap(order.name(), cx);
+                                    }
+                                    action => this.start(action.clone(), cx)
+                                }
                             }
                         }
                     ))
@@ -260,6 +267,43 @@ impl SoftwareCenter {
                 }
                 .into()
             )]
+        };
+        self.update_line(line, cx)
+    }
+
+    /// The row of a snap.
+    fn newer_snap_row(
+        &self,
+        newer: &snap::Newer,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let mark = match self.software(&newer.row()) {
+            Some(software) => self.icon_of(software, 32., cx),
+            None => well(IconName::Package, 32., theme::primary())
+                .into_any_element()
+        };
+        let line = Line {
+            key: newer.row(),
+            scope: Scope::System,
+            title: newer.title.clone(),
+            mark,
+            tag: Some(("Snap", theme::muted_foreground())),
+            note: newer.asks.map(|asks| {
+                match asks {
+                    Confinement::Devmode => "The new version is for testing",
+                    _ => "The new version has no sandbox"
+                }
+                .to_string()
+            }),
+            // The same version, built again, is told by the row itself.
+            versions: if newer.from == newer.to {
+                (None, None)
+            } else {
+                (Some(newer.from.clone()), Some(newer.to.clone()))
+            },
+            bytes: newer.download,
+            busy: self.is_busy(&newer.row()),
+            does: vec![Action::Snap(newer.order())]
         };
         self.update_line(line, cx)
     }
@@ -356,7 +400,9 @@ impl SoftwareCenter {
             updates.iter().filter(|u| u.scope == scope).collect();
         // What matters most comes first.
         updates.sort_by_key(|u| !u.security);
-        let has_own = !updates.is_empty();
+        let snaps = Some(&self.snaps.newer)
+            .filter(|snaps| scope == Scope::System && !snaps.is_empty());
+        let has_own = !updates.is_empty() || snaps.is_some();
         let mut rows: Vec<_> = updates
             .into_iter()
             .map(|u| self.update_row(u, cx))
@@ -365,6 +411,9 @@ impl SoftwareCenter {
             rows.push(self.flatpak_row(newer, cx));
         }
         rows.extend(self.runtime_rows(scope, cx));
+        for newer in snaps.into_iter().flatten() {
+            rows.push(self.newer_snap_row(newer, cx));
+        }
         if rows.is_empty() {
             return None;
         }
@@ -407,10 +456,13 @@ impl SoftwareCenter {
             Load::Loading | Load::Ready(_) => None
         };
         let unasked = &self.flatpak.unasked;
+        let snaps = self.snaps.unasked.as_ref();
+        let snaps = snaps.map(|why| format!("Snap's updates: {why}"));
         let unchecked: Vec<&String> = failed
             .iter()
             .chain(&self.unchecked)
             .chain(unasked)
+            .chain(&snaps)
             .collect();
         if unchecked.is_empty() {
             return None;
@@ -504,7 +556,12 @@ impl SoftwareCenter {
         let done = self.is_downloaded();
         rows.push(setting(
             "Download now, install later",
-            if done && self.outdated.all().any(|one| one.brings.is_some()) {
+            if !self.snaps.newer.is_empty() {
+                "Nothing is changed until you install them. This is not for \
+                 snaps: Snap downloads those when it installs them."
+            } else if done
+                && self.outdated.all().any(|one| one.brings.is_some())
+            {
                 "They are downloaded. Those from Flatpak that bring a runtime \
                  still need a connection."
             } else if done {
@@ -684,6 +741,9 @@ impl SoftwareCenter {
 
     /// The updates.
     pub fn render_updates(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        /// What a snapshot is good for.
+        const SNAPSHOT: &str =
+            "If something breaks, go back from History or from the boot menu.";
         let checking = self.checking
             || self
                 .jobs
@@ -730,6 +790,13 @@ impl SoftwareCenter {
                     "There may be some for what could not be checked.",
                     Some(again)
                 )
+            } else if self.snaps.asking && !self.asking {
+                empty(
+                    IconName::RefreshCw,
+                    "Asking the Snap Store",
+                    "Nothing else has updates. What Snap has shows up here.",
+                    Some(again)
+                )
             } else if self.asking {
                 empty(
                     IconName::RefreshCw,
@@ -756,7 +823,12 @@ impl SoftwareCenter {
                 .into_any_element();
         }
         let own: u64 = updates.iter().map(|u| u.download_size).sum();
-        let bytes = size(own.saturating_add(self.outdated.bytes()));
+        let snaps: u64 =
+            self.snaps.newer.iter().filter_map(|one| one.download).sum();
+        let bytes = size(
+            own.saturating_add(self.outdated.bytes())
+                .saturating_add(snaps)
+        );
         let title = match count {
             1 => "1 update".to_string(),
             n => format!("{n} updates")
@@ -767,10 +839,12 @@ impl SoftwareCenter {
             "Looking for new versions. This list is from before.".to_string()
         } else if self.asking {
             "Still asking Flatpak's sources for new versions.".to_string()
-        } else if self.outdated.is_empty() {
+        } else if self.snaps.asking {
+            "Still asking the Snap Store for new versions.".to_string()
+        } else if self.outdated.is_empty() && self.snaps.newer.is_empty() {
             format!("{bytes} to download")
         } else {
-            // Flatpak often gets by with less, and may bring translations.
+            // Flatpak and Snap often get by with less.
             format!("About {bytes} to download")
         };
         let system = updates.iter().any(|u| u.scope == Scope::System);
@@ -778,12 +852,19 @@ impl SoftwareCenter {
             job.updates_all()
                 && !matches!(job.action, Action::Update { download: true, .. })
         });
-        let snapshot = if self.outdated.is_empty() {
-            "If something breaks, go back from History or from the boot menu."
-        } else {
-            "If something breaks, go back from History or from the boot menu. \
-             That does not bring back what Flatpak updates."
-        };
+        let others =
+            match (self.outdated.is_empty(), self.snaps.newer.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some("Flatpak updates"),
+                (true, false) => Some("Snap updates"),
+                (false, false) => Some("Flatpak and Snap update")
+            };
+        let snapshot = others.map_or_else(
+            || SNAPSHOT.to_string(),
+            |do_it| {
+                format!("{SNAPSHOT} That does not bring back what {do_it}.")
+            }
+        );
         column()
             .gap(px(18.))
             .child(

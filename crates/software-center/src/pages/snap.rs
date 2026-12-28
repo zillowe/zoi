@@ -23,7 +23,7 @@ use crate::app::{Load, PAGE, SoftwareCenter, View};
 use crate::catalogue::{Catalogue, Filter};
 use crate::model::{Origin, Software};
 use crate::snap::{
-    self, Found, Known, OLDEST, Place, Snap, Standing, System, Trouble
+    self, Found, Known, Newer, OLDEST, Place, Snap, Standing, System, Trouble
 };
 use crate::theme;
 use crate::widgets::{
@@ -98,7 +98,13 @@ pub struct Snaps {
     /// install.
     pub offer: Option<Load<Snap>>,
     /// How often that was asked: only the last counts.
-    offered: usize
+    offered: usize,
+    /// The newer versions there are of installed snaps.
+    pub newer: Vec<Newer>,
+    /// Whether the store is being asked for those.
+    pub asking: bool,
+    /// Why it could not be.
+    pub unasked: Option<String>
 }
 
 impl Snaps {
@@ -221,6 +227,7 @@ impl SoftwareCenter {
                     return;
                 }
                 this.learn_snaps(known);
+                this.look_for_newer_snaps(cx);
                 this.look_in_store(cx);
                 cx.notify();
             });
@@ -232,6 +239,15 @@ impl SoftwareCenter {
     pub fn learn_snaps(&mut self, known: Known) {
         self.snaps.looking = false;
         let is_new = self.snaps.installed() != known.snaps.as_slice();
+        // What was updated or removed meanwhile has no newer version.
+        self.snaps.newer.retain(|newer| {
+            known.snaps.iter().any(|snap| {
+                snap.name == newer.name && snap.version == newer.from
+            })
+        });
+        if known.found.ready().is_none() {
+            (self.snaps.asking, self.snaps.unasked) = (false, None);
+        }
         self.snaps.known = Some(Arc::new(known));
         // What Zoi has is not known yet otherwise.
         if is_new && self.catalogue.ready().is_some() {
@@ -518,8 +534,16 @@ impl SoftwareCenter {
             return self.render_get(software, cx);
         };
         let is_on = snap.here.as_ref().is_some_and(|here| here.on);
+        let update = self.newer_snap(software).map(|newer| {
+            self.update_snap_button("update", newer, Look::Primary, cx)
+        });
+        let look = if update.is_some() {
+            Look::Plain
+        } else {
+            Look::Primary
+        };
         let open = snap.launch().cloned().map(|launch| {
-            button("open", "Open", Look::Primary).on_click(cx.listener(
+            button("open", "Open", look).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.launch(&launch, window, cx);
                 }
@@ -535,7 +559,13 @@ impl SoftwareCenter {
         column()
             .items_end()
             .gap(px(7.))
-            .child(row().gap(px(9.)).children(open).child(remove))
+            .child(
+                row()
+                    .gap(px(9.))
+                    .children(update)
+                    .children(open)
+                    .child(remove)
+            )
             .child(text(
                 if is_on {
                     "Installed for everyone"
@@ -631,6 +661,9 @@ impl SoftwareCenter {
                 }))
         });
         let busy = self.is_busy(&snap::source_of(&snap.name));
+        let update = self.newer_snap(software).map(|newer| {
+            self.update_snap_button("snap-update", newer, Look::Update, cx)
+        });
         let remove = snap.is_here().then(|| {
             let source = &software.source;
             Self::remove_snap_button(
@@ -664,6 +697,7 @@ impl SoftwareCenter {
                         theme::muted_foreground()
                     ))
                 })
+                .children(update)
                 .children(open)
                 .children(remove)
                 .children(install)

@@ -1434,6 +1434,26 @@ fn run_snap(shots: &mut Shots) {
         };
         ask(c, window, cx, "snap:tune-box", order);
     });
+    for (name, asks) in [
+        ("07h-updates-snap", false),
+        ("07i-update-snap-classic", true)
+    ] {
+        shots.shot(name, wide, move |c, window, cx| {
+            c.learn_snaps(snapd::known(Sandbox::Little));
+            snapd::find_newer(c);
+            c.go_top(View::Updates, window, cx);
+            if asks {
+                let dialog = Dialog::Snap {
+                    source: "snap:old-tool".to_string(),
+                    order: Order::Update {
+                        name: "old-tool".to_string(),
+                        agreed: Confinement::Strict
+                    }
+                };
+                c.open_dialog(dialog, window, cx);
+            }
+        });
+    }
     shots.shot("06c-installed-snap", wide, |c, window, cx| {
         c.learn_snaps(snapd::known(Sandbox::Little));
         c.go_top(View::Installed, window, cx);

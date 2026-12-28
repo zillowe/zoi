@@ -597,6 +597,11 @@ impl SoftwareCenter {
                 .aria_label(format!("Update {}", software.title))
                 .into_any_element();
         }
+        if let Some(newer) = self.newer_snap(software) {
+            return self
+                .update_snap_button(id, newer, Look::Update, cx)
+                .into_any_element();
+        }
         if software.is_here() {
             return match software.starts().cloned() {
                 Some(launch) => button(id, "Open", Look::Open)

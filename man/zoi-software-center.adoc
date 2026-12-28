@@ -177,7 +177,7 @@ searched for is sent to it: 0.6 seconds after the last key, from two characters
 on, and not when the lists are limited to Zoi or Flatpak. What it finds is below
 everything else, under *From the Snap Store*. *Search the Snap Store too* under
 Snap in Sources turns that off. The name of a snap is also sent when its page is
-opened. A snap with
+opened, and *snapd* sends the installed ones to look for updates. A snap with
 the same application ID as something from Zoi or Flatpak is on the page of that,
 which keeps its own words and pictures. One with several applications in it has a
 page of its own.
@@ -227,6 +227,14 @@ which of them fix security problems. Since Zoi 1.42.0 its updates can be
 downloaded to be installed later too. What an update may do is asked about when
 it is installed, and one that brings a new runtime, or goes by another name now,
 still needs the network then.
+
+Since Zoi 1.43.0 Updates also lists newer versions of the installed snaps, but
+not of those that are held. *snapd* installs them by itself several times a day,
+too. A snap that is running is not updated: the window says to close it. One
+whose new version has no sandbox any more, or is meant for testing, is asked
+about, with the same tick as before it is installed. Snaps cannot be downloaded
+to be installed later, and what *snapd* did is not in History. What other snaps
+need, such as _core24_, is updated by *snapd* only and is not listed.
 
 Installed also lists what none of the sources in use offers any more. There,
 and in the lists of software, several packages can be selected and removed or
@@ -331,7 +339,8 @@ On Linux, *zoi-software-center-notify.timer* (*systemctl --user*) looks for
 updates once a day and tells of new ones in a notification, security fixes
 first. Those of *flatpak* are among them, with its runtimes as one, which are no
 reason to tell by themselves, unless its
-remotes take too long to answer. The distribution decides whether it is on at first; the settings turn
+remotes take too long to answer. Since Zoi 1.43.0 it counts newer snaps too, but
+does not tell of them alone: *snapd* updates those by itself. The distribution decides whether it is on at first; the settings turn
 it on and off with *systemctl*(1). They do not show it where it is not
 installed, where the administrator masked it, or while
 *zoi-update-notice.timer* is enabled, which shows the updates at login: it
