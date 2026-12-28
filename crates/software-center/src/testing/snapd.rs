@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::app::SoftwareCenter;
+use crate::app::{Load, SoftwareCenter};
 use crate::model::Launch;
 use crate::pages::snap::Search;
 use crate::snap::{
@@ -200,10 +200,65 @@ pub fn known(sandbox: Sandbox) -> Known {
     }
 }
 
+/// The same, with the player held at its version.
+#[must_use]
+pub fn held() -> Known {
+    let mut known = known(Sandbox::Little);
+    if let Some(here) = known.snaps.first_mut().and_then(|s| s.here.as_mut()) {
+        here.held = true;
+    }
+    known
+}
+
 /// Has the store find Krita and the editor for what `center` searches for.
 pub fn find(center: &mut SoftwareCenter) {
     center.snaps.search = Some(Search::new(center.query.clone()));
     center.learn_store(Ok(snaps(json!([krita(), editor()]), false)));
+}
+
+/// The versions of the player that were kept.
+#[must_use]
+pub fn kept() -> Value {
+    let version = |version: &str, revision: &str, status: &str| {
+        json!({
+            "name": "tune-box", "type": "app", "status": status,
+            "version": version, "revision": revision, "confinement": "strict"
+        })
+    };
+    json!([
+        version("4.0", "40", "installed"),
+        version("4.1", "41", "installed"),
+        version("4.2", "42", "active"),
+        // The one it went back from.
+        version("4.3", "43", "installed")
+    ])
+}
+
+/// The player as the store has it, in all of its channels.
+#[must_use]
+pub fn in_channels() -> Value {
+    let there = |version: &str, confinement: &str| json!({"version": version, "confinement": confinement});
+    json!({
+        "name": "tune-box", "type": "app", "status": "available",
+        "title": "Tune Box", "version": "4.2", "confinement": "strict",
+        "channel": "latest/stable",
+        "channels": {
+            "latest/stable": there("4.2", "strict"),
+            "latest/candidate": there("4.3", "strict"),
+            "latest/beta": there("5.0-beta", "classic"),
+            "latest/edge": there("5.0-dev", "devmode")
+        },
+        "tracks": ["latest"]
+    })
+}
+
+/// Has the store tell `center` of those, for the player's page.
+pub fn find_channels(center: &mut SoftwareCenter) {
+    let channels = snaps(json!([in_channels()]), false)
+        .pop()
+        .map(|snap| Load::Ready(snap.channels));
+    center.snaps.offers =
+        channels.map(|channels| ("tune-box".to_string(), channels));
 }
 
 /// The plugs and slots of what is installed: the player hears music from the
@@ -273,6 +328,7 @@ pub fn interfaces() -> Value {
 pub fn care(name: &str) -> Care {
     let says = rights::summaries(interfaces()).unwrap_or_default();
     Care {
+        before: answers::before(kept(), name).map_err(|_| Trouble::Nonsense),
         rights: rights::rights(connections(), &says, name)
             .map_err(|_| Trouble::Nonsense)
     }
@@ -309,9 +365,7 @@ pub fn find_newer(center: &mut SoftwareCenter) {
 
 /// Has the store say of the snap `told` what the dialog of `center` asks.
 pub fn offer(center: &mut SoftwareCenter, told: &Value) {
-    center.snaps.offer = snaps(json!([told]), false)
-        .pop()
-        .map(crate::app::Load::Ready);
+    center.snaps.offer = snaps(json!([told]), false).pop().map(Load::Ready);
 }
 
 /// A change with this `status` and `err` whose steps are `tasks`: each has
@@ -362,12 +416,14 @@ pub fn well(path: &str) -> Reply {
     Reply::Result(match path {
         "/v2/system-info" => system("2.78", false),
         "/v2/snaps" => installed(),
+        "/v2/find?name=tune-box" => json!([in_channels()]),
         "/v2/changes?select=in-progress" => json!([]),
         "/v2/connections?select=all" => connections(),
         "/v2/interfaces?select=all" => interfaces(),
         "/v2/find?select=refresh" => newer(),
         "/v2/find?name=swift-edit" => json!([editor()]),
         "/v2/find?name=krita" => json!([krita()]),
+        path if path.starts_with("/v2/snaps?select=all&snaps=") => kept(),
         path if path.starts_with("/v2/find?q=") => json!([krita(), editor()]),
         _ => return Reply::Problem("", "not found")
     })

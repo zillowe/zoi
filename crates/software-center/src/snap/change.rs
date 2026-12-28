@@ -9,9 +9,11 @@ use serde_json::{Value, json};
 use zoi_core::progress::{Cancel, Event, Line, Phase};
 use zoi_core::types::Scope;
 
-use super::answers::{self, Doings};
+use super::answers::{self, Doings, is_channel, is_revision};
 use super::rights::is_end;
-use super::{Confinement, Known, Link, Place, Snap, Trouble, client, is_name};
+use super::{
+    Before, Confinement, Known, Link, Place, Snap, Trouble, client, is_name
+};
 use crate::model::Update;
 use crate::process::{Cancelled, Said, Stopper};
 
@@ -47,6 +49,31 @@ pub enum Order {
         /// Whether no copy of those is kept.
         purge: bool
     },
+    /// Move one to another channel of the store, and to the version there.
+    Switch {
+        /// Its name.
+        name: String,
+        /// The channel.
+        channel: String,
+        /// What was agreed to besides what it may do now.
+        agreed: Confinement
+    },
+    /// Go back to the version that one had before.
+    Revert {
+        /// Its name.
+        name: String,
+        /// The version.
+        to: Before,
+        /// What was agreed to besides what it may do now.
+        agreed: Confinement
+    },
+    /// Have one stay at its version, or get updates again.
+    Hold {
+        /// Its name.
+        name: String,
+        /// Whether it stays.
+        on: bool
+    },
     /// Let one use something, or not any more.
     Connect {
         /// Its name.
@@ -66,6 +93,9 @@ impl Order {
             Self::Install { name, .. }
             | Self::Update { name, .. }
             | Self::Remove { name, .. }
+            | Self::Switch { name, .. }
+            | Self::Revert { name, .. }
+            | Self::Hold { name, .. }
             | Self::Connect { name, .. } => name
         }
     }
@@ -73,8 +103,10 @@ impl Order {
     /// The same, with `confinement` agreed to.
     #[must_use]
     pub fn agree(mut self, confinement: Confinement) -> Self {
-        if let Self::Install { agreed, .. } | Self::Update { agreed, .. } =
-            &mut self
+        if let Self::Install { agreed, .. }
+        | Self::Update { agreed, .. }
+        | Self::Switch { agreed, .. }
+        | Self::Revert { agreed, .. } = &mut self
         {
             *agreed = confinement;
         }
@@ -85,10 +117,15 @@ impl Order {
     #[must_use]
     pub fn allows(&self, confinement: Confinement) -> bool {
         match self {
-            Self::Install { agreed, .. } | Self::Update { agreed, .. } => {
+            Self::Install { agreed, .. }
+            | Self::Update { agreed, .. }
+            | Self::Switch { agreed, .. }
+            | Self::Revert { agreed, .. } => {
                 confinement == Confinement::Strict || *agreed == confinement
             }
-            Self::Remove { .. } | Self::Connect { .. } => true
+            Self::Remove { .. } | Self::Hold { .. } | Self::Connect { .. } => {
+                true
+            }
         }
     }
 
@@ -105,13 +142,30 @@ impl Order {
                 ];
             }
             Self::Install { agreed, .. } => ("install", option(*agreed)),
-            Self::Update { agreed, .. } => ("refresh", option(*agreed)),
-            Self::Remove { purge, .. } => ("remove", purge.then_some("--purge"))
+            Self::Update { agreed, .. } | Self::Switch { agreed, .. } => {
+                ("refresh", option(*agreed))
+            }
+            Self::Remove { purge, .. } => {
+                ("remove", purge.then_some("--purge"))
+            }
+            Self::Revert { agreed, .. } => ("revert", option(*agreed)),
+            Self::Hold { on: true, .. } => ("refresh", Some("--hold")),
+            Self::Hold { .. } => ("refresh", Some("--unhold"))
+        };
+        let more = match self {
+            Self::Switch { channel, .. } => {
+                Some(format!("--channel={channel}"))
+            }
+            Self::Revert { to, .. } => {
+                Some(format!("--revision={}", to.revision))
+            }
+            _ => None
         };
         [command, self.name()]
             .into_iter()
             .chain(option)
             .map(ToString::to_string)
+            .chain(more)
             .collect()
     }
 
@@ -132,6 +186,8 @@ impl Order {
                 && is_end(&link.plug)
                 && is_end(&link.slot))
             .then(|| "/v2/interfaces".to_string()),
+            Self::Switch { channel, .. } if !is_channel(channel) => None,
+            Self::Revert { to, .. } if !is_revision(&to.revision) => None,
             _ => Some(format!("/v2/snaps/{}", self.name()))
         }
     }
@@ -147,18 +203,37 @@ impl Order {
                     "slots": [{"snap": link.from, "slot": link.slot}]
                 });
             }
+            Self::Revert { agreed, .. } => ("revert", agreed),
+            Self::Hold { on: true, .. } => {
+                return json!({
+                    "action": "hold",
+                    "time": "forever",
+                    // Also when everything is updated by hand.
+                    "hold-level": "general"
+                });
+            }
+            Self::Hold { .. } => return json!({"action": "unhold"}),
             Self::Install { agreed, .. } => ("install", agreed),
-            Self::Update { agreed, .. } => ("refresh", agreed),
+            Self::Update { agreed, .. } | Self::Switch { agreed, .. } => {
+                ("refresh", agreed)
+            }
             Self::Remove { purge: true, .. } => {
                 return json!({"action": "remove", "purge": true});
             }
             Self::Remove { .. } => return json!({"action": "remove"})
         };
-        match agreed {
-            Confinement::Strict => json!({"action": action}),
-            Confinement::Classic => json!({"action": action, "classic": true}),
-            Confinement::Devmode => json!({"action": action, "devmode": true})
+        let mut body = json!({"action": action});
+        allow(&mut body, *agreed);
+        match self {
+            Self::Switch { channel, .. } => {
+                set(&mut body, "channel", channel.as_str());
+            }
+            Self::Revert { to, .. } => {
+                set(&mut body, "revision", to.revision.as_str());
+            }
+            _ => {}
         }
+        body
     }
 
     /// It in words, as it is being done to the snap that people know as
@@ -169,6 +244,14 @@ impl Order {
             Self::Install { .. } => format!("Installing {title}"),
             Self::Update { .. } => format!("Updating {title}"),
             Self::Remove { .. } => format!("Removing {title}"),
+            Self::Switch { channel, .. } => {
+                format!("Moving {title} to {channel}")
+            }
+            Self::Revert { to, .. } => {
+                format!("Going back to {title} {}", to.version)
+            }
+            Self::Hold { on: true, .. } => format!("Holding {title}"),
+            Self::Hold { .. } => format!("Letting go of {title}"),
             Self::Connect { link, on: true, .. } => {
                 format!("Allowing {title}: {}", link.title())
             }
@@ -185,7 +268,10 @@ impl Order {
             Self::Install { .. } => {
                 "Snap took back what it had done. It is not installed."
             }
-            Self::Update { .. } => {
+            Self::Update { .. }
+            | Self::Switch { .. }
+            | Self::Revert { .. }
+            | Self::Hold { .. } => {
                 "Snap took back what it had done. You have the version from \
                  before."
             }
@@ -201,12 +287,40 @@ impl Order {
     }
 }
 
+/// Adds `value` to `body` as `name`.
+fn set(body: &mut Value, name: &str, value: impl Into<Value>) {
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert(name.to_string(), value.into());
+    }
+}
+
+/// Has `body` allow what was `agreed` to.
+fn allow(body: &mut Value, agreed: Confinement) {
+    match agreed {
+        Confinement::Strict => {}
+        Confinement::Classic => set(body, "classic", true),
+        Confinement::Devmode => set(body, "devmode", true)
+    }
+}
+
 /// The option of snapd's command that allows a snap to be this.
 fn option(agreed: Confinement) -> Option<&'static str> {
     match agreed {
         Confinement::Strict => None,
         Confinement::Classic => Some("--classic"),
         Confinement::Devmode => Some("--devmode")
+    }
+}
+
+/// What has to be agreed to before a snap that was `old` is `new`, if
+/// anything.
+#[must_use]
+pub fn wants(old: Confinement, new: Confinement) -> Option<Confinement> {
+    match new {
+        Confinement::Strict => None,
+        // snapd remembers that this was allowed.
+        Confinement::Classic if old == Confinement::Classic => None,
+        other => Some(other)
     }
 }
 
@@ -232,21 +346,13 @@ impl Newer {
     /// `new`, which is newer than `old`.
     #[must_use]
     pub fn of(old: &Snap, new: &Snap) -> Self {
-        let asks = match new.confinement {
-            Confinement::Strict => None,
-            // snapd remembers that this was allowed.
-            Confinement::Classic if old.confinement == Confinement::Classic => {
-                None
-            }
-            other => Some(other)
-        };
         Self {
             name: old.name.clone(),
             title: old.title.clone(),
             from: old.version.clone(),
             to: new.version.clone(),
             download: new.download,
-            asks
+            asks: wants(old.confinement, new.confinement)
         }
     }
 

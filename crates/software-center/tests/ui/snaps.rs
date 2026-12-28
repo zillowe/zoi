@@ -688,3 +688,118 @@ fn rights_that_cannot_be_read_can_be_asked_for_again(cx: &mut TestAppContext) {
     opened.click(cx, "rights-again");
     assert_eq!(asked(cx), before + 1);
 }
+
+/// What `action` does with a snap.
+fn order_in(action: Option<&Action>) -> Option<&Order> {
+    match action {
+        Some(Action::Snap(order)) => Some(order),
+        _ => None
+    }
+}
+
+#[gpui_kit::test]
+fn a_snap_moves_to_another_channel(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "tune-box");
+    // It is in this one.
+    assert!(!is_there(&opened, cx, "snap-channel-latest-stable"));
+    let switch = |channel: &str, agreed| {
+        Action::Snap(Order::Switch {
+            name: "tune-box".to_string(),
+            channel: channel.to_string(),
+            agreed
+        })
+    };
+    // The store is asked again before it.
+    let before = asked_store(&snapd).len();
+    opened.click(cx, "snap-channel-latest-candidate");
+    assert_eq!(asked_store(&snapd).len(), before + 1);
+    assert!(is_there(&opened, cx, "snap-warning"));
+    assert!(!is_there(&opened, cx, "snap-agree"));
+    opened.click(cx, "confirm");
+    let there = switch("latest/candidate", Confinement::Strict);
+    assert_eq!(opened.actions(cx), [there]);
+
+    // One without a sandbox takes a tick.
+    opened.update(cx, |c, _, cx| c.stopped(cx));
+    opened.click(cx, "snap-channel-latest-beta");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "snap-agree");
+    opened.click(cx, "confirm");
+    let there = switch("latest/beta", Confinement::Classic);
+    assert_eq!(opened.actions(cx), [there]);
+}
+
+#[gpui_kit::test]
+fn a_channel_that_nobody_knows_is_not_moved_to(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "tune-box");
+    opened.click(cx, "snap-channel-latest-candidate");
+    // It is gone by now.
+    opened.update(cx, |c, _, cx| {
+        snapd::offer(c, &snapd::krita());
+        cx.notify();
+    });
+    opened.update(cx, |c, _, cx| c.start_reviewed(cx));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.update(cx, |c, _, cx| {
+        c.snaps.offer = Some(Load::Failed(Trouble::Offline.to_string()));
+        cx.notify();
+    });
+    assert!(is_there(&opened, cx, "ask-again"));
+    opened.update(cx, |c, _, cx| c.start_reviewed(cx));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
+#[gpui_kit::test]
+fn a_snap_goes_back_to_the_version_before(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "tune-box");
+    opened.click(cx, "snap-back");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    assert!(matches!(
+        order_in(actions.first()),
+        Some(Order::Revert { to, agreed: Confinement::Strict, .. })
+            if to.revision == "41"
+    ));
+}
+
+#[gpui_kit::test]
+fn a_snap_is_held_and_let_go(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "tune-box");
+    let hold = |on| {
+        Action::Snap(Order::Hold {
+            name: "tune-box".to_string(),
+            on
+        })
+    };
+    opened.click(cx, "snap-hold-tune-box");
+    assert_eq!(opened.actions(cx), [hold(true)]);
+    opened.update(cx, |c, window, cx| {
+        c.finish(Ok(Vec::new()), cx);
+        c.learn_snaps(snapd::held());
+        c.go_top(View::Updates, window, cx);
+    });
+    // What is held is listed with the updates.
+    assert!(is_there(&opened, cx, "held"));
+    opened.click(cx, "snap-hold-tune-box");
+    assert_eq!(opened.actions(cx), [hold(false)]);
+}
+
+#[gpui_kit::test]
+fn a_snap_from_a_file_has_no_channels(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "old-tool");
+    assert!(!asked_store(&snapd).iter().any(|p| p.contains("name=")));
+    assert!(opened.read(cx, |c| c.snaps.offers.is_none()));
+    assert!(!is_there(&opened, cx, "snap-hold-old-tool"));
+}

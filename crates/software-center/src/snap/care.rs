@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 
 use super::rights::{is_unknown, rights, summaries};
-use super::{Place, Right, Trouble, client};
+use super::{Before, Place, Right, Trouble, answers, client};
 
 /// What snapd says of an installed snap besides what its list tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Care {
+    /// The version it had before, if snapd has kept that.
+    pub before: Result<Option<Before>, Trouble>,
     /// What it may use.
     pub rights: Result<Vec<Right>, Trouble>
 }
@@ -17,8 +19,16 @@ impl Place {
     #[must_use]
     pub fn care(&self, name: &str) -> Care {
         Care {
+            before: self.before(name),
             rights: self.rights(name)
         }
+    }
+
+    /// The version that the snap `name` had before.
+    fn before(&self, name: &str) -> Result<Option<Before>, Trouble> {
+        let query = [("select", "all"), ("snaps", name)];
+        let told = client::get(&self.socket, "/v2/snaps", &query, self.soon)?;
+        answers::before(told, name).map_err(|_| Trouble::Nonsense)
     }
 
     /// What the snap `name` may use. All plugs and slots are asked for, as

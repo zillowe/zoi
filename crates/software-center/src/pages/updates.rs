@@ -631,7 +631,8 @@ impl SoftwareCenter {
     fn render_held(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let held = &self.reads.held;
         let flatpaks = self.held_flatpaks(cx);
-        if held.is_empty() && flatpaks.is_empty() {
+        let snaps = self.held_snaps(cx);
+        if held.is_empty() && flatpaks.is_empty() && snaps.is_empty() {
             return None;
         }
         let everyones = held.everyones.iter().map(|pin| (pin, Scope::System));
@@ -676,7 +677,7 @@ impl SoftwareCenter {
                 )
             })
             .collect::<Vec<_>>();
-        let rows = rows.into_iter().chain(flatpaks).collect();
+        let rows = rows.into_iter().chain(flatpaks).chain(snaps).collect();
         Some(
             column()
                 .id("held")

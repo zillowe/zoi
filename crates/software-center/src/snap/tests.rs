@@ -884,7 +884,8 @@ fn what_a_snap_may_use_is_told_in_words() {
     // What they are for is only asked where it is not known here.
     let old = snapd.place().care("old-tool").rights.expect("the rights");
     assert_eq!(old.len(), 1);
-    let asked = snapd.asked();
+    let mut asked = snapd.asked();
+    asked.retain(|path| !path.starts_with("/v2/snaps"));
     assert_eq!(
         asked,
         [
@@ -975,6 +976,121 @@ fn a_right_is_given_and_taken_back() {
     for order in [connect("snapd", "a b", true), connect("..", "home", true)] {
         let (result, _) = carried_out(&snapd, &order, &Stopper::default());
         assert!(result.is_err());
+    }
+    assert_eq!(snapd.asked(), [] as [String; 0]);
+}
+
+/// The version of the player before, where `field` of the one with this
+/// `revision` is `value` instead.
+fn before_with(revision: &str, field: &str, value: &str) -> Option<Before> {
+    let mut all = snapd::kept();
+    for one in all.as_array_mut().into_iter().flatten() {
+        if one["revision"] == revision {
+            one[field] = value.into();
+        }
+    }
+    answers::before(all, "tune-box").expect("a list")
+}
+
+#[test]
+fn the_version_before_is_the_one_that_was_used_before() {
+    let of = |revision, field, value| {
+        before_with(revision, field, value).map(|one| one.version)
+    };
+    // Not the oldest, nor the one that it went back from.
+    let there = answers::before(snapd::kept(), "tune-box").expect("a list");
+    let there = there.expect("a version");
+    assert_eq!(there.version, "4.1");
+    assert_eq!(there.revision, "41");
+    assert_eq!(of("40", "status", "active"), None);
+    // One that is turned off cannot go back.
+    assert_eq!(of("42", "status", "installed"), None);
+    assert_eq!(of("41", "broken", "no files"), None);
+    assert_eq!(of("41", "revision", "../1"), None);
+    assert_eq!(of("41", "name", "other"), Some("4.0".to_string()));
+}
+
+#[test]
+fn a_hold_ends_when_its_time_is_over() {
+    for (hold, held) in [
+        (json!("2318-04-10T01:47:16.854775807+02:00"), true),
+        (json!("2020-01-01T00:00:00Z"), false),
+        (json!("soon"), false),
+        (Value::Null, false)
+    ] {
+        let mut told = snapd::krita();
+        let fields = told.as_object_mut().expect("a snap");
+        fields.insert("hold".to_string(), hold.clone());
+        let list = json!([told]);
+        let mounts = Some(std::path::Path::new("/nonexistent"));
+        let snap = answers::snaps(list, mounts).expect("a list").pop();
+        assert_eq!(snap.map(|snap| snap.is_held()), Some(held), "{hold}");
+    }
+}
+
+#[test]
+fn versions_are_changed_as_agreed() {
+    let name = || "tune-box".to_string();
+    let switch = |channel: &str, agreed| Order::Switch {
+        name: name(),
+        channel: channel.to_string(),
+        agreed
+    };
+    let revert = |revision: &str, agreed| Order::Revert {
+        name: name(),
+        to: Before {
+            version: "4.1".to_string(),
+            revision: revision.to_string(),
+            confinement: agreed
+        },
+        agreed
+    };
+    let hold = |on| Order::Hold { name: name(), on };
+    for (order, body, command) in [
+        (
+            switch("latest/edge", Confinement::Devmode),
+            json!({"action": "refresh", "channel": "latest/edge", "devmode": true}),
+            "snap refresh tune-box --devmode --channel=latest/edge"
+        ),
+        (
+            revert("41", Confinement::Strict),
+            json!({"action": "revert", "revision": "41"}),
+            "snap revert tune-box --revision=41"
+        ),
+        (
+            revert("x1", Confinement::Classic),
+            json!({"action": "revert", "classic": true, "revision": "x1"}),
+            "snap revert tune-box --classic --revision=x1"
+        ),
+        (
+            hold(true),
+            json!({"action": "hold", "hold-level": "general", "time": "forever"}),
+            "snap refresh tune-box --hold"
+        ),
+        (
+            hold(false),
+            json!({"action": "unhold"}),
+            "snap refresh tune-box --unhold"
+        )
+    ] {
+        let done = snapd::change("Done", "", &[]);
+        let snapd = Snapd::new(snapd::changing(vec![done]));
+        let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_ok(), "{result:?}");
+        let path = "/v2/snaps/tune-box".to_string();
+        assert_eq!(told_to(&snapd), (path, body));
+        assert_eq!(order.command_line(), command);
+    }
+    // What is no channel or revision is not sent.
+    let snapd = Snapd::new(snapd::well);
+    for order in [
+        switch("--classic", Confinement::Strict),
+        switch("a b", Confinement::Strict),
+        revert("1; true", Confinement::Strict),
+        revert("", Confinement::Strict)
+    ] {
+        let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_err(), "{order:?}");
     }
     assert_eq!(snapd.asked(), [] as [String; 0]);
 }

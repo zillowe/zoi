@@ -1,4 +1,5 @@
-//! The page about looking after one installed snap: what it may use.
+//! The page about looking after one installed snap: its version, and what it
+//! may use.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -69,10 +70,10 @@ impl SoftwareCenter {
     pub(super) fn care_row(snap: &Snap, cx: &mut Context<Self>) -> AnyElement {
         let name = snap.name.clone();
         setting(
-            "What it may use",
-            "Files, devices, the network and more.",
-            button("snap-care", "Change", Look::Open)
-                .aria_label("Change what the snap may use")
+            "Look after the snap",
+            "What it may use, its version and its updates.",
+            button("snap-care", "Manage", Look::Open)
+                .aria_label("Look after the snap")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.go(View::Snap(name.clone()), cx);
                 }))
@@ -123,7 +124,14 @@ impl SoftwareCenter {
         care: &Care,
         cx: &mut Context<Self>
     ) -> Vec<AnyElement> {
-        vec![self.render_snap_rights(snap, &care.rights, cx)]
+        [
+            Some(self.render_snap_version(snap, &care.before, cx)),
+            self.render_snap_channels(snap, cx),
+            Some(self.render_snap_rights(snap, &care.rights, cx))
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// What there is instead of a part of the page which could not be read,

@@ -4,6 +4,7 @@
 
 mod care;
 mod change;
+mod versions;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,8 +25,8 @@ use crate::app::{Load, PAGE, SoftwareCenter, View};
 use crate::catalogue::{Catalogue, Filter};
 use crate::model::{Origin, Software};
 use crate::snap::{
-    self, Care, Found, Known, Newer, OLDEST, Place, Snap, Standing, System,
-    Trouble
+    self, Care, Channel, Found, Known, Newer, OLDEST, Place, Snap, Standing,
+    System, Trouble
 };
 use crate::theme;
 use crate::widgets::{
@@ -111,7 +112,9 @@ pub struct Snaps {
     /// after of it.
     pub care: Option<(String, Care)>,
     /// How often that was asked: only the last counts.
-    cared: usize
+    cared: usize,
+    /// What the store has of that snap in each of its channels.
+    pub offers: Option<(String, Load<Vec<Channel>>)>
 }
 
 impl Snaps {

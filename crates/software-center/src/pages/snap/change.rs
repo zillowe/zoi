@@ -14,6 +14,7 @@ use crate::model::{Action, Software};
 use crate::pages::dialogs::{line, sheet};
 use crate::pages::flatpak::{Way, grave, in_short, told};
 use crate::pages::review::{boxed, warning};
+use crate::snap::change::wants;
 use crate::snap::sandbox::Words;
 use crate::snap::{
     Confinement, Newer, Order, Publisher, Snap, Standing, Trouble
@@ -44,7 +45,7 @@ fn published_by(publisher: &Publisher) -> Div {
 }
 
 /// What a snap may do on this computer.
-fn sandbox(words: Words) -> impl IntoElement {
+pub(super) fn sandbox(words: Words) -> impl IntoElement {
     let mark = if words.warns {
         IconName::TriangleAlert
     } else {
@@ -85,7 +86,8 @@ impl SoftwareCenter {
         order: &Order,
         cx: &mut Context<Self>
     ) {
-        let Order::Install { name, .. } = order else {
+        let (Order::Install { name, .. } | Order::Switch { name, .. }) = order
+        else {
             return;
         };
         self.snaps.offer = Some(Load::Loading);
@@ -184,7 +186,7 @@ impl SoftwareCenter {
     // MARK: doing
 
     /// What has to be agreed to for `order`, once that is known.
-    fn asks_for(&self, order: &Order) -> Option<Confinement> {
+    pub(super) fn asks_for(&self, order: &Order) -> Option<Confinement> {
         match order {
             Order::Install { .. } => self
                 .snaps
@@ -201,15 +203,35 @@ impl SoftwareCenter {
                     .and_then(|newer| newer.asks)
                     .unwrap_or(Confinement::Strict)
             ),
-            Order::Remove { .. } | Order::Connect { .. } => {
-                Some(Confinement::Strict)
+            Order::Switch { name, channel, .. } => {
+                let offer = self.snaps.offer.as_ref()?.ready()?;
+                let there =
+                    offer.channels.iter().find(|one| one.name == *channel)?;
+                let now = self.confined(name)?;
+                let asks = wants(now, there.confinement);
+                Some(asks.unwrap_or(Confinement::Strict))
             }
+            Order::Revert { name, to, .. } => {
+                let now = self.confined(name)?;
+                // How it runs now is kept, also when that is for testing.
+                let asks = wants(now, to.confinement).filter(|ask| *ask != now);
+                Some(asks.unwrap_or(Confinement::Strict))
+            }
+            Order::Remove { .. }
+            | Order::Hold { .. }
+            | Order::Connect { .. } => Some(Confinement::Strict)
         }
+    }
+
+    /// Whether the installed snap `name` has a sandbox now.
+    fn confined(&self, name: &str) -> Option<Confinement> {
+        let snap = self.snaps.installed().iter().find(|s| s.name == name)?;
+        Some(snap.confinement)
     }
 
     /// Whether `order` can begin: it is known what it comes to, and that was
     /// agreed to.
-    fn is_agreed(&self, order: &Order) -> bool {
+    pub(super) fn is_agreed(&self, order: &Order) -> bool {
         self.asks_for(order).is_some_and(|asks| order.allows(asks))
     }
 
@@ -330,14 +352,16 @@ impl SoftwareCenter {
             Order::Remove { name, purge } => {
                 Self::render_snap_remove(software, name, *purge, cx)
             }
-            // It is done at once: it is taken back as easily.
-            Order::Connect { .. } => None
+            Order::Switch { .. } => self.render_snap_switch(order, cx),
+            Order::Revert { .. } => self.render_snap_revert(order, cx),
+            // They are done at once: they are taken back as easily.
+            Order::Hold { .. } | Order::Connect { .. } => None
         }
     }
 
     /// The tick for a snap that is `confinement`, which nothing is done
     /// without.
-    fn render_agree(
+    pub(super) fn render_agree(
         order: &Order,
         confinement: Confinement,
         cx: &mut Context<Self>

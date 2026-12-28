@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 pub use self::answers::{
-    Channel, Confinement, Here, Publisher, Snap, Standing, is_name
+    Before, Channel, Confinement, Here, Publisher, Snap, Standing, is_name
 };
 pub use self::care::Care;
 pub use self::change::{Newer, Order};
@@ -435,6 +435,12 @@ impl Snap {
         self.channel
             .as_ref()
             .is_none_or(|name| name.split('/').any(|part| part == "stable"))
+    }
+
+    /// Whether it is installed and held at its version.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.here.as_ref().is_some_and(|here| here.held)
     }
 
     /// What starts it, when it is installed and has something to start.

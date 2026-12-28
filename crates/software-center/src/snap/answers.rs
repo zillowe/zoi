@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -94,6 +95,8 @@ pub struct Here {
     pub channel: Option<String>,
     /// Whether it is in use, not turned off.
     pub on: bool,
+    /// Whether it is held at its version.
+    pub held: bool,
     /// What starts it, if it can be started.
     pub launch: Option<Launch>
 }
@@ -197,6 +200,8 @@ struct Told {
     channel: Option<String>,
     /// The channel it is followed in.
     tracking_channel: Option<String>,
+    /// Until when it is held.
+    hold: Option<String>,
     /// What can be chosen.
     channels: Option<BTreeMap<String, Value>>,
     /// The parts of the channels' names before the slash, in order.
@@ -281,7 +286,7 @@ pub fn is_name(name: &str) -> bool {
 }
 
 /// Whether `name` is one that a channel can have (`latest/stable`).
-fn is_channel(name: &str) -> bool {
+pub(super) fn is_channel(name: &str) -> bool {
     (1..=100).contains(&name.len())
         && !name.starts_with(['-', '/'])
         && name.chars().all(|c| {
@@ -403,6 +408,13 @@ fn icon_in(mounts: &Path, name: &str) -> Option<Picture> {
         .map(Picture::File)
 }
 
+/// Whether `time` (`2027-01-01T10:00:00Z`) is not over yet: a hold stays
+/// listed after it ended.
+fn is_to_come(time: &str) -> bool {
+    time.parse::<Timestamp>()
+        .is_ok_and(|time| time > Timestamp::now())
+}
+
 /// The desktop entry among `apps` that starts the snap `name`: that of the
 /// program named like it, else the first.
 fn entry(apps: &[ToldApp], name: &str) -> Option<String> {
@@ -430,6 +442,7 @@ impl Told {
         let here = mounts.map(|_| Here {
             channel: self.tracking_channel.filter(|name| is_channel(name)),
             on,
+            held: self.hold.as_deref().is_some_and(is_to_come),
             launch: entry(&apps, &self.name).filter(|_| on).map(Launch::Entry)
         });
         let mut ids: Vec<String> = Vec::new();
@@ -569,6 +582,64 @@ pub(super) struct About {
 pub(super) struct Locations {
     /// Where the snaps' files are.
     pub(super) snap_mount_dir: Option<String>
+}
+
+/// A version of a snap that snapd has kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Before {
+    /// The version.
+    pub version: String,
+    /// What snapd knows it by: a number, or `x1` when it came from a file.
+    pub revision: String,
+    /// Whether it is made for the sandbox.
+    pub confinement: Confinement
+}
+
+/// A version of a snap as snapd lists all of them.
+#[derive(Deserialize)]
+struct Kept {
+    /// The snap's name.
+    name: String,
+    /// The version.
+    #[serde(default)]
+    version: String,
+    /// What snapd knows it by.
+    revision: String,
+    /// Whether it is made for the sandbox.
+    confinement: Confinement,
+    /// `active` for the one that is used.
+    #[serde(default)]
+    status: String,
+    /// Why it cannot be used, if it cannot.
+    #[serde(default)]
+    broken: String
+}
+
+/// Whether `revision` is one that snapd gives.
+pub(super) fn is_revision(revision: &str) -> bool {
+    let digits = revision.strip_prefix('x').unwrap_or(revision);
+    (1..=12).contains(&digits.len())
+        && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The version of the snap `name` that was used before the one that is now,
+/// among all in the list `told`: snapd lists them in the order in which they
+/// came.
+pub(crate) fn before(
+    told: Value,
+    name: &str
+) -> serde_json::Result<Option<Before>> {
+    let mut all: Vec<Kept> = some(told)?;
+    all.retain(|one| one.name == name);
+    let now = all.iter().position(|one| one.status == "active");
+    Ok(now
+        .and_then(|now| all.into_iter().take(now).next_back())
+        .filter(|one| one.broken.is_empty() && is_revision(&one.revision))
+        .map(|one| Before {
+            version: line(&one.version),
+            revision: one.revision,
+            confinement: one.confinement
+        }))
 }
 
 /// Something that snapd is doing.

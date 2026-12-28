@@ -1260,6 +1260,7 @@ impl SoftwareCenter {
         self.look_after(cx);
         self.look_at_snap(cx);
         self.look_after_snap(cx);
+        self.look_at_channels(cx);
         self.look_in_store(cx);
         cx.notify();
     }

@@ -395,7 +395,10 @@ impl Failure {
                 // There, or not: it is not known, or not what was thought.
                 Some(Code::NotInstalled) => vec![Step::Installed],
                 Some(Code::NotFound)
-                    if matches!(order, Order::Install { .. }) =>
+                    if matches!(
+                        order,
+                        Order::Install { .. } | Order::Switch { .. }
+                    ) =>
                 {
                     Vec::new()
                 }

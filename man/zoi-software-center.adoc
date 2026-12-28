@@ -194,8 +194,8 @@ Before a snap is installed, the window asks the store for it again and shows
 what it can reach, its publisher and whether Canonical has checked them, and how
 much is downloaded. A classic or devmode snap is only installed after a tick of
 its own. *snapd* refuses it without that, also when it became classic after it
-was shown. Snaps are always installed for everyone, and only finished versions
-(_stable_). Where Zoi or Flatpak have the application too, theirs come first.
+was shown. Snaps are always installed for everyone, and at first only finished
+versions (_stable_). Where Zoi or Flatpak have the application too, theirs come first.
 
 Installing, updating and removing a snap ask for the administrator's password,
 which *snapd* does itself. All of them can be cancelled, a removal until it
@@ -209,10 +209,21 @@ computer. *snapd* saves a copy of those first and usually keeps it for 31 days;
 *snap saved* lists the copies and *snap restore* brings one back. *Do not keep a
 copy of those files* removes the snap without one (*snap remove --purge*).
 
-Since Zoi 1.43.0 *What it may use* on the page of an installed snap lists what it
-may use besides its own files, such as the home folder, the camera or the
-network, and changes it at once for everyone (*snap connect* and *snap
-disconnect*). *snapd* asks for the password. What was taken back stays so when the
+Since Zoi 1.43.0 *Manage* on the page of an installed snap leads to a page about
+looking after it. All changes there are for everyone. *Hold* has the snap stay at
+its version, also when everything is updated by hand (*snap refresh --hold*); it
+gets no security fixes then, and Updates lists it with the other versions that
+are held. *Go back* returns to the version before, which *snapd* has kept with
+the settings of that time (*snap revert*). *snapd* then skips the version that was
+left, and installs the next newer one. *Versions in the store* lists the store's
+channels, and moves the snap to one of them (*snap refresh --channel*): to the
+version there, also an older one, with its updates from then on. One whose
+version has no sandbox, or is meant for testing, takes a tick. A snap from a file
+has no channels.
+
+*What it may use* on the same page lists what a snap may use besides its own
+files, such as the home folder, the camera or the network, and changes it at once
+(*snap connect* and *snap disconnect*). *snapd* asks for the password. What was taken back stays so when the
 snap is updated. What nothing on the computer offers is listed too, without a
 switch. A classic or devmode snap has no such list, as it can do everything the
 user can. Where the sandbox is worth little, most of what is turned off is still

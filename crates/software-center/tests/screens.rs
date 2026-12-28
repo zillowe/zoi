@@ -1444,9 +1444,39 @@ fn run_snap(shots: &mut Shots) {
             c.learn_snaps(snapd::known(sandbox));
             c.snaps.care =
                 Some(("tune-box".to_string(), snapd::care("tune-box")));
+            snapd::find_channels(c);
             c.go(View::Snap("tune-box".to_string()), cx);
         });
     }
+    let switch = |channel: &str| Order::Switch {
+        name: "tune-box".to_string(),
+        channel: channel.to_string(),
+        agreed: Confinement::Strict
+    };
+    let before = snapd::care("tune-box").before.ok().flatten();
+    let revert = before.map(|to| Order::Revert {
+        name: "tune-box".to_string(),
+        to,
+        agreed: Confinement::Strict
+    });
+    for (name, order) in [
+        ("02z-snap-switch", Some(switch("latest/candidate"))),
+        ("02z-snap-switch-classic", Some(switch("latest/beta"))),
+        ("02z-snap-revert", revert)
+    ] {
+        shots.shot(name, wide, move |c, window, cx| {
+            c.learn_snaps(snapd::known(Sandbox::Nearly));
+            if let Some(order) = order.clone() {
+                ask(c, window, cx, "snap:tune-box", order);
+            }
+            snapd::offer(c, &snapd::in_channels());
+        });
+    }
+    shots.shot("07j-updates-snap-held", wide, |c, window, cx| {
+        c.learn_snaps(snapd::held());
+        c.go_top(View::Updates, window, cx);
+        c.scroll.scroll_to_bottom();
+    });
     for (name, asks) in [
         ("07h-updates-snap", false),
         ("07i-update-snap-classic", true)
