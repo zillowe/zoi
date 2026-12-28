@@ -4,6 +4,346 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.42.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.42.1) - 2026-12-29
+
+### 🩹 Bug Fixes
+
+- [`caef39d2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/caef39d2dc6f39912ce1721f4e12fe065d6345bf) *(config)* Build other roots with the host's jobs and download_jobs
+
+## [Prod. Release 1.42.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.42.0) - 2026-12-28
+
+### ✨ Features
+
+- [`d31d837e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d31d837e56a67ea9779b01a4ff4e2d69c3058c0d) *(cli)* Show progress in one line at the bottom
+- [`1357a5aa`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1357a5aa4571b328429b1133ae85f902657e44e6) *(software-center)* Tell what a Flatpak is, and why one is refused
+- [`5c8f677c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5c8f677c2f0247f70b07b8759c4b0616e7de9ea7) *(software-center)* Copy a Flatpak to a drive
+- [`662c1530`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/662c153000bc8dae6f5aac716355b6e47ca6c29a) *(software-center)* Download the updates of Flatpak for later
+- [`e2754ec3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e2754ec31c826a6ad273bf14f2d3d7b0d35f3def) *(software-center)* Look after Flatpak in Maintenance
+- [`4d24ef08`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4d24ef082f565f430f3a158d0e55ac86eeee2203) *(software-center)* Set up a source of Flatpak on its page
+- [`7d113f6c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7d113f6cf81d26a5f576ee2071b0310fad19ecd0) *(software-center)* Move a Flatpak between the user and everyone
+- [`00a5c3ec`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/00a5c3ec0c59a5d90028f3f73c67aa024a8eb31c) *(software-center)* Keep and bring back the data of a Flatpak
+- [`7688b870`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7688b870b904b4c21be535878dcc7e07a7f5404c) *(installer)* Choose what the system shows while it starts
+- [`c78456ed`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c78456ed2faf89b048dd8d86cd98ad6ffdc72296) *(system)* Rebuild the initramfs when Bootvine changes
+- [`a16ba209`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a16ba209c21b7b5d64c3e38e93e9171d664d60d3) *(software-center)* Choose the version of a Flatpak
+- [`c04e024a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c04e024a80c3c2ae1e5ec5b1ad3463c6cade4d5d) *(package)* Record libraries without a soname and .pc links
+- [`f8dd435b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f8dd435b9d297df18aa7e8281b4b9eb9ea068e75) *(software-center)* Take back files that Flatpaks were given
+- [`bcdec5f6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bcdec5f60311fe12dd3071cae1e69ce7fa24863d) *(software-center)* Change what Flatpaks may do
+- [`1c1ae40a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1c1ae40a40176d46ef028f874df29b1b9b8e9187) *(software-center)* Install .flatpak files
+- [`1476d16d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1476d16d3e6ba5dc3c71a91801561cea8e848a3a) *(software-center)* Ship the helper for Flatpak
+- [`2e803172`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2e803172ef8c018a3c0e3e1fc5723370b0e27a74) *(software-center)* Work with Flatpak through its library
+
+### 🧪 Testing
+
+- [`9f032b02`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9f032b022c8a891122e759b1fda05250649a9545) *(system)* Compare the paths of a system on Windows too
+
+### 🩹 Bug Fixes
+
+- [`11cdcf6c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/11cdcf6ce6488bc4e955aebf8a7b3887f75dd825) *(cli)* Keep the live line while a package is installed through sudo
+- [`7dc5d371`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7dc5d3718171571801299ef51d57d00ddb62c088) *(install)* Run the hooks of verified packages without a question
+- [`664577b6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/664577b686a0becd1767e4e9ffe9458126240a1b) *(system)* Label the snapshot records although their directory is listed
+- [`46abef87`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/46abef877921a3f66458f80d13e53b1b730cf4ea) *(install)* Tell what is really downloaded
+- [`0e988066`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0e98806687601048e370eedca31c9bc4a701d347) *(install)* Plan downloads without asking for every archive
+- [`2f78440e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2f78440edf96725bd5b9ae717dcfe77aac148a7e) *(install)* Look for conflicts without downloading file lists
+- [`ddfed1b7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ddfed1b72d93ec5b1b3dba8fe0ab64f07c7d375d) *(software-center)* Have the signatures of new Flatpak sources checked
+- [`09358aef`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/09358aef545cd68251ceb292e453207df68925f2) *(software-center)* Show that the list in a question scrolls
+- [`4b409718`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4b409718ec5b5f548e3ba18a40cca3141263a181) *(security)* Label what is mounted below the root for SELinux
+- [`24ef68e0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/24ef68e00341a5140a6e84c2eb7feb732a07196c) *(software-center)* Write the newest version of a Flatpak in one sentence
+- [`c0772691`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c077269190452276ac70388ad6583e8edc203c8d) *(software-center)* Check the notes of holds that are read
+- [`966d6270`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/966d62705478963e1c659e3504f86e654c9db959) *(hooks)* Report no failure when there are no local icon themes
+- [`221c0e7d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/221c0e7d64e947173ba4bfe3d40561dc4e542eda) *(install)* Warn about missing libraries only when it is true
+- [`d41570fd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d41570fd7a7b610f4c1f0c4afd375b2abd6ac944) *(software-center)* Keep Flatpak to Linux
+- [`4a2d1d0f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4a2d1d0f84b474bf509431bd1e6f5d2c2e783d62) *(installer)* Refuse an incomplete configuration before the countdown
+- [`d0895996`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d089599693b56c3bfdac396079629003626f6291) *(software-center)* Say how the Flatpak helper ended
+- [`0d7e2dfd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0d7e2dfd36d1e7a545f3057f53084e973091a4ab) *(software-center)* Tell a Flatpak that fails from a missing one
+
+## [Prod. Release 1.41.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.41.0) - 2026-12-27
+
+### ♻️ Refactor
+
+- [`9bb17e04`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9bb17e04a5e8d640db56f96611aaf8496555274f) *(software-center)* Run commands in a module of their own
+
+### ✨ Features
+
+- [`03367c3e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/03367c3eea8b189c5a2861a7160597ec95f4e078) *(software-center)* Keep changed files, and go back to a setup
+- [`07d99110`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/07d991100876fb4ed2ffec2bc897dac1c9f4ad24) *(home)* Replace single files, and give a rollback's plan as JSON
+- [`e755f193`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e755f19396c2e824b7f24b4d3dd8cdc204255b8f) *(software-center)* Show what applying My setup does
+- [`1d405c32`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1d405c32ebe817b007067272bfa0aa9daafb8290) *(home)* Install listed Flatpak applications for the user
+- [`2abcc4ff`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2abcc4ffbbc36063f8711883463f43c3a87dc712) *(home)* Declare settings of GNOME and KDE
+- [`f5d1b25d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f5d1b25d4bf5dd816c6b9c1cac4405864aa5d604) *(home)* Declare background services of the user
+- [`6a063ab9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6a063ab97a94a8886d29267df079e2374cd5c812) *(home)* Keep the last applies, and go back to one
+- [`f8375dc2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f8375dc2e06e879a08725a9c51b7537004b4f92e) *(home)* Write files with text, values and secrets
+- [`27fcea68`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/27fcea68eac9be654b02078bfbbf9ca11a7fc620) *(home)* Load the variables in every shell
+- [`0b6d2a32`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0b6d2a32b21fa839b97c96a33e0943215a9d82e1) *(home)* Show what an apply would change
+- [`9ae8638e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9ae8638e013168c600f468517be41aa37b28a218) *(home)* Remove what home.lua no longer has
+- [`9ef22764`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9ef227643f8b4171fbc0df4447a52ae5166f152b) *(system)* Update the devices' firmware with zoi system firmware
+- [`6daae46d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6daae46d640427f17e6336e8a752fc3a53a73824) *(sync)* Fetch only the newest files of a registry
+- [`67760a27`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/67760a27640802673c1f4240454f7729aa16e9db) *(gui)* Give all graphical programs the same themes
+- [`f42b1165`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f42b1165559efb9cb5ce923a857c9ef0d6ce0fec) *(installer)* Take the distribution from its package only
+- [`776b754a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/776b754a5594f9a4d36f6599661af72902f383e7) *(system)* Treat Parlex Linux as any ZoiOS distribution
+- [`589fc2ff`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/589fc2ff3e2fccba6ebaabd926fe0322a167b31c) *(installer)* Install Tailscale on servers, turned off
+- [`5a338f7b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5a338f7b2205ed33b26b2243e0db82a7723cf900) *(installer)* Give servers firmware updates with fwupd
+- [`07c03057`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/07c0305797e77ecc318382e4dc396f7e1ee35fe0) *(installer)* Add administration tools to the server profile
+- [`fe2ee961`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/fe2ee9612a43a04205cd3ebd426fc3acde685b96) *(installer)* Give Parlex Linux exactly four profiles
+- [`37c6ecd0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/37c6ecd09139b678d6e6f660a87cca0a00a9f773) *(software-center)* Install add-ons for Flatpaks
+- [`ac26e249`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ac26e249d6aecdcd45121bd724101ada82a00db5) *(software-center)* Open files and links for Flatpak
+- [`2b06a87b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2b06a87b64095052a919d5c2b33bc1a13783ae4d) *(software-center)* Clean up after Flatpak
+- [`2a94d2d1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2a94d2d1e811fd3b62e3baeaab6d3995d5ad472e) *(software-center)* Add and turn off Flatpak's sources
+- [`d16e2405`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d16e24055d9a33ca0d39e3904fc2f1879fe867af) *(software-center)* Update Flatpaks and tell of their updates
+- [`a4fd73c6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a4fd73c6e9b355c96ff55b35e8c9c71df357527e) *(software-center)* Install and remove Flatpaks
+- [`f176bdb4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f176bdb442cded1c0d41d247f43521816d820e6a) *(software-center)* Show what Flatpak has next to what Zoi has
+- [`1c3c63a9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1c3c63a90866759451032b1f670b2599e269bf7e) *(software-center)* Read what the remotes of Flatpak offer
+- [`9178c269`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9178c2694efb1facd3b3d598ae6df57684571f89) *(software-center)* Find Flatpak and read what it has
+
+### 🛡️ Dependencies
+
+- [`c4de5da2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c4de5da2a6dec2e74867dbd16bf3be7ab1bf6ac5) Add what zoi-system uses to the lock file
+- [`ccbe0816`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ccbe08165728695937137d5b499cc37380b33d01) Update
+- [`8032d010`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8032d0103da597f4760fe6814cfd003b164df15a) Update zbus to 6.9.0
+
+### 🧪 Testing
+
+- [`1f1685e0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1f1685e08ebcb05b8d7483dd6586719b93f55f70) *(home)* Expect the directories of the system it runs on
+- [`f3aab93a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f3aab93a1cc0865857a0fdf177493aa0baeec893) *(software-center)* Let the Flatpak tests hold on every processor
+- [`2fa01116`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2fa011165c4a276957e2ae53b227088e64a9cb47) *(software-center)* Try a real Flatpak in CI
+- [`395cfa1e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/395cfa1e492846a1917b75c33846eebf6c445c9a) *(software-center)* Have the made-up Flatpak fail when it is meant to
+
+### 🩹 Bug Fixes
+
+- [`cbd72315`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/cbd723153250f7d5a4d03473baa3e91f0f6b4fc5) *(windows)* Give zoi as much stack as on Linux
+- [`eca20a18`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/eca20a18152a7893a33c4318fab4ebec0b879eab) *(home)* Load the variables on macOS beside the old line
+- [`0fe880a0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0fe880a0e0f85c0b5952411b37a5361fda9d0905) *(home)* Keep one variable from hiding the others in zsh
+- [`8fafe9bf`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8fafe9bf1aba80b2f7ed988b2847b22dc418b944) *(home)* Import only what Windows uses
+- [`930cb11d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/930cb11d903a9d315d06bb585b1b43088d96e470) *(software-center)* Open files and links in the window that is open
+- [`31372e52`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/31372e526a1e78f74cf36a2a3f708b6e178ff8e5) *(software-center)* Let Flatpak ask for the password
+- [`ac445cb9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ac445cb9168f1bbb959279d9143efa2fce268e7e) *(software-center)* Say why Discover is empty
+- [`81663445`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/81663445b12fa281448fc3447ccd77cad143c6a9) *(software-center)* Show the installed version of a Flatpak
+- [`04684c5a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/04684c5a1f35aca7916d17e415f15735d92d7c60) *(package)* Let the packages of a pure build bring /etc/os-release
+- [`442eb24e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/442eb24e2399b0672f40421eff9e7e62d8f2f0ec) *(home)* Let one part that fails stop nothing else
+- [`dad9face`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/dad9face9f8573a5dd20893812e79c7b7b554760) *(git)* Never work on the repository a git hook runs for
+- [`82686fbe`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/82686fbe04e687f06b38ad8db3ca0eefafb217ed) *(install)* Update what an install needs in one transaction
+- [`8c27e315`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8c27e315dc15a246c0ad24be811ae34dcef42369) *(package)* Do not count lost inline functions as ABI breaks
+- [`6ce017da`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6ce017da82e9a6c7c70b2f630dbdb04e5852f9a1) *(download)* Do not take silence for a published archive in --check
+- [`19cb59ac`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/19cb59ac71775358ed5cc0611a945d5653371f2a) *(installer)* Check every package before the disks are erased
+- [`4917a3ea`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4917a3ea143f74299624a3bbdbfa5e089889a81d) *(lua)* Install the file that a completion link leads to
+- [`10092c50`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/10092c50acd315cf47323631e375d7a6af80d7a2) *(lua)* Install the file that a license link leads to
+- [`80d56bbd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/80d56bbd734cdd1551916e6f650eba2d79f77c8a) *(lint)* Say which license is a link that leads nowhere
+- [`9e9fd7a6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9e9fd7a6bb330a720144e1a6fe765f9c54accfae) *(software-center)* Let no other Flatpak source pass for Flathub
+- [`aec62699`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/aec6269943477158d0aa2ccd61185a2b62c7d6c9) *(software-center)* Read Flatpak's rows without their empty cells
+- [`44e339e8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/44e339e8c7f201c85679cf13717a7b7af8fe3512) *(software-center)* Ask Flatpak sources that were just added
+- [`88839a6c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/88839a6cea38b38ebf20ee9a621a67ae59d835a9) *(software-center)* Claim a sandbox only where it holds
+- [`b0249ed8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b0249ed832402eb6394e4a5273da6028dc0f21ca) *(software-center)* Do not wait for a Flatpak that does not answer
+
+## [Prod. Release 1.40.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.40.1) - 2026-12-27
+
+### 🧪 Testing
+
+- [`668034f1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/668034f10f11e9fc47afab6e067b2eb6e902f118) Notice when a test in its own process does not run
+- [`06f618e0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/06f618e00756d69ada4ce00cd1027ad7cfeb09c3) Correct two tests of split and renamed packages
+
+### 🩹 Bug Fixes
+
+- [`216d3561`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/216d35615f55d45f67edb27832ac9dcad10f236e) *(resolver)* Find packages an earlier Zoi lost in a rollback
+- [`61b788a9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/61b788a9b61338019eb9038230b218f3362c3970) *(helper)* Only change split and renamed system packages as root
+- [`2496f107`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2496f107caa334414743dd5c029ecf19725f1900) *(uninstall)* Remove packages that are not completely split
+- [`20b599ea`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/20b599ea1c54b08d875797b946884c041e5f7dbd) *(update)* Finish split system packages for a user without root
+- [`a66e063c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a66e063cbe4e6f05f5d5846c4eb4618075b0b5da) *(uninstall)* Do not take a leftover latest link for a version
+- [`e0669744`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e06697441a9fae037baff60989866d634e307bee) *(rollback)* Clear sub-packages away when an undo is resumed
+- [`1873357d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1873357df4fa63399fd4ff5e429b2f17a3b437a8) *(install)* Say to update a whole package before a part of it
+- [`fa46dab5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/fa46dab526f24fd3871dca51a9ea121f39a11153) *(update)* Rename system packages for a user without root
+- [`d0e87192`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d0e871927525ae4156037a426ed73fd24f550455) *(install)* Install packages from git repositories again
+- [`e0d3453c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e0d3453cc64b390a9d5a4e0229e645da9d59407e) *(update)* Wait for every main sub-package of a split package
+- [`5de85c21`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5de85c218a2007e15eca3708f110ee91c64c0760) *(update)* Rename a split package that had taken in another one
+- [`3b5c7688`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3b5c76881c3911052eaacfc0f7903857f776975f) *(core)* Replace a package's latest link in one step
+- [`276362b6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/276362b677a65c3708ae38c31a881e9f19fa3a59) *(install)* Refuse an archive of another package
+- [`5972acd6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5972acd6f6716fa7a0f8853b3305158b20c1bcaf) *(update)* Keep pins, reasons and system.lua entries of renamed packages
+- [`dc033cca`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/dc033cca5738f9f066bbf204e15b79d21e70ee2f) *(install)* Install the build dependencies of registry packages
+- [`17779fa9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/17779fa91e31895f602f5dde83451833ce24fbe1) *(install)* Reinstall a build on overlayfs
+- [`ed860bee`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ed860bee5d5b52218e9eaca32b42f2c6d3a7ed79) *(update)* Update packages that were split since they were installed
+
+## [Prod. Release 1.40.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.40.0) - 2026-12-26
+
+### 🔀 Merge Requests
+
+- Docs: Describe Zoi 1.40 [!195](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/195) by @zillowez
+- CI: Test every released platform and only build what changed [!174](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/174) by @zillowez
+
+### ♻️ Refactor
+
+- [`c397e479`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c397e4799d28c77c233b69f729931beb78a2a761) *(installer)* Follow Zoidberg's nested package names
+- [`06f64bd2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/06f64bd2f76daca0a03b478c1336d29f50481e58) *(installer-gui)* Build the interface from Napled's components
+
+### ✨ Features
+
+- [`197a8d94`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/197a8d94be410ea327275e97f746a5413003d79c) *(installer)* Ship the pictures of Plasma and GNOME
+- [`7c3fc945`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7c3fc945399a55e4fccb709803ea00c7d3bf9ada) *(media-writer)* Write drives on macOS and Windows
+- [`63c72cb6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/63c72cb6aa52dc1b8c5f190f809f9a3b5514eee4) *(media-writer)* Add screenshots to the MetaInfo
+- [`65288e37`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/65288e37d9c481c4b2f1a8395da443786bfe1267) *(media-writer)* Add the window of the ZoiOS Media Writer
+- [`eec87148`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/eec87148c311b6770604b006572dad3162411a7a) *(software-center)* Add screenshots to the MetaInfo of both apps
+- [`96e54acb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/96e54acbf4efa29ac6f54cdbd8507b2bf7f57e86) *(transaction)* Warn of security problems that undoing brings back
+- [`025b24f1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/025b24f13bb96521c78de16ab2b489a8c8e351fd) *(media)* Add the engine of the ZoiOS Media Writer
+- [`0dd78b19`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0dd78b195e10ce51be60c2bcb16e3e9b40d715fb) *(core)* Tell wrong signatures from unknown ones, and stop downloads
+- [`538817c1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/538817c1358316e552d8229019fcd5417399f065) *(software-center)* Search for commands and files, and read manuals
+- [`5b06ba35`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5b06ba3542f89ed37cf32dfdf35b1f5336642f03) *(software-center)* Apply and move a setup, reports, the terminal, About
+- [`8b1ffd5a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8b1ffd5ad3550402feea3058c9b6dc8227d74c16) *(software-center)* Details of changes, and several packages at once
+- [`4ab6e198`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4ab6e198d4d9f8dff93477555329e4740667e515) *(software-center)* Choose repositories, keys and extensions
+- [`c54431dd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c54431dd121e8692cf9ceca7235f10bda774d016) *(extension)* List extensions, look at one first, and trust plugins
+- [`1fc0cd52`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1fc0cd52df65db549d49987665f9edf20e888bff) *(software-center)* Choose updates, and say what is held back
+- [`67ac2713`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/67ac271385e755c2099e2ed4806dbd42e7aaa2ee) *(upgrade)* Look for a newer Zoi with --check
+- [`f57a2f11`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f57a2f11f6f6d4e08928bd7844e33e308ba7136d) *(update)* Say why an update is held back
+- [`5b7fd52c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5b7fd52c134e65cad23a34b4080d6c696f00fc13) *(software-center)* Show what an install or removal comes to
+- [`129955ab`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/129955abeba8bb03f6aad6083143238a2ca0049c) *(install)* Tell of choices and extras in the plan
+- [`a6b144f4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a6b144f4776e4785401de2db29cb82d49e7c4725) *(software-center)* Go back a version with two copies too
+- [`814ae24d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/814ae24dc5b95107703df2c527d8f62e18e2f51b) *(installer)* Offer virtual machines and a daily virus scan
+- [`0d5252f4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0d5252f4e14f4288096760a504fc4165e7f8ad8a) *(installer)* Show known security problems in the review
+- [`69fb66bb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/69fb66bb9b02fb61d6ebb1d0245965572c13ffaa) *(audit)* Audit what a fresh system would get
+- [`46900e19`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/46900e19d3dbae23303b469accd9bfeca98d9d40) *(software-center)* Ask about security problems by ID
+- [`bf64a147`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bf64a147f9414de91520479a53ffa43a8ec3ee95) *(system)* Pass the run's options on to zoid
+- [`a7e0d64f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a7e0d64fdf56bd178b004f1c994ce961c2dccedf) *(security)* Ask about known problems despite --yes
+- [`2d13e9e3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2d13e9e3e2d0eb6b6eeb57b368aca4ee942842a7) *(cli)* Print doctor, autoremove and cache plans as JSON
+- [`11ee1f63`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/11ee1f631ee6f842261f76b5dfe0976aaf636768) *(cli)* Pick an installed copy with --scope
+- [`2ad81bde`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2ad81bde9cd6153586fcd7ab0e4c5db2f2e04863) *(software-center)* Use Napled's links, lists, filters and cards
+- [`a1f1aacd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a1f1aacd6b2ede3f9c776360f5b35993ff44461d) *(installer-gui)* Use Napled's radio cards and icon wells
+- [`9fed3dbb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9fed3dbb6e93bd1683d30da17302f27046bc3a5b) *(software-center)* Look after snapshots, states and startup
+- [`56d2809b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/56d2809b3289188d9f593db56e9bf3af66a993cc) *(software-center)* Look after space, services and default commands
+- [`77b50682`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/77b506828851c088c44d1f83d66a93baa02a2e9b) *(software-center)* Say more about what is installed
+- [`ca5b1aec`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ca5b1aec1adc89571dbc7940dc7cf25cbfd253d9) *(software-center)* Give Maintenance and Sources tabs
+- [`52ebcfc9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/52ebcfc93ffebd474893edaf5baacec2fe3a96c5) *(software-center)* Say what helps when something fails
+- [`7daa0d55`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7daa0d559d419b773bba37b7ba8b0146a717be30) *(software-center)* Notify about updates, and answer what packages ask
+- [`144c6301`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/144c6301b07ab7c25697df6519f15119ca091cf2) *(installer-gui)* Partition disks by hand, with a keyboard and a screen reader
+- [`161b2f9d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/161b2f9dcb7c0bcaa93cc6f5e8b580f5b50e2f43) *(daemon)* Install prepared updates at startup, and report them to desktops
+- [`39fe4000`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/39fe40002f240ce53ed95a71b1d32728e6782d4c) *(system)* Preview what system.lua changes, and apply it without lockouts
+- [`654b52d2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/654b52d26baf00c38c2d557fb1c09197dee973de) *(snapshot)* Roll back safely, and compare and restore single files
+- [`7514dff4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7514dff4617034398af611a4ce7187048d62dddc) *(transaction)* Undo interrupted changes, and keep what cannot be undone
+- [`57c1709c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/57c1709c76abe11b2e2c9e294c8926b01dca6525) *(install)* Survive interruptions, and check conflicts, space and ownership first
+- [`7336e084`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7336e0849ed524d73239916161b661bd4fa199af) *(package)* Build in isolation, reproducibly and without the network
+- [`e1ac6f24`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e1ac6f24b549dff80ca7509a77137c0f67ea17e3) *(sandbox)* Limit system calls and desktop access of sandboxed programs
+- [`bc2a8baa`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bc2a8baa974d67e2e08644399cee34c10efd159e) *(service)* Manage services on systemd, OpenRC, launchd and Windows
+- [`2f1efba3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2f1efba384803bcc398cbc242fd6bba8313819f4) *(distro-check)* Check images and containers, and report without false failures
+- [`6ad9afc6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6ad9afc672899fa08c2c53bac64d1975269abc20) *(core)* Match patterns with globset and quote with shlex
+- [`a0b3cefc`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a0b3cefc4053c3a92e85eeb71aae1e185f135c0c) *(system)* Support SELinux, and make it Parlex Linux's default
+- [`b170a40a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b170a40aac75d1e7c1ba53318cd09b3c0ace8d74) *(installer)* Offer a sandbox, outgoing blocking, notifications and checks
+- [`1a09e63d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1a09e63ddd13718d792e24fc7da20f29ba861f14) *(installer)* Offer privacy and security options, and the hardened kernel
+- [`3d94cc8f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3d94cc8fb8a07a991602690521f9c5c729566bef) *(system)* Apply kernel live patches
+- [`7186a934`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7186a934a82e5a4fe4db46e74d9e5fc07c7408ae) *(package)* Give pure builds secrets with --secret
+- [`e057a3f8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e057a3f8ce38c1964ad2b3db5296fbfc5e2df530) *(package)* Strip LTO data from static libraries
+- [`286771fb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/286771fbf0f35ad7afac0e093a2968f981002ebb) *(installer-gui)* Add a light theme
+- [`14ecd37c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/14ecd37cfa33f4464f1c3d23c8a7aedaf80db389) *(installer)* Start with a simple installation
+- [`31e64f13`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/31e64f13341a097f5a0e94d14134f4171dc56da0) *(installer)* Add root SSH keys, /var and /srv, zram, ufw and saving to USB
+- [`a2386216`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a2386216b38b8e8507b0b00acbe639a8c4060fbc) *(installer)* Offer Stratis
+- [`f58ff54c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f58ff54cfc82b377fe18fd3c57b70655160735d4) *(installer)* Offer ZFS, and suggest btrfs first
+- [`2a7b64b7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2a7b64b74d30ebf0249b2bc28e2fad93280b7f1e) *(installer)* Shrink a partition to make room beside other systems
+- [`f7a01a42`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f7a01a4251faa8e586687495e36b0302cb3b9961) *(installer)* Load drivers and installer updates from a USB stick
+- [`3bee206d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3bee206d1e055858045271abf005bbf7ebfaf4db) *(installer)* Add OPAL drives, a backup passphrase and key escrow
+- [`8ec760a8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8ec760a8f992ac20681f987f644cc614754b8b57) *(installer)* Install to iSCSI and NVMe over TCP disks
+- [`e96809a9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e96809a9845e7737d1173706d82cddec07b6631f) *(installer)* Add RAID4, RAID5, RAID6 and thin LVM volumes
+- [`9084c865`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9084c86578b56545281e18a0f4a55c3dedc80a83) *(installer)* Add application groups, network links, first user and domains
+- [`fc84afb7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/fc84afb75dfc14134994bdb3c888e42a45370b60) *(installer)* Set up hibernation
+- [`4d338211`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4d3382111d3f68ca9e2159e686f3d8e33ba943e3) *(installer)* Guess answers, log users in and act on failures
+- [`a90ffea3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a90ffea3f3de266c5d5a93b68d870cf0ff305a5d) *(boot)* Support Limine fully and make it the desktops' default
+- [`387fd7ab`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/387fd7abb8aa37d59cb9731c29004e5365359232) *(installer)* Check the requirements, save the log and take SSH keys
+- [`9ae58987`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9ae589876c97d86d0d5b2d8c1437c5dc96048a93) *(installer)* Offer a recovery key for encrypted disks
+- [`67dc1deb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/67dc1deb153225f20ef3f6d134bc247aa94e4587) *(sync)* Tell about waiting updates at login
+- [`3eb2d249`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3eb2d249052da862fcac6001bfc82ef9c9510cc6) *(installer)* Ask for the DNS servers and install a firewall everywhere
+- [`b8c09237`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b8c09237bf803903c0b23fb5da40a5a88bff8435) *(system)* Choose the DNS servers in system.lua
+- [`35e64edf`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/35e64edf4d2413010555a5cc8e4c5cc4b6c5537c) Add the Night theme to the Software Center and installer
+- [`d4cde981`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d4cde981ef539f1b00389a460ae420afcf243165) *(software-center)* Release it for Linux, macOS and Windows
+- [`772867f3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/772867f38d7dc8843c929c0a8b1b8f1dfe04d5c7) *(software-center)* Open applications on macOS and Windows
+- [`2d48a460`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2d48a460bda2fb39bc8df95bc92f9ce469eabdee) *(software-center)* Add a graphical software center
+- [`6b75b27f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6b75b27f929e13f7797d64286767a3303eabbe9a) *(cli)* Change config.yaml, system.lua and home.lua with commands
+- [`88d4c792`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/88d4c792cc03d00134a6a6a4cbb645c2e8922ff2) *(lua)* Add title, long_description, icon, screenshots and categories to recipes
+- [`b2809aa5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b2809aa5a9e601461b1b5b00811bf94dedb0793c) *(installer)* Install again over a system and keep /home
+- [`4a67c165`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4a67c165c9b966520ecaec4274d16ff33ab58eb3) *(installer)* Ask for full names and SSH keys, and run pre_commands
+- [`f5902300`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f59023007f1dc670ea74a55aa887d0aee75467c8) *(system)* Add full_name and ssh_keys to users in system.lua
+- [`0019b824`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0019b824b9661b4cef74126b051446a58af03aff) *(installer-gui)* Show screenshots of the profiles
+- [`6c2396fd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6c2396fd16ad6a565a680276ac3ce532e3bc36b8) *(system)* Say when an update brings a new version of the distribution
+- [`83d00c85`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/83d00c85f0433d0bb41395e2fcdc4145fb911151) *(installer)* Install NVIDIA's driver, scrub btrfs, keep zswap off zram, and enable the desktops' timers
+- [`c2b1e14c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c2b1e14c0a10c673ac731c86a8662fb0cf5ab5ec) *(uninstall)* Remove the dependencies nothing needs any more by default
+
+### 🛡️ Dependencies
+
+- [`f3fc4273`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f3fc4273fb24c4b495242a9611c3f084900c2e19) *(media-writer)* Read the Windows registry with winreg
+- [`67eb4bc6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/67eb4bc6adc74524d4dd95a264502b495a672de2) Update napled to 0.4.0
+- [`d4fe96ac`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d4fe96ace5221541e262a0fb6cbc0be07b5256e7) Replace fs2, xz2 and winapi with maintained crates
+- [`4ff32479`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4ff32479a134ca71a9cb4c281de6004cd0f848ac) Update
+- [`aede2e50`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/aede2e50a72d996c34ce228658e08fb6a0e1cfa4) Update napled to 0.3.0
+
+### 🧪 Testing
+
+- [`006044ee`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/006044eea24d87d59975168ff5a2a6e01b5541f9) *(media-writer)* Attach the disks on Windows without diskpart
+- [`715367d7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/715367d7b6cd9199e75b708bdc51bcdac0ef6cf0) Close the databases of a test after it
+- [`cf2e66de`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/cf2e66dee706287583191191efe3eaaa7719b692) *(media)* Do not depend on the speed of the machine
+- [`34c80cd8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/34c80cd8b3891581095eb5921d1839cef2aeeb0a) Do not depend on the keys built into a release
+- [`2e1cdb0f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2e1cdb0f62d0491a5baa9da4dd95392f1aebc172) *(telemetry)* Wait for the server before counting its requests
+- [`1c380838`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1c38083896c21508ed83ebdd65f0d6ef663f33ac) *(package)* Cover package identity checks and embedded signature states
+- [`df71b2bb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/df71b2bb80729043ebd9912b9a60bfbc93aaf185) *(sync)* Make the first copy with git, which libgit2 cannot
+- [`24adff63`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/24adff630613066f72826f43cfe0e38f61ee617e) *(sync)* Give git its small commit dates in a form it accepts
+- [`506852de`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/506852defcefb119684ed42c623a4e60d50ee9ff) *(installer)* Expect the review's wider action column
+
+### 🩹 Bug Fixes
+
+- [`a46cead5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a46cead5e93ed6e4ecb43e61771f3b6bc0fc8783) *(daemon)* Read output that is not UTF-8 to its end
+- [`ccf0972e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ccf0972e11ad1088712b2354a945bd912a04c1aa) *(update)* Do not fail after a named package was replaced
+- [`bb57de2d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bb57de2dfe75e5696e0ba33a9b5cbaf98631b74d) *(package)* Limit what a signature over the uncompressed tar reads
+- [`8ce825cc`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8ce825cc24a8896f35e27335b17dbf79650a717f) *(software-center)* Name security problems that undoing brings back
+- [`b26de838`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b26de838c40ed9b55948f82eb3196480417cc0e5) *(hooks)* Run global hooks for build dependencies
+- [`54edbbd4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/54edbbd4a9ee7c16fa5c0b1eeb24275de20124b3) *(cli)* Write scopes, reasons and hook failures for people
+- [`e511034b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e511034b2fc77bd077c85c9fea7956fcd3d418f1) *(package)* Say how a sandboxed build ended
+- [`2d196aa0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2d196aa0fdadeb546da2ccac820a888859b23045) *(pgp)* Say why a signature is refused
+- [`2b4ebee6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2b4ebee6bd71cec56c00ada5a80003ec1597e50f) *(installer)* Leave Secure Boot off unless it is chosen
+- [`26ea6b66`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/26ea6b6666c5a755f0a0896cc30487d6e880ef7d) *(security)* Follow the kernel's own lockdown under Secure Boot
+- [`111ede3e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/111ede3e2330f6e0f5719e96c7f56ad893e2a9d8) *(media-writer)* Say which LVM, RAID or encryption holds a drive
+- [`2345e084`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2345e0845bd2cb9ddafffbaba668ad48daa52e59) *(media-writer)* Leave the page alone when Esc closes a question
+- [`6d5bd7ca`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6d5bd7cae58ecbc4d16305e0d4805887bc85fa95) *(media-writer)* Stop at once while the system asks for the password
+- [`c69e1b83`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c69e1b83d7a1208dbbf78a029bbafe619f7a577b) *(media-writer)* Drop the hint to plug a drive in again once it is
+- [`291f7570`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/291f757009371a58bca87db6651e54fdd076d659) *(media-writer)* Say when the desktop cannot open its file window
+- [`502c20f2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/502c20f25768c0f54c41a54e1bf10c4aaa7f33af) *(media-writer)* Offer drives where the page file has a letter
+- [`3a578df2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3a578df2957ed3fb2d1ebe69a5599c90b5b63189) *(service)* Keep services as the user left them on a replacement
+- [`862753d5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/862753d5d099e9973271bdc096548fa9d8563ef1) *(update)* Keep changed configuration when a package is replaced
+- [`7586b3a0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7586b3a0540990d91c3665db48e0daeaed6b8edf) *(sync)* Leave archives out of an index made offline
+- [`3418f864`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3418f864983c971986015033f2b7897b00db277b) *(sync)* Keep partial lookups out of the registry index, and repeat them
+- [`7190977a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7190977ab82aac09595857be9cacdc1c5c3280c0) *(software-center)* Find packages by their main part and their apps
+- [`e8db2e4f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e8db2e4fccec17f21a99fbe47432d8830f93aeb9) *(shims)* Replace the copies an older Zoi left on Windows
+- [`b393596d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b393596d6e0ee125e86c8a2c68363539e867aa60) *(transaction)* Recover first in exec, shell, dev, zoi-mini and the library
+- [`e4721062`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e47210628391960fd57e9ab439a82965678dfc75) *(update)* Name every problem when finishing an upgrade fails
+- [`e8e6ad4d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e8e6ad4ddfdff2c9d53b14d2f6917375832ba2ff) *(media)* Offer sticks with an open encrypted partition
+- [`56ede4d7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/56ede4d7ef23b57c4febffa4d0c6992f40be3d19) *(doctor)* Name the finding as --fix does
+- [`1dfefb0c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1dfefb0c3176a5f7fdb17612ef67ac2604ba9ac8) *(telemetry)* Forget queued events once telemetry is off
+- [`e32d26ea`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e32d26ea5ee2546afdd0d5a9a3c8dfff168c91d0) *(installer-gui)* Install with the button only
+- [`65cc7df4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/65cc7df429fb0060617b6dfec4285c0191d4a9ea) *(software-center)* Take nothing away with Enter
+- [`6fd73c61`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6fd73c616bfb96b7c5e84d2da842b313745a698a) *(transaction)* Leave old transaction logs alone until something changes
+- [`0d8f3cc5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0d8f3cc5fa8f8f1e3269dcf8bdfe49409d4fc2e2) *(system)* Look up one-time boot entries in the GRUB menu in use
+- [`846d0816`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/846d0816ab7d3cb93739ca333f3b07e47cb7348a) Check updates and installs together, and finish the review fixes
+- [`e11fbce0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e11fbce0b84eca63d8a57a00ea3b68f635adce2a) Lint and test on Windows and macOS after the review fixes
+- [`fca3cda8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/fca3cda8880c3a95f3d34e8eb00fe376eb7dceb3) Settle the review findings of the 1.40 merge requests [!174](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/174) [!195](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/195)
+- [`062ea442`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/062ea4429d37bad838fe197c106c53a2a54a4279) *(cli)* Ask before risky changes, and say how to go on after an error
+- [`07e2d233`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/07e2d233dc007f0b81a01d3810b8012ec264a969) *(installer)* Check disks before changing them, and clean up when stopped
+- [`a7739b2f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a7739b2f86be1ca96c1f3d169c747208989410d3) *(kernel)* Keep the system bootable through every step of a kernel update
+- [`5b758c0d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5b758c0d417f5c1d360e23a42acea4be0a5388fa) *(update)* Update everything in one plan, and downgrade from the cache
+- [`de944695`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/de9446955d545c3949821fd26d5a5eceaa759f5a) *(sync)* Verify registries, never go back in time, and report progress
+- [`e7d3713e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e7d3713e632be5c042fcdfd8143d86df8c73d9a2) *(resolver)* Resolve and index packages faster and by their full identity
+- [`a32718f8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a32718f8ca1b6fc3583879dc8b496ea0008a7242) *(project)* Trust project code and databases only when asked
+- [`0e9c025d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0e9c025d9f0454268b8f9c3dcf9f9cb790bb579a) *(lua)* Run recipe commands and archives the same on every platform
+- [`c54c748c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c54c748c9590d557008777e46e41a64a62b63928) *(core)* Write files, settings and permissions safely
+- [`8919644c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8919644c9b373959d6afcd65b4a0321a7cf03aef) *(core)* Read os-release the same way everywhere
+- [`ffe8d269`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ffe8d269bd27575b045aa02390e4aaf5099b4eba) *(system)* Only take executable files for installed tools
+- [`cc7a518c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/cc7a518c7cfc56fddfbaaea3cfcafa813647d87e) *(system)* Replace the account files in one step, under their lock
+- [`57c70d4e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/57c70d4eae9ae05a4c075f0945f7ced87544c432) *(update)* Count the directories an upgrade removes
+- [`86c2ef6a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/86c2ef6a4e4752f3dde13d7a8b47c926d7d32a51) *(uninstall)* Plan removals from what is installed
+- [`52da3311`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/52da331100e0365e3e40d60ecb4012541c131330) *(lua)* Name nested repositories in licence and doc directories
+- [`d0cf7418`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d0cf74180bdf469f24656c2694322544e21747d4) *(package)* Keep empty directories in source bundles
+- [`73b9ff1b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/73b9ff1b0aa2a0865c2cc844a3e18ef26f173853) *(update)* Find the installed sub-package of a split package
+- [`a3f1eb08`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a3f1eb08a18dc294415cf06887eed393287a0e45) *(sync)* Follow a registry whose history was rewritten
+- [`8be45bab`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8be45bab92f83f33a6b56e0a1d93a42fe154be46) *(installer)* Never change a disk that is in use or asleep
+- [`23ee561c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/23ee561cf7d240fb473a9de8ba97d94306d71fca) *(package)* Show a silenced command's last output when it fails
+- [`a71462f0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a71462f001fe983748204e134f6fefb6a0cb75ba) *(system)* Repair boot units older versions wrote wrongly
+- [`8be2712d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8be2712dc1e7c51d186f5a787bab097a05fd6386) *(system)* Write the boot units on proper lines
+- [`1b6bde70`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1b6bde70fea932ee7a0d1b920508bb1d026758f0) *(sync)* Call a registry by the handle in its repo.yaml
+- [`9b358ae3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9b358ae34c39b85a3591c8d4f2259b458203f6b4) *(software-center)* Find applications without a catalogue
+- [`45f77b6a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/45f77b6a86bb33b13643c3be638566e338759b2f) *(cli)* Say that commands are not in PATH only after installing some
+- [`f35cf66d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f35cf66da5a8ffabe596ef2f6f7889298469e4af) *(installer)* Show the hints and the review in full
+- [`b6038f1c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b6038f1c136ecd5e8c9fee3911e41116c07d96d1) *(install)* Keep the modification times files had when they were built
+- [`d8bec063`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d8bec0636a70b940862ac179c99ccf489832b645) *(install)* Fall back to the previous revision's build when only the revision is unpublished
+
 ## [Prod. Release 1.38.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.38.0) - 2026-12-21
 
 ### ✨ Features
