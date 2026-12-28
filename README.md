@@ -86,6 +86,8 @@ guided `zoios-installer`.
 - **Services:** Packages can ship background services, which Zoi sets up at
 install and manages with `zoi service` through systemd, OpenRC, launchd or the
 Windows service manager.
+- **[Software Center](./INSTALL.md#software-center):** Find, install and update
+packages in a graphical app on Linux, macOS and Windows, and Flatpaks on Linux.
 - **Extensive Dependency Management:** Integrates with over 40 system and
 language package managers (`apt`, `brew`, `cargo`, `npm`, `pip`, `go`,
 `bun`, etc.).
@@ -141,7 +143,7 @@ integrated into other applications.
 
 ## Special Thanks
 
-Thanks you all for helping with developing Zoi.
+Thank you all for helping to develop Zoi.
 
 - [GitLab](https://gitlab.com): For offering their Ultimate plan for OSS projects.
 - [Cloudflare](https://cloudflare.com): For offering their Pro plan through
