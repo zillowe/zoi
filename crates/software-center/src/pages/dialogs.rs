@@ -18,6 +18,7 @@ use crate::failure::{Failure, Step};
 use crate::form::{Field, Takes, Target};
 use crate::model::{Action, Software};
 use crate::pages::flatpak::rights::addition;
+use crate::snap::Order as Of;
 use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, icon, icon_button, radio, row,
@@ -655,9 +656,12 @@ impl SoftwareCenter {
                 self.render_flatpak(&software, &change, cx)?
             }
             Dialog::Snap {
-                order: order @ crate::snap::Order::File { .. },
+                order:
+                    order @ (Of::File { .. }
+                    | Of::Restore { .. }
+                    | Of::Forget { .. }),
                 ..
-            } => self.render_snap_file(&order, cx)?,
+            } => self.render_snap_alone(&order, cx)?,
             Dialog::Snap { source, order } => {
                 let software = self.software(&source)?.clone();
                 self.render_snap_question(&software, &order, cx)?

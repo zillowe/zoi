@@ -1,5 +1,5 @@
 //! The page about looking after one installed snap: its version, and what it
-//! may use.
+//! may use, and the copies of its settings and files.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -127,7 +127,8 @@ impl SoftwareCenter {
         [
             Some(self.render_snap_version(snap, &care.before, cx)),
             self.render_snap_channels(snap, cx),
-            Some(self.render_snap_rights(snap, &care.rights, cx))
+            Some(self.render_snap_rights(snap, &care.rights, cx)),
+            self.render_saved(Some(&snap.name), cx)
         ]
         .into_iter()
         .flatten()

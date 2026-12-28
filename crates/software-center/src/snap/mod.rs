@@ -14,6 +14,7 @@ pub mod client;
 pub mod file;
 pub mod rights;
 pub mod sandbox;
+pub mod saved;
 
 use std::collections::HashMap;
 use std::fs;
@@ -29,6 +30,7 @@ pub use self::client::Trouble;
 pub use self::file::Packed;
 pub use self::rights::{Link, Right};
 pub use self::sandbox::Sandbox;
+pub use self::saved::Saved;
 use crate::launch::is_ready;
 use crate::model::{Kind, Launch, Software};
 use crate::same::{Names, pairs};
@@ -164,6 +166,8 @@ pub struct Known {
     pub snaps: Vec<Snap>,
     /// Why those could not be read, if they could not.
     pub unread: Option<String>,
+    /// The copies of the settings and files of snaps, where snapd told them.
+    pub saved: Option<Vec<Saved>>,
     /// How things were when this was read.
     pub mark: Mark
 }
@@ -225,10 +229,14 @@ impl Place {
             }
             Err(why) => (Vec::new(), Some(why.to_string()))
         };
+        let saved = client::get(&self.socket, "/v2/snapshots", &[], self.soon)
+            .ok()
+            .and_then(|told| saved::saved(told).ok());
         Known {
             found: Found::Ready(system),
             snaps,
             unread,
+            saved,
             mark
         }
     }

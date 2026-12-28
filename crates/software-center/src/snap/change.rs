@@ -13,8 +13,8 @@ use zoi_core::utils::shell_quote;
 use super::answers::{self, Doings, is_channel, is_revision};
 use super::rights::is_end;
 use super::{
-    Before, Confinement, Known, Link, Packed, Place, Snap, Trouble, client,
-    is_name
+    Before, Confinement, Known, Link, Packed, Place, Saved, Snap, Trouble,
+    client, is_name
 };
 use crate::model::Update;
 use crate::process::{Cancelled, Said, Stopper};
@@ -86,6 +86,16 @@ pub enum Order {
         /// Whether it stays.
         on: bool
     },
+    /// Bring back the settings and files in a copy.
+    Restore {
+        /// The copy.
+        copy: Saved
+    },
+    /// Delete a copy.
+    Forget {
+        /// The copy.
+        copy: Saved
+    },
     /// Let one use something, or not any more.
     Connect {
         /// Its name.
@@ -103,6 +113,7 @@ impl Order {
     pub fn name(&self) -> &str {
         match self {
             Self::File { file, .. } => &file.name,
+            Self::Restore { copy } | Self::Forget { copy } => &copy.name,
             Self::Install { name, .. }
             | Self::Update { name, .. }
             | Self::Remove { name, .. }
@@ -139,9 +150,11 @@ impl Order {
             | Self::Revert { agreed, .. } => {
                 confinement == Confinement::Strict || *agreed == confinement
             }
-            Self::Remove { .. } | Self::Hold { .. } | Self::Connect { .. } => {
-                true
-            }
+            Self::Remove { .. }
+            | Self::Hold { .. }
+            | Self::Restore { .. }
+            | Self::Forget { .. }
+            | Self::Connect { .. } => true
         }
     }
 
@@ -164,6 +177,13 @@ impl Order {
                     .map(ToString::to_string)
                     .chain([file.path.to_string_lossy().into_owned()])
                     .collect();
+            }
+            Self::Restore { copy } | Self::Forget { copy } => {
+                return vec![
+                    self.does_to_copy().to_string(),
+                    copy.set.to_string(),
+                    copy.name.clone(),
+                ];
             }
             Self::Install { agreed, .. } => ("install", option(*agreed)),
             Self::Update { agreed, .. } | Self::Switch { agreed, .. } => {
@@ -193,6 +213,15 @@ impl Order {
             .collect()
     }
 
+    /// What snapd calls it when something is done to a copy.
+    fn does_to_copy(&self) -> &'static str {
+        if matches!(self, Self::Restore { .. }) {
+            "restore"
+        } else {
+            "forget"
+        }
+    }
+
     /// The command that does the same in a terminal.
     #[must_use]
     pub fn command_line(&self) -> String {
@@ -216,6 +245,9 @@ impl Order {
             .then(|| "/v2/interfaces".to_string()),
             Self::Switch { channel, .. } if !is_channel(channel) => None,
             Self::Revert { to, .. } if !is_revision(&to.revision) => None,
+            Self::Restore { .. } | Self::Forget { .. } => {
+                Some("/v2/snapshots".to_string())
+            }
             _ => Some(format!("/v2/snaps/{}", self.name()))
         }
     }
@@ -241,6 +273,14 @@ impl Order {
                 });
             }
             Self::Hold { .. } => return json!({"action": "unhold"}),
+            Self::Restore { copy } | Self::Forget { copy } => {
+                return json!({
+                    "action": self.does_to_copy(),
+                    "set": copy.set,
+                    // Others can be in the same set.
+                    "snaps": [copy.name]
+                });
+            }
             Self::Install { agreed, .. } => ("install", agreed),
             // It is sent as a form, with the file. snapd refuses one that
             // has another name inside.
@@ -292,6 +332,10 @@ impl Order {
             }
             Self::Hold { on: true, .. } => format!("Holding {title}"),
             Self::Hold { .. } => format!("Letting go of {title}"),
+            Self::Restore { .. } => {
+                format!("Restoring the copy of {title}")
+            }
+            Self::Forget { .. } => format!("Deleting the copy of {title}"),
             Self::Connect { link, on: true, .. } => {
                 format!("Allowing {title}: {}", link.title())
             }
@@ -319,6 +363,11 @@ impl Order {
                 "Snap took back what it had done. You have the version from \
                  before."
             }
+            Self::Restore { .. } => {
+                "Snap took back what it had done. The settings and files are \
+                 as they were before."
+            }
+            Self::Forget { .. } => "The copy was not deleted.",
             Self::Remove { .. } => {
                 "Snap took back what it had done. It is still installed, with \
                  its settings and files."
@@ -465,11 +514,14 @@ fn far(doings: &Doings, order: &Order) -> Far {
         Some(down) => (down * 7 + rest * 3) / 100,
         None => rest / 10
     };
-    let is_final = matches!(order, Order::Remove { .. })
-        && doings
+    let is_final = match order {
+        Order::Forget { .. } => true,
+        Order::Remove { .. } => doings
             .tasks
             .iter()
-            .any(|task| FINAL.contains(&task.kind.as_str()) && task.is_begun());
+            .any(|task| FINAL.contains(&task.kind.as_str()) && task.is_begun()),
+        _ => false
+    };
     Far {
         phase: if down.is_some_and(|down| down < 1000) {
             Phase::Download

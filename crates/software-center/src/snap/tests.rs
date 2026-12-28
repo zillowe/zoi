@@ -1269,3 +1269,63 @@ fn a_file_takes_an_agreement_of_its_own() {
     assert!(!order.allows(Confinement::Classic));
     assert!(!order.allows(Confinement::Strict));
 }
+
+#[test]
+fn saved_copies_are_listed_the_newest_first() {
+    let snapd = Snapd::new(snapd::well);
+    let saved = snapd.place().read().saved.expect("a list");
+    let listed: Vec<_> = saved
+        .iter()
+        .map(|one| (one.set, one.name.as_str(), one.removed, one.broken))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (3, "paint-pot", true, false),
+            (2, "tune-box", false, false),
+            (1, "tune-box", false, true)
+        ]
+    );
+    let first = saved.first().expect("a copy");
+    assert_eq!(first.size, 12_400_000);
+    let made = first.made.map(|made| made.to_string());
+    assert_eq!(made.as_deref(), Some("2025-03-03T09:00:00.5Z"));
+    // Without them all else is there.
+    let snapd = Snapd::new(|path| match path {
+        "/v2/snapshots" => Reply::Problem("", "cannot open"),
+        path => snapd::well(path)
+    });
+    let known = snapd.place().read();
+    assert_eq!(known.saved, None);
+    assert_eq!((known.snaps.len(), known.unread), (2, None));
+}
+
+#[test]
+fn a_copy_is_restored_or_deleted() {
+    let saved = saved::saved(snapd::copies()).expect("a list");
+    let copy = saved.first().expect("a copy").clone();
+    let done = || snapd::change("Done", "", &[]);
+    for (order, does) in [
+        (Order::Restore { copy: copy.clone() }, "restore"),
+        (Order::Forget { copy }, "forget")
+    ] {
+        let working = snapd::change("Doing", "", &[(does, "Doing", 0, 1)]);
+        let snapd = Snapd::new(snapd::changing(vec![working, done()]));
+        let (result, said) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_ok(), "{result:?}");
+        // Only one of its set, in which there can be others.
+        let body = json!({"action": does, "set": 3, "snaps": ["paint-pot"]});
+        assert_eq!(told_to(&snapd), ("/v2/snapshots".to_string(), body));
+        assert_eq!(order.command_line(), format!("snap {does} 3 paint-pot"));
+        let can_stop = if does == "restore" {
+            Cancel::Now
+        } else {
+            Cancel::No
+        };
+        let cancels: Vec<Cancel> = phases(&said)
+            .into_iter()
+            .map(|(_, _, cancel)| cancel)
+            .collect();
+        assert_eq!(cancels, [can_stop]);
+    }
+}

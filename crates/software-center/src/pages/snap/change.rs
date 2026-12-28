@@ -220,6 +220,8 @@ impl SoftwareCenter {
             }
             Order::Remove { .. }
             | Order::Hold { .. }
+            | Order::Restore { .. }
+            | Order::Forget { .. }
             | Order::Connect { .. } => Some(Confinement::Strict)
         }
     }
@@ -356,10 +358,26 @@ impl SoftwareCenter {
             Order::Switch { .. } => self.render_snap_switch(order, cx),
             Order::Revert { .. } => self.render_snap_revert(order, cx),
             // They are done at once: they are taken back as easily.
-            // The one about a file has no entry in the catalogue.
-            Order::File { .. } | Order::Hold { .. } | Order::Connect { .. } => {
-                None
-            }
+            // The others need not have an entry in the catalogue.
+            Order::File { .. }
+            | Order::Restore { .. }
+            | Order::Forget { .. }
+            | Order::Hold { .. }
+            | Order::Connect { .. } => None
+        }
+    }
+
+    /// The question whether snapd is to do `order`, which is about something
+    /// that need not be in the catalogue.
+    pub(in crate::pages) fn render_snap_alone(
+        &self,
+        order: &Order,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        if matches!(order, Order::File { .. }) {
+            self.render_snap_file(order, cx)
+        } else {
+            self.render_saved_question(order, cx)
         }
     }
 
@@ -638,8 +656,9 @@ impl SoftwareCenter {
                         .child(
                             text(
                                 "Otherwise Snap keeps one for some time, \
-                                 usually 31 days. In a terminal, snap saved \
-                                 lists it, and snap restore brings it back.",
+                                 usually 31 days. It is listed under Snap in \
+                                 Sources, and can be restored once the snap \
+                                 is installed again.",
                                 13.5,
                                 theme::muted_foreground()
                             )

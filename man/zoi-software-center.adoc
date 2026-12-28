@@ -205,9 +205,13 @@ the window is closed. When another program or *snapd* itself is changing the
 same snap, the window says so and tries nothing by itself.
 
 Removing a snap also deletes its settings and files, of everybody who uses the
-computer. *snapd* saves a copy of those first and usually keeps it for 31 days;
-*snap saved* lists the copies and *snap restore* brings one back. *Do not keep a
-copy of those files* removes the snap without one (*snap remove --purge*).
+computer. *snapd* saves a copy of those first and usually keeps it for 31 days.
+*Do not keep a copy of those files* removes the snap without one (*snap remove
+--purge*). *Saved copies* under Snap in Sources, and on the *Manage* page of a
+snap, lists the copies there are (*snap saved*). *Restore* puts one in the place
+of the settings and files of now, for everybody, and *Delete* deletes it for good
+(*snap forget*). Only an installed snap can have its copy restored: install it
+again first, then restore.
 
 Since Zoi 1.43.0 *Manage* on the page of an installed snap leads to a page about
 looking after it. All changes there are for everyone. *Hold* has the snap stay at

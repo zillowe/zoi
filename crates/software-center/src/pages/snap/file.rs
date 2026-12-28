@@ -135,7 +135,7 @@ impl SoftwareCenter {
 
     /// The question whether to install the snap in the file that `order` is
     /// about.
-    pub(in crate::pages) fn render_snap_file(
+    pub(super) fn render_snap_file(
         &self,
         order: &Order,
         cx: &mut Context<Self>

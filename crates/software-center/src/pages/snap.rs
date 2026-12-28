@@ -5,6 +5,7 @@
 mod care;
 mod change;
 mod file;
+mod saved;
 mod versions;
 
 use std::collections::HashMap;
@@ -884,6 +885,10 @@ impl SoftwareCenter {
                 ),
                 Self::snap_file_row(cx),
             ]))
+            .children(
+                self.render_saved(None, cx)
+                    .map(|saved| div().mt(px(12.)).child(saved))
+            )
             .into_any_element()
     }
 }

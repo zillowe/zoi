@@ -892,3 +892,47 @@ fn a_file_without_a_snap_says_so(cx: &mut TestAppContext) {
             if failure.title == "This cannot be opened"
     )));
 }
+
+/// Goes to the end of the page.
+fn to_end(opened: &Opened, cx: &mut TestAppContext) {
+    opened.update(cx, |c, _, cx| {
+        c.scroll.scroll_to_bottom();
+        cx.notify();
+    });
+}
+
+#[gpui_kit::test]
+fn copies_are_restored_and_deleted(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "tune-box");
+    to_end(&opened, cx);
+    // Only those of this snap are here, and a damaged one is not restored.
+    assert!(!is_there(&opened, cx, "saved-delete-3-paint-pot"));
+    assert!(is_there(&opened, cx, "saved-delete-1-tune-box"));
+    assert!(!is_there(&opened, cx, "saved-restore-1-tune-box"));
+    opened.click(cx, "saved-restore-2-tune-box");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    assert!(matches!(
+        order_in(actions.first()),
+        Some(Order::Restore { copy }) if copy.set == 2
+    ));
+
+    // All of them are in Sources. One that is not installed is only deleted.
+    opened.update(cx, |c, window, cx| {
+        c.finish(Ok(Vec::new()), cx);
+        c.go_top(View::Sources(sources::Tab::Snap), window, cx);
+    });
+    to_end(&opened, cx);
+    assert!(is_there(&opened, cx, "saved-restore-2-tune-box"));
+    assert!(!is_there(&opened, cx, "saved-restore-3-paint-pot"));
+    opened.click(cx, "saved-delete-3-paint-pot");
+    opened.click(cx, "confirm");
+    let actions = opened.actions(cx);
+    assert!(matches!(
+        order_in(actions.first()),
+        Some(Order::Forget { copy }) if copy.name == "paint-pot"
+    ));
+}

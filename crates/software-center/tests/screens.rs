@@ -1472,6 +1472,29 @@ fn run_snap(shots: &mut Shots) {
             snapd::offer(c, &snapd::in_channels());
         });
     }
+    for (name, restores) in
+        [("02z-snap-restore", true), ("02z-snap-forget", false)]
+    {
+        shots.shot(name, wide, move |c, window, cx| {
+            let known = snapd::known(Sandbox::Nearly);
+            let copy = known.saved.iter().flatten().nth(1).cloned();
+            c.learn_snaps(known);
+            if let Some(copy) = copy {
+                let order = if restores {
+                    Order::Restore { copy }
+                } else {
+                    Order::Forget { copy }
+                };
+                ask(c, window, cx, "snap:tune-box", order);
+            }
+        });
+    }
+    shots.shot("02z-snap-care-end", wide, |c, _, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Nearly));
+        c.snaps.care = Some(("tune-box".to_string(), snapd::care("tune-box")));
+        c.go(View::Snap("tune-box".to_string()), cx);
+        c.scroll.scroll_to_bottom();
+    });
     for (name, sandbox, snap, title, confinement) in [
         (
             "02z-snap-file",

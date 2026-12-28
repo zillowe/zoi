@@ -16,7 +16,7 @@ use crate::model::Launch;
 use crate::pages::snap::Search;
 use crate::snap::{
     Care, Confinement, Found, Known, Newer, Packed, Place, Sandbox, Snap,
-    System, Trouble, answers, file, rights
+    System, Trouble, answers, file, rights, saved
 };
 
 /// How it answers a question.
@@ -196,8 +196,39 @@ pub fn known(sandbox: Sandbox) -> Known {
             sandbox
         }),
         snaps,
+        saved: saved::saved(copies()).ok(),
         ..Known::default()
     }
+}
+
+/// The copies of settings and files: two of the player, one of them damaged,
+/// and one of an application that was removed.
+#[must_use]
+pub fn copies() -> Value {
+    let copy = |set: u64, name: &str, version: &str, more: Value| {
+        let mut copy = json!({
+            "set": set, "snap": name, "version": version, "revision": "1",
+            "time": format!("2025-03-0{set}T10:00:00.5+01:00"),
+            "summary": "", "sha3-384": {}, "size": 12_400_000
+        });
+        if let (Some(copy), Value::Object(more)) = (copy.as_object_mut(), more)
+        {
+            copy.extend(more);
+        }
+        copy
+    };
+    json!([
+        {"id": 1, "snapshots": [
+            copy(1, "tune-box", "3.9", json!({"broken": "invalid"})),
+            copy(1, "--all", "1", json!({})),
+            "nonsense"
+        ]},
+        {"id": 2, "snapshots": [copy(2, "tune-box", "4.1", json!({}))]},
+        {"id": 3, "snapshots": [
+            copy(3, "paint-pot", "2.0", json!({"auto": true}))
+        ]},
+        {"id": 4, "snapshots": null}
+    ])
 }
 
 /// The same, with the player held at its version.
@@ -433,6 +464,7 @@ pub fn well(path: &str) -> Reply {
     Reply::Result(match path {
         "/v2/system-info" => system("2.78", false),
         "/v2/snaps" => installed(),
+        "/v2/snapshots" => copies(),
         "/v2/find?name=tune-box" => json!([in_channels()]),
         "/v2/changes?select=in-progress" => json!([]),
         "/v2/connections?select=all" => connections(),
