@@ -1,5 +1,5 @@
 //! The page about looking after one installed snap: its version, and what it
-//! may use, and the copies of its settings and files.
+//! may use, its services, and the copies of its settings and files.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -71,7 +71,7 @@ impl SoftwareCenter {
         let name = snap.name.clone();
         setting(
             "Look after the snap",
-            "What it may use, its version and its updates.",
+            "Its version, its updates and what it may use.",
             button("snap-care", "Manage", Look::Open)
                 .aria_label("Look after the snap")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -128,6 +128,7 @@ impl SoftwareCenter {
             Some(self.render_snap_version(snap, &care.before, cx)),
             self.render_snap_channels(snap, cx),
             Some(self.render_snap_rights(snap, &care.rights, cx)),
+            self.render_snap_services(snap, &care.services, cx),
             self.render_saved(Some(&snap.name), cx)
         ]
         .into_iter()
@@ -137,7 +138,7 @@ impl SoftwareCenter {
 
     /// What there is instead of a part of the page which could not be read,
     /// for this reason.
-    fn render_uncared(
+    pub(super) fn render_uncared(
         id: &'static str,
         why: &Trouble,
         cx: &mut Context<Self>

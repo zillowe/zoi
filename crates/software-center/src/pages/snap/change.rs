@@ -222,6 +222,9 @@ impl SoftwareCenter {
             | Order::Hold { .. }
             | Order::Restore { .. }
             | Order::Forget { .. }
+            | Order::Serve { .. }
+            | Order::Times(_)
+            | Order::Pause { .. }
             | Order::Connect { .. } => Some(Confinement::Strict)
         }
     }
@@ -363,6 +366,9 @@ impl SoftwareCenter {
             | Order::Restore { .. }
             | Order::Forget { .. }
             | Order::Hold { .. }
+            | Order::Serve { .. }
+            | Order::Times(_)
+            | Order::Pause { .. }
             | Order::Connect { .. } => None
         }
     }
@@ -416,6 +422,14 @@ impl SoftwareCenter {
         )
     }
 
+    /// What there is to say of the updates of a snap.
+    pub(super) fn snap_updates(&self) -> String {
+        self.snaps
+            .system()
+            .map(|system| system.times.of_one())
+            .unwrap_or_default()
+    }
+
     /// What there is to know of `snap` before it is installed.
     fn render_offered(&self, snap: &Snap) -> Vec<AnyElement> {
         let words = self
@@ -452,7 +466,7 @@ impl SoftwareCenter {
             ),
             (
                 IconName::RefreshCw,
-                "Snap updates it by itself, several times a day".to_string()
+                self.snap_updates().trim_end_matches('.').to_string()
             )
         ] {
             parts.push(told(name, false, says).into_any_element());

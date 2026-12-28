@@ -1566,6 +1566,11 @@ fn run_snap(shots: &mut Shots) {
             }
         )
     ];
+    shots.shot("09q-sources-snap-end", wide, |c, window, cx| {
+        c.learn_snaps(snapd::known(Sandbox::Nearly));
+        c.go_top(View::Sources(sources::Tab::Snap), window, cx);
+        c.scroll.scroll_to_bottom();
+    });
     for (name, known) in states {
         shots.shot(name, wide, move |c, window, cx| {
             c.learn_snaps(known.clone());

@@ -233,6 +233,17 @@ switch. A classic or devmode snap has no such list, as it can do everything the
 user can. Where the sandbox is worth little, most of what is turned off is still
 possible, and the window says so.
 
+*Services* on the same page lists the programs of a snap that run in the
+background. The switch turns one on or off, also after a restart of the computer
+(*snap start --enable* and *snap stop --disable*), and *Restart* restarts it.
+
+*When Snap updates* under Snap in Sources sets how often *snapd* updates all snaps
+by itself: several times a day, which is its own choice, between 19:00 and 23:00
+every day, on Saturdays, or on the first Saturday of a month (*refresh.timer* of
+*snap set system*). Other times that were set elsewhere are shown, and stay until
+one of these is chosen. *Pause all updates* has it update nothing by itself
+(*snap refresh --hold*); updates can still be installed in Updates.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.
@@ -254,8 +265,7 @@ it is installed, and one that brings a new runtime, or goes by another name now,
 still needs the network then.
 
 Since Zoi 1.43.0 Updates also lists newer versions of the installed snaps, but
-not of those that are held. *snapd* installs them by itself several times a day,
-too. A snap that is running is not updated: the window says to close it. One
+not of those that are held. *snapd* installs them by itself, too. A snap that is running is not updated: the window says to close it. One
 whose new version has no sandbox any more, or is meant for testing, is asked
 about, with the same tick as before it is installed. Snaps cannot be downloaded
 to be installed later, and what *snapd* did is not in History. What other snaps

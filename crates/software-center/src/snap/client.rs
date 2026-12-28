@@ -7,8 +7,8 @@ use std::io::{self, Read as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use reqwest::Url;
 use reqwest::blocking::{Body, Client, Response};
+use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -298,6 +298,8 @@ pub(super) enum Sending {
     Nothing,
     /// What it is to do.
     Json(String),
+    /// Settings to change.
+    Settings(String),
     /// A form with a file.
     Parcel {
         /// What stands between its parts.
@@ -328,11 +330,15 @@ fn ask(
     }
     let response = connection(socket)
         .and_then(|client| {
+            let method = match sending {
+                Sending::Settings(_) => Method::PUT,
+                _ => Method::POST
+            };
             let (kind, body) = match sending {
                 Sending::Nothing => {
                     return client.get(url).timeout(patience).send();
                 }
-                Sending::Json(body) => {
+                Sending::Json(body) | Sending::Settings(body) => {
                     ("application/json".to_string(), Body::from(body))
                 }
                 Sending::Parcel {
@@ -345,7 +351,7 @@ fn ask(
                 )
             };
             client
-                .post(url)
+                .request(method, url)
                 // The desktop asks for the password.
                 .header("X-Allow-Interaction", "true")
                 .header("Content-Type", kind)

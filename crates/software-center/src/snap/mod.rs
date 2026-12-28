@@ -15,6 +15,8 @@ pub mod file;
 pub mod rights;
 pub mod sandbox;
 pub mod saved;
+pub mod services;
+pub mod times;
 
 use std::collections::HashMap;
 use std::fs;
@@ -31,6 +33,8 @@ pub use self::file::Packed;
 pub use self::rights::{Link, Right};
 pub use self::sandbox::Sandbox;
 pub use self::saved::Saved;
+pub use self::services::{Does, Service};
+pub use self::times::{Often, Times};
 use crate::launch::is_ready;
 use crate::model::{Kind, Launch, Software};
 use crate::same::{Names, pairs};
@@ -40,6 +44,9 @@ pub const SUPPORTED: bool = cfg!(target_os = "linux");
 
 /// What an entry that only the Snap Store has starts its source with.
 pub const PREFIX: &str = "snap:";
+
+/// What snapd calls itself where its settings are.
+pub const SYSTEM: &str = "system";
 
 /// The oldest snapd that can be used: it was the first to tell the
 /// categories.
@@ -125,7 +132,9 @@ pub struct System {
     /// Its version.
     pub version: String,
     /// What the sandbox is worth here.
-    pub sandbox: Sandbox
+    pub sandbox: Sandbox,
+    /// When it updates the snaps.
+    pub times: Times
 }
 
 /// Whether there is a snapd.
@@ -278,7 +287,13 @@ impl Place {
             &about.sandbox_features.unwrap_or_default(),
             self.rules.is_file()
         );
-        Ok((System { version, sandbox }, mounts))
+        let times = about.refresh.as_ref().map(Times::of).unwrap_or_default();
+        let system = System {
+            version,
+            sandbox,
+            times
+        };
+        Ok((system, mounts))
     }
 
     /// Asks the store.

@@ -6,6 +6,7 @@ mod care;
 mod change;
 mod file;
 mod saved;
+mod times;
 mod versions;
 
 use std::collections::HashMap;
@@ -840,13 +841,8 @@ impl SoftwareCenter {
                 format!("The installed snaps could not be read. {why}")
             }
             (None, 0) => "No snap is installed.".to_string(),
-            (None, 1) => "1 snap is installed. Snap updates it by itself, \
-                          several times a day."
-                .to_string(),
-            (None, n) => format!(
-                "{n} snaps are installed. Snap updates them by itself, \
-                 several times a day."
-            )
+            (None, 1) => "1 snap is installed.".to_string(),
+            (None, n) => format!("{n} snaps are installed.")
         };
         let searches = Checkbox::new("snap-search")
             .aria_label("Search the Snap Store too")
@@ -885,6 +881,7 @@ impl SoftwareCenter {
                 ),
                 Self::snap_file_row(cx),
             ]))
+            .child(self.render_times(&system.times, cx))
             .children(
                 self.render_saved(None, cx)
                     .map(|saved| div().mt(px(12.)).child(saved))

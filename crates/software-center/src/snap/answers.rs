@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::times;
 use crate::appstream::escape;
 use crate::model::{Category, Launch, Picture, Shot};
 use crate::process::plain;
@@ -410,7 +411,7 @@ fn icon_in(mounts: &Path, name: &str) -> Option<Picture> {
 
 /// Whether `time` (`2027-01-01T10:00:00Z`) is not over yet: a hold stays
 /// listed after it ended.
-fn is_to_come(time: &str) -> bool {
+pub(super) fn is_to_come(time: &str) -> bool {
     time.parse::<Timestamp>()
         .is_ok_and(|time| time > Timestamp::now())
 }
@@ -573,7 +574,9 @@ pub(super) struct About {
     /// What each part of the sandbox can do.
     pub(super) sandbox_features: Option<BTreeMap<String, Vec<String>>>,
     /// Where things are.
-    pub(super) locations: Option<Locations>
+    pub(super) locations: Option<Locations>,
+    /// When it updates the snaps.
+    pub(super) refresh: Option<times::Told>
 }
 
 /// Where snapd puts things.

@@ -885,7 +885,9 @@ fn what_a_snap_may_use_is_told_in_words() {
     let old = snapd.place().care("old-tool").rights.expect("the rights");
     assert_eq!(old.len(), 1);
     let mut asked = snapd.asked();
-    asked.retain(|path| !path.starts_with("/v2/snaps"));
+    asked.retain(|path| {
+        !path.starts_with("/v2/snaps") && !path.starts_with("/v2/apps")
+    });
     assert_eq!(
         asked,
         [
@@ -926,7 +928,8 @@ fn rights_that_cannot_be_read_say_why() {
 fn told_to(snapd: &Snapd) -> (String, Value) {
     let asked = snapd.asked();
     let first = asked.iter().find_map(|one| {
-        let mut parts = one.strip_prefix("POST ")?.splitn(2, ' ');
+        let does = one.strip_prefix("POST ").or(one.strip_prefix("PUT "));
+        let mut parts = does?.splitn(2, ' ');
         Some((parts.next()?.to_string(), parts.next()?.to_string()))
     });
     let (path, body) = first.expect("something to do");
@@ -1328,4 +1331,136 @@ fn a_copy_is_restored_or_deleted() {
             .collect();
         assert_eq!(cancels, [can_stop]);
     }
+}
+
+/// The times that are read of `refresh`.
+fn times(refresh: &Value) -> Times {
+    let refresh = refresh.clone();
+    let snapd = Snapd::new(move |path| {
+        let mut told = snapd::system("2.78", false);
+        if path != "/v2/system-info" {
+            return snapd::well(path);
+        }
+        let fields = told.as_object_mut().expect("fields");
+        fields.insert("refresh".to_string(), refresh.clone());
+        Reply::Result(told)
+    });
+    let found = snapd.place().read().found;
+    found.ready().expect("snapd").times.clone()
+}
+
+#[test]
+fn the_times_of_updates_are_told() {
+    let often = |refresh| times(&refresh).often().ok();
+    let usual = json!({"timer": "00:00~24:00/4", "last": "", "next": ""});
+    assert_eq!(often(usual), Some(Often::Usual));
+    assert_eq!(often(Value::Null), Some(Often::Usual));
+    for one in Often::ALL {
+        let timer = one.timer().unwrap_or("00:00~24:00/4");
+        assert_eq!(often(json!({"timer": timer})), Some(one));
+    }
+    let other = times(&json!({"schedule": "9:00-11:00"}));
+    assert_eq!(other.often(), Err("9:00-11:00"));
+    assert!(other.of_one().contains("at the times that were set"));
+    let far = "2318-04-10T00:00:00Z";
+    let held = times(&json!({"timer": "sat", "hold": far, "next": far}));
+    assert!(held.paused && held.next.is_some());
+    assert_eq!(held.often(), Ok(Often::Week));
+    assert!(held.of_one().contains("paused"));
+    // It ended.
+    assert!(!times(&json!({"hold": "2020-01-01T00:00:00Z"})).paused);
+}
+
+#[test]
+fn the_services_of_a_snap_are_told() {
+    let told = |name| {
+        let snapd = Snapd::new(snapd::well);
+        snapd.place().care(name).services.expect("a list")
+    };
+    let states: Vec<_> = told("tune-box")
+        .iter()
+        .map(|one| (one.name.clone(), one.mine, one.on, one.runs, one.waits))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("server".to_string(), false, true, true, false),
+            ("finder".to_string(), false, true, false, true),
+            ("tray".to_string(), true, false, false, false)
+        ]
+    );
+    assert_eq!(told("krita"), [] as [Service; 0]);
+}
+
+#[test]
+fn services_and_times_are_changed() {
+    let serve = |service: &str, mine, does| Order::Serve {
+        name: "tune-box".to_string(),
+        service: service.to_string(),
+        mine,
+        does
+    };
+    for (order, path, body, command) in [
+        (
+            serve("server", false, Does::Stop),
+            "/v2/apps",
+            json!({"action": "stop", "names": ["tune-box.server"],
+                   "scope": ["system"], "disable": true}),
+            "snap stop --disable tune-box.server"
+        ),
+        (
+            serve("tray", true, Does::Start),
+            "/v2/apps",
+            json!({"action": "start", "names": ["tune-box.tray"],
+                   "scope": ["user"], "users": "self", "enable": true}),
+            "snap start --enable --user tune-box.tray"
+        ),
+        (
+            serve("server", false, Does::Restart),
+            "/v2/apps",
+            json!({"action": "restart", "names": ["tune-box.server"],
+                   "scope": ["system"]}),
+            "snap restart tune-box.server"
+        ),
+        (
+            Order::Times(Often::Month),
+            "/v2/snaps/system/conf",
+            json!({"refresh.timer": "sat1"}),
+            "snap set system refresh.timer=sat1"
+        ),
+        (
+            Order::Times(Often::Usual),
+            "/v2/snaps/system/conf",
+            json!({"refresh.timer": null}),
+            "snap unset system refresh.timer"
+        ),
+        (
+            Order::Pause { on: true },
+            "/v2/snaps",
+            json!({"action": "hold", "time": "forever",
+                   "hold-level": "auto-refresh"}),
+            "snap refresh --hold"
+        ),
+        (
+            Order::Pause { on: false },
+            "/v2/snaps",
+            json!({"action": "unhold"}),
+            "snap refresh --unhold"
+        )
+    ] {
+        let done = snapd::change("Done", "", &[]);
+        let snapd = Snapd::new(snapd::changing(vec![done]));
+        let (result, _) = carried_out(&snapd, &order, &Stopper::default());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(told_to(&snapd), (path.to_string(), body));
+        // Settings are changed, all else is told to be done.
+        let first = snapd.asked().first().cloned().unwrap_or_default();
+        let puts = matches!(order, Order::Times(_));
+        assert_eq!(first.starts_with("PUT "), puts, "{first}");
+        assert_eq!(order.command_line(), command);
+    }
+    let snapd = Snapd::new(snapd::well);
+    let odd = serve("a.b", false, Does::Stop);
+    assert_eq!(not_taken(&snapd, &odd), Some(Trouble::NotFound));
+    assert_eq!(snapd.asked(), [] as [String; 0]);
 }

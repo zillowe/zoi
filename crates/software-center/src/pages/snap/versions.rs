@@ -107,12 +107,13 @@ impl SoftwareCenter {
             let says = if snap.is_held() {
                 "You hold it at this version. It gets no updates, also none \
                  that fix security problems."
+                    .to_string()
             } else {
-                "Snap updates it by itself, several times a day."
+                self.snap_updates()
             };
             rows.push(setting(
                 "Updates",
-                says,
+                &says,
                 self.hold_snap(snap, cx).into_any_element()
             ));
         }

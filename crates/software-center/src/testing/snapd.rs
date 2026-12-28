@@ -16,7 +16,7 @@ use crate::model::Launch;
 use crate::pages::snap::Search;
 use crate::snap::{
     Care, Confinement, Found, Known, Newer, Packed, Place, Sandbox, Snap,
-    System, Trouble, answers, file, rights, saved
+    System, Times, Trouble, answers, file, rights, saved, services
 };
 
 /// How it answers a question.
@@ -87,7 +87,12 @@ pub fn system(version: &str, apparmor: bool) -> Value {
             "snap-bin-dir": "/nonexistent/snap/bin"
         },
         "confinement": "partial",
-        "sandbox-features": parts
+        "sandbox-features": parts,
+        "refresh": {
+            "timer": "00:00~24:00/4",
+            "last": "2025-03-03T09:12:00+01:00",
+            "next": "2318-04-10T14:20:00+02:00"
+        }
     })
 }
 
@@ -193,7 +198,8 @@ pub fn known(sandbox: Sandbox) -> Known {
     Known {
         found: Found::Ready(System {
             version: "2.78".to_string(),
-            sandbox
+            sandbox,
+            times: Times::default()
         }),
         snaps,
         saved: saved::saved(copies()).ok(),
@@ -361,8 +367,30 @@ pub fn care(name: &str) -> Care {
     Care {
         before: answers::before(kept(), name).map_err(|_| Trouble::Nonsense),
         rights: rights::rights(connections(), &says, name)
+            .map_err(|_| Trouble::Nonsense),
+        services: services::services(running(), name)
             .map_err(|_| Trouble::Nonsense)
     }
+}
+
+/// The services there are: the player has one that runs, one that waits, and
+/// one of the user's own that is turned off.
+#[must_use]
+pub fn running() -> Value {
+    json!([
+        {"snap": "tune-box", "name": "server", "daemon": "simple",
+         "daemon-scope": "system", "enabled": true, "active": true},
+        {"snap": "tune-box", "name": "finder", "daemon": "simple",
+         "daemon-scope": "system", "activators": [
+             {"name": "finder", "type": "socket", "active": true,
+              "enabled": true}
+         ]},
+        {"snap": "tune-box", "name": "tray", "daemon": "simple",
+         "daemon-scope": "user"},
+        {"snap": "tune-box", "name": "tune-box"},
+        {"snap": "tune-box", "name": "a b", "daemon": "simple"},
+        {"snap": "old-tool", "name": "old", "daemon": "forking"}
+    ])
 }
 
 /// The newer versions of what is installed: the player's, and one of the tool
@@ -446,7 +474,8 @@ pub fn change(
 pub fn changing(steps: Vec<Value>) -> impl Fn(&str) -> Reply + Send + Sync {
     let at = AtomicUsize::new(0);
     move |path| {
-        if path.starts_with("POST ") && !path.contains("/v2/changes/") {
+        let does = path.starts_with("POST ") || path.starts_with("PUT ");
+        if does && !path.contains("/v2/changes/") {
             return Reply::Change("7");
         }
         if path != "/v2/changes/7" {
@@ -465,6 +494,7 @@ pub fn well(path: &str) -> Reply {
         "/v2/system-info" => system("2.78", false),
         "/v2/snaps" => installed(),
         "/v2/snapshots" => copies(),
+        "/v2/apps?select=service" => running(),
         "/v2/find?name=tune-box" => json!([in_channels()]),
         "/v2/changes?select=in-progress" => json!([]),
         "/v2/connections?select=all" => connections(),
@@ -560,8 +590,8 @@ fn answer(stream: &mut UnixStream, reply: Reply) {
     }
 }
 
-/// Reads a question; its path. What it is to do has `POST` before that and
-/// the body after it, or `SILENT` where nobody may be asked for a password.
+/// Reads a question; its path. What it is to do has `POST` or `PUT` before that
+/// and the body after it, or `SILENT` where nobody may be asked for a password.
 /// The body is left where it is unless it `listens`.
 fn question(stream: &UnixStream, listens: bool) -> Option<String> {
     let mut reader = BufReader::new(stream);
@@ -581,7 +611,8 @@ fn question(stream: &UnixStream, listens: bool) -> Option<String> {
         }
         may_ask |= line == "x-allow-interaction: true";
     }
-    if !first.starts_with("POST ") {
+    let method = first.split(' ').next()?;
+    if method == "GET" {
         return Some(path);
     }
     if !listens {
@@ -589,7 +620,7 @@ fn question(stream: &UnixStream, listens: bool) -> Option<String> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    let does = if may_ask { "POST" } else { "SILENT" };
+    let does = if may_ask { method } else { "SILENT" };
     Some(format!("{does} {path} {}", String::from_utf8(body).ok()?))
 }
 

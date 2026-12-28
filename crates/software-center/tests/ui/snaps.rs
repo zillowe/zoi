@@ -13,12 +13,12 @@ use zoi_software_center::pages::snap::PAUSE;
 use zoi_software_center::pages::sources;
 use zoi_software_center::process::Said;
 use zoi_software_center::snap::{
-    Confinement, Found, Known, Link, Order, Sandbox, Trouble
+    Confinement, Does, Found, Known, Link, Often, Order, Sandbox, Trouble
 };
 use zoi_software_center::testing;
 use zoi_software_center::testing::snapd::{self, Reply, Snapd};
 
-use super::{Opened, open, source};
+use super::{Opened, open, source, tab};
 
 /// Whether `id` is there.
 fn is_there(
@@ -935,4 +935,58 @@ fn copies_are_restored_and_deleted(cx: &mut TestAppContext) {
         order_in(actions.first()),
         Some(Order::Forget { copy }) if copy.name == "paint-pot"
     ));
+}
+
+#[gpui_kit::test]
+fn services_are_turned_off_and_restarted(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let snapd = Snapd::new(snapd::well);
+    look_after(&opened, cx, &snapd, "tune-box");
+    let serve = |service: &str, mine, does| {
+        Action::Snap(Order::Serve {
+            name: "tune-box".to_string(),
+            service: service.to_string(),
+            mine,
+            does
+        })
+    };
+    to_end(&opened, cx);
+    // Only what runs is restarted.
+    assert!(!is_there(&opened, cx, "service-restart-finder"));
+    for (id, action) in [
+        (
+            "service-restart-server",
+            serve("server", false, Does::Restart)
+        ),
+        ("service-server", serve("server", false, Does::Stop)),
+        ("service-tray", serve("tray", true, Does::Start))
+    ] {
+        opened.click(cx, id);
+        assert_eq!(opened.actions(cx), [action]);
+        opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+    }
+}
+
+#[gpui_kit::test]
+fn the_times_of_updates_are_chosen(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, window, cx| {
+        // Without copies, all of it is in the window at once.
+        c.learn_snaps(Known {
+            saved: Some(Vec::new()),
+            ..snapd::known(Sandbox::Little)
+        });
+        c.go_top(View::Sources(sources::Tab::Snap), window, cx);
+    });
+    to_end(&opened, cx);
+    // It is that already.
+    opened.click(cx, tab("snap-times", "0"));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, tab("snap-times", "2"));
+    let weekly = Action::Snap(Order::Times(Often::Week));
+    assert_eq!(opened.actions(cx), [weekly]);
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+    opened.click(cx, "snap-pause");
+    let pause = Action::Snap(Order::Pause { on: true });
+    assert_eq!(opened.actions(cx), [pause]);
 }

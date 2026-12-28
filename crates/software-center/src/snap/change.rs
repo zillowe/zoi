@@ -11,10 +11,11 @@ use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
 use super::answers::{self, Doings, is_channel, is_revision};
+use super::client::Sending;
 use super::rights::is_end;
 use super::{
-    Before, Confinement, Known, Link, Packed, Place, Saved, Snap, Trouble,
-    client, is_name
+    Before, Confinement, Does, Known, Link, Often, Packed, Place, SYSTEM,
+    Saved, Snap, Trouble, client, is_name
 };
 use crate::model::Update;
 use crate::process::{Cancelled, Said, Stopper};
@@ -96,6 +97,24 @@ pub enum Order {
         /// The copy.
         copy: Saved
     },
+    /// Start, stop or restart a service of one.
+    Serve {
+        /// The snap's name.
+        name: String,
+        /// The service's name in it.
+        service: String,
+        /// Whether it is the user's own, and not one for everyone.
+        mine: bool,
+        /// What is done.
+        does: Does
+    },
+    /// Choose when all of them are updated.
+    Times(Often),
+    /// Have none of them updated by itself, or all of them again.
+    Pause {
+        /// Whether that is paused.
+        on: bool
+    },
     /// Let one use something, or not any more.
     Connect {
         /// Its name.
@@ -108,18 +127,20 @@ pub enum Order {
 }
 
 impl Order {
-    /// The name of the snap.
+    /// The name of the snap, or [`SYSTEM`] when it is about all of them.
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::File { file, .. } => &file.name,
             Self::Restore { copy } | Self::Forget { copy } => &copy.name,
+            Self::Times(_) | Self::Pause { .. } => SYSTEM,
             Self::Install { name, .. }
             | Self::Update { name, .. }
             | Self::Remove { name, .. }
             | Self::Switch { name, .. }
             | Self::Revert { name, .. }
             | Self::Hold { name, .. }
+            | Self::Serve { name, .. }
             | Self::Connect { name, .. } => name
         }
     }
@@ -154,6 +175,9 @@ impl Order {
             | Self::Hold { .. }
             | Self::Restore { .. }
             | Self::Forget { .. }
+            | Self::Serve { .. }
+            | Self::Times(_)
+            | Self::Pause { .. }
             | Self::Connect { .. } => true
         }
     }
@@ -184,6 +208,33 @@ impl Order {
                     copy.set.to_string(),
                     copy.name.clone(),
                 ];
+            }
+            Self::Serve {
+                name,
+                service,
+                mine,
+                does
+            } => {
+                let user = mine.then(|| "--user".to_string());
+                return [does.name().to_string()]
+                    .into_iter()
+                    .chain(does.for_good().map(|how| format!("--{how}")))
+                    .chain(user)
+                    .chain([format!("{name}.{service}")])
+                    .collect();
+            }
+            Self::Times(often) => {
+                let set = |does: &str, what: String| {
+                    vec![does.to_string(), SYSTEM.to_string(), what]
+                };
+                return often.timer().map_or_else(
+                    || set("unset", "refresh.timer".to_string()),
+                    |timer| set("set", format!("refresh.timer={timer}"))
+                );
+            }
+            Self::Pause { on } => {
+                let option = if *on { "--hold" } else { "--unhold" };
+                return vec!["refresh".to_string(), option.to_string()];
             }
             Self::Install { agreed, .. } => ("install", option(*agreed)),
             Self::Update { agreed, .. } | Self::Switch { agreed, .. } => {
@@ -248,6 +299,11 @@ impl Order {
             Self::Restore { .. } | Self::Forget { .. } => {
                 Some("/v2/snapshots".to_string())
             }
+            Self::Serve { service, .. } => {
+                is_end(service).then(|| "/v2/apps".to_string())
+            }
+            Self::Times(_) => Some(format!("/v2/snaps/{SYSTEM}/conf")),
+            Self::Pause { .. } => Some("/v2/snaps".to_string()),
             _ => Some(format!("/v2/snaps/{}", self.name()))
         }
     }
@@ -256,6 +312,14 @@ impl Order {
     /// that is allowed here, whatever the store said before.
     fn body(&self) -> Value {
         let (action, agreed) = match self {
+            // For all, snapd only knows this for what it does by itself.
+            Self::Pause { on: true } => {
+                return json!({
+                    "action": "hold",
+                    "time": "forever",
+                    "hold-level": "auto-refresh"
+                });
+            }
             Self::Connect { name, link, on } => {
                 return json!({
                     "action": if *on { "connect" } else { "disconnect" },
@@ -272,7 +336,9 @@ impl Order {
                     "hold-level": "general"
                 });
             }
-            Self::Hold { .. } => return json!({"action": "unhold"}),
+            Self::Hold { .. } | Self::Pause { .. } => {
+                return json!({"action": "unhold"});
+            }
             Self::Restore { copy } | Self::Forget { copy } => {
                 return json!({
                     "action": self.does_to_copy(),
@@ -280,6 +346,29 @@ impl Order {
                     // Others can be in the same set.
                     "snaps": [copy.name]
                 });
+            }
+            Self::Serve {
+                name,
+                service,
+                mine,
+                does
+            } => {
+                let mut body = json!({
+                    "action": does.name(),
+                    "names": [format!("{name}.{service}")],
+                    "scope": [if *mine { "user" } else { "system" }]
+                });
+                if *mine {
+                    set(&mut body, "users", "self");
+                }
+                if let Some(how) = does.for_good() {
+                    set(&mut body, how, true);
+                }
+                return body;
+            }
+            // Without one, snapd goes back to its own.
+            Self::Times(often) => {
+                return json!({"refresh.timer": often.timer()});
             }
             Self::Install { agreed, .. } => ("install", agreed),
             // It is sent as a form, with the file. snapd refuses one that
@@ -336,6 +425,14 @@ impl Order {
                 format!("Restoring the copy of {title}")
             }
             Self::Forget { .. } => format!("Deleting the copy of {title}"),
+            Self::Serve { service, does, .. } => match does {
+                Does::Start => format!("Turning on {service} of {title}"),
+                Does::Stop => format!("Turning off {service} of {title}"),
+                Does::Restart => format!("Restarting {service} of {title}")
+            },
+            Self::Times(_) => "Changing when Snap updates".to_string(),
+            Self::Pause { on: true } => "Pausing Snap's updates".to_string(),
+            Self::Pause { .. } => "Letting Snap update again".to_string(),
             Self::Connect { link, on: true, .. } => {
                 format!("Allowing {title}: {}", link.title())
             }
@@ -368,6 +465,13 @@ impl Order {
                  as they were before."
             }
             Self::Forget { .. } => "The copy was not deleted.",
+            Self::Serve { .. } => {
+                "Snap stopped before it was done. Look whether the service \
+                 runs."
+            }
+            Self::Times(_) | Self::Pause { .. } => {
+                "Snap took back what it had done. It updates as it did before."
+            }
             Self::Remove { .. } => {
                 "Snap took back what it had done. It is still installed, with \
                  its settings and files."
@@ -585,6 +689,12 @@ impl Place {
         let removes = matches!(order, Order::Remove { .. });
         let id = match order {
             Order::File { file, .. } => self.send(file, &order.body()),
+            Order::Times(_) => client::change(
+                &self.socket,
+                &path,
+                Sending::Settings(order.body().to_string()),
+                self.typing
+            ),
             order => {
                 client::post(&self.socket, &path, &order.body(), self.typing)
             }
