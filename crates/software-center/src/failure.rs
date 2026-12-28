@@ -66,6 +66,32 @@ pub struct Around {
     pub can_be_mine: bool
 }
 
+/// What Flatpak says when a rule or the source refuses something, and that in
+/// plain words.
+const REFUSALS: [(&str, &str); 6] = [
+    (
+        "not allowed by the policy",
+        "The rules of this computer do not let you have this, for example for \
+         its age rating. Whoever looks after the computer can allow it."
+    ),
+    (
+        "needs a later flatpak version",
+        "This needs a newer Flatpak than this computer has."
+    ),
+    ("Failed to get tokens", LOGIN),
+    ("No authenticator", LOGIN),
+    ("Authorization failed", LOGIN),
+    (
+        "No such ref",
+        "Its source does not have this any more, or a list of what is allowed \
+         leaves it out."
+    )
+];
+
+/// What there is to say of a source that not everybody can use.
+const LOGIN: &str = "Its source only gives this to who is logged in, which \
+                     cannot be done in this window.";
+
 /// Something to do about a failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -186,6 +212,16 @@ impl Failure {
     /// say what it is.
     #[must_use]
     pub fn about(&self) -> Option<&'static str> {
+        let is_flatpaks = self
+            .tried
+            .as_ref()
+            .is_some_and(|tried| matches!(tried.action, Action::Flatpak(_)));
+        let refusal = REFUSALS
+            .iter()
+            .find(|(text, _)| is_flatpaks && self.error.contains(text));
+        if let Some((_, words)) = refusal {
+            return Some(words);
+        }
         Some(match self.code? {
             Code::Offline if self.was_offline() => {
                 "Not everything it takes is on this computer."
@@ -480,6 +516,26 @@ mod tests {
             }
         );
         assert_eq!(failure.steps(&Around::default()), [Step::Review]);
+        for (said, words) in [
+            (
+                "Installing app/a.b.C/x86_64/stable is not allowed by the \
+                 policy set by your administrator",
+                "age rating"
+            ),
+            (
+                "app/a.b.C/x86_64/stable needs a later flatpak version (9.0)",
+                "newer Flatpak"
+            ),
+            ("Failed to get tokens for ref: denied", "logged in"),
+            (
+                "No such ref 'app/a.b.C/x86_64/stable' in remote flathub",
+                "a list of what is allowed"
+            )
+        ] {
+            let failure = failed(action(), Code::Failed, said);
+            let about = failure.about().expect("words");
+            assert!(about.contains(words), "{about}");
+        }
     }
 
     #[test]

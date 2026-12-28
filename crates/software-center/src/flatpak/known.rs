@@ -171,7 +171,8 @@ impl Flatpak {
 
     /// Where the files of the application `reference` are, when it is
     /// installed at `installation`.
-    pub(super) fn files(
+    #[must_use]
+    pub fn files(
         &self,
         reference: &Ref,
         installation: &Installation

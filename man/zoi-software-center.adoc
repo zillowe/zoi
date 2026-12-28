@@ -162,6 +162,11 @@ be in the same place, for the user or for everyone. Afterwards the command
 is shown that installs it from the drive on the other computer, whose source
 needs the same ID. The window itself does not install from a drive.
 
+*Details* there lists what *flatpak info* knows of it: its ID, build, source,
+place, runtime and SDK. Where *flatpak* refuses something because of parental
+controls, a list of what is allowed, or a source that wants a login, which the
+window does not offer, the window says so in words.
+
 Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.

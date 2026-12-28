@@ -1660,3 +1660,15 @@ fn a_flatpak_is_copied_to_a_drive(cx: &mut TestAppContext) {
     });
     assert!(matches!(dialog(&opened, cx), Some(Dialog::Output { .. })));
 }
+
+#[gpui_kit::test]
+fn a_flatpak_tells_what_it_is(cx: &mut TestAppContext) {
+    let opened = open_mail(cx, |_| {});
+    opened.click(cx, "flatpak-facts-0");
+    let Some(Dialog::Output { log, .. }) = dialog(&opened, cx) else {
+        panic!("it does not tell");
+    };
+    let is_there = |text: &str| log.iter().any(|line| line.ends_with(text));
+    assert!(is_there("org.example.Mail"), "{log:?}");
+    assert!(is_there("01eacaf5a764"), "{log:?}");
+}

@@ -5,6 +5,7 @@ mod addons;
 mod bundle;
 mod data;
 mod drive;
+mod facts;
 mod leftovers;
 mod moving;
 mod remotes;
@@ -611,6 +612,9 @@ impl SoftwareCenter {
                 }))
                 .into_any_element()
             ));
+        }
+        for (at, copy) in software.copies.iter().enumerate() {
+            rows.push(Self::facts_row(at, copy, cx));
         }
         let ways = self.ways(software);
         let busy = self.is_busy(&software.source);
