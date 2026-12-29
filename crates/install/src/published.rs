@@ -89,11 +89,8 @@ pub(crate) fn asking<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 enum Source {
     /// The registry's server, asked once.
     Server(Arc<OnceLock<bool>>),
-    /// The synced index.
-    Index {
-        /// Whether it is missing.
-        missing: bool
-    },
+    /// The synced index, which has it.
+    Index,
     /// The synced index had it, and the registry does not (any more).
     Gone
 }
@@ -130,40 +127,18 @@ impl Known {
             Source::Server(answer) => {
                 *answer.get_or_init(|| archive_missing(info))
             }
-            Source::Index { missing } => missing,
+            Source::Index => false,
             Source::Gone => true
         }
     }
 
-    /// Notes that the synced index has the archive `info` names, and that
-    /// it is not published under the name of `instead`. What the server said
-    /// counts more, and an index that was wrong is not believed again.
-    pub(crate) fn note(
-        &self,
-        info: &types::PrebuiltInfo,
-        instead: Option<&types::PrebuiltInfo>
-    ) {
-        let mut all = self.all();
-        match all.get(asked_url(info)) {
-            None => {
-                all.insert(
-                    asked_url(info).clone(),
-                    Source::Index { missing: false }
-                );
-                if let Some(instead) = instead {
-                    all.entry(asked_url(instead).clone())
-                        .or_insert(Source::Index { missing: true });
-                }
-            }
-            Some(Source::Gone) => {
-                if let Some(url) = instead.map(asked_url)
-                    && matches!(all.get(url), Some(Source::Index { .. }))
-                {
-                    all.remove(url);
-                }
-            }
-            Some(_) => {}
-        }
+    /// Notes that the synced index has the archive `info` names. What the
+    /// server said counts more, and an index that was wrong is not believed
+    /// again.
+    pub(crate) fn note(&self, info: &types::PrebuiltInfo) {
+        self.all()
+            .entry(asked_url(info).clone())
+            .or_insert(Source::Index);
     }
 
     /// Whether the synced index has the archive `info` names, but the
@@ -171,7 +146,7 @@ impl Known {
     fn is_gone(&self, info: &types::PrebuiltInfo) -> bool {
         match self.all().get(asked_url(info)) {
             Some(Source::Gone) => return true,
-            Some(Source::Index { missing: false }) => {}
+            Some(Source::Index) => {}
             _ => return false
         }
         // The archive can be gone and its small files still be there.
@@ -187,36 +162,25 @@ impl Known {
     }
 }
 
-/// What to do after the archive `info` names, of `node`, could not be
-/// downloaded because of `error`. When the synced index has it but the
-/// registry does not, the server is asked for the other name it can be
-/// published under, which is returned.
-///
-/// # Errors
-///
-/// Returns `error`, or that the synced index is out of date if the registry
-/// has the archive under neither name.
+/// Why the archive `info` names, of `node`, could not be downloaded: `error`,
+/// or that the synced index is out of date, when that has the archive but the
+/// registry does not.
+#[must_use]
 pub fn after_failed_download(
     node: &InstallNode,
     info: &types::PrebuiltInfo,
     error: anyhow::Error
-) -> anyhow::Result<types::PrebuiltInfo> {
+) -> anyhow::Error {
     if zoi_core::offline::is_offline() || !KNOWN.is_gone(info) {
-        return Err(error);
+        return error;
     }
-    if let Ok(Some(other)) = crate::util::find_prebuilt_info(node)
-        && other.final_url != info.final_url
-        && !crate::util::archive_missing_cached(&other)
-    {
-        return Ok(other);
-    }
-    Err(Code::NotPublished.mark(anyhow::anyhow!(
+    Code::NotPublished.mark(anyhow::anyhow!(
         "Registry '{}' no longer has the archive of {} {} that the synced \
          index lists: the index is out of date. Run 'zoi sync' and try again.",
         node.registry_handle,
         node.progress_name(),
         node.store_version()
-    )))
+    ))
 }
 
 /// How often a [`CarefulLookup`] asks one URL that gives no clear answer.

@@ -318,8 +318,7 @@ fn a_sync_with_the_index_makes_no_archive_requests_and_indexes_the_same() {
     let env = Env::new();
 
     // Without an index: three requests per archive (one, two, lib:bin,
-    // lib:dev, late), two more for each that is missing under its full
-    // version (late's legacy name).
+    // lib:dev, late).
     sync();
     let without = env.server.take_hits();
     assert!(
@@ -441,9 +440,8 @@ fn recipes_the_index_does_not_cover_are_evaluated_and_looked_up() {
     env.recipe("two", "1.0", "");
     sync();
     let hits = env.server.take_hits();
-    // Its `.files`, `.size`, `.hash` and `.deps`; the `.deps` is not
-    // published, so it is also tried under the legacy plain version.
-    assert_eq!(hits, 5, "only two's archive is looked up");
+    // Its `.files`, `.size`, `.hash` and `.deps`.
+    assert_eq!(hits, 4, "only two's archive is looked up");
     assert_eq!(
         archive_row("two", None).0,
         Some(hash_of(&format!("two-1.0-1-{}.zpa", env.platform)))
@@ -470,11 +468,10 @@ fn generating_again_only_looks_up_what_changed_or_is_unpublished() {
 
     let again = env.generate(index::IndexOptions::default());
     let report = again.first().expect("report");
-    // `late` is not published yet, so it is looked up again (under its full
-    // version and the legacy plain one).
+    // `late` is not published yet, so it is looked up again.
     assert_eq!((report.reused, report.looked_up), (3, 1));
     let hits = env.server.take_hits();
-    assert_eq!(hits, 8, "only late is looked up");
+    assert_eq!(hits, 4, "only late is looked up");
 
     env.publish("late-1.0-1", "late", &["usr/bin/late"]);
     let refreshed = env.generate(index::IndexOptions {

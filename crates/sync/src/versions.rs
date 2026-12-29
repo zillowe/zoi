@@ -573,7 +573,7 @@ fn deltas(
     let Some(published) =
         crate::fetch_from_template(ctx, pkg, sub_of(key), template)
             .ok()?
-            .and_then(|sidecar| parse_delta_size(&sidecar.text))
+            .and_then(|text| parse_delta_size(&text))
     else {
         return Some(Vec::new());
     };

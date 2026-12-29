@@ -789,19 +789,14 @@ fn lookup_archive(
     // A `.deps` that cannot be read says as little as none that came.
     let deps = deps.and_then(|found| {
         found
-            .map(|found| serde_json::from_str(&found.text).map_err(|_| ()))
+            .map(|found| serde_json::from_str(&found).map_err(|_| ()))
             .transpose()
     });
     let complete =
         files.is_ok() && sizes.is_ok() && hash.is_ok() && deps.is_ok();
     let deps = deps.ok().flatten();
-    // An older build is named after the plain version.
-    let legacy = [&hash, &sizes, &files]
-        .into_iter()
-        .find_map(|found| found.as_ref().ok()?.as_ref())
-        .is_some_and(|found| found.legacy);
-    let [files, sizes, hash] = [files, sizes, hash]
-        .map(|found| found.ok().flatten().map(|found| found.text));
+    let [files, sizes, hash] =
+        [files, sizes, hash].map(|found| found.ok().flatten());
     let files = files.map(|text| {
         text.lines()
             .map(|l| l.trim().to_string())
@@ -809,7 +804,7 @@ fn lookup_archive(
             .collect::<Vec<_>>()
     });
     let sizes = sizes.and_then(|text| parse_size_file(&text));
-    let expected = archive_file_name(ctx, pkg, sub, legacy);
+    let expected = archive_file_name(ctx, pkg, sub);
     let hash_text = hash;
     let hash = hash_text
         .as_deref()
@@ -870,7 +865,7 @@ fn fetch_archive_info<'a>(
     pkg: &types::Package,
     sub: Option<&str>,
     pick: impl Fn(&'a types::PkgLink) -> Option<&'a String>
-) -> std::result::Result<Option<Sidecar>, ()> {
+) -> std::result::Result<Option<String>, ()> {
     let Some(template) = archive_template(ctx, pick) else {
         return Ok(None);
     };
@@ -884,41 +879,12 @@ fn fetch_from_template(
     pkg: &types::Package,
     sub: Option<&str>,
     template: &str
-) -> std::result::Result<Option<Sidecar>, ()> {
+) -> std::result::Result<Option<String>, ()> {
     let Some(client) = ctx.client else {
         return Ok(None);
     };
-    let get = |template: &str| {
-        let url = resolve_archive_url(ctx, pkg, sub, template);
-        ctx.retries.run(|| fetch_text(client, &url)).map_err(|_| ())
-    };
-    if let Some(text) = get(template)? {
-        return Ok(Some(Sidecar {
-            text,
-            legacy: false
-        }));
-    }
-    // Builds published before archives carried the revision are named after
-    // the plain version until they are rebuilt.
-    if !template.contains("{full_version}") {
-        return Ok(None);
-    }
-    let text = get(&legacy_template(template))?;
-    Ok(text.map(|text| Sidecar { text, legacy: true }))
-}
-
-/// A text file published next to an archive.
-struct Sidecar {
-    /// What it says.
-    text: String,
-    /// Whether it has the name of a build from before archives carried the
-    /// revision.
-    legacy: bool
-}
-
-/// The URL `template` for builds named after the plain version.
-fn legacy_template(template: &str) -> String {
-    template.replace("{full_version}", "{version}")
+    let url = resolve_archive_url(ctx, pkg, sub, template);
+    ctx.retries.run(|| fetch_text(client, &url)).map_err(|_| ())
 }
 
 /// Fetches the text file at `url` once; `Ok(None)` when there is none (HTTP
@@ -970,20 +936,14 @@ fn resolve_archive_url(
 }
 
 /// The file name of the package's archive (of sub-package `sub`'s, when
-/// given), which a `.hash` file listing several archives is keyed by; with
-/// `legacy`, that of a build named after the plain version.
+/// given), which a `.hash` file listing several archives is keyed by.
 fn archive_file_name(
     ctx: &IndexContext,
     pkg: &types::Package,
-    sub: Option<&str>,
-    legacy: bool
+    sub: Option<&str>
 ) -> Option<String> {
     let template = archive_template(ctx, |p| Some(&p.url))?;
-    let url = if legacy {
-        resolve_archive_url(ctx, pkg, sub, &legacy_template(template))
-    } else {
-        resolve_archive_url(ctx, pkg, sub, template)
-    };
+    let url = resolve_archive_url(ctx, pkg, sub, template);
     url.rsplit('/').next().map(ToString::to_string)
 }
 

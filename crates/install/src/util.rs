@@ -383,28 +383,18 @@ pub fn find_registry_info_for_package(
 
         let mut links = pkg_links_to_try.into_iter();
         if let Some(pkg_link) = links.next() {
-            let info = info_from_link(
-                &pkg_link, pkg, version, &platform, is_source, false
-            );
-            let legacy = info_from_link(
-                &pkg_link, pkg, version, &platform, is_source, true
-            );
+            let mut info =
+                info_from_link(&pkg_link, pkg, version, &platform, is_source);
             if !is_source {
-                note_indexed(pkg, registry_handle, version, &info, &legacy);
+                note_indexed(pkg, registry_handle, version, &info);
             }
-            let use_legacy = legacy.final_url != info.final_url
-                && uses_legacy_name(&info, &legacy);
-            let mut info = if use_legacy { legacy } else { info };
-            // The mirrors hold the archive under the name the main link
-            // turned out to publish it under. Its hash, signature, size and
-            // file list stay the main link's: a mirror only serves the
-            // bytes, and they are checked against those.
+            // The hash, signature, size and file list stay the main link's:
+            // a mirror only serves the bytes, and they are checked against
+            // those.
             info.mirror_urls = links
                 .map(|link| {
-                    info_from_link(
-                        &link, pkg, version, &platform, is_source, use_legacy
-                    )
-                    .final_url
+                    info_from_link(&link, pkg, version, &platform, is_source)
+                        .final_url
                 })
                 .filter(|url| *url != info.final_url)
                 .collect();
@@ -422,15 +412,14 @@ pub(crate) fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
         .unwrap_or_else(|| crate::published::KNOWN.missing(info))
 }
 
-/// Takes from the synced index under which name, that of `info` or `legacy`,
-/// the archive of `pkg` at `version` is published, so that the registry's
-/// server is not asked. The index only knows it of the build it lists.
+/// Takes from the synced index that the archive of `pkg` at `version`, `info`,
+/// is published, so that the registry's server is not asked. The index only
+/// knows it of the build it lists.
 fn note_indexed(
     pkg: &types::Package,
     registry_handle: &str,
     version: zoi_core::version::FullVersion<'_>,
-    info: &types::PrebuiltInfo,
-    legacy: &types::PrebuiltInfo
+    info: &types::PrebuiltInfo
 ) {
     // Offline nobody is asked, a careful lookup always asks, and zoi-mini
     // has no synced index.
@@ -457,75 +446,28 @@ fn note_indexed(
         return;
     }
     // The name has the platform and the sub-package in it.
-    let is_named = |info: &types::PrebuiltInfo| {
-        get_filename_from_url(&info.final_url) == Some(name.as_str())
-    };
-    if is_named(info) {
-        crate::published::KNOWN.note(info, None);
-    } else if is_named(legacy) {
-        crate::published::KNOWN.note(legacy, Some(info));
+    if get_filename_from_url(&info.final_url) == Some(name.as_str()) {
+        crate::published::KNOWN.note(info);
     }
 }
 
-/// Falls back to the names registries published under before builds carried
-/// their revision, `{name}-{version}-…`, when the full-version archive is
-/// not published but the old one is. Builds move to the new names as they
-/// are rebuilt.
-///
-/// Only a 404 counts as missing, so on network errors the full-version names
-/// are kept. Offline, the archives here decide: `zoi download` saves one
-/// under the name it is published under.
-fn uses_legacy_name(
-    info: &types::PrebuiltInfo,
-    legacy: &types::PrebuiltInfo
-) -> bool {
-    if zoi_core::offline::is_offline() {
-        return only_legacy_is_here(info, legacy, crate::plan::file_is_here);
-    }
-    archive_missing_cached(info) && !archive_missing_cached(legacy)
-}
-
-/// Whether `available` has the archive of `legacy` and not that of `info`.
-fn only_legacy_is_here(
-    info: &types::PrebuiltInfo,
-    legacy: &types::PrebuiltInfo,
-    available: impl Fn(&str) -> bool
-) -> bool {
-    let here = |info: &types::PrebuiltInfo| {
-        get_filename_from_url(&info.final_url).is_some_and(&available)
-    };
-    !here(info) && here(legacy)
-}
-
-/// The archive URLs a registry link names for a package. `legacy` uses the
-/// plain version where the link (or the default file name) has the full
-/// version.
+/// The archive URLs a registry link names for a package.
 fn info_from_link(
     pkg_link: &types::PkgLink,
     pkg: &types::Package,
     version: zoi_core::version::FullVersion<'_>,
     platform: &str,
-    is_source: bool,
-    legacy: bool
+    is_source: bool
 ) -> types::PrebuiltInfo {
     let extension = if is_source { ".zsa" } else { ".zpa" };
-    let full_version = if legacy {
-        version.version.to_string()
-    } else {
-        zoi_core::version::file_version(
-            version.epoch,
-            version.version,
-            version.revision
-        )
-    };
+    let full_version = zoi_core::version::file_version(
+        version.epoch,
+        version.version,
+        version.revision
+    );
     let resolve = |template: &str| -> String {
-        let template = if legacy {
-            template.replace("{full_version}", "{version}")
-        } else {
-            template.to_string()
-        };
         resolve_url_placeholders(
-            &template, &pkg.name, &pkg.repo, version, platform
+            template, &pkg.name, &pkg.repo, version, platform
         )
     };
     let final_url_base = resolve(&pkg_link.url);
@@ -842,10 +784,10 @@ pub fn get_package_sizes(
 mod tests {
     use zoi_core::types;
 
-    use super::{archive_candidate_urls, info_from_link, only_legacy_is_here};
+    use super::{archive_candidate_urls, info_from_link};
 
     #[test]
-    fn legacy_names_use_the_plain_version() {
+    fn archive_names_have_the_full_version() {
         let base = "https://example.org/{id}/{full_version}";
         let link = types::PkgLink {
             link_type: "main".to_string(),
@@ -865,8 +807,7 @@ mod tests {
         };
         let version = zoi_core::version::FullVersion::new(1, "1.2.0", "3");
 
-        let info =
-            info_from_link(&link, &pkg, version, "linux-amd64", false, false);
+        let info = info_from_link(&link, &pkg, version, "linux-amd64", false);
         assert_eq!(
             info.final_url,
             "https://example.org/core.tool/1_1.2.0-3/\
@@ -876,23 +817,6 @@ mod tests {
             info.hash_url.as_deref(),
             Some("https://example.org/core.tool/1_1.2.0-3/tool-1_1.2.0-3.zpa.hash")
         );
-
-        let legacy =
-            info_from_link(&link, &pkg, version, "linux-amd64", false, true);
-        assert_eq!(
-            legacy.final_url,
-            "https://example.org/core.tool/1.2.0/tool-1.2.0-linux-amd64.zpa"
-        );
-        assert_eq!(
-            legacy.hash_url.as_deref(),
-            Some("https://example.org/core.tool/1.2.0/tool-1.2.0.zpa.hash")
-        );
-
-        // Offline, the file that is here decides, the new name first.
-        let old = "tool-1.2.0-linux-amd64.zpa";
-        assert!(only_legacy_is_here(&info, &legacy, |file| file == old));
-        assert!(!only_legacy_is_here(&info, &legacy, |_| true));
-        assert!(!only_legacy_is_here(&info, &legacy, |_| false));
     }
 
     #[test]

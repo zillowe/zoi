@@ -123,18 +123,9 @@ pub fn download_and_cache_archive(
     let package = node.progress_name();
     let _working = progress::Working::on_package(&package);
     fetch_archive(node, details, step, verbose, force_redownload)
-        .or_else(|error| {
+        .map_err(|error| {
             // The synced index can be older than what the registry has.
-            let info = crate::published::after_failed_download(
-                node,
-                &details.info,
-                error
-            )?;
-            let details = plan::PrebuiltDetails {
-                info,
-                ..details.clone()
-            };
-            fetch_archive(node, &details, step, verbose, force_redownload)
+            crate::published::after_failed_download(node, &details.info, error)
         })
         .map_err(|e| Code::Verification.mark(e))
 }
