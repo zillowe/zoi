@@ -1,7 +1,38 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+
+/// Serializes a map in the order of its keys. A `HashMap` has another order in
+/// every process, so the files a registry publishes would change each time they
+/// are generated.
+fn sorted<K, V, S>(
+    map: &HashMap<K, V>,
+    serializer: S
+) -> Result<S::Ok, S::Error>
+where
+    K: Ord + Serialize,
+    V: Serialize,
+    S: Serializer
+{
+    serializer.collect_map(map.iter().collect::<BTreeMap<_, _>>())
+}
+
+/// [`sorted`] for a map that may be missing.
+fn sorted_opt<K, V, S>(
+    map: &Option<HashMap<K, V>>,
+    serializer: S
+) -> Result<S::Ok, S::Error>
+where
+    K: Ord + Serialize,
+    V: Serialize,
+    S: Serializer
+{
+    match map {
+        Some(map) => sorted(map, serializer),
+        None => serializer.serialize_none()
+    }
+}
 
 /// Represents the severity level of a security advisory.
 #[derive(
@@ -377,6 +408,7 @@ pub struct Service {
     /// The working directory for the service.
     pub working_dir: Option<String>,
     /// Environment variables for the service.
+    #[serde(serialize_with = "sorted_opt")]
     pub env: Option<HashMap<String, String>>,
     /// Path to the service's standard output log.
     pub log_path: Option<String>,
@@ -514,6 +546,7 @@ pub struct Package {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_subs: Option<Vec<String>>,
     /// Map of version channels (e.g. "stable", "nightly") to versions.
+    #[serde(serialize_with = "sorted_opt")]
     pub versions: Option<HashMap<String, String>>,
     /// Short summary of the package.
     pub description: String,
@@ -609,26 +642,46 @@ pub struct Package {
     /// `bins` of individual sub-packages, keyed by sub-package name. A
     /// sub-package listed here has exactly these binaries; one that is not
     /// uses `bins`. See [`Package::apply_sub_package`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "sorted_opt"
+    )]
     pub sub_bins: Option<HashMap<String, Vec<String>>>,
     /// `provides` of individual sub-packages, keyed by sub-package name, in
     /// the same way as `sub_bins`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "sorted_opt"
+    )]
     pub sub_provides: Option<HashMap<String, Vec<String>>>,
     /// `conflicts` of individual sub-packages, keyed by sub-package name, in
     /// the same way as `sub_bins`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "sorted_opt"
+    )]
     pub sub_conflicts: Option<HashMap<String, Vec<String>>>,
     /// `backup` of individual sub-packages, keyed by sub-package name, in the
     /// same way as `sub_bins`, so each sub-package's manifest records only
     /// the configuration files it installs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "sorted_opt"
+    )]
     pub sub_backup: Option<HashMap<String, Vec<String>>>,
     /// `replaces` of individual sub-packages, keyed by sub-package name, in
     /// the same way as `sub_bins`. The packages listed here are moved to that
     /// sub-package, where those in `replaces` are moved to the package (its
     /// `main_subs`). An entry here comes before one in `replaces`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "sorted_opt"
+    )]
     pub sub_replaces: Option<HashMap<String, Vec<String>>>,
     /// Whether `zoi package build` detects the shared libraries and
     /// pkg-config packages the package provides and needs (see
@@ -1182,7 +1235,7 @@ pub enum QuietOption {
     /// "build"]`).
     List(Vec<String>),
     /// Map of lifecycle function names to booleans.
-    Map(HashMap<String, bool>)
+    Map(#[serde(serialize_with = "sorted")] HashMap<String, bool>)
 }
 
 impl QuietOption {
@@ -1399,7 +1452,7 @@ pub enum PlatformOrStringVec {
     /// A simple list of commands.
     StringVec(Vec<String>),
     /// Commands mapped by platform.
-    Platform(HashMap<String, Vec<String>>)
+    Platform(#[serde(serialize_with = "sorted")] HashMap<String, Vec<String>>)
 }
 
 /// Lifecycle hooks that run during package installation, upgrade, or removal.
@@ -1652,7 +1705,11 @@ pub struct ComplexDependencyGroup {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supplements: Vec<String>,
     /// Sub-package specific dependencies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "sorted_opt"
+    )]
     pub sub_packages: Option<HashMap<String, DependencyGroup>>
 }
 
@@ -1660,6 +1717,7 @@ pub struct ComplexDependencyGroup {
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct TypedBuildDependencies {
     /// Build dependencies for each build type.
+    #[serde(serialize_with = "sorted")]
     pub types: HashMap<String, DependencyGroup>
 }
 
@@ -1950,7 +2008,11 @@ pub struct DbusAccess {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct CiConfig {
     /// Tags for selecting appropriate CI runners.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "sorted_opt"
+    )]
     pub tags: Option<HashMap<String, String>>,
     /// How long a build job may run, in GitLab's duration syntax (`4h`,
     /// `90m`), for packages that take longer than the pipeline's default.
@@ -2323,7 +2385,7 @@ pub struct Config {
     #[serde(default)]
     pub cache_mirrors: Vec<String>,
     /// A map of package names to pinned versions.
-    #[serde(default)]
+    #[serde(default, serialize_with = "sorted")]
     pub versions: HashMap<String, String>,
     /// The maximum number of system generations to keep for rollbacks.
     #[serde(default = "default_system_generations_limit")]
@@ -3152,4 +3214,83 @@ pub enum SourceType {
     LocalFile,
     /// A direct URL to a package definition or archive.
     Url
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names `a` to `p`, in the order of the alphabet.
+    fn names() -> Vec<String> {
+        ('a'..='p').map(String::from).collect()
+    }
+
+    /// Whether `json` has the names in that order after `field`.
+    fn in_order(json: &str, field: &str) -> bool {
+        let after = json
+            .split_once(&format!("\"{field}\":{{"))
+            .map(|(_, rest)| rest)
+            .expect(field);
+        let at: Vec<usize> = names()
+            .iter()
+            .map(|n| after.find(&format!("\"{n}\":")).expect("name"))
+            .collect();
+        at.is_sorted()
+    }
+
+    #[test]
+    fn maps_are_written_in_the_order_of_their_keys() {
+        let lists = || {
+            Some(
+                names()
+                    .into_iter()
+                    .rev()
+                    .map(|n| (n.clone(), vec![n]))
+                    .collect::<HashMap<_, _>>()
+            )
+        };
+        let package = Package {
+            sub_bins: lists(),
+            sub_provides: lists(),
+            sub_conflicts: lists(),
+            sub_backup: lists(),
+            sub_replaces: lists(),
+            versions: Some(
+                names().into_iter().map(|n| (n.clone(), n)).collect()
+            ),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&package).expect("json");
+        for field in [
+            "sub_bins",
+            "sub_provides",
+            "sub_conflicts",
+            "sub_backup",
+            "sub_replaces",
+            "versions"
+        ] {
+            assert!(in_order(&json, field), "{field}: {json}");
+        }
+
+        let group = ComplexDependencyGroup {
+            sub_packages: Some(
+                names()
+                    .into_iter()
+                    .map(|n| (n.clone(), DependencyGroup::Simple(vec![n])))
+                    .collect()
+            ),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&group).expect("json");
+        assert!(in_order(&json, "sub_packages"), "{json}");
+    }
+
+    #[test]
+    fn a_missing_map_is_still_read_and_written() {
+        let json = serde_json::to_string(&Package::default()).expect("json");
+        assert!(json.contains("\"versions\":null"), "{json}");
+        assert!(!json.contains("sub_bins"), "{json}");
+        let service: CiConfig = serde_json::from_str("{}").expect("empty");
+        assert!(service.tags.is_none());
+    }
 }
