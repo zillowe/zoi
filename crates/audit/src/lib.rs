@@ -2,7 +2,7 @@
 //!
 //! This crate provides a hash-chained audit log that records all
 //! state-changing operations in Zoi, such as installs and uninstalls.
-//! The use of SHA-256 hashes ensures the integrity and chronological
+//! The use of SHA-512 hashes ensures the integrity and chronological
 //! order of the log entries.
 
 use std::fs;
@@ -18,7 +18,7 @@ use zoi_core::{config, types, utils};
 ///
 /// The audit log records all state-changing operations (Install, Uninstall,
 /// Upgrade). It uses a "Hash Chain" mechanism where each new entry contains a
-/// SHA-256 hash of its contents PLUS the hash of the previous entry. This makes
+/// SHA-512 hash of its contents PLUS the hash of the previous entry. This makes
 /// it mathematically impossible to modify or delete a historical entry without
 /// breaking the chain.
 /// The type of action recorded in the audit log.
@@ -61,13 +61,11 @@ pub struct AuditLogLine {
     /// The core audit entry data.
     #[serde(flatten)]
     pub entry: AuditEntry,
-    /// SHA-256 hash of the previous entry.
+    /// Hash of the previous entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_hash: Option<String>,
-    /// SHA-512 hash of the current entry (including `prev_hash`); entries
-    /// written by earlier versions carry SHA-256.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>
+    /// SHA-512 hash of the current entry (including `prev_hash`).
+    pub hash: String
 }
 
 /// Result of an audit log verification.
@@ -77,10 +75,6 @@ pub struct AuditVerification {
     pub valid: bool,
     /// Total number of entries checked.
     pub total_entries: usize,
-    /// Number of entries with valid hashes.
-    pub hashed_entries: usize,
-    /// Number of legacy (non-hashed) entries.
-    pub legacy_entries: usize,
     /// Descriptive message about the verification result.
     pub message: String
 }
@@ -112,8 +106,8 @@ fn get_username() -> String {
     }
 }
 
-/// The bytes an audit entry's hash covers: the entry and the previous hash.
-fn entry_hash_payload(
+/// Calculates the SHA-512 hash for an audit entry and the previous hash.
+fn calculate_entry_hash(
     entry: &AuditEntry,
     prev_hash: Option<&str>
 ) -> Result<String> {
@@ -123,16 +117,9 @@ fn entry_hash_payload(
         prev_hash: Option<&'a str>
     }
 
-    Ok(serde_json::to_string(&HashPayload { entry, prev_hash })?)
-}
-
-/// Calculates the SHA-512 hash for an audit entry.
-fn calculate_entry_hash(
-    entry: &AuditEntry,
-    prev_hash: Option<&str>
-) -> Result<String> {
+    let payload = serde_json::to_string(&HashPayload { entry, prev_hash })?;
     Ok(zoi_core::hash::calculate_string_hash(
-        &entry_hash_payload(entry, prev_hash)?,
+        &payload,
         zoi_core::hash::DEFAULT_ALGORITHM
     ))
 }
@@ -147,49 +134,13 @@ struct AuditLog {
     damaged: Vec<usize>
 }
 
-/// Whether `start`, the start of an audit log, is that of the format before
-/// JSON Lines: one object with the Zoi version and all entries. A line of
-/// today's log begins with its time.
-fn is_old_format(start: &[u8]) -> bool {
-    start
-        .trim_ascii_start()
-        .strip_prefix(b"{")
-        .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"\"version\""))
-}
-
-/// The path of the audit log, after moving a log in the old format (see
-/// [`is_old_format`]) aside, which is said once.
-///
-/// # Errors
-///
-/// Returns an error if the log cannot be read or moved.
-fn current_audit_log() -> Result<PathBuf> {
-    let path = get_audit_log_path()?;
-    let mut start = Vec::new();
-    match fs::File::open(&path) {
-        Ok(file) => file.take(256).read_to_end(&mut start)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
-        Err(e) => return Err(e.into())
-    };
-    if is_old_format(&start)
-        && let Some(old) = zoi_core::atomic::set_aside(&path)?
-    {
-        eprintln!(
-            ":: The audit log of an earlier version of Zoi is now {}; a new \
-             one was started.",
-            old.display()
-        );
-    }
-    Ok(path)
-}
-
 /// Reads the audit log from disk.
 ///
 /// # Errors
 ///
 /// Returns an error if the file exists and cannot be read.
 fn read_audit_log() -> Result<AuditLog> {
-    let content = match fs::read(current_audit_log()?) {
+    let content = match fs::read(get_audit_log_path()?) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into())
@@ -230,7 +181,7 @@ fn last_hash(file: &mut fs::File) -> Result<(Option<String>, bool)> {
             .rsplit(|byte| *byte == b'\n')
             .find_map(|line| serde_json::from_slice::<AuditLogLine>(line).ok());
         if last.is_some() || start == 0 {
-            return Ok((last.and_then(|line| line.hash), torn));
+            return Ok((last.map(|line| line.hash), torn));
         }
         start = 0;
     }
@@ -256,7 +207,7 @@ pub fn log_event(
         .read(true)
         .append(true)
         .create(true)
-        .open(current_audit_log()?)?;
+        .open(get_audit_log_path()?)?;
     let (prev_hash, torn) = last_hash(&mut file)?;
 
     let user = get_username();
@@ -272,7 +223,7 @@ pub fn log_event(
         registry: manifest.registry_handle.clone()
     };
 
-    let hash = Some(calculate_entry_hash(&entry, prev_hash.as_deref())?);
+    let hash = calculate_entry_hash(&entry, prev_hash.as_deref())?;
     let mut line = serde_json::to_vec(&AuditLogLine {
         entry,
         prev_hash,
@@ -342,91 +293,44 @@ pub fn verify_chain() -> Result<AuditVerification> {
         return Ok(AuditVerification {
             valid: false,
             total_entries: log.entries.len(),
-            hashed_entries: 0,
-            legacy_entries: 0,
             message: format!(
                 "Line {line} of the audit log is damaged ({} damaged in all).",
                 log.damaged.len()
             )
         });
     }
-    let mut total_entries = 0usize;
-    let mut hashed_entries = 0usize;
-    let mut legacy_entries = 0usize;
-    let mut previous_hash: Option<String> = None;
-    let mut seen_hashed = false;
-
-    for (index, parsed) in log.entries.iter().enumerate() {
-        total_entries += 1;
-
-        if let Some(stored_hash) = parsed.hash.as_deref() {
-            seen_hashed = true;
-            hashed_entries += 1;
-
-            if parsed.prev_hash != previous_hash {
-                return Ok(AuditVerification {
-                    valid: false,
-                    total_entries,
-                    hashed_entries,
-                    legacy_entries,
-                    message: format!(
-                        "Audit hash chain is broken at entry {} (prev_hash \
-                         mismatch).",
-                        index + 1
-                    )
-                });
-            }
-
-            // SHA-512, or SHA-256 for entries written by earlier versions.
-            let payload =
-                entry_hash_payload(&parsed.entry, parsed.prev_hash.as_deref())?;
-            if !zoi_core::hash::bytes_match_hex(payload.as_bytes(), stored_hash)
-            {
-                return Ok(AuditVerification {
-                    valid: false,
-                    total_entries,
-                    hashed_entries,
-                    legacy_entries,
-                    message: format!(
-                        "Audit hash mismatch at entry {} (entry appears \
-                         modified).",
-                        index + 1
-                    )
-                });
-            }
-
-            previous_hash = Some(stored_hash.to_string());
-        } else {
-            legacy_entries += 1;
-            if seen_hashed {
-                return Ok(AuditVerification {
-                    valid: false,
-                    total_entries,
-                    hashed_entries,
-                    legacy_entries,
-                    message: format!(
-                        "Legacy audit entry detected after chained entries at \
-                         entry {}.",
-                        index + 1
-                    )
-                });
-            }
-        }
-    }
-
-    let message = if total_entries == 0 {
-        "No audit history found.".to_string()
-    } else if hashed_entries == 0 && legacy_entries > 0 {
-        "Audit log is valid but uses legacy non-chained entries.".to_string()
-    } else {
-        "Audit hash chain is valid.".to_string()
+    let total_entries = log.entries.len();
+    let invalid = |message: String| {
+        Ok(AuditVerification {
+            valid: false,
+            total_entries,
+            message
+        })
     };
+    let mut previous_hash: Option<&str> = None;
+    for (index, line) in log.entries.iter().enumerate() {
+        if line.prev_hash.as_deref() != previous_hash {
+            return invalid(format!(
+                "Audit hash chain is broken at entry {} (prev_hash mismatch).",
+                index + 1
+            ));
+        }
+        if calculate_entry_hash(&line.entry, previous_hash)? != line.hash {
+            return invalid(format!(
+                "Audit hash mismatch at entry {} (entry appears modified).",
+                index + 1
+            ));
+        }
+        previous_hash = Some(&line.hash);
+    }
 
     Ok(AuditVerification {
         valid: true,
         total_entries,
-        hashed_entries,
-        legacy_entries,
-        message
+        message: if total_entries == 0 {
+            "No audit history found.".to_string()
+        } else {
+            "Audit hash chain is valid.".to_string()
+        }
     })
 }

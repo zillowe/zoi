@@ -1339,15 +1339,12 @@ a setting. See the online configuration reference for every key.
   *~/.local/state/zoi/* and *~/.cache/zoi/*.
 
 */var/lib/zoi/pkgs/zoi.lock*::
-  The install record of system packages. Older versions of Zoi recorded
-  them in the user install record; those entries are read from there until
-  the first system install or change moves them.
+  The install record of system packages.
 
 */var/lib/zoi/state/*, */var/cache/zoi/*::
   State and cache when Zoi runs as root, including under *sudo*: root never
   uses a home directory for them, and *HOME* and the XDG variables are not
-  consulted. The first root run copies the state root used before (in
-  root's home, or under *sudo* the invoking user's).
+  consulted.
 
 *./zoi.lua*::
   Unified project and repository configuration: metadata, packages, tasks,

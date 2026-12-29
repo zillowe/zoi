@@ -92,7 +92,6 @@ fn test_audit_hash_chain_verification_and_tamper_detection() {
         audit::verify_chain().expect("audit chain should be verifiable");
     assert!(report.valid, "expected valid chain: {}", report.message);
     assert_eq!(report.total_entries, 2);
-    assert_eq!(report.hashed_entries, 2);
 
     let log_path =
         audit::get_audit_log_path().expect("audit log path should resolve");
@@ -209,37 +208,4 @@ fn test_audit_export_json_and_ndjson() {
             "ndjson line should include hash field"
         );
     }
-}
-
-/// A log in the format of earlier versions is moved aside and not called
-/// damaged, whether it is read or added to first.
-#[test]
-fn an_old_audit_log_is_moved_aside() {
-    let mut ctx = common::TestContextGuard::acquire();
-    let tmp = tempdir().expect("tempdir");
-    ctx.set_env_var("HOME", tmp.path());
-    config::write_user_config(&types::Config {
-        audit_log_enabled: true,
-        ..Default::default()
-    })
-    .expect("config");
-    let log_path = audit::get_audit_log_path().expect("path");
-    let old = "{\n  \"version\": \"1.39.0\",\n  \"entries\": []\n}";
-
-    fs::write(&log_path, old).expect("old log");
-    let report = audit::verify_chain().expect("verify");
-    assert!(report.valid, "{}", report.message);
-    assert!(!log_path.exists());
-    let first = log_path.with_file_name("audit.json.old");
-    assert_eq!(fs::read_to_string(&first).expect("kept"), old);
-
-    // Another one does not replace the first, and the new log goes on.
-    fs::write(&log_path, old).expect("old log");
-    audit::log_event(AuditAction::Install, &test_manifest("new", "1.0.0"))
-        .expect("log");
-    assert!(first.is_file());
-    assert!(log_path.with_file_name("audit.json.old.2").is_file());
-    let report = audit::verify_chain().expect("verify");
-    assert!(report.valid, "{}", report.message);
-    assert_eq!(report.total_entries, 1);
 }

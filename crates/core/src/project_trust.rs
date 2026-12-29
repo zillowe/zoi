@@ -46,9 +46,6 @@ const APPROVALS: &str = "approved-projects.json";
 /// owner synced.
 const DATABASES: &str = "project-databases.json";
 
-/// The files in a state directory that say what its owner trusts.
-pub(crate) const RECORDS: [&str; 2] = [APPROVALS, DATABASES];
-
 /// Where a project keeps its package database.
 const PROJECT_DB: [&str; 3] = [".zoi", "pkgs", "db"];
 

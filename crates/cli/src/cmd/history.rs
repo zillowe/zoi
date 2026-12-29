@@ -36,12 +36,10 @@ pub fn run(
         let report = audit::verify_chain()?;
         if report.valid {
             println!(
-                "{} {} (entries: {}, chained: {}, legacy: {})",
+                "{} {} (entries: {})",
                 "::".bold().blue(),
                 report.message.green(),
-                report.total_entries,
-                report.hashed_entries,
-                report.legacy_entries
+                report.total_entries
             );
             return Ok(());
         }

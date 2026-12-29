@@ -621,34 +621,15 @@ pub fn get_host_user_cache_dir() -> Result<PathBuf> {
 /// Returns Zoi's user state directory, honoring `XDG_STATE_HOME` first.
 ///
 /// As root it is the system state directory instead (see
-/// [`root_uses_system_dirs`]); state from the home directory root used
-/// before is copied there the first time.
+/// [`root_uses_system_dirs`]).
 ///
 /// # Errors
 ///
 /// Returns an error if no suitable user state directory can be found.
 pub fn get_user_state_dir() -> Result<PathBuf> {
     if root_uses_system_dirs() {
-        let dir = get_system_state_dir();
-        if !dir.exists()
-            && let Ok(previous) = home_state_dir()
-            && let Err(e) = migrate_state_dir(&previous, &dir)
-        {
-            eprintln!(
-                "Warning: could not copy Zoi's previous state from {} to {}: \
-                 {e}",
-                previous.display(),
-                dir.display()
-            );
-        }
-        return Ok(dir);
+        return Ok(get_system_state_dir());
     }
-    home_state_dir()
-}
-
-/// The state directory in the home directory (`$XDG_STATE_HOME/zoi` or the
-/// platform equivalent), whoever runs Zoi.
-fn home_state_dir() -> Result<PathBuf> {
     let root =
         xdg_or_platform_dir("XDG_STATE_HOME", dirs::data_local_dir, |home| {
             home.join(".local/state")
@@ -678,58 +659,6 @@ pub(crate) fn root_uses_system_dirs() -> bool {
 #[must_use]
 pub fn get_system_state_dir() -> PathBuf {
     get_system_data_dir().join("state")
-}
-
-/// Copies the state directory `previous` to `target`, once: only when
-/// `target` does not exist yet and `previous` is a directory.
-///
-/// The copy is made in a staging directory next to `target` and renamed into
-/// place, so `target` never holds a partial copy and of two processes doing
-/// this at once only one wins. The store lock (`pkgs/lock`) is not copied, nor
-/// what the previous owner trusts ([`crate::project_trust`]).
-///
-/// Returns whether a copy was made.
-///
-/// # Errors
-///
-/// Returns an error if copying or renaming fails; the staging directory is
-/// removed then.
-pub fn migrate_state_dir(
-    previous: &Path,
-    target: &Path
-) -> std::io::Result<bool> {
-    if target.exists() || !previous.is_dir() {
-        return Ok(false);
-    }
-    let parent = target.parent().ok_or_else(|| {
-        std::io::Error::other("the state directory has no parent directory")
-    })?;
-    fs::create_dir_all(parent)?;
-    let staging =
-        parent.join(format!(".state-migrating-{}", std::process::id()));
-    let result = copy_dir_all(previous, &staging).and_then(|()| {
-        // The lock belongs to the processes that held it, never to a copy.
-        let lock = staging.join("pkgs").join("lock");
-        if lock.exists() {
-            fs::remove_file(lock)?;
-        }
-        // Root does not trust a project because the user does.
-        for record in crate::project_trust::RECORDS {
-            let record = staging.join(record);
-            if record.exists() || record.is_symlink() {
-                fs::remove_file(record)?;
-            }
-        }
-        fs::rename(&staging, target)
-    });
-    match result {
-        Ok(()) => Ok(true),
-        Err(e) => {
-            let _ = fs::remove_dir_all(&staging);
-            // Another process created the directory first: its copy stands.
-            if target.exists() { Ok(false) } else { Err(e) }
-        }
-    }
 }
 
 /// Resolves an XDG directory, falling back to the native platform convention.

@@ -236,22 +236,6 @@ fn get_remote_policy_cache_path() -> PathBuf {
     crate::utils::get_system_data_dir().join("policy.cache.yaml")
 }
 
-/// Where Zoi before 1.40 kept the remote policy.
-fn get_old_remote_policy_path() -> PathBuf {
-    crate::utils::get_system_cache_dir().join("policy.cache.yaml")
-}
-
-/// The stored remote policy to follow: the one an older Zoi stored counts
-/// until there is a new one, so that an upgrade does not lift it.
-fn get_remote_policy_in_force() -> PathBuf {
-    let path = get_remote_policy_cache_path();
-    let old = get_old_remote_policy_path();
-    if !path.exists() && old.exists() {
-        return old;
-    }
-    path
-}
-
 /// Reads a YAML value from the specified path.
 ///
 /// The parsed value is reused for the run while the file is unchanged (see
@@ -529,7 +513,7 @@ fn config_input_paths() -> Result<Vec<PathBuf>> {
         get_system_config_path(),
         get_user_config_path()?,
         get_project_config_path()?,
-        get_remote_policy_in_force(),
+        get_remote_policy_cache_path(),
         get_detected_package_managers_path()?,
         get_db_root()?,
     ])
@@ -639,7 +623,7 @@ fn read_config_uncached() -> Result<Config> {
     let mut system_cfg = parse_config(&system_path, &system_val)?;
     let user_cfg = parse_config(&user_path, &user_val)?;
 
-    let cache_path = get_remote_policy_in_force();
+    let cache_path = get_remote_policy_cache_path();
     // Without the setting nothing would update it any more: whoever removes
     // that also lifts the policy.
     if system_cfg.remote_policy.is_some() && cache_path.exists() {
@@ -1918,7 +1902,7 @@ pub fn sync_remote_policy() -> Result<()> {
     };
     let (policy_content, sig_content) = match fetched {
         Ok(fetched) => fetched,
-        Err(e) if get_remote_policy_in_force().exists() => {
+        Err(e) if cache_path.exists() => {
             eprintln!(
                 "{} could not fetch the remote policy, so the one fetched \
                  before stays in force: {e:#}",
@@ -1972,8 +1956,6 @@ pub fn sync_remote_policy() -> Result<()> {
         }
         return Err(e);
     }
-    // Else it would count again when the new one is deleted.
-    let _ = fs::remove_file(get_old_remote_policy_path());
     crate::utils::invalidate_run_caches();
 
     println!(

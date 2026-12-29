@@ -16,7 +16,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
-use colored::Colorize;
 use uuid::{Timestamp, Uuid};
 use zoi_audit as audit;
 use zoi_core::transaction_log::{self, Event};
@@ -68,43 +67,6 @@ fn get_transaction_path(id: &str) -> Result<PathBuf> {
 /// The file name of the log of transaction `id`.
 fn log_file_name(id: &str) -> String {
     format!("{id}.{}", transaction_log::EXTENSION)
-}
-
-/// The extension of the logs of earlier versions of Zoi, which are not read.
-const OLD_EXTENSION: &str = "json";
-
-/// Moves the transaction logs of earlier versions of Zoi aside (to
-/// `<id>.json.old`) and says so in one line.
-///
-/// # Errors
-///
-/// Returns an error if one cannot be moved.
-fn set_old_logs_aside() -> Result<()> {
-    let dir = get_transactions_dir()?;
-    let mut moved = 0_usize;
-    for dir in [dir.clone(), dir.join("history")] {
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let is_old = path.extension().is_some_and(|e| e == OLD_EXTENSION)
-                && path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|id| validate_transaction_id(id).is_ok());
-            if is_old && zoi_core::atomic::set_aside(&path)?.is_some() {
-                moved += 1;
-            }
-        }
-    }
-    if moved > 0 {
-        eprintln!(
-            "{} {moved} transaction log(s) of an earlier version of Zoi, \
-             which cannot be undone any more, were renamed to '*.json.old' in \
-             {}.",
-            "::".bold().blue(),
-            dir.display()
-        );
-    }
-    Ok(())
 }
 
 /// Whether `path` is a transaction log file.
@@ -168,10 +130,6 @@ pub fn begin() -> Result<types::Transaction> {
 /// `transaction`.
 fn record(transaction: &mut types::Transaction, event: Event) -> Result<()> {
     let path = get_transactions_dir()?.join(log_file_name(&transaction.id));
-    // Only once something changes: a dry run or a list leaves them alone.
-    if !path.exists() {
-        set_old_logs_aside()?;
-    }
     transaction_log::append(&path, transaction, &event)?;
     event.apply(transaction);
     Ok(())
@@ -291,17 +249,6 @@ pub fn interrupted() -> Result<Vec<types::Transaction>> {
 pub fn read_transaction(transaction_id: &str) -> Result<types::Transaction> {
     let path = get_transaction_path(transaction_id)?;
     if !path.exists() {
-        let dir = get_transactions_dir()?;
-        let old = format!("{transaction_id}.{OLD_EXTENSION}");
-        let is_old = [dir.join("history"), dir].iter().any(|dir| {
-            dir.join(&old).exists() || dir.join(format!("{old}.old")).exists()
-        });
-        if is_old {
-            return Err(anyhow!(
-                "Transaction {transaction_id} was recorded by an earlier \
-                 version of Zoi, whose logs are not read any more."
-            ));
-        }
         return Err(anyhow!(
             "Transaction log not found for ID: {transaction_id}"
         ));

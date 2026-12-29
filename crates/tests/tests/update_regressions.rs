@@ -624,47 +624,15 @@ fn system_packages_have_their_own_lockfile() {
     let system_lock =
         zoi_core::utils::get_system_data_dir().join("pkgs/zoi.lock");
 
-    // An older Zoi recorded a system package in the user's lockfile.
     let mut system = manifest("sys-tool", None, "1.0.0", "1");
     system.scope = types::Scope::System;
-    local::write_manifest(&system).expect("write");
-    let mut legacy = system.clone().into_package();
-    legacy.scope = types::Scope::User;
-    zoi_core::recorder::record_package(
-        &legacy,
-        &types::InstallReason::Direct,
-        &[],
-        "local",
-        "official",
-        &[],
-        &[],
-        None,
-        "",
-        None
-    )
-    .expect("record");
-    assert!(user_lock.exists());
-    assert!(!system_lock.exists());
-
-    // It is still found, and moves to the system lockfile.
-    zoi_core::recorder::update_package_reason(
-        &system,
-        &types::InstallReason::Dependency {
-            parent: "manual".to_string()
-        }
-    )
-    .expect("found through the user lockfile");
+    record(&system);
     let system_content = fs::read_to_string(&system_lock).expect("system");
     assert!(
         system_content.contains("@core/sys-tool"),
         "{system_content}"
     );
-    assert!(
-        system_content.contains("\"dependency\""),
-        "{system_content}"
-    );
-    let user_content = fs::read_to_string(&user_lock).expect("user");
-    assert!(!user_content.contains("@core/sys-tool"), "{user_content}");
+    assert!(!user_lock.exists());
 
     // A user package is recorded apart from it.
     let user_pkg = manifest("user-tool", None, "1.0.0", "1").into_package();

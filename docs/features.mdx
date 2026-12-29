@@ -524,7 +524,7 @@ Shows the history of past package operations (install, uninstall, upgrade) from 
 
 **Options:**
 
-- `--verify`: Verify audit log chain integrity instead of printing entries. A line that cannot be read, such as one cut short by a crash, is reported. A log written before Zoi 1.40.0 is not read: it is renamed to `audit.json.old` and a new one is started.
+- `--verify`: Verify audit log chain integrity instead of printing entries. A line that cannot be read, such as one cut short by a crash, is reported.
 - `--export <PATH>`: Export audit history to a file.
 - `--ndjson`: Export as newline-delimited JSON instead of a JSON array. Requires `--export`.
 - `--json`: Print the history as one JSON document (since Zoi 1.40.0): `schema` is `zoi.history.v1`, and each of the `entries` has `timestamp`, `user`, `action` (`Install`, `Uninstall` or `Upgrade`), `package_name`, `version`, `repo`, `package_type`, `scope` and `registry`. Without a history, `entries` is empty.
@@ -1452,7 +1452,7 @@ If multiple installed packages match the same name, Zoi will prompt you to choos
 
 (alias: `tx`)
 
-Inspect recorded transactions. The logs of transactions made before Zoi 1.40.0 are not read, and those transactions cannot be undone. The first command that changes a package renames them to `<id>.json.old`.
+Inspect recorded transactions.
 
 **Subcommands:**
 
