@@ -533,12 +533,15 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
 
     let _fresh_root = match &for_distro {
         Some(name) => {
+            // The archives are verified with this machine's keys, which are
+            // not in the fresh root.
+            let keyring = zoi_core::pgp::keep_pgp_dir()?;
             let root = fresh_root()?;
             println!(
                 "{} Resolving for a fresh {name} system, not this machine.",
                 "::".bold().blue()
             );
-            Some(root)
+            Some((root, keyring))
         }
         None => None
     };

@@ -469,3 +469,99 @@ fn a_registry_with_its_own_authority_goes_into_a_set() {
     zoi_sync::run(false, false, true, false, None).expect("synced");
     assert_eq!(indexed_versions(&opened.db_root), ["2.0"]);
 }
+
+/// Undoes what [`zoi::cmd::download::run_deps`] sets for the rest of its
+/// process, and the registries of the test.
+#[cfg(target_os = "linux")]
+struct DownloadGuard;
+
+#[cfg(target_os = "linux")]
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        zoi_core::config::set_project_registries(Vec::new());
+        zoi_core::sysroot::set_host_managers_denied(false);
+        zoi_core::utils::set_db_dir_override(None);
+    }
+}
+
+/// Resolving for a fresh system hides this machine's keyring, but the
+/// archives are still verified with the keys in it, and only those.
+#[cfg(target_os = "linux")]
+#[test]
+fn archives_for_a_fresh_system_are_verified_with_this_machines_keys() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _download = DownloadGuard;
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    ctx.set_env_var("HOME", &home);
+    ctx.set_current_dir(&home);
+    // The keyring is where Zoi has it, in a root of the test: an override,
+    // as in the other tests, would be kept in the fresh root too.
+    pgp::set_pgp_dir_override(None);
+    common::TestContextGuard::set_sysroot(tmp.path().join("host"));
+    common::TestContextGuard::set_offline(true);
+
+    let key = signer(tmp.path(), "testreg-signer");
+    let intruder = signer(tmp.path(), "intruder");
+    let tree = tmp.path().join("tree");
+    fs::create_dir_all(tree.join("main/hello")).expect("tree");
+    fs::write(
+        tree.join("repo.yaml"),
+        "version: \"2\"\nname: testreg\ndescription: A test registry\ngit: \
+         []\nrepos:\n  - name: main\n    type: official\n    active: \
+         true\npkg:\n  - type: main\n    url: \
+         \"https://example.invalid/{name}-{full_version}-{platform}.zpa\"\n"
+    )
+    .expect("repo.yaml");
+    let recipe = "metadata({name='hello',repo='main',version='1.0',\
+                  description='Hello',types={'pre-compiled'},\
+                  maintainer={name='t',email='t@t'}})\n";
+    fs::write(tree.join("main/hello/hello.pkg.lua"), recipe).expect("recipe");
+    let set = tmp.path().join("set");
+    write_set(&set, &tree, &key, &key);
+    zoi_core::config::set_project_registries(vec![zoi_core::types::Registry {
+        handle: "testreg".to_string(),
+        url: "https://example.invalid/testreg/repo.yaml".to_string(),
+        authorities: Some(vec![key.fingerprint.clone()]),
+        ..Default::default()
+    }]);
+
+    // Downloaded already, so that no server is needed.
+    let cache = zoi_core::cache::get_archive_cache_root().expect("cache");
+    fs::create_dir_all(&cache).expect("cache");
+    let platform = zoi_core::utils::get_platform().expect("platform");
+    let name = format!("hello-1.0-1-{platform}.zpa");
+    let archive = cache.join(&name);
+    let files = [("${pkgstore}/share/hello.txt", "hello")];
+    common::write_zpa(&archive, "hello", recipe, &files);
+    let signature = zoi_install::installer::sidecar_signature(&archive);
+    let sign = |by: &Signer| {
+        fs::remove_file(&signature).ok();
+        pgp::sign_detached(&archive, &signature, &by.secret.to_string_lossy())
+            .expect("signature");
+    };
+    let download = || {
+        // As in a new process.
+        common::TestContextGuard::set_sysroot(tmp.path().join("host"));
+        zoi_core::utils::set_db_dir_override(None);
+        zoi::cmd::download::run_deps(&zoi::cmd::download::DepsRequest {
+            packages: vec!["#testreg@main/hello".to_string()],
+            for_distro: Some("parlex".to_string()),
+            db: Some(set.clone()),
+            ..Default::default()
+        })
+    };
+
+    sign(&intruder);
+    let error = download().expect_err("signed by a key nobody trusts");
+    assert!(!format!("{error:#}").contains("not found"), "{error:#}");
+    assert!(!set.join("archives").join(&name).exists());
+
+    sign(&key);
+    download().expect("signed by the registry's key");
+    assert!(set.join("archives").join(&name).is_file());
+    assert!(set.join("archives").join(format!("{name}.sig")).is_file());
+    let manifest = offline_set::read_manifest(&set).expect("manifest");
+    assert_eq!(manifest.archives, [name]);
+}

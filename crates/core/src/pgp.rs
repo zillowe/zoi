@@ -141,6 +141,34 @@ fn pgp_dir_override() -> Option<PathBuf> {
     pgp_dir_override_store().read().ok().and_then(|g| g.clone())
 }
 
+/// Keeps a keyring in use (see [`keep_pgp_dir`]) until it is dropped.
+#[derive(Debug)]
+#[must_use = "the keyring is only kept as long as this is"]
+pub struct KeptKeyring {
+    /// What was set with [`set_pgp_dir_override`] before.
+    previous: Option<PathBuf>
+}
+
+impl Drop for KeptKeyring {
+    fn drop(&mut self) {
+        set_pgp_dir_override(self.previous.take());
+    }
+}
+
+/// Keeps the keyring that is in use now, whatever sysroot is set afterwards:
+/// the keyring in a fresh root is empty.
+///
+/// # Errors
+///
+/// Returns an error if the keyring's directory cannot be determined or
+/// created.
+pub fn keep_pgp_dir() -> Result<KeptKeyring> {
+    let current = get_pgp_dir()?;
+    let previous = pgp_dir_override();
+    set_pgp_dir_override(Some(current));
+    Ok(KeptKeyring { previous })
+}
+
 /// Returns the path to the local PGP keyring directory.
 ///
 /// A keyring set with [`set_pgp_dir_override`] comes first.
