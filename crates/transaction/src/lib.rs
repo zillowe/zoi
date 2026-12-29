@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
+use colored::Colorize;
 use uuid::{Timestamp, Uuid};
 use zoi_audit as audit;
 use zoi_core::transaction_log::{self, Event};
