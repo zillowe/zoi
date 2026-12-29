@@ -190,7 +190,7 @@ fn test_registry_zrepo_builds_a_publishable_snapshot() -> Result<()> {
 
     // The sidecars are what a client verifies the download against, and they
     // are named after the full artifact so the `hash` URL in repo.yaml reads
-    // the same way it does for .zpa and .zdelta.
+    // the same way it does for .zpa and .zbundle.
     let hash =
         fs::read_to_string(temp_dir.path().join("snapshotreg.zrepo.hash"))?;
     assert_eq!(hash.trim(), stats.sha512);

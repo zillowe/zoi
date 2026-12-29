@@ -537,12 +537,6 @@ zrepo:
         0,
         "expected no pkg links, got {pkg_links:?}"
     );
-    let delta_links = &repo_config.delta;
-    assert_eq!(
-        delta_links.len(),
-        0,
-        "expected no delta links, got {delta_links:?}"
-    );
     let pgp_keys = &repo_config.pgp;
     assert_eq!(pgp_keys.len(), 0, "expected no pgp keys, got {pgp_keys:?}");
     assert!(repo_config.db.is_none());

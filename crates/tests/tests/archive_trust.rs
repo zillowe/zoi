@@ -298,7 +298,7 @@ fn delta_rebuild_keeps_manifest_bytes_verbatim() {
     let v1 = build_package(&root, "delta-raw", "1.0.0", "content-one", "o1");
     let v2 = build_package(&root, "delta-raw", "1.1.0", "content-two", "o2");
 
-    let delta = root.join("delta-raw.zdelta");
+    let delta = root.join("delta-raw.zbundle");
     zoi_package::delta::create_zpa_delta(&v1, &v2, &delta, None)
         .expect("create delta");
     let rebuilt = root.join("rebuilt.zpa");

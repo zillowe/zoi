@@ -408,39 +408,23 @@ fn deltas_are_chained_from_a_cached_build() {
     update(&[]).expect("update");
     assert_eq!(version_of("abc").as_deref(), Some("1.20"));
     let asked = registry.take_asked();
-    assert_eq!(ending(&asked, ".zdelta"), 2, "{asked:?}");
+    assert_eq!(ending(&asked, ".zbundle"), 2, "{asked:?}");
     assert_eq!(ending(&asked, ".zpa"), 0, "{asked:?}");
     assert_eq!(lists(&asked), 0, "{asked:?}");
 }
 
 #[test]
 fn a_delta_that_is_hardly_smaller_is_not_downloaded() {
-    for in_index in [true, false] {
-        let registry = Registry::new();
-        registry.release("abc", "1.19", Build::default());
-        registry.index();
-        install(&["abc"]).expect("install");
-        registry.release("abc", "1.20", Build::default());
-        registry.delta("abc", "1.19", "1.20");
-        let size = std::fs::metadata(registry.archive("abc", "1.20"))
-            .expect("archive")
-            .len();
-        let path = registry.archive("abc", "1.20");
-        let path = path.with_extension("zdelta.size");
-        // The index does not have a delta that was not there yet.
-        let line = if in_index { "from: 1.19-1\n" } else { "" };
-        std::fs::write(&path, format!("{}\n{line}", size * 9 / 10))
-            .expect("size");
-        registry.index();
-        if !in_index {
-            registry.without_deltas();
-        }
-        update(&[]).expect("update");
-        assert_eq!(version_of("abc").as_deref(), Some("1.20"));
-        let asked = registry.take_asked();
-        assert_eq!(ending(&asked, ".zdelta"), 0, "{asked:?}");
-        assert_eq!(ending(&asked, ".zpa"), 1, "{asked:?}");
-    }
+    let registry = with_delta(|registry| {
+        let archive = registry.archive("abc", "1.20");
+        let size = std::fs::metadata(&archive).expect("archive").len();
+        let path = archive.with_extension("zbundle.size");
+        let text = std::fs::read_to_string(&path).expect("size");
+        let (_, needs) = text.split_once('\n').expect("more lines");
+        std::fs::write(&path, format!("{}\n{needs}", size * 9 / 10))
+            .expect("write");
+    });
+    update_takes(&registry, 0, 1);
 }
 
 #[test]
@@ -454,7 +438,7 @@ fn the_build_after_the_last_published_one_comes_as_a_delta() {
     update(&[]).expect("update");
     assert_eq!(version_of("abc").as_deref(), Some("1.20"));
     let asked = registry.take_asked();
-    assert_eq!(ending(&asked, ".zdelta"), 1, "{asked:?}");
+    assert_eq!(ending(&asked, ".zbundle"), 1, "{asked:?}");
     assert_eq!(ending(&asked, ".zpa"), 0, "{asked:?}");
 }
 
@@ -595,4 +579,61 @@ fn a_build_from_a_file_takes_the_place_of_the_registry_s() {
     assert_eq!(text_of(TOOL).as_deref(), Some("1.20"));
     assert_eq!(text_of(EXTRA), None);
     assert_eq!(dependents(), needing);
+}
+
+/// A registry where 1.19 of `abc` is installed, and 1.20 published with its
+/// delta after `edit` changed it.
+fn with_delta(edit: impl Fn(&Registry)) -> Registry {
+    let registry = Registry::new();
+    registry.release("abc", "1.19", Build::default());
+    registry.index();
+    install(&["abc"]).expect("install");
+    registry.release("abc", "1.20", Build::default());
+    registry.delta("abc", "1.19", "1.20");
+    edit(&registry);
+    registry.index();
+    registry
+}
+
+/// Updates, which must ask the registry for `deltas` and `archives`.
+#[track_caller]
+fn update_takes(registry: &Registry, deltas: usize, archives: usize) {
+    update(&[]).expect("update");
+    assert_eq!(version_of("abc").as_deref(), Some("1.20"));
+    let asked = registry.take_asked();
+    let taken = (ending(&asked, ".zbundle"), ending(&asked, ".zpa"));
+    assert_eq!(taken, (deltas, archives), "{asked:?}");
+}
+
+#[test]
+fn the_archive_takes_the_place_of_a_delta_that_fails() {
+    for signed_off in [false, true] {
+        let registry = with_delta(|registry| {
+            registry.damage("abc", "1.20", "zbundle", signed_off);
+        });
+        update_takes(&registry, 1, 1);
+    }
+    let registry = with_delta(|_| {});
+    let path = registry.archive("abc", "1.20").with_extension("zbundle");
+    std::fs::remove_file(path).expect("remove");
+    update_takes(&registry, 1, 1);
+}
+
+#[test]
+fn a_delta_that_cannot_be_applied_is_not_downloaded() {
+    // It takes more memory than any PC has, or another zstd.
+    for (key, value) in [("memory", 1_u64 << 60), ("zstd", 99999)] {
+        let registry = with_delta(|_| {});
+        registry.edit_index(|entry| {
+            let deltas = entry
+                .pointer_mut("/archives//deltas")
+                .and_then(serde_json::Value::as_array_mut);
+            for delta in deltas.into_iter().flatten() {
+                if let Some(delta) = delta.as_object_mut() {
+                    delta.insert(key.to_string(), value.into());
+                }
+            }
+        });
+        update_takes(&registry, 0, 1);
+    }
 }

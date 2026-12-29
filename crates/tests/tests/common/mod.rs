@@ -77,11 +77,27 @@ pub(crate) fn write_zpa(
     recipe: &str,
     files: &[(&str, &str)]
 ) {
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(dest, content)| (*dest, content.as_bytes()))
+        .collect();
+    write_zpa_bytes(path, name, None, recipe, &files);
+}
+
+/// As [`write_zpa`], with files of any bytes. With a `version`, the archive
+/// says which build it is.
+pub(crate) fn write_zpa_bytes(
+    path: &Path,
+    name: &str,
+    version: Option<&str>,
+    recipe: &str,
+    files: &[(&str, &[u8])]
+) {
     let mut mapping = ScopeMapping::default();
     let mut pool = BTreeMap::new();
     let mut contents = BTreeMap::new();
     for (dest, content) in files {
-        let hash = zoi_core::hash::bytes_digest(content.as_bytes());
+        let hash = zoi_core::hash::bytes_digest(content);
         mapping.files.push(MappedFile {
             dest: (*dest).to_string(),
             hash: hash.clone(),
@@ -97,13 +113,13 @@ pub(crate) fn write_zpa(
                 size: content.len() as u64
             }
         );
-        contents.insert(format!("pool/{hash}"), content.as_bytes().to_vec());
+        contents.insert(format!("pool/{hash}"), content.to_vec());
     }
     let scopes = BTreeMap::from([
         (Scope::User, mapping.clone()),
         (Scope::Project, mapping)
     ]);
-    let manifest = serde_json::to_vec(&PooledZpaManifest {
+    let mut manifest = serde_json::to_value(&PooledZpaManifest {
         version: "2".to_string(),
         pool,
         mappings: BTreeMap::from([(
@@ -115,6 +131,20 @@ pub(crate) fn write_zpa(
         )])
     })
     .expect("manifest");
+    if let Some(version) = version
+        && let Some(manifest) = manifest.as_object_mut()
+    {
+        manifest.insert(
+            "package_identity".to_string(),
+            serde_json::json!({
+                "name": name,
+                "sub_package": "",
+                "version": version,
+                "revision": "1"
+            })
+        );
+    }
+    let manifest = manifest.to_string().into_bytes();
     let mut entries = vec![
         (format!("{name}.pkg.lua"), recipe.as_bytes().to_vec()),
         ("manifest.json".to_string(), manifest),

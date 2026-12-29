@@ -152,7 +152,7 @@ fn bundles_leave_out_earlier_build_outputs() {
         "pkg-1.0.0-1-linux-amd64.zpa.size",
         "pkg-1.0.0-1-linux-amd64.zpa.sig",
         "pkg-1.0.0-1.zsa",
-        "pkg-1.0.0-1-linux-amd64.zdelta"
+        "pkg-1.0.0-1-linux-amd64.zbundle"
     ] {
         fs::write(dir.join(old), "old").expect("write old output");
     }

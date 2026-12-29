@@ -15,7 +15,7 @@ use zoi::{cmd, pkg};
 use zoi_core::types::Scope;
 use zoi_sync::index;
 
-use super::{TestContextGuard, write_zpa};
+use super::{TestContextGuard, write_zpa_bytes};
 
 /// The registry's handle.
 pub(crate) const REGISTRY: &str = "idx";
@@ -159,7 +159,6 @@ impl Registry {
             self.base
         );
         let archive = format!("{build}.zpa");
-        let delta = format!("{build}.zdelta");
         fs::write(
             self.path().join("repo.yaml"),
             format!(
@@ -167,9 +166,7 @@ impl Registry {
                  test\nrepos:\n  - name: main\n    type: official\n    \
                  active: true\npkg:\n  - type: main\n    url: \
                  \"{archive}\"\n    hash: \"{archive}.hash\"\n    size: \
-                 \"{archive}.size\"\n    files: \"{archive}.files\"\ndelta:\n  - \
-                 type: main\n    url: \"{delta}\"\n    hash: \
-                 \"{delta}.hash\"\n    size: \"{delta}.size\"\n"
+                 \"{archive}.size\"\n    files: \"{archive}.files\"\n"
             )
         )
         .expect("repo.yaml");
@@ -236,7 +233,17 @@ impl Registry {
             ("${pkgstore}/share/same.txt", same.as_str()),
         ];
         files.extend(build.files);
-        write_zpa(&archive, name, &recipe(name, version, build), &files);
+        let files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(dest, content)| (*dest, content.as_bytes()))
+            .collect();
+        write_zpa_bytes(
+            &archive,
+            name,
+            Some(version),
+            &recipe(name, version, build),
+            &files
+        );
         let sidecar = |ext: &str, content: String| {
             fs::write(format!("{}.{ext}", archive.display()), content)
                 .expect("sidecar");
@@ -269,10 +276,32 @@ impl Registry {
         zoi_package::delta::create_zpa_delta(
             &self.archive(name, from),
             &self.archive(name, to),
-            &self.archive(name, to).with_extension("zdelta"),
+            &self.archive(name, to).with_extension("zbundle"),
             None
         )
         .expect("delta");
+    }
+
+    /// Changes the bytes of the published file of `name` at `version` with
+    /// the extension `ext`. With `signed_off`, its hash is that of the
+    /// changed ones.
+    pub(crate) fn damage(
+        &self,
+        name: &str,
+        version: &str,
+        ext: &str,
+        signed_off: bool
+    ) {
+        let path = self.archive(name, version).with_extension(ext);
+        let mut data = fs::read(&path).expect("published file");
+        let middle = data.len() / 2;
+        *data.get_mut(middle).expect("a byte") ^= 0x55;
+        fs::write(&path, &data).expect("write");
+        if signed_off {
+            let hash = path.with_extension(format!("{ext}.hash"));
+            assert!(hash.is_file(), "{}", hash.display());
+            fs::write(hash, zoi_core::hash::bytes_digest(&data)).expect("hash");
+        }
     }
 
     /// Removes the archive of `name` at `version` from what is published.
@@ -332,18 +361,6 @@ impl Registry {
         }
         fs::write(&path, edited).expect("index");
         self.sync();
-    }
-
-    /// Has the index not know about deltas, as one made before Zoi 1.44.0.
-    pub(crate) fn without_deltas(&self) {
-        self.edit_index(|entry| {
-            if let Some(archive) = entry.pointer_mut("/archives/") {
-                archive
-                    .as_object_mut()
-                    .and_then(|archive| archive.remove("deltas"))
-                    .expect("deltas");
-            }
-        });
     }
 
     /// The entries of the index, by the package's name.
