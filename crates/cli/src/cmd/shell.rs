@@ -1415,7 +1415,7 @@ pub fn exit_code_of(status: std::process::ExitStatus) -> i32 {
 
 /// The shell-completion links (see `link_completions` in the installer) that
 /// point into `version_dir`, with where they point, in the directories
-/// `scope` links completions into and the legacy per-user one.
+/// `scope` links completions into.
 fn completion_links(
     version_dir: &std::path::Path,
     scope: types::Scope
@@ -1426,22 +1426,15 @@ fn completion_links(
     let mut links = Vec::new();
     for shell in shells.flatten() {
         let shell_name = shell.file_name().to_string_lossy().to_string();
-        let dirs = [
-            zoi_core::utils::get_completions_dir(scope, &shell_name),
-            zoi_core::utils::get_legacy_user_completions_dir(&shell_name)
-        ];
-        for dir in dirs.into_iter().flatten() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Ok(target) = fs::read_link(&path)
-                    && target.starts_with(version_dir)
-                    && !links.iter().any(|(link, _)| *link == path)
-                {
-                    links.push((path, target));
-                }
+        let entries = zoi_core::utils::get_completions_dir(scope, &shell_name)
+            .ok()
+            .and_then(|dir| fs::read_dir(dir).ok());
+        for entry in entries.into_iter().flatten().flatten() {
+            let path = entry.path();
+            if let Ok(target) = fs::read_link(&path)
+                && target.starts_with(version_dir)
+            {
+                links.push((path, target));
             }
         }
     }

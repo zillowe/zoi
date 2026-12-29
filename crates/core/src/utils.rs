@@ -852,17 +852,6 @@ pub fn get_user_completions_dir(shell: &str) -> Result<PathBuf> {
             _ => {}
         }
     }
-    get_legacy_user_completions_dir(shell)
-}
-
-/// Returns the per-shell directory in Zoi's data directory that held every
-/// user completion before they were linked where the shells read them
-/// (`pkgs/shell/<shell>`). Uninstall still cleans it up.
-///
-/// # Errors
-///
-/// Returns an error if the user data directory cannot be determined.
-pub fn get_legacy_user_completions_dir(shell: &str) -> Result<PathBuf> {
     Ok(get_user_data_dir()?.join("pkgs").join("shell").join(shell))
 }
 
@@ -883,14 +872,14 @@ pub fn get_system_completions_dir(shell: &str) -> PathBuf {
         "zsh" => PathBuf::from("/usr/share/zsh/site-functions"),
         "fish" => PathBuf::from("/usr/share/fish/vendor_completions.d"),
         "elvish" => PathBuf::from("/usr/share/elvish/lib"),
-        _ => legacy_system_completions_root().join(shell)
+        _ => system_completions_root().join(shell)
     };
     crate::sysroot::apply_sysroot(path)
 }
 
 /// Where completions of shells without a vendor directory go system-wide
 /// (`<root>/<shell>`), before the sysroot.
-fn legacy_system_completions_root() -> PathBuf {
+fn system_completions_root() -> PathBuf {
     if is_zoios() {
         PathBuf::from("/usr/share/zoi/completions")
     } else {
@@ -920,36 +909,6 @@ pub fn get_completions_dir(
             .join("shell")
             .join(shell))
     }
-}
-
-/// Every directory older versions of Zoi linked package completions of
-/// `shell` into, as `<dir>/<package>/<file>`, for `scope`. Uninstall removes
-/// links of that layout too.
-#[must_use]
-pub fn legacy_completions_dirs(
-    scope: crate::types::Scope,
-    shell: &str
-) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    match scope {
-        crate::types::Scope::User => {
-            dirs.extend(get_legacy_user_completions_dir(shell));
-        }
-        crate::types::Scope::System => {
-            dirs.push(get_system_completions_dir(shell));
-            for root in [
-                "/usr/share/zoi/completions",
-                "/usr/local/share/zoi/completions"
-            ] {
-                dirs.push(crate::sysroot::apply_sysroot(PathBuf::from(root)));
-            }
-        }
-        crate::types::Scope::Project => {
-            dirs.extend(get_completions_dir(scope, shell));
-        }
-    }
-    dirs.dedup();
-    dirs
 }
 
 /// Removes the directories that removing the installed file `path` left empty:
@@ -3004,19 +2963,6 @@ pub fn real_location(path: &Path) -> PathBuf {
             _ => return path.to_path_buf()
         }
     }
-}
-
-/// Where older versions of Zoi kept that copy: next to the file
-/// (`gai.conf.zoiorig`).
-#[must_use]
-pub fn legacy_backup_original_path(file: &Path) -> PathBuf {
-    let mut path = file.to_path_buf();
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map_or_else(|| "zoiorig".to_string(), |s| format!("{s}.zoiorig"));
-    path.set_extension(ext);
-    path
 }
 
 /// Expands standard Zoi path placeholders (e.g. `${pkgstore}`, `${usrhome}`)

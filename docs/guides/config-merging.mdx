@@ -96,16 +96,8 @@ A package can [replace another](/docs/zds/zoi/guides/moving-packages) that was r
 - **Reinstalling the same version** replaces the package's version directory, but a configuration file in the store that you changed is kept, and the package's version is saved next to it as `.zoinew`, as for system files.
 - **Uninstalling** saves a configuration file you changed as `.zoisave`: next to the file for one outside the store (`/etc/my-app.conf.zoisave`), and in the package's store directory for one inside it (`<store>/<package>/my-app.conf.zoisave`; that directory is otherwise removed). If the package has several configuration files of that name in the store, the directories are part of the name (`etc-my-app-my.conf.zoisave`); should two of these names be the same, a `-` in the original path becomes `%2D`. A file still as the package installed it is removed without a copy, and a `.zoinew` left next to it goes too. A file outside the store that another installed package has as well stays as it is (since Zoi 1.40.0 also when you changed it).
 
-## Manual Restoration (Legacy Fallback)
-
-If you are upgrading from a version of Zoi older than `1.23.0`, the `.zoiorig` base file might not exist yet. In this case, Zoi falls back to its legacy behavior:
-
-1. Your modified configuration is preserved.
-2. The new upstream default is saved alongside it with a `.zoinew` extension.
-3. You must manually compare the files and apply updates.
-
 ## Technical Details
 
-- **Storage**: Base files are kept in the package's version directory in the store, under `.zoiorig/`, mirroring each file's path: `.zoiorig/root/etc/my-app.conf` for a system file, `.zoiorig/store/...` for a file inside the package store. Configuration directories such as `/etc` hold only the configuration itself. Older versions of Zoi kept the base next to the file (`my-app.conf.zoiorig`); such a file is still used as the base for the next upgrade and removed afterwards.
+- **Storage**: Base files are kept in the package's version directory in the store, under `.zoiorig/`, mirroring each file's path: `.zoiorig/root/etc/my-app.conf` for a system file, `.zoiorig/store/...` for a file inside the package store. Configuration directories such as `/etc` hold only the configuration itself.
 - **Algorithm**: Zoi uses the `diffy` engine for in-memory text merging.
 - **Binary Files**: 3-way merging is only attempted for valid UTF-8 text files. Binary configuration files always fall back to the `.zoinew` behavior.

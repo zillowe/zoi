@@ -5,17 +5,6 @@ use anyhow::Result;
 use colored::Colorize;
 use diffy::merge;
 
-/// Removes a file when dropped, on every path out of a loop iteration.
-struct RemoveOnDrop(std::path::PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        if self.0.is_file() {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-}
-
 /// Merges the package's new version of a configuration file outside the
 /// store into the one the install kept because it was changed.
 ///
@@ -135,19 +124,9 @@ pub fn handle_backup_files(
             }
         };
 
-        // The pristine copy the installer kept in the old version directory,
-        // or next to the file where older versions of Zoi kept it. That old
-        // copy is removed once read, so it does not stay in /etc.
-        let legacy_orig_path =
-            zoi_core::utils::legacy_backup_original_path(&old_path);
-        let kept_orig_path =
+        // The pristine copy the installer kept in the old version directory.
+        let old_orig_path =
             zoi_core::utils::backup_original_path(old_version_dir, &old_path);
-        let old_orig_path = if kept_orig_path.is_file() {
-            kept_orig_path
-        } else {
-            legacy_orig_path.clone()
-        };
-        let _remove_legacy = RemoveOnDrop(legacy_orig_path);
 
         // A file outside the store (`${usrroot}/etc/passwd`) is the same file
         // in both versions; the install already kept it if it was changed.
@@ -221,7 +200,7 @@ pub fn handle_backup_files(
                 continue;
             }
 
-            // Legacy Fallback / Binary File handling
+            // A binary file, or one without a pristine copy.
             if new_path.exists() {
                 let zoinew_path = zoi_core::utils::zoinew_path(&new_path);
                 println!(

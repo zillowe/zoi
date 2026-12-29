@@ -1463,8 +1463,6 @@ fn finalize_installation(
                 && backup_src.is_file()
                 && !orig_path.exists()
             {
-                // A copy older versions of Zoi kept next to the file is left
-                // for the upgrade's merge, which removes it once read.
                 let copied = orig_path
                     .parent()
                     .map_or(Ok(()), fs::create_dir_all)

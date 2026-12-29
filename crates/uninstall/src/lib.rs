@@ -747,10 +747,8 @@ fn staged_completions(
 }
 
 /// Removes the completion links of a manifest's own completion files (see
-/// [`staged_completions`]) that point into `version_dir`: the links in the
-/// shells' directories (`<completions dir>/<file>`), and those of the layout
-/// older versions of Zoi used (`<completions dir>/<package>/<file>`), whose
-/// directory goes when left empty. Links of other sub-packages and other
+/// [`staged_completions`]) that point into `version_dir` from the shells'
+/// directories. Links of other sub-packages and other
 /// packages stay. Links recorded in the manifest's installed files are also
 /// removed with them, after an ownership check.
 ///
@@ -768,32 +766,18 @@ fn remove_completion_links(
         fs::read_link(path).is_ok_and(|target| target.starts_with(version_dir))
     };
     for (shell, file) in staged_completions(manifest, Some(version_dir)) {
-        let mut links =
-            vec![core_utils::get_completions_dir(scope, &shell)?.join(&file)];
-        let legacy_dirs: Vec<PathBuf> =
-            core_utils::legacy_completions_dirs(scope, &shell)
-                .into_iter()
-                .map(|dir| dir.join(&manifest.name))
-                .collect();
-        links.extend(legacy_dirs.iter().map(|dir| dir.join(&file)));
-        for link in links {
-            if !points_here(&link) {
-                continue;
-            }
-            if tells(quiet) {
-                println!(
-                    "Removing {} completion {}...",
-                    shell.cyan(),
-                    link.display()
-                );
-            }
-            fs::remove_file(&link)?;
+        let link = core_utils::get_completions_dir(scope, &shell)?.join(&file);
+        if !points_here(&link) {
+            continue;
         }
-        for dir in legacy_dirs {
-            if fs::read_dir(&dir).is_ok_and(|mut e| e.next().is_none()) {
-                let _ = fs::remove_dir(&dir);
-            }
+        if tells(quiet) {
+            println!(
+                "Removing {} completion {}...",
+                shell.cyan(),
+                link.display()
+            );
         }
+        fs::remove_file(&link)?;
     }
     Ok(())
 }
@@ -2379,12 +2363,9 @@ fn backup_unchanged(
     path: &std::path::Path,
     version_dir: &std::path::Path
 ) -> bool {
-    let pristine = core_utils::backup_original_path(version_dir, path);
-    let legacy = core_utils::legacy_backup_original_path(path);
-    for original in [pristine, legacy] {
-        if original.is_file() {
-            return fs::read(&original).ok() == fs::read(path).ok();
-        }
+    let original = core_utils::backup_original_path(version_dir, path);
+    if original.is_file() {
+        return fs::read(&original).ok() == fs::read(path).ok();
     }
     let tracked = if entry.starts_with("${") || entry.starts_with('/') {
         entry.to_string()
