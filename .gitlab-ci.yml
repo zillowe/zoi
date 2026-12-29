@@ -1,8 +1,10 @@
-# SAST, secret detection and dependency scanning come from the project's
-# security configuration profiles (the *-profile-N jobs). Including the scan
-# templates as well ran every scanner twice, and the profile jobs, a stage
-# later, downloaded the template jobs' gl-sast-report.json and could not
-# overwrite it (permission denied), failing at random.
+# Secret detection and dependency scanning come from the project's security
+# configuration profiles (the *-profile-N jobs). Including the scan templates
+# as well ran every scanner twice, and the profile jobs, a stage later,
+# downloaded the template jobs' reports and could not overwrite them
+# (permission denied), failing at random. The SAST profile is off: its only
+# scanner that reads Rust did not finish in three hours, the most GitLab's
+# runners allow.
 
 variables:
   CARGO_INCREMENTAL: "0"
