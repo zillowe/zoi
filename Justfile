@@ -160,6 +160,11 @@ install:
                 sudo install -m 644 "crates/daemon/zoi-offline-update.service" "/usr/lib/systemd/system/zoi-offline-update.service"; \
                 sudo install -d "/usr/lib/systemd/system/system-update.target.wants"; \
                 sudo ln -sf "../zoi-offline-update.service" "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service"; \
+                sudo install -Dm 644 "crates/daemon/zoi-snapshot-notice.service" "/usr/lib/systemd/system/zoi-snapshot-notice.service"; \
+                sudo install -Dm 644 "crates/daemon/user/zoi-snapshot-notice.service" "/usr/lib/systemd/user/zoi-snapshot-notice.service"; \
+                sudo install -d "/usr/lib/systemd/system/multi-user.target.wants" "/usr/lib/systemd/user/graphical-session.target.wants"; \
+                sudo ln -sf "../zoi-snapshot-notice.service" "/usr/lib/systemd/system/multi-user.target.wants/zoi-snapshot-notice.service"; \
+                sudo ln -sf "../zoi-snapshot-notice.service" "/usr/lib/systemd/user/graphical-session.target.wants/zoi-snapshot-notice.service"; \
                 if [ ! -e "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy" ]; then \
                     sudo install -Dm 644 "crates/daemon/org.freedesktop.packagekit.policy" "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; \
                 fi; \
@@ -232,7 +237,11 @@ uninstall:
         sudo rm -f "/usr/lib/systemd/system/zoid.service"; \
         sudo rm -f "/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf"; \
         sudo rm -f "/usr/lib/systemd/system/zoi-offline-update.service" \
-            "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service"; \
+            "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service" \
+            "/usr/lib/systemd/system/zoi-snapshot-notice.service" \
+            "/usr/lib/systemd/system/multi-user.target.wants/zoi-snapshot-notice.service" \
+            "/usr/lib/systemd/user/zoi-snapshot-notice.service" \
+            "/usr/lib/systemd/user/graphical-session.target.wants/zoi-snapshot-notice.service"; \
         if grep -qs '<vendor>Zoi</vendor>' "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; then \
             sudo rm -f "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; \
         fi; \

@@ -247,6 +247,7 @@ pub fn undo(id: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
     }
 
     let transaction_id = id.map_or_else(last, |id| Ok(id.to_string()))?;
+    refuse_in_snapshot(&transaction::read_transaction(&transaction_id)?)?;
     warn_of_problems(&transaction_id);
 
     if !utils::confirm_command(
@@ -271,6 +272,14 @@ pub fn undo(id: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
         ));
     }
     println!("{}", "Transaction undone successfully.".green());
+    Ok(())
+}
+
+/// Fails in a booted snapshot when `tx` changed the system's packages.
+fn refuse_in_snapshot(tx: &types::Transaction) -> Result<()> {
+    if crate::cmd::post_transaction::scope_of(tx) == types::Scope::System {
+        zoi_system::snapshot::refuse_in_snapshot()?;
+    }
     Ok(())
 }
 
@@ -409,8 +418,13 @@ impl Drop for Offline {
 /// build that cannot come back.
 ///
 /// Nothing is downloaded or built for it. A transaction of another project is
-/// left as it is, with a warning that says how to go on.
+/// left as it is, with a warning that says how to go on. In a booted snapshot
+/// all are.
 pub fn recover_interrupted() {
+    if zoi_system::snapshot::running_from().is_some() {
+        warn_interrupted();
+        return;
+    }
     // Installs that no transaction of this user tells about.
     for scope in [
         types::Scope::User,
@@ -609,6 +623,7 @@ pub fn commit(id: &str) -> Result<()> {
         println!("Transaction {id} is already finished.");
         return Ok(());
     }
+    refuse_in_snapshot(&tx)?;
     match transaction::other_project(&tx) {
         // Its packages and its record are not found from here, and what is
         // here is not to be taken for them.

@@ -119,7 +119,13 @@ impl PreSnapshot {
     /// supports it. Inside a command that already took one (or holds a
     /// [`Self::session`] that did), nothing more is taken. A failure is
     /// printed and the command goes on.
-    pub fn take(trigger: Trigger, description: &str) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system runs from a snapshot: nothing is
+    /// changed there.
+    pub fn take(trigger: Trigger, description: &str) -> Result<Self> {
+        snapshot::refuse_in_snapshot()?;
         let mut current = state();
         if let Some(open) = current.as_mut() {
             if !open.taken {
@@ -128,7 +134,7 @@ impl PreSnapshot {
                 open.before = crate::cmd::system::transaction_ids();
                 open.number = take_now(trigger, description);
             }
-            return Self { owner: false };
+            return Ok(Self { owner: false });
         }
         *current = Some(State {
             taken: true,
@@ -136,7 +142,7 @@ impl PreSnapshot {
             number: take_now(trigger, description),
             generation: None
         });
-        Self { owner: true }
+        Ok(Self { owner: true })
     }
 
     /// Opens a session for a command made of several changes (`zoi update
@@ -213,6 +219,99 @@ impl Drop for PreSnapshot {
             );
         }
     }
+}
+
+/// What a notice says of the snapshot `number` that the system runs from, a
+/// sentence each. Only root may be able to read its record `info`.
+fn notice_lines(
+    number: u32,
+    info: Option<&snapshot::SnapshotInfo>
+) -> [String; 3] {
+    let about = info.map_or_else(String::new, |info| {
+        format!(
+            " ({}, {})",
+            info.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+            info.description.replace(char::is_control, " ")
+        )
+    });
+    [
+        format!("This is snapshot {number}{about}."),
+        "Changes to the system are lost at the next start. Files in /home are \
+         kept."
+            .to_string(),
+        "To keep this system, run 'sudo zoi system snapshot rollback' and \
+         restart. To go back to the normal one, restart."
+            .to_string()
+    ]
+}
+
+/// `zoi system snapshot notice`: tells that the system runs from a snapshot,
+/// in `file` (which `pam_motd` shows at login) or in a notification on the
+/// `desktop`. Does nothing when it does not.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written, or no desktop shows the
+/// notification.
+pub fn notice(file: Option<&std::path::Path>, desktop: bool) -> Result<()> {
+    let Some(number) = snapshot::running_from() else {
+        return Ok(());
+    };
+    let info = snapshot::SnapshotManager::detect(&SystemRunner)
+        .ok()
+        .and_then(|manager| manager.read(number).ok());
+    let lines = notice_lines(number, info.as_ref());
+    if let Some(file) = file {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(file, format!("\n  {}\n\n", lines.join("\n  ")))?;
+    }
+    if desktop {
+        notify(&lines)?;
+    }
+    Ok(())
+}
+
+/// Shows `lines` in a notification of the desktop, the first as its title. It
+/// stays until it is closed.
+fn notify(lines: &[String; 3]) -> Result<()> {
+    let [title, lost, keep] = lines;
+    // The body can hold markup.
+    let body = format!("{lost}\n{keep}")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let output = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "--",
+            "call",
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "Notify",
+            "susssasa{sv}i",
+            "Zoi",
+            "0",
+            "dialog-warning",
+            title,
+            &body,
+            "0",
+            "1",
+            "urgency",
+            "y",
+            "2",
+            "0"
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "the desktop shows no notifications: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Whether one of `transactions` changed what the system starts with. A log
@@ -377,6 +476,27 @@ pub fn format_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notice_says_which_snapshot_runs_and_how_to_keep_it() {
+        let info: snapshot::SnapshotInfo =
+            serde_json::from_value(serde_json::json!({
+                "number": 12,
+                "created_at": "2026-12-29T18:59:10Z",
+                "kind": "pre",
+                "description": "zoi update\u{1b}[31m"
+            }))
+            .expect("a record");
+        let [first, lost, keep] = notice_lines(12, Some(&info));
+        assert_eq!(
+            first,
+            "This is snapshot 12 (2026-12-29 18:59 UTC, zoi update [31m)."
+        );
+        assert!(lost.contains("/home"), "{lost}");
+        assert!(keep.contains("sudo zoi system snapshot rollback"), "{keep}");
+        let [first, ..] = notice_lines(12, None);
+        assert_eq!(first, "This is snapshot 12.");
+    }
 
     #[test]
     fn the_list_says_what_is_important_and_pinned() {

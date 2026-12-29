@@ -508,6 +508,24 @@ fn boot_files_are_old() -> Option<Finding> {
     })
 }
 
+/// Whether the system runs from a snapshot. What is found then is about the
+/// snapshot, and its boot files are not in `/boot`, which is the normal
+/// system's.
+fn runs_from_a_snapshot() -> Option<Finding> {
+    zoi_system::snapshot::running_from().map(|number| {
+        Finding::warning(
+            "booted-snapshot",
+            format!("The system runs from snapshot {number}.")
+        )
+        .detail(
+            "Changes to it are lost at the next start, and the boot files are \
+             not looked at. To keep it, run 'sudo zoi system snapshot \
+             rollback' and restart. To go back to the normal system, restart."
+        )
+        .level(Level::Note)
+    })
+}
+
 /// The checks this system gets, in order.
 fn checks() -> Vec<&'static Check> {
     let mut checks: Vec<&'static Check> = CHECKS.iter().collect();
@@ -518,6 +536,7 @@ fn checks() -> Vec<&'static Check> {
     // Only root can read the boot partition.
     if (pkg::utils::is_zoios() || root != std::path::Path::new("/"))
         && zoi_core::utils::is_effective_root()
+        && zoi_system::snapshot::running_from().is_none()
         && zoi_system::menu_check::check(&root).is_some()
     {
         checks.push(&BOOT_MENU);
@@ -535,9 +554,10 @@ fn could_not(doing: &str, error: &anyhow::Error) -> Finding {
 /// Everything the doctor finds.
 #[must_use]
 pub fn findings() -> Vec<Finding> {
-    let mut found = interrupted().unwrap_or_else(|e| {
+    let mut found = Vec::from_iter(runs_from_a_snapshot());
+    found.extend(interrupted().unwrap_or_else(|e| {
         vec![could_not("Looking for interrupted transactions", &e)]
-    });
+    }));
     for check in checks() {
         match (check.run)() {
             Ok(more) => found.extend(more),
@@ -608,6 +628,9 @@ pub fn prune_dependents() -> Result<()> {
 pub fn run() -> Result<()> {
     println!("{} Running Zoi doctor...", "::".bold().blue());
     println!("Checking your system for potential issues...");
+    if let Some(finding) = runs_from_a_snapshot() {
+        println!("\n{}: {} {}", "Note".cyan(), finding.title, finding.detail);
+    }
 
     // One of a Zoi that is running is not interrupted.
     let mut issues = if zoi_core::lock::is_held() {

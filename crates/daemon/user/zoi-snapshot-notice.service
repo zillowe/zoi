@@ -1,0 +1,18 @@
+[Unit]
+Description=Notification that the system runs from a snapshot
+Documentation=man:zoi(1)
+ConditionKernelCommandLine=systemd.volatile=overlay
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=2min
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/zoi system snapshot notice --desktop
+# The desktop may not show notifications yet.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

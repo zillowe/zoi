@@ -315,7 +315,12 @@ Every kept snapshot gets a boot entry, listed after the kernels (a
 GRUB submenu, a Limine directory): it boots the kernel the snapshot was taken
 with, as long as that kernel is still in `/boot`, with
 `rootflags=subvol=@snapshots/<n>/snapshot` and `ro`, so a system that no
-longer boots can be started from a snapshot.
+longer boots can be started from a snapshot. If the Zoi in the snapshot is 1.44.0
+or later and the initramfs has *systemd-volatile-root* and overlayfs, the entry
+also has `systemd.volatile=overlay`: what is written to `/` stays in memory and is
+lost at the next start. There *zoid* takes no snapshots, applies no configuration
+and changes no packages, also not for software centers. Rolling back to a
+snapshot, and deleting and pinning them, work.
 
 *zoi system snapshot rollback* _N_ (or *zoi system rollback* _ID_
 *--snapshot*, for the snapshot taken before the generation after _ID_) makes a
@@ -390,6 +395,12 @@ from orphaning the files in a home directory.
 `/usr/lib/systemd/system/zoi-offline-update.service`::
   Installs a triggered offline update; enabled through
   `system-update.target.wants`.
+
+`/usr/lib/systemd/system/zoi-snapshot-notice.service`, `/usr/lib/systemd/user/zoi-snapshot-notice.service`::
+  Tell that the system runs from a snapshot: at login on a console
+  (`/run/motd.d/10-zoi-snapshot`) and in a notification on the desktop. The
+  first is also how Zoi sees that a snapshot can start with
+  `systemd.volatile=overlay`.
 
 `/var/lib/zoi/offline-update.json`::
   The prepared offline update: package ids, sources, whether it is every

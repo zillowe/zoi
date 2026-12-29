@@ -63,25 +63,13 @@ pub fn run(command: &KernelSubcommands) -> Result<()> {
 /// The store lock, for a command that writes the boot files: an update in
 /// another terminal and `zoid` (after a rollback) write the same ones.
 ///
-/// In a booted snapshot `/` is read-only: the lock cannot be taken, and
-/// nothing can change the store either.
-///
 /// # Errors
 ///
-/// Returns an error if another Zoi keeps the lock.
-pub fn boot_lock() -> Result<Option<zoi_core::lock::LockGuard>> {
-    let snapshot = zoi_core::sysroot::get_sysroot().is_none()
-        && zoi_system::snapshot::BtrfsLayout::detect()
-            .is_some_and(|layout| layout.booted_snapshot().is_some());
-    lock_unless(snapshot)
-}
-
-/// [`boot_lock`], in a booted `snapshot` or not.
-fn lock_unless(snapshot: bool) -> Result<Option<zoi_core::lock::LockGuard>> {
-    if snapshot {
-        return Ok(None);
-    }
-    zoi_core::lock::acquire_lock().map(Some)
+/// Returns an error in a booted snapshot, whose `/boot` is that of the normal
+/// system, or if another Zoi keeps the lock.
+pub fn boot_lock() -> Result<zoi_core::lock::LockGuard> {
+    zoi_system::snapshot::refuse_in_snapshot()?;
+    zoi_core::lock::acquire_lock()
 }
 
 /// What `kernel` is, in words.
@@ -103,12 +91,6 @@ fn describe(kernel: &KernelStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A booted snapshot is read-only, so the lock is not even tried there.
-    #[test]
-    fn a_booted_snapshot_needs_no_lock() {
-        assert!(lock_unless(true).is_ok_and(|lock| lock.is_none()));
-    }
 
     #[test]
     fn kernels_are_described() {

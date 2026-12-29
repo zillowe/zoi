@@ -299,14 +299,27 @@ pub fn label_every_file(root: &Path) -> Result<()> {
     label_below(root, "/")
 }
 
-/// Gives the records of the snapshots of the system under `root` their
-/// labels, as [`label_every_file`] does.
+/// Gives the records of the snapshots of the system under `root`, and the
+/// boot menu that lists them, their labels, as [`label_every_file`] does.
 ///
 /// # Errors
 ///
 /// As [`label_every_file`].
 pub fn label_snapshot_records(root: &Path) -> Result<()> {
-    label_below(root, crate::snapshot::SNAPSHOTS_DIR)
+    label_below(root, crate::snapshot::SNAPSHOTS_DIR)?;
+    // GRUB's menu can be on a filesystem with labels; an EFI partition has
+    // none.
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let boot = Path::new("/boot");
+    let has_labels = below(root, boot).is_dir()
+        && !mounts_in(root, &mounts)
+            .unlabelled
+            .iter()
+            .any(|dir| dir == boot);
+    if has_labels {
+        label_below(root, "/boot")?;
+    }
+    Ok(())
 }
 
 /// Labels the files below `start`, a path inside the system under `root`,

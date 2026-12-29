@@ -1165,6 +1165,8 @@ again.
 /.snapshots subvolume): number, date, kind (*pre*, *manual*,
 *pre-rollback*), generation, kernel and what they were taken for.
 *snapshot create* [*-d*, *--description*=_TEXT_]:: Take a snapshot now.
+In a booted snapshot this is refused, like everything that changes the packages
+installed for the system, its configuration, kernels or boot files.
 *snapshot rollback* [_N_] [*--force*]:: Make snapshot _N_ (default: the one
 the system was booted into) the root at the next boot. The root it replaces is
 snapshotted first, so this can be undone. Reboot afterwards. It is refused

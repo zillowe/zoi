@@ -11725,6 +11725,7 @@ dependencies = [
  "flate2",
  "hex",
  "jiff 1.1.1",
+ "liblzma",
  "mlua",
  "nix",
  "rand 0.10.5",
@@ -11740,6 +11741,7 @@ dependencies = [
  "zoi-core",
  "zoi-project",
  "zoi-sandbox",
+ "zstd",
 ]
 
 [[package]]

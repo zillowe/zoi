@@ -179,7 +179,7 @@ sudo zoi system unpin 42
 Manages the btrfs [snapshots](#snapshots) of `/`.
 
 - `list`: the snapshots: number, date, kind (`pre`: before a change, `manual`, `pre-rollback`: the root a rollback replaced), the generation that followed, the kernel it was taken with, state (`important`, `pinned`, `running`) and what it was taken before.
-- `create [-d <description>]`: take one now.
+- `create [-d <description>]`: take one now. Refused in a booted snapshot.
 - `rollback [<n>] [--force]`: make snapshot `n` the root at the next boot; without a number, the snapshot the system was booted into. The root it replaces is snapshotted first (roll back to that one to undo): reboot right after, as changes made before the reboot are lost. It is refused when `/boot` has no kernel whose modules are in the snapshot, or when the replaced root cannot be put in the boot menu; `--force` rolls back anyway.
 - `delete <n>`: delete one (not the one the system runs from).
 - `pin <n>` / `unpin <n>`: keep one from being pruned, or not.
@@ -834,7 +834,7 @@ A snapshot is a read-only `/.snapshots/<n>/snapshot` with its record in `/.snaps
 
 While less of the disk is free than [`snapshots_min_free`](/docs/zds/zoi/config) says (10 %), more are deleted, down to the last two. A deleted snapshot's number is not used again.
 
-**After the installation.** Since Zoi 1.40.0, `zoios-installer` ends with a snapshot of the new system, "after installation", unless the snapshots are turned `off`. It is a manual one: delete it when you do not need it, or pin it to keep it for good. `zoi system snapshot diff <n> /etc` then shows what changed in `/etc` since. Its boot entry appears after the first start, and goes like every snapshot's once its kernel is no longer [kept](/docs/zds/zoi/config); the files in it can still be compared and restored.
+**After the installation.** Since Zoi 1.40.0, `zoios-installer` ends with a snapshot of the new system, "after installation", unless the snapshots are turned `off`. It is a manual one: delete it when you do not need it, or pin it to keep it for good. `zoi system snapshot diff <n> /etc` then shows what changed in `/etc` since. Since Zoi 1.44.0 it is in the boot menu before the first start (before that, only after it). Its entry goes like every snapshot's once its kernel is no longer [kept](/docs/zds/zoi/config); the files in it can still be compared and restored.
 
 **What a rollback takes back.** Everything in `/` that is not a [subvolume of its own](#btrfs-subvolumes): besides the system also `/var/lib`, with the databases and Docker's containers there, and on systems installed before Zoi 1.40.0 also `/root`, `/srv`, Podman's containers and libvirt's disk images. What they stored since the snapshot is then only in the snapshot of the replaced root. [Give such data its own subvolume](#btrfs-subvolumes), or keep it in `/home`. Subvolumes inside `/`, as systemd makes for `/var/lib/machines`, are in no snapshot: a rollback moves them to the restored root as they are. Until the reboot they are mounted where they were in the running system, so what uses them goes on.
 
@@ -842,7 +842,15 @@ SELinux labels are part of a snapshot, and Zoi never changes them. The installer
 
 Nothing is snapshotted on another filesystem, without `/.snapshots`, or while Zoi works on another root (`--root`, `zoi system distro build`).
 
-**Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default: `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a directory named after the system ("Parlex Linux snapshots") in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was. The snapshot is read-only: to keep it, roll back to it.
+**Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default: `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a directory named after the system ("Parlex Linux snapshots") in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was.
+
+Since Zoi 1.44.0 the snapshot starts below a throw-away layer in memory (`systemd.volatile=overlay`): programs can write to `/`, so desktops and services start as usual, and what they write is gone at the next start. The snapshot itself never changes. The layer holds up to a quarter of the RAM. `/home`, `/boot`, `/var/log` and the other [subvolumes](#btrfs-subvolumes) are the real ones, so what changes there stays.
+
+- **Packages and the system cannot be changed there.** `zoi install`, `update` and `uninstall` in system scope, `zoi system apply`, `boot`, `kernel prune`, `secure-boot sign` and `snapshot create` are refused, as are changes through a software center. They would be lost at the next start, while the kernels they write to `/boot` would stay. Packages in user scope are in `/home`, and can be changed.
+- **To keep the snapshot**, run `sudo zoi system snapshot rollback` there and restart. **To go back**, only restart.
+- A message at login on a console, and a notification on the desktop, say which snapshot runs. They come from `zoi-snapshot-notice.service`, one for the system and one for the user.
+
+An entry has the layer when the Zoi in its snapshot knows it, so with snapshots taken since the system has Zoi 1.44.0 and zoid, and when its initramfs has `systemd-volatile-root` and overlayfs, as those of dracut 108 and later do. Zoi looks into the initramfs for that. Any other snapshot starts read-only, where most desktops do not start: log in on a console and roll back to it, or do that from the running system.
 
 **Rolling back.** `zoi system snapshot rollback <n>` (or `zoi system rollback <id> --snapshot`) works from the running system and from a booted snapshot. It snapshots the root a normal boot would start (`@`), makes a writable snapshot of `<n>`, and exchanges the two in one step, so there is always a root to boot. When a step fails, nothing has changed. The replaced root is called `@.zoi-old-<m>`, and is deleted after the reboot. When the filesystem boots its default subvolume rather than `subvol=@`, the new `@` becomes the default. To undo a rollback, roll back to snapshot `<m>`, also before the reboot.
 

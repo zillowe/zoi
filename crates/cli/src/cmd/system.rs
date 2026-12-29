@@ -246,6 +246,16 @@ pub enum SnapshotSubcommands {
         #[arg(long, value_name = "NUMBER")]
         to: Option<u32>
     },
+    /// Tell that the system runs from a snapshot, if it does (run by
+    /// zoi-snapshot-notice.service)
+    #[command(hide = true)]
+    Notice {
+        /// The file to write it to, shown at login
+        file: Option<std::path::PathBuf>,
+        /// Show a notification on the desktop
+        #[arg(long)]
+        desktop: bool
+    },
     /// Bring files back from a snapshot, without a rollback. Files that are
     /// not in the snapshot stay
     Restore {
@@ -401,6 +411,27 @@ pub fn is_daemon_command(command: &SystemSubcommands) -> bool {
     )
 }
 
+/// Whether `command` changes the running system by other means than a
+/// snapshot: it is refused in a booted one before it asks or looks for
+/// anything.
+fn changes_the_system(command: &SystemSubcommands) -> bool {
+    use crate::cmd::declare::DeclareSubcommands;
+
+    match command {
+        SystemSubcommands::Apply { dry_run, .. } => !dry_run,
+        SystemSubcommands::Declare(command) => {
+            !matches!(command, DeclareSubcommands::Show)
+        }
+        SystemSubcommands::Rollback { snapshot, .. } => !snapshot,
+        SystemSubcommands::Pin { .. }
+        | SystemSubcommands::Unpin { .. }
+        | SystemSubcommands::Snapshot {
+            command: SnapshotSubcommands::Create { .. }
+        } => true,
+        _ => false
+    }
+}
+
 /// Refuses `--root` for subcommands that go through `zoid`, and for those
 /// about the computer's devices.
 ///
@@ -467,6 +498,9 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
         return Err(anyhow!(
             "OS management features are only available on ZoiOS systems."
         ));
+    }
+    if changes_the_system(&args.command) {
+        zoi_system::snapshot::refuse_in_snapshot()?;
     }
 
     match args.command {
@@ -1483,7 +1517,7 @@ fn run_boot(command: BootSubcommands) -> Result<()> {
     let _lock = if matches!(command, BootSubcommands::Confirm) {
         None
     } else {
-        crate::cmd::kernel::boot_lock()?
+        Some(crate::cmd::kernel::boot_lock()?)
     };
     let root = zoi_system::kernel::system_root();
     let boot = zoi_system::kernel::configured_boot(&root);
@@ -2106,6 +2140,9 @@ fn run_snapshot_command(command: SnapshotSubcommands, yes: bool) -> Result<()> {
         | SnapshotSubcommands::Restore { .. } => {
             let _ = yes;
             return Err(anyhow!("Snapshots are only available on ZoiOS."));
+        }
+        SnapshotSubcommands::Notice { file, desktop } => {
+            return crate::cmd::snapshot::notice(file.as_deref(), desktop);
         }
         SnapshotSubcommands::List => {
             let response = send_request(Request::ListSnapshots)?;

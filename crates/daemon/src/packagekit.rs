@@ -3983,11 +3983,27 @@ impl PackageKitTransaction {
     /// good, if the answer was not an error.
     fn turn_down(&self, code: u32, message: &str) -> zbus::fdo::Error {
         self.reporter().fail(code, message.to_string());
-        if code == error_code::NOT_SUPPORTED {
-            zbus::fdo::Error::NotSupported(message.to_string())
-        } else {
-            zbus::fdo::Error::InvalidArgs(message.to_string())
+        let message = message.to_string();
+        match code {
+            error_code::NOT_SUPPORTED => {
+                zbus::fdo::Error::NotSupported(message)
+            }
+            error_code::TRANSACTION_ERROR => zbus::fdo::Error::Failed(message),
+            _ => zbus::fdo::Error::InvalidArgs(message)
         }
+    }
+
+    /// Fails the transaction in a booted snapshot, also one that only looks
+    /// at what would change: the desktop then says why before it asks for
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns the answer to the call then.
+    fn accept_system(&self) -> zbus::fdo::Result<()> {
+        zoi_system::snapshot::refuse_in_snapshot().map_err(|e| {
+            self.turn_down(error_code::TRANSACTION_ERROR, &format!("{e:#}."))
+        })
     }
 
     /// Fails the transaction with `PACKAGE_ID_INVALID` when one of `sources`,
@@ -4534,6 +4550,7 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::INSTALL_PACKAGES, &header)?;
+        self.accept_system()?;
         self.accept_flags(transaction_flags)?;
         // The version and repository a full id names are kept, so the
         // package the client picked is the one installed.
@@ -4562,6 +4579,7 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::REMOVE_PACKAGES, &header)?;
+        self.accept_system()?;
         self.accept_flags(transaction_flags)?;
         if transaction_flags & transaction_flag::SIMULATE != 0 {
             spawn(&self.reporter(), move |r| {
@@ -4589,6 +4607,7 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::UPDATE_PACKAGES, &header)?;
+        self.accept_system()?;
         // An update moves to the newest build, so only the name and
         // repository of an id matter.
         let packages = update_sources(&package_ids);
@@ -4646,6 +4665,7 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::INSTALL_FILES, &header)?;
+        self.accept_system()?;
         self.accept_flags(transaction_flags)?;
         if transaction_flags & transaction_flag::SIMULATE != 0 {
             spawn(&self.reporter(), move |r| {
@@ -4683,6 +4703,7 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::UPGRADE_SYSTEM, &header)?;
+        self.accept_system()?;
         if transaction_flags & transaction_flag::SIMULATE == 0
             && transaction_flags & transaction_flag::ONLY_DOWNLOAD != 0
         {
@@ -5083,6 +5104,8 @@ impl PackageKitOffline {
     ) -> zbus::fdo::Result<()> {
         let action = zoi_system::offline::Action::parse(action)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        zoi_system::snapshot::refuse_in_snapshot()
+            .map_err(|e| offline_error(&e))?;
         let sender = header_sender(&header);
         authorize_sender(
             conn,

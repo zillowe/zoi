@@ -43,6 +43,8 @@ pub mod firmware;
 pub mod generation;
 /// Home directory path.
 pub mod home;
+#[cfg(target_os = "linux")]
+mod initramfs_scan;
 pub mod kernel;
 pub mod limine;
 #[cfg(target_os = "linux")]

@@ -235,7 +235,7 @@ fn start_daemon(no_packagekit: bool) -> Result<()> {
     // request, so there is genuinely nothing to reload.
     install_sighup_handler();
 
-    // Not in a booted snapshot, where the store's lock cannot be taken.
+    // Not in a booted snapshot, which is not the root a rollback made.
     if zoi_system::snapshot::BtrfsLayout::detect()
         .is_some_and(|layout| layout.booted_snapshot().is_none())
     {
@@ -372,7 +372,15 @@ fn handle_client(
     // installs in its own processes.
     zoi_core::utils::invalidate_run_caches();
     let mut should_exit = false;
+    let refused = if changes_the_system(&request) {
+        zoi_system::snapshot::refuse_in_snapshot().err()
+    } else {
+        None
+    };
     let response = match request {
+        _ if refused.is_some() => Response::Error(
+            refused.map(|e| format!("{e:#}.")).unwrap_or_default()
+        ),
         Request::Shutdown => {
             should_exit = true;
             Response::Ok
@@ -454,6 +462,19 @@ fn handle_client(
 
     zoi_system::protocol::send_message(&mut stream, &response)?;
     Ok(should_exit)
+}
+
+/// Whether `request` changes the running system or takes a snapshot of it:
+/// neither is done in a booted snapshot. The snapshots there are can be
+/// deleted, pinned and rolled back to.
+fn changes_the_system(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::RollbackGeneration(_)
+            | Request::PinGeneration(..)
+            | Request::ApplySystemConfig(_)
+            | Request::CreateSnapshot(_)
+    )
 }
 
 /// `message` followed by `notes`, one per indented line.
@@ -549,8 +570,8 @@ fn acquire_store_lock() -> Result<zoi_core::lock::LockGuard> {
 /// The locks a change to the snapshots needs: the store's, so that no package
 /// is half installed in one, and that of the snapshots.
 ///
-/// In a booted snapshot `/` is read-only: the store's lock cannot be taken,
-/// and nothing can change the store either.
+/// Not the store's in a booted snapshot: nothing changes the store there, and
+/// where `/` is read-only it cannot be taken.
 fn acquire_snapshot_locks(
     manager: &zoi_system::snapshot::SnapshotManager<'_>
 ) -> Result<(Option<zoi_core::lock::LockGuard>, fs::File)> {
@@ -710,7 +731,7 @@ fn rollback_generation(
     let _snapshot = zoi::cmd::snapshot::PreSnapshot::take(
         zoi_system::snapshot::Trigger::Rollback,
         &format!("zoi system rollback {target_id}")
-    );
+    )?;
 
     // The hooks, alternatives and kernel steps of the undone transactions run
     // once for all of them.
@@ -921,10 +942,15 @@ fn apply_system_config(
     // A snapshot of `/` as it is before anything changes (on btrfs, as the
     // `snapshots` setting asks); the installs and removals below take none
     // of their own.
-    let snapshot = zoi::cmd::snapshot::PreSnapshot::take(
+    let snapshot = match zoi::cmd::snapshot::PreSnapshot::take(
         zoi_system::snapshot::Trigger::Apply,
         "zoi system apply"
-    );
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            return Response::Error(format!("{e:#}. {NOTHING_CHANGED}"));
+        }
+    };
     let before = zoi::cmd::system::transaction_ids();
     // Installs, updates and removals are transactions of their own; the
     // global hooks, alternatives and kernel steps run once for all of
@@ -1172,6 +1198,27 @@ mod tests {
         let error = check_generation(&manager, 2, 41, 42).expect_err("none");
         assert!(error.to_string().contains("generation 41"), "{error}");
         assert!(check_generation(&manager, 3, 41, 42).is_err());
+    }
+
+    #[test]
+    fn a_booted_snapshot_can_be_kept_but_not_changed() {
+        for request in [
+            Request::RollbackGeneration(1),
+            Request::PinGeneration(1, true),
+            Request::CreateSnapshot(String::new())
+        ] {
+            assert!(changes_the_system(&request));
+        }
+        for request in [
+            Request::RollbackSnapshot(1, false),
+            Request::RollbackGenerationSnapshot(1),
+            Request::DeleteSnapshot(1),
+            Request::PinSnapshot(1, true),
+            Request::ListSnapshots,
+            Request::GetStatus
+        ] {
+            assert!(!changes_the_system(&request));
+        }
     }
 
     #[test]

@@ -3056,7 +3056,7 @@ fn perform_transaction(
 
     // A snapshot of `/` before system packages change, when the `snapshots`
     // setting asks for one (held until the update ends).
-    let _snapshot = (scope == types::Scope::System).then(|| {
+    let snapshot = (scope == types::Scope::System).then(|| {
         let mut names: Vec<&str> =
             targets.iter().map(|m| m.name.as_str()).collect();
         names.sort_unstable();
@@ -3066,6 +3066,7 @@ fn perform_transaction(
             &format!("zoi update {}", names.join(" "))
         )
     });
+    let _snapshot = snapshot.transpose()?;
     // Ctrl+C from here on undoes what was upgraded.
     let _interrupts = crate::interrupt::start();
     let wholes = split::lost(unneeded);
@@ -5257,7 +5258,8 @@ fn apply_upgrades(
                 zoi_system::snapshot::Trigger::Update,
                 command
             )
-        });
+        })
+        .transpose()?;
 
     // Preserve the current kernel before anything removes it: upgrading the
     // kernel package deletes the previous version's files, and with them the

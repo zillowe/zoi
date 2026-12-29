@@ -218,12 +218,7 @@ fn owners(changes: &[Change], packages: &[InstallManifest]) -> Vec<String> {
 pub fn restore(number: u32, paths: &[PathBuf], yes: bool) -> Result<()> {
     let runner = SystemRunner;
     let manager = manager(&runner)?;
-    if manager.layout().booted_snapshot().is_some() {
-        bail!(
-            "The system runs from a snapshot, which cannot be changed. Roll \
-             back to it with 'zoi system snapshot rollback'."
-        );
-    }
+    zoi_system::snapshot::refuse_in_snapshot()?;
     let old = manager.files_of(number)?;
     let live = Path::new("/");
     let (changes, kept): (Vec<Change>, Vec<Change>) =

@@ -408,7 +408,8 @@ pub(crate) fn remove_all(
                 zoi_system::snapshot::Trigger::Uninstall,
                 &format!("zoi {command} {}", names.join(" "))
             )
-        });
+        })
+        .transpose()?;
 
     // A plugin can refuse a removal, so all of them are asked before the
     // first package goes.

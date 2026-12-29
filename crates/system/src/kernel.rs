@@ -1033,6 +1033,7 @@ fn retained_as_kernel_image(
 pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
     let root = system_root();
     let root = root.as_path();
+    refuse_in_snapshot(root)?;
     let running = running_kernel_of(root);
     let boot = configured_boot(root);
     check_menu_can_be_written(root, &boot)?;
@@ -1742,6 +1743,7 @@ fn check_prunable(
 /// if it is running or the only one known to boot, or if the boot menu
 /// cannot be written.
 pub fn prune_kernel(root: &Path, version: &str) -> Result<()> {
+    refuse_in_snapshot(root)?;
     if !retained_kernels(root).iter().any(|k| k.version == version) {
         if discover_kernels(root)?.iter().any(|k| k.version == version) {
             bail!(
@@ -2287,6 +2289,7 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
             ..SyncReport::default()
         });
     }
+    refuse_in_snapshot(&root)?;
     let boot = configured_boot(&root);
     if kernel {
         return regenerate_all_in(&root, &boot);
@@ -2319,6 +2322,15 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
     let starts = !has_menu || check_menu(&root, &boot, &mut report);
     copy_esp(&root, &boot, starts, &mut report);
     Ok(report)
+}
+
+/// Fails when `root` is a running system that was started from a snapshot:
+/// `/boot` is that of the normal system, whose kernels are others.
+fn refuse_in_snapshot(root: &Path) -> Result<()> {
+    if root == Path::new("/") {
+        crate::snapshot::refuse_in_snapshot()?;
+    }
+    Ok(())
 }
 
 /// The boot settings of a system: its kernel command line, its
@@ -2485,6 +2497,7 @@ pub fn regenerate_all_in(
     root: &Path,
     boot: &BootSettings
 ) -> Result<SyncReport> {
+    refuse_in_snapshot(root)?;
     let policy =
         crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref());
     regenerate_with(root, boot, &policy)
@@ -2498,6 +2511,7 @@ pub fn regenerate_all_in(
 /// Returns an error if the records of what they were made from cannot be
 /// deleted, or as [`regenerate_all_in`].
 pub fn rebuild_all_in(root: &Path, boot: &BootSettings) -> Result<SyncReport> {
+    refuse_in_snapshot(root)?;
     crate::unchanged::forget(root)?;
     regenerate_all_in(root, boot)
 }

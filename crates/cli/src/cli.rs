@@ -2029,6 +2029,11 @@ fn run_command_line() -> anyhow::Result<()> {
         // phases only, so it is not held while the user's program or shell
         // runs.
 
+        if changes_the_system(&command)
+            && let Err(e) = zoi_system::snapshot::refuse_in_snapshot()
+        {
+            fail(command_name, &e);
+        }
         if needs_lock {
             zoi_core::progress::phase(zoi_core::progress::Phase::Resolve);
         }
@@ -2715,6 +2720,33 @@ fn run_command_line() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `command` changes the packages installed for the system: it is
+/// refused in a booted snapshot before it looks for anything. One that finds
+/// out later which packages it is about is refused by
+/// [`cmd::snapshot::PreSnapshot::take`].
+fn changes_the_system(command: &Commands) -> bool {
+    let scope = match command {
+        Commands::Install(args) if args.local || args.global => return false,
+        Commands::Uninstall(args) if args.local || args.global => return false,
+        Commands::Install(args) => args.scope,
+        Commands::Uninstall(args) => args.scope,
+        Commands::Update(args) => args.scope,
+        Commands::Autoremove(args) => args.scope,
+        Commands::Downgrade(args) => args.scope,
+        Commands::Rollback(args) => args.scope,
+        Commands::Mark(args) => args.scope,
+        Commands::Pin(_) | Commands::Unpin { .. } => None,
+        _ => return false
+    };
+    let scope = scope.map_or_else(
+        zoi_core::utils::resolve_fallback_scope,
+        crate::pkg::types::Scope::from
+    );
+    scope == crate::pkg::types::Scope::System
+        && needs_store_lock(command)
+        && !is_dry_run(command)
+}
+
 /// Whether `command` only shows what it would change.
 fn is_dry_run(command: &Commands) -> bool {
     match command {
@@ -2787,6 +2819,40 @@ mod tests {
             .join()
             .expect("it fits");
         assert!(parsed);
+    }
+
+    #[test]
+    fn a_change_of_the_systems_packages_is_seen_early() {
+        let changes = |argv: &[&str]| {
+            Cli::try_parse_from(["zoi"].iter().chain(argv))
+                .expect("arguments should parse")
+                .command
+                .is_some_and(|command| super::changes_the_system(&command))
+        };
+        for command in [
+            ["install", "vim"],
+            ["uninstall", "vim"],
+            ["update", "vim"],
+            ["downgrade", "vim"],
+            ["rollback", "vim"]
+        ] {
+            let with = |more: &[&'static str]| {
+                changes(
+                    &command.iter().chain(more).copied().collect::<Vec<_>>()
+                )
+            };
+            assert!(with(&["--scope", "system"]), "{command:?}");
+            assert!(!with(&["--scope", "user"]), "{command:?}");
+        }
+        assert!(!changes(&[
+            "update",
+            "--all",
+            "--dry-run",
+            "--scope",
+            "system"
+        ]));
+        assert!(!changes(&["install", "vim", "--global"]));
+        assert!(!changes(&["list"]));
     }
 
     /// Pressing Tab must not load plugins, whose trust prompt nobody sees.

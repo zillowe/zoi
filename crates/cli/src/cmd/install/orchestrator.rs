@@ -2924,7 +2924,8 @@ impl<'a> Orchestrator<'a> {
                     zoi_system::snapshot::Trigger::Install,
                     &format!("zoi install {}", names.join(" "))
                 )
-            });
+            })
+            .transpose()?;
         // Ctrl+C from here on undoes what was installed.
         let _interrupts = crate::interrupt::start();
         let transaction = Mutex::new(transaction::begin()?);

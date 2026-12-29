@@ -26,6 +26,8 @@
 //! Everything that needs root or a btrfs filesystem goes through a
 //! [`CommandRunner`], so the flows can be tested without either.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -64,6 +66,15 @@ const LOCK_FILE: &str = ".zoi-lock";
 /// There from a rollback until the restored system wrote its boot files (in
 /// [`SNAPSHOTS_DIR`], which the old and the new root share).
 const RESYNC_FILE: &str = "zoi-boot-resync";
+
+/// What `systemd-volatile-root` is told to put a layer in memory over `/`,
+/// which takes all changes and is gone at the next start.
+const OVERLAY_PARAMETER: &str = "systemd.volatile=overlay";
+
+/// The unit that tells of a booted snapshot (`zoi system snapshot notice`),
+/// inside a root. The Zoi that runs in a booted snapshot is the snapshot's
+/// own: one that has this unit knows its `/` below such a layer.
+const NOTICE_UNIT: &str = "usr/lib/systemd/system/zoi-snapshot-notice.service";
 
 /// What the name of a root subvolume that a rollback replaces gets, followed
 /// by the number of its snapshot.
@@ -567,15 +578,20 @@ fn parse_mount_line(line: &str) -> Option<MountLine> {
 impl BtrfsLayout {
     /// The layout `mountinfo` (the text of `/proc/self/mountinfo`)
     /// describes: `None` unless `/` and `/.snapshots` are both btrfs
-    /// subvolumes of the same filesystem.
+    /// subvolumes of the same filesystem, or `/` is a throw-away layer over
+    /// a snapshot, which only the kernel's command line `cmdline` names.
     #[must_use]
-    pub fn from_mountinfo(mountinfo: &str) -> Option<Self> {
-        Self::mounted_at(mountinfo, Path::new("/"))
+    pub fn from_mountinfo(mountinfo: &str, cmdline: &str) -> Option<Self> {
+        Self::mounted_at(mountinfo, cmdline, Path::new("/"))
     }
 
     /// [`Self::from_mountinfo`] for the system mounted at `target`, a path
     /// without links.
-    fn mounted_at(mountinfo: &str, target: &Path) -> Option<Self> {
+    fn mounted_at(
+        mountinfo: &str,
+        cmdline: &str,
+        target: &Path
+    ) -> Option<Self> {
         let mounts: Vec<MountLine> =
             mountinfo.lines().filter_map(parse_mount_line).collect();
         // The last mount on a mount point is the one in effect.
@@ -588,10 +604,7 @@ impl BtrfsLayout {
         };
         let root = find("/")?;
         let snapshots = find(SNAPSHOTS_DIR)?;
-        if root.fs_type != "btrfs"
-            || snapshots.fs_type != "btrfs"
-            || root.source != snapshots.source
-        {
+        if snapshots.fs_type != "btrfs" {
             return None;
         }
         let subvolume = |m: &MountLine| m.root.trim_matches('/').to_string();
@@ -599,9 +612,18 @@ impl BtrfsLayout {
         if snapshots_subvolume.is_empty() {
             return None;
         }
+        let root_subvolume = match root.fs_type.as_str() {
+            "btrfs" if root.source == snapshots.source => subvolume(root),
+            // A live system has an overlay too, but not over a snapshot.
+            "overlay" => overlaid_subvolume(cmdline).filter(|name| {
+                name.strip_prefix(&snapshots_subvolume)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })?,
+            _ => return None
+        };
         Some(Self {
-            device: root.source.clone(),
-            root_subvolume: subvolume(root),
+            device: snapshots.source.clone(),
+            root_subvolume,
             snapshots_subvolume,
             separate_boot: find("/boot").is_some(),
             fat_mounts: mounts
@@ -612,10 +634,14 @@ impl BtrfsLayout {
         })
     }
 
-    /// The running system's layout, from `/proc/self/mountinfo`.
+    /// The running system's layout, from `/proc/self/mountinfo` and the
+    /// kernel's command line.
     #[must_use]
     pub fn detect() -> Option<Self> {
-        Self::from_mountinfo(&fs::read_to_string("/proc/self/mountinfo").ok()?)
+        Self::from_mountinfo(
+            &fs::read_to_string("/proc/self/mountinfo").ok()?,
+            &fs::read_to_string("/proc/cmdline").unwrap_or_default()
+        )
     }
 
     /// The subvolume of snapshot `number`, from the top-level subvolume.
@@ -779,15 +805,32 @@ fn rootflags_subvolume(cmdline: &str) -> Option<String> {
         .map(|s| s.trim_matches('/').to_string())
 }
 
+/// The subvolume below the throw-away layer that `cmdline` asks for.
+fn overlaid_subvolume(cmdline: &str) -> Option<String> {
+    cmdline
+        .split_whitespace()
+        .any(|word| word == OVERLAY_PARAMETER)
+        .then(|| rootflags_subvolume(cmdline))
+        .flatten()
+}
+
 /// `cmdline` booting `subvolume` instead: its `rootflags=` gets
 /// `subvol=<subvolume>` (keeping its other flags), or one is added, and
-/// `rw` becomes `ro` (a snapshot is read-only).
+/// `rw` becomes `ro` (a snapshot is read-only). With `overlay`, what changes
+/// goes into memory and is lost at the next start.
 #[must_use]
-pub fn snapshot_cmdline(cmdline: &str, subvolume: &str) -> String {
+pub fn snapshot_cmdline(
+    cmdline: &str,
+    subvolume: &str,
+    overlay: bool
+) -> String {
     let mut found = false;
     let mut words: Vec<String> = cmdline
         .split_whitespace()
-        .filter(|word| !word.starts_with("zoi.generation="))
+        .filter(|word| {
+            !word.starts_with("zoi.generation=")
+                && !word.starts_with("systemd.volatile=")
+        })
         .map(|word| {
             if let Some(flags) = word.strip_prefix("rootflags=") {
                 found = true;
@@ -812,7 +855,26 @@ pub fn snapshot_cmdline(cmdline: &str, subvolume: &str) -> String {
     if !found {
         words.push(format!("rootflags=subvol={subvolume}"));
     }
+    if overlay {
+        words.push(OVERLAY_PARAMETER.to_string());
+        // It cannot give the layer the mount options fstab has for `/`.
+        words.push("systemd.mask=systemd-remount-fs.service".to_string());
+    }
     words.join(" ")
+}
+
+/// Whether the initramfs `image` can put a throw-away layer over `/`.
+fn can_overlay(image: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::initramfs_scan::can_overlay(image)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Snapshots are a matter of ZoiOS.
+        let _ = image;
+        false
+    }
 }
 
 /// `text` with only characters every bootloader menu takes as they are.
@@ -839,15 +901,18 @@ fn menu_title(snapshot: &SnapshotInfo) -> String {
 
 /// The boot entries for `snapshots`: each boots the kernel it recorded,
 /// when that kernel (with an initramfs) is still among `kernels`, with
-/// `cmdline` changed to mount the snapshot as `/`. Returns the entries
-/// and a note for each snapshot that gets none.
+/// `cmdline` changed to mount the snapshot as `/`: below a throw-away layer
+/// when `overlay` says that the snapshot of this number and this initramfs
+/// can do that. Returns the entries and a note for each snapshot that gets
+/// none.
 #[must_use]
 pub fn snapshot_boot_entries(
     layout: &BtrfsLayout,
     snapshots: &[SnapshotInfo],
     kernels: &[crate::kernel::KernelImage],
     cmdline: &str,
-    root: &Path
+    root: &Path,
+    overlay: &dyn Fn(u32, &Path) -> bool
 ) -> (Vec<SnapshotBootEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut notes = Vec::new();
@@ -874,7 +939,8 @@ pub fn snapshot_boot_entries(
             initrd: crate::boot::path_on_its_filesystem_in(root, initrd),
             cmdline: snapshot_cmdline(
                 cmdline,
-                &layout.snapshot_subvolume(snapshot.number)
+                &layout.snapshot_subvolume(snapshot.number),
+                overlay(snapshot.number, initrd)
             )
         });
     }
@@ -1167,13 +1233,32 @@ impl<'a> SnapshotManager<'a> {
         root: &Path,
         boot: &BootSettings
     ) -> Result<(Vec<SnapshotBootEntry>, Vec<String>)> {
+        // Snapshots share initramfs images, and reading one takes a while.
+        let read = RefCell::new(BTreeMap::new());
+        let overlay = |number: u32, initrd: &Path| {
+            self.knows_overlay(number)
+                && *read
+                    .borrow_mut()
+                    .entry(initrd.to_path_buf())
+                    .or_insert_with(|| can_overlay(initrd))
+        };
         Ok(snapshot_boot_entries(
             &self.layout,
             &self.list()?,
             &with_kept_initrds(root, boot_kernels(root)),
             &boot.cmdline,
-            root
+            root,
+            &overlay
         ))
+    }
+
+    /// Whether the Zoi in snapshot `number` works below a throw-away layer:
+    /// an older one could not roll back there.
+    fn knows_overlay(&self, number: u32) -> bool {
+        self.snapshot_dir(number)
+            .join(SNAPSHOT_SUBVOLUME)
+            .join(NOTICE_UNIT)
+            .exists()
     }
 
     /// Takes a read-only snapshot of the running root.
@@ -1195,16 +1280,52 @@ impl<'a> SnapshotManager<'a> {
         self.create_from(&self.root, kind, description)
     }
 
-    /// Takes the first snapshot of a system that has not started yet, and
-    /// leaves its boot entry to `zoid` ([`Self::finish_rollback`]).
+    /// Takes the first snapshot of a system that has not started yet, with
+    /// its boot entry: it is what helps if the system does not start. If
+    /// that cannot be written, `zoid` does it later
+    /// ([`Self::finish_rollback`]).
     fn create_for_first_start(
         &self,
         description: &str
     ) -> Result<SnapshotInfo> {
         let info =
             self.create_from(&self.root, SnapshotKind::Manual, description)?;
-        self.note_resync(false)?;
+        match self.write_entries_now() {
+            Ok(notes) => {
+                for note in notes {
+                    eprintln!("Warning: {note}");
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "Warning: snapshot {} is in the boot menu after the first \
+                     start only: {e:#}",
+                    info.number
+                );
+                self.note_resync(false)?;
+            }
+        }
         Ok(info)
+    }
+
+    /// The boot entries of the snapshots, for a system that is not running,
+    /// with the copies of its EFI system partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they cannot be written, or the newest snapshot has
+    /// none.
+    fn write_entries_now(&self) -> Result<Vec<String>> {
+        let boot = crate::kernel::menu_settings(&self.root)?;
+        let (entries, notes) = self.menu_entries(&self.root, &boot)?;
+        let Some(newest) = self.list()?.last().map(|s| s.number) else {
+            return Ok(notes);
+        };
+        if !entries.iter().any(|entry| entry.number == newest) {
+            bail!("{}", notes.join("; "));
+        }
+        self.runner.write_entries(&self.root, &boot, &entries)?;
+        Ok(crate::kernel::copy_checked_esp(&self.root, &boot))
     }
 
     /// Has the boot files written again when the system that is started next
@@ -2077,7 +2198,12 @@ impl<'a> SnapshotManager<'a> {
                             kernel: kernel.clone(),
                             cmdline: snapshot_cmdline(
                                 &earlier.cmdline,
-                                &self.layout.snapshot_subvolume(number)
+                                &self.layout.snapshot_subvolume(number),
+                                self.knows_overlay(number)
+                                    && kernel
+                                        .initrd
+                                        .as_deref()
+                                        .is_some_and(can_overlay)
                             )
                         }
                     );
@@ -2485,6 +2611,43 @@ pub fn manager_for(
     SnapshotManager::detect(runner).ok()
 }
 
+/// The snapshot this `ZoiOS` system was started from, if it was: its changes
+/// do not last, while `/boot` and `/home` are the real ones.
+#[must_use]
+pub fn running_from() -> Option<u32> {
+    // Elsewhere a snapshot can be what the system always runs from, as with
+    // openSUSE's snapper.
+    if !zoi_core::utils::is_zoios() {
+        return None;
+    }
+    BtrfsLayout::detect()?.booted_snapshot()
+}
+
+/// Fails when Zoi is about to change a system that runs from a snapshot:
+/// the change would be lost at the next start, but what it writes to `/boot`
+/// would stay, without the modules of its kernel.
+///
+/// # Errors
+///
+/// Returns an error that says how to keep the snapshot, or to leave it.
+pub fn refuse_in_snapshot() -> Result<()> {
+    if zoi_core::sysroot::get_sysroot().is_some() {
+        return Ok(());
+    }
+    running_from().map_or(Ok(()), |number| bail!("{}", refusal(number)))
+}
+
+/// Why nothing is changed in a system that runs from snapshot `number`.
+#[must_use]
+pub fn refusal(number: u32) -> String {
+    format!(
+        "The system runs from snapshot {number}, where packages, kernels and \
+         system settings cannot be changed: the change would be lost at the \
+         next start. To keep this snapshot, run 'sudo zoi system snapshot \
+         rollback' and restart. To go back to the normal system, restart"
+    )
+}
+
 /// How many snapshots are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
@@ -2558,7 +2721,8 @@ pub fn pre_snapshot(
 
 /// Snapshots the system that was just installed in `target`, which is not
 /// running, so that what changes from then on can be compared and taken
-/// back. Its boot entry is written by `zoid` at the first start.
+/// back. Its boot entry is written at once, or, when that fails, by `zoid`
+/// at the first start.
 ///
 /// # Errors
 ///
@@ -2571,7 +2735,7 @@ pub fn snapshot_installed(
 ) -> Result<SnapshotInfo> {
     let target = fs::canonicalize(target)?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-    let layout = BtrfsLayout::mounted_at(&mountinfo, &target)
+    let layout = BtrfsLayout::mounted_at(&mountinfo, "", &target)
         .ok_or_else(|| anyhow!("{}", Unavailable::NoLayout))?;
     let dir = target.join(SNAPSHOTS_DIR.trim_start_matches('/'));
     let manager = SnapshotManager::new(
@@ -3100,17 +3264,17 @@ mod tests {
             fat_mounts: vec!["/boot".into()],
             ..layout("@")
         };
-        assert_eq!(BtrfsLayout::from_mountinfo(mountinfo), Some(with_boot));
+        assert_eq!(BtrfsLayout::from_mountinfo(mountinfo, ""), Some(with_boot));
         // ext4 root: nothing.
         let ext4 = "22 1 8:2 / / rw - ext4 /dev/vda2 rw\n";
-        assert_eq!(BtrfsLayout::from_mountinfo(ext4), None);
+        assert_eq!(BtrfsLayout::from_mountinfo(ext4, ""), None);
         // btrfs root without /.snapshots: nothing.
         let bare = "22 1 0:21 /@ / rw - btrfs /dev/vda2 rw\n";
-        assert_eq!(BtrfsLayout::from_mountinfo(bare), None);
+        assert_eq!(BtrfsLayout::from_mountinfo(bare, ""), None);
         // Booted into a snapshot.
         let booted = mountinfo
             .replace("/@ / rw,noatime", "/@snapshots/7/snapshot / ro,noatime");
-        let found = BtrfsLayout::from_mountinfo(&booted).expect("layout");
+        let found = BtrfsLayout::from_mountinfo(&booted, "").expect("layout");
         assert_eq!(found.booted_snapshot(), Some(7));
         assert_eq!(
             found.main_root_subvolume("rootflags=subvol=@root"),
@@ -3122,6 +3286,70 @@ mod tests {
         let replaced = layout("@.zoi-old-2.zoi-old-3");
         assert!(replaced.is_replaced());
         assert_eq!(replaced.main_root_subvolume(""), "@");
+    }
+
+    /// `/proc/self/mountinfo` of a snapshot booted below a throw-away layer.
+    const OVERLAID: &str = "\
+50 1 0:41 / / rw,relatime shared:1 - overlay overlay \
+                            rw,seclabel,lowerdir=/sysroot,upperdir=/run/\
+                            systemd/overlay-sysroot/upper
+66 50 0:35 /@snapshots /.snapshots rw shared:160 - btrfs /dev/mapper/root rw
+67 50 0:35 /@home /home rw shared:161 - btrfs /dev/mapper/root rw
+68 50 8:1 / /boot rw shared:162 - vfat /dev/vda1 rw
+";
+
+    #[test]
+    fn a_snapshot_below_a_throw_away_layer_is_found() {
+        let booted = "root=/dev/mapper/root \
+                      rootflags=subvol=@snapshots/7/snapshot,compress=zstd ro \
+                      systemd.volatile=overlay";
+        let found =
+            BtrfsLayout::from_mountinfo(OVERLAID, booted).expect("layout");
+        assert_eq!(found.booted_snapshot(), Some(7));
+        assert_eq!(found.device, "/dev/mapper/root");
+        assert_eq!(found.snapshots_subvolume, "@snapshots");
+        assert!(found.separate_boot);
+        assert_eq!(found.main_root_subvolume(""), "@");
+        // What Zoi writes for a snapshot is what it finds.
+        let written = snapshot_cmdline(
+            "root=/dev/mapper/root rootflags=subvol=@ rw",
+            &found.snapshot_subvolume(7),
+            true
+        );
+        assert_eq!(
+            BtrfsLayout::from_mountinfo(OVERLAID, &written),
+            Some(found)
+        );
+
+        // A live system, and layers over something else.
+        for cmdline in [
+            "",
+            "rootflags=subvol=@snapshots/7/snapshot",
+            "systemd.volatile=overlay",
+            "rootflags=subvol=@ systemd.volatile=overlay",
+            "rootflags=subvol=@snapshots-old/7/snapshot \
+             systemd.volatile=overlay",
+            "rootflags=subvol=@snapshots/7/snapshot systemd.volatile=state"
+        ] {
+            assert_eq!(
+                BtrfsLayout::from_mountinfo(OVERLAID, cmdline),
+                None,
+                "{cmdline}"
+            );
+        }
+        let bare = OVERLAID.replace("/.snapshots", "/old");
+        assert_eq!(BtrfsLayout::from_mountinfo(&bare, booted), None);
+    }
+
+    #[test]
+    fn a_refusal_says_how_to_keep_the_snapshot_and_how_to_leave_it() {
+        let text = refusal(7);
+        assert!(text.contains("from snapshot 7"), "{text}");
+        assert!(
+            text.contains("'sudo zoi system snapshot rollback'"),
+            "{text}"
+        );
+        assert!(text.contains("go back to the normal system"), "{text}");
     }
 
     #[test]
@@ -3136,14 +3364,25 @@ mod tests {
             snapshot_cmdline(
                 "root=/dev/mapper/root rootflags=subvol=@,compress=zstd rw \
                  quiet",
-                "@snapshots/3/snapshot"
+                "@snapshots/3/snapshot",
+                false
             ),
             "root=/dev/mapper/root \
              rootflags=subvol=@snapshots/3/snapshot,compress=zstd ro quiet"
         );
         assert_eq!(
-            snapshot_cmdline("root=UUID=x", "@snapshots/1/snapshot"),
+            snapshot_cmdline("root=UUID=x", "@snapshots/1/snapshot", false),
             "root=UUID=x rootflags=subvol=@snapshots/1/snapshot"
+        );
+        // Another layer than Zoi's could not be found again.
+        assert_eq!(
+            snapshot_cmdline(
+                "rootflags=subvol=@ systemd.volatile=state rw",
+                "@snapshots/1/snapshot",
+                true
+            ),
+            "rootflags=subvol=@snapshots/1/snapshot ro \
+             systemd.volatile=overlay systemd.mask=systemd-remount-fs.service"
         );
     }
 
@@ -3414,18 +3653,33 @@ mod tests {
             "32 30 8:1 / /mnt/boot rw - vfat /dev/vda1 rw"
         ]
         .join("\n");
-        let found = BtrfsLayout::mounted_at(&mountinfo, Path::new("/mnt"))
+        let found = BtrfsLayout::mounted_at(&mountinfo, "", Path::new("/mnt"))
             .expect("layout");
         assert_eq!(found.root_subvolume, "@");
         assert_eq!(found.snapshots_subvolume, "@snapshots");
         assert!(found.separate_boot);
-        assert_eq!(BtrfsLayout::from_mountinfo(&mountinfo), None);
+        assert_eq!(BtrfsLayout::from_mountinfo(&mountinfo, ""), None);
     }
 
     #[test]
-    fn the_first_start_writes_the_entry_of_the_first_snapshot() {
+    fn the_first_snapshot_is_in_the_menu_before_the_first_start() {
         let fixture = Fixture::new();
         let runner = FakeRunner::default();
+        let manager = fixture.manager(&runner, "@");
+        manager
+            .create_for_first_start("after installation")
+            .expect("create");
+        assert!(
+            runner.position("btrfs subvolume snapshot")
+                < runner.position("entries 1")
+        );
+        assert!(!manager.needs_resync());
+    }
+
+    #[test]
+    fn the_first_start_writes_an_entry_that_could_not_be_written() {
+        let fixture = Fixture::new();
+        let runner = FakeRunner::failing("entries");
         let manager = fixture.manager(&runner, "@");
         let info = manager
             .create_for_first_start("after installation")
@@ -3442,6 +3696,71 @@ mod tests {
         assert!(written);
         assert_eq!(kernels, Some(false), "only the entries are written");
         assert!(!manager.finish_rollback(|_| Ok(())).expect("once"));
+    }
+
+    /// Puts the unit that tells of a booted snapshot in `root`, as a Zoi that
+    /// knows the throw-away layer does.
+    fn add_notice(root: &Path) {
+        let unit = root.join(NOTICE_UNIT);
+        fs::create_dir_all(unit.parent().expect("dir")).expect("mkdir");
+        fs::write(unit, "[Unit]").expect("unit");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_layer_needs_the_zoi_in_the_snapshot_and_its_initramfs() {
+        use crate::initramfs_scan::samples::{CAPABLE, archive};
+
+        let initrd = "boot/initramfs-6.12.1.img";
+        for (knows, able) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            for kind in [MenuKind::Grub, MenuKind::Images] {
+                let fixture = Fixture::new();
+                let runner = FakeRunner {
+                    kind: Some(kind),
+                    ..Default::default()
+                };
+                for root in [fixture.dir.path().join("root"), fixture.top("@")]
+                {
+                    if knows {
+                        add_notice(&root);
+                    }
+                    if able {
+                        fs::write(root.join(initrd), archive(&CAPABLE))
+                            .expect("initramfs");
+                    }
+                }
+                let manager = fixture.manager(&runner, "@");
+                manager.create(SnapshotKind::Pre, "x").expect("create");
+                let (entries, _) = manager
+                    .menu_entries(&manager.root, &BootSettings::default())
+                    .expect("entries");
+                let layered = |line: &str| line.contains(OVERLAY_PARAMETER);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(
+                    entries.iter().all(|entry| layered(&entry.cmdline)),
+                    knows && able
+                );
+                // The way back from a rollback is one as well.
+                manager.rollback(1, "", false).expect("rollback");
+                let undo = if kind == MenuKind::Images {
+                    let image = runner.position("image 2 ");
+                    runner.calls.borrow().get(image).cloned()
+                } else {
+                    let menu = fixture.top("@/boot/grub/grub.cfg");
+                    let menu = fs::read_to_string(menu).expect("menu");
+                    menu.lines()
+                        .find(|line| line.contains("@snapshots/2/"))
+                        .map(str::to_string)
+                };
+                assert_eq!(
+                    layered(&undo.expect("the way back")),
+                    knows && able,
+                    "{kind:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4174,7 +4493,8 @@ mod tests {
             &[snapshot(1, "6.12.1"), snapshot(2, "6.1.0")],
             &kernels,
             "root=/dev/vda2 rootflags=subvol=@ rw",
-            Path::new("/")
+            Path::new("/"),
+            &|_, _| false
         );
         assert_eq!(entries.len(), 1);
         let entry = entries.first().expect("entry");

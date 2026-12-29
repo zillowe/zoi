@@ -93,6 +93,12 @@ pub(crate) fn run() -> Result<()> {
         );
     }
 
+    // One that was taken with an update due would start with this each time.
+    if let Err(e) = zoi_system::snapshot::refuse_in_snapshot() {
+        println!("{e:#}.");
+        return finish(action);
+    }
+
     match offline::read_prepared(root) {
         Some(plan) => install(root, &plan, "zoi"),
         None => println!("No offline update is prepared; nothing to install.")
