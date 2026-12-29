@@ -17,6 +17,7 @@
 # the programs that ran still run; no program or library misses one it had;
 # no link points nowhere. Then all of it again after `zoi transaction undo`,
 # which has to bring the packages back or say that it cannot and leave them.
+# With nothing to update, a package is installed and that is undone.
 #
 # Exit status: 0 if all is well, 1 if not, 2 on a usage error.
 
@@ -175,8 +176,28 @@ run doctor.log "$ZOI" doctor
 tool grep -q 'recorded but missing' "$W/doctor.log" &&
   problem "the records list packages that are not installed (see above)"
 
+# An image can be as new as the registry. Without an update, the last
+# transaction is the one that installed the system: undo another one.
+updated=
+for log in installed.log update.log; do
+  [ ! -e "$W/$log" ] ||
+    tool grep -Fq 'All packages are up to date' "$W/$log" || updated=1
+done
+if [ -z "$updated" ]; then
+  echo
+  echo "There was nothing to update: undoing an installation instead."
+  if tool grep -Fxq tree "$W/before.packages"; then
+    problem "tree is installed already, so there is nothing to undo"
+  fi
+  run install.log "$ZOI" install --yes @main/tree ||
+    problem "installing a package failed ($?)"
+  packages | tool grep -Fxq tree || problem "the package is not installed"
+fi
+
 if run undo.log "$ZOI" transaction undo --yes; then
   compare undone
+  [ -n "$updated" ] || ! tool grep -Fxq tree "$W/undone.packages" ||
+    problem "the undo left the package"
 else
   compare undone
   tool cmp -s "$W/after.packages" "$W/undone.packages" ||
