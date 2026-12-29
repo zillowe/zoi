@@ -1020,6 +1020,20 @@ theme is `theme` in `bootloader({...})`, else the first one installed. Other
 systems found by the installer are after `# --- Other systems (yours to change)
 ---`, at the end, and are not written again.
 
+**Limine's menu is kept twice.** FAT cannot replace a file in one step, so a
+power cut can lose `limine.conf` at the moment it is replaced. Since Zoi 1.43.0
+the same file is also at `/limine.conf` on its partition (`/boot/limine.conf`),
+the last place Limine looks, with BIOS and UEFI: it is only used when the first
+one is missing or cannot be opened. Zoi writes one of them, waits until it is on
+the disk, and then writes the other. When the first one is lost, Zoi takes the
+settings from the second and writes both again. Make your changes in the first
+one, `limine/limine.conf` or `EFI/limine/limine.conf`: the next time Zoi writes
+the menu (`sudo zoi system boot regenerate`) the second follows. A
+`/limine.conf` that is not Zoi's is left alone, and there is no second copy
+then, nor when `/limine.conf` is the menu you use. With Secure Boot the second
+copy does not cover everything: Limine and its menu have to match, and a power
+cut between replacing the two still leaves a Limine that refuses its menu.
+
 **Limine's own files** on the boot partition follow the `limine` package since
 Zoi 1.40.0: its `BOOTX64.EFI` is copied again (and signed) when the package
 changes, and on BIOS `limine-bios.sys` is replaced together with the disk's boot

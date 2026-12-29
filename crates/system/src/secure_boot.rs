@@ -1008,7 +1008,11 @@ pub fn enroll_limine(
         .iter()
         .map(|file| guest_path(root, &file.binary).display().to_string())
         .collect();
-    staged.commit(config, &text)?;
+    // One written by an earlier Zoi has no second copy yet.
+    let spare = crate::boot::Limine::new(config, None)
+        .spare_config()
+        .filter(|_| crate::boot::spare_name(&text).is_some());
+    staged.commit(config, spare.as_deref(), &text)?;
     Ok(signed)
 }
 
@@ -1101,18 +1105,24 @@ impl StagedLimine {
     }
 
     /// Writes the configuration `text` to `config` and puts the executables
-    /// for it in place.
+    /// for it in place, and then to `spare`, its second copy.
     ///
     /// Limine takes one configuration, and FAT cannot replace two files in
     /// one step: a power cut between them makes it refuse to start. So all of
     /// them are on the disk first, and only their names change then, one right
-    /// after the other.
+    /// after the other. The second copy goes last: until they are in place,
+    /// it is what the executables before accept.
     ///
     /// # Errors
     ///
     /// Returns an error if a file cannot be replaced. The configuration is
     /// the one before when no executable for the new one is in place.
-    pub(crate) fn commit(self, config: &Path, text: &str) -> Result<()> {
+    pub(crate) fn commit(
+        self,
+        config: &Path,
+        spare: Option<&Path>,
+        text: &str
+    ) -> Result<()> {
         let before = fs::read(config).ok();
         let changed = before.as_deref() != Some(text.as_bytes());
         let mut ready_config = config.as_os_str().to_owned();
@@ -1144,6 +1154,11 @@ impl StagedLimine {
         for file in &self.files {
             crate::limine::record_current(&self.root, &file.pristine)?;
             record_signed(&self.root, &self.key, &file.binary)?;
+        }
+        if let Some(spare) = spare
+            && fs::read(spare).ok().as_deref() != Some(text.as_bytes())
+        {
+            zoi_core::atomic::write(spare, text, 0o644)?;
         }
         Ok(())
     }

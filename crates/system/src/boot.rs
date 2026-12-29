@@ -1833,7 +1833,8 @@ impl Limine {
     /// Where Limine finds its config with the boot partition mounted at
     /// `/boot` (or the ESP at `/boot/efi` or `/efi`), in the order it
     /// searches: next to its EFI executable, then `/limine/limine.conf` and
-    /// `/limine.conf` on the partition.
+    /// `/limine.conf` on the partition. That last one is also where the
+    /// second copy of the others goes ([`Limine::spare_config`]).
     pub const CONFIG_PATHS: &[&str] = &[
         "/boot/EFI/limine/limine.conf",
         "/boot/EFI/BOOT/limine.conf",
@@ -1897,6 +1898,33 @@ impl Limine {
     #[must_use]
     pub fn config_path(&self) -> &Path {
         &self.config_path
+    }
+
+    /// The file its menu is in: `limine.conf`, or the second copy when that
+    /// one is lost ([`Limine::spare_config`]).
+    #[must_use]
+    pub fn readable_config(&self) -> PathBuf {
+        let lost = match fs::read_to_string(&self.config_path) {
+            Ok(text) => text.trim().is_empty(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound
+        };
+        self.spare_config()
+            .filter(|spare| lost && spare.is_file())
+            .unwrap_or_else(|| self.config_path.clone())
+    }
+
+    /// Where the second copy of `limine.conf` goes: `/limine.conf` on its
+    /// partition. FAT cannot replace a file in one step, so a power cut can
+    /// lose it. Limine then takes the next one it finds, and this is where it
+    /// looks last, with BIOS and UEFI: the copy never wins over the file
+    /// itself.
+    ///
+    /// `None` when `limine.conf` is there itself or in a place of the user's,
+    /// or that file is not Zoi's (another system's on the same partition).
+    #[must_use]
+    pub fn spare_config(&self) -> Option<PathBuf> {
+        let (spare, _) = spare_of(&self.config_path)?;
+        is_spare(&spare).then_some(spare)
     }
 
     /// The root (a host path) of the partition holding `limine.conf`,
@@ -2013,6 +2041,13 @@ impl Limine {
             .chain(Self::CONFIG_PATHS.iter().copied())
             .map(|p| in_root(root, p))
             .find(|p| p.is_file())
+            .map(|p| original_of(&p).unwrap_or(p))
+            .or_else(|| {
+                // Only when it is Zoi's.
+                ["/boot/efi/limine.conf", "/efi/limine.conf"]
+                    .iter()
+                    .find_map(|p| original_of(&in_root(root, p)))
+            })
             .map(|p| Self::new(p, None).with_root(root))
     }
 
@@ -2021,7 +2056,7 @@ impl Limine {
     /// tuned (`default_entry`, a wallpaper, other systems), which are
     /// preserved verbatim.
     fn read_config(&self) -> Result<LimineConfig> {
-        Ok(read_existing(&self.config_path)?.map_or_else(
+        Ok(read_existing(&self.readable_config())?.map_or_else(
             || LimineConfig {
                 preamble: String::from(
                     "# Written by Zoi. Entries are regenerated on every \
@@ -2114,11 +2149,34 @@ impl Limine {
             text.push_str(block);
         }
 
+        let spare = self.spare_config();
+        if spare.is_some()
+            && let Some((_, name)) = spare_of(&self.config_path)
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(SPARE_COMMENT);
+            text.push_str(&name);
+            text.push('\n');
+        }
+
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let Some(key) = &self.signing else {
-            write_if_changed(&self.config_path, &text)?;
+            // One after the other, each on the disk before the next, and
+            // first the one that is not read now: at every moment, one of
+            // them is complete.
+            let mut files = Vec::from_iter(spare);
+            if self.readable_config() == self.config_path {
+                files.push(self.config_path.clone());
+            } else {
+                files.insert(0, self.config_path.clone());
+            }
+            for file in files {
+                write_if_changed(&file, &text)?;
+            }
             self.prune_theme(&text);
             return Ok(());
         };
@@ -2131,7 +2189,7 @@ impl Limine {
             &text,
             &self.partition_root()
         )?;
-        staged.commit(&self.config_path, &text)?;
+        staged.commit(&self.config_path, spare.as_deref(), &text)?;
         self.prune_theme(&text);
         Ok(())
     }
@@ -2281,6 +2339,74 @@ fn chooses_default(preamble: &str) -> bool {
         .any(|(k, _)| k == "default_entry" || k == "remember_last_entry")
 }
 
+/// Where the second copy of the `limine.conf` at `config` goes, and the path
+/// of `config` on their partition ([`Limine::spare_config`]). `None` when
+/// `config` is not in one of Limine's directories.
+fn spare_of(config: &Path) -> Option<(PathBuf, String)> {
+    let dir = config.parent()?;
+    // A partition mounted at `/efi` is not its directory `EFI`.
+    let in_efi = dir.parent().is_some_and(|up| up.ends_with("EFI"));
+    let partition = if in_efi {
+        dir.parent()?.parent()?
+    } else if dir.ends_with("limine") {
+        dir.parent()?
+    } else {
+        return None;
+    };
+    let name = config.strip_prefix(partition).ok()?;
+    Some((
+        partition.join("limine.conf"),
+        format!("/{}", name.display())
+    ))
+}
+
+/// Whether `spare` is, or can become, a second copy of Zoi's: it is not there,
+/// empty, or one already.
+fn is_spare(spare: &Path) -> bool {
+    match fs::read_to_string(spare) {
+        Ok(text) => text.trim().is_empty() || spare_name(&text).is_some(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound
+    }
+}
+
+/// The path (from the root of their partition) of the `limine.conf` that
+/// `text`, one of the two copies, says it belongs to.
+pub(crate) fn spare_name(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(SPARE_COMMENT))
+}
+
+/// The `limine.conf` that the file at `spare` is the second copy of, if it is
+/// one.
+fn original_of(spare: &Path) -> Option<PathBuf> {
+    if spare_of(spare).is_some() {
+        // The first one: both have the same content.
+        return None;
+    }
+    let text = fs::read_to_string(spare).ok()?;
+    let name = spare_name(&text)?.trim_start_matches('/');
+    let original = spare.parent()?.join(name);
+    (spare_of(&original)?.0 == spare).then_some(original)
+}
+
+/// Deletes the `limine.conf` at `config` and its second copy, for a new
+/// system in the place of the old: one that is left would be read as its
+/// settings.
+///
+/// # Errors
+///
+/// Returns an error if one cannot be deleted.
+pub fn remove_limine_config(config: &Path) -> Result<()> {
+    let spare = spare_of(config).map(|(spare, _)| spare);
+    let mut files = vec![config.to_path_buf()];
+    files.extend(spare.filter(|spare| is_spare(spare)));
+    for file in files.iter().filter(|file| file.is_file()) {
+        fs::remove_file(file)
+            .with_context(|| format!("removing {}", file.display()))?;
+    }
+    Ok(())
+}
+
 /// The PARTUUID of the partition holding `path`.
 #[cfg(unix)]
 fn partition_uuid(path: &Path) -> Result<String> {
@@ -2305,6 +2431,10 @@ const SETTINGS_MARKER: &str = "# --- Zoi settings (managed) ---";
 
 /// Marker after them: what follows is the user's.
 const SETTINGS_END_MARKER: &str = "# --- end of Zoi settings ---";
+
+/// Comment at the end of a `limine.conf` Zoi keeps twice, in both copies,
+/// before the path of the first on their partition.
+const SPARE_COMMENT: &str = "# /limine.conf is Zoi's second copy of ";
 
 /// Marker of the other systems' entries, at the end. They are written once
 /// and then the user's to change.
@@ -2353,6 +2483,7 @@ fn split_limine_config(content: &str) -> LimineConfig {
             OTHER_MARKER => {
                 part = config.others.get_or_insert_default();
             }
+            line if line.starts_with(SPARE_COMMENT) => {}
             _ => {
                 part.push_str(line);
                 part.push('\n');
@@ -2398,7 +2529,7 @@ impl BootloaderManager for Limine {
         newest_first.sort_by(|a, b| {
             crate::kernel::compare_kernel_versions(&b.version, &a.version)
         });
-        let before: Vec<String> = read_limine_entries(&self.config_path)
+        let before: Vec<String> = read_limine_entries(&self.readable_config())
             .into_iter()
             .map(|e| e.version)
             .collect();
@@ -2455,7 +2586,7 @@ impl BootloaderManager for Limine {
     }
 
     fn refresh(&self) -> Result<()> {
-        if self.config_path.is_file() {
+        if self.readable_config().is_file() {
             self.write_parts(&self.read_config()?)?;
         }
         Ok(())
@@ -2513,12 +2644,13 @@ impl BootloaderManager for Limine {
         if self.signing.is_none() {
             return Vec::new();
         }
-        let hash = match crate::secure_boot::blake2b_hex(&self.config_path) {
-            Ok(hash) => hash,
-            Err(e) => {
-                return vec![Problem::new(Stops::Kernel, format!("{e:#}"))];
-            }
-        };
+        let hash =
+            match crate::secure_boot::blake2b_hex(&self.readable_config()) {
+                Ok(hash) => hash,
+                Err(e) => {
+                    return vec![Problem::new(Stops::Kernel, format!("{e:#}"))];
+                }
+            };
         crate::secure_boot::limine_binaries(&self.partition_root())
             .into_iter()
             .filter_map(|binary| {
@@ -2835,7 +2967,7 @@ pub(crate) fn has_configured_entries(root: &Path) -> bool {
             !crate::uki::image_versions(&images).is_empty()
         })
         || Limine::detect_in(root, None).is_some_and(|limine| {
-            read_limine_entries(limine.config_path())
+            read_limine_entries(&limine.readable_config())
                 .iter()
                 .any(|entry| names_root(&entry.cmdline))
         })
@@ -3058,7 +3190,7 @@ pub fn boot_once(
             let version = id.strip_prefix(ENTRY_PREFIX).unwrap_or(&id);
             let efi_dir = config.and_then(|c| c.efi_dir.as_deref());
             let title = Limine::detect_in(root, efi_dir)
-                .map(|l| read_limine_entries(l.config_path()))
+                .map(|l| read_limine_entries(&l.readable_config()))
                 .unwrap_or_default()
                 .into_iter()
                 .find(|e| e.version == version)
@@ -3879,6 +4011,86 @@ mod tests {
         // Nothing changes without a reason.
         mgr.refresh().expect("refresh again");
         assert_eq!(fs::read_to_string(&config).expect("config"), content);
+    }
+
+    /// The menu is there twice, the same, and either one is enough.
+    #[test]
+    fn limine_menu_survives_a_lost_file() {
+        for name in ["EFI/limine/limine.conf", "limine/limine.conf"] {
+            let dir = temp_dir();
+            let root = dir.path();
+            let boot = root.join("boot");
+            let config = boot.join(name);
+            fs::create_dir_all(config.parent().expect("parent"))
+                .expect("mkdir");
+            fs::write(&config, "editor_enabled: no\n").expect("limine.conf");
+            let spare = boot.join("limine.conf");
+            let read =
+                |path: &Path| fs::read_to_string(path).unwrap_or_default();
+            let detected = || {
+                Limine::detect_in(root, Some("/boot"))
+                    .expect("Limine")
+                    .with_menu_hidden(true)
+            };
+            detected()
+                .install_entries(&[entry("6.11.1")])
+                .expect("install");
+            let menu = read(&config);
+            assert!(menu.ends_with(&format!("{SPARE_COMMENT}/{name}\n")));
+            assert_eq!(read(&spare), menu);
+            detected().refresh().expect("refresh");
+            assert_eq!(read(&config), menu);
+
+            // Lost, or empty: it comes back with the user's settings.
+            for lost in [None, Some("")] {
+                match lost {
+                    None => fs::remove_file(&config).expect("lost"),
+                    Some(text) => fs::write(&config, text).expect("empty")
+                }
+                assert_eq!(detected().config_path(), config);
+                assert_eq!(detected().listed().expect("listed").len(), 1);
+                detected().refresh().expect("refresh");
+                assert_eq!(read(&config), menu);
+            }
+            // The first one is what counts: a change of the user's in it
+            // reaches the other.
+            fs::write(&spare, menu.replace("6.11.1", "6.10.0")).expect("stale");
+            fs::write(&config, format!("verbose: yes\n{menu}")).expect("own");
+            detected().refresh().expect("refresh");
+            assert!(read(&config).contains("verbose: yes\n"));
+            assert_eq!(read(&spare), read(&config));
+
+            remove_limine_config(&config).expect("removed");
+            assert!(!spare.exists() && !config.exists());
+        }
+    }
+
+    #[test]
+    fn a_limine_menu_of_another_system_stays() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let config = root.join("boot/EFI/limine/limine.conf");
+        fs::create_dir_all(config.parent().expect("parent")).expect("mkdir");
+        let theirs = root.join("boot/limine.conf");
+        fs::write(&theirs, "/Another\n").expect("theirs");
+        let manager = Limine::new(&config, None).with_root(root);
+        assert_eq!(manager.spare_config(), None);
+        manager
+            .install_entries(&[entry("6.11.1")])
+            .expect("install");
+        let menu = fs::read_to_string(&config).expect("menu");
+        assert!(!menu.contains(SPARE_COMMENT), "{menu}");
+        remove_limine_config(&config).expect("removed");
+        assert_eq!(fs::read_to_string(&theirs).expect("kept"), "/Another\n");
+        // Its own menu at the root of the partition has no second place.
+        assert_eq!(spare_of(&theirs), None);
+        assert_eq!(
+            spare_of(Path::new("/boot/efi/limine/limine.conf")),
+            Some((
+                PathBuf::from("/boot/efi/limine.conf"),
+                "/limine/limine.conf".to_string()
+            ))
+        );
     }
 
     /// Without EFI variables, the hidden menu is shown until the changed

@@ -951,10 +951,8 @@ pub fn install(
                 }
             }
             // A reinstallation keeps the ESP: the old system's menu goes.
-            if config.is_file() && !runner.dry_run() {
-                std::fs::remove_file(&config).with_context(|| {
-                    format!("removing {}", config.display())
-                })?;
+            if !runner.dry_run() {
+                zoi_system::boot::remove_limine_config(&config)?;
             }
             let limine = Limine::new(&config, Some(timeout))
                 .with_root(target)
