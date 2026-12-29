@@ -1327,10 +1327,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_reader_may_leave() {
+        use std::os::fd::AsFd as _;
+
+        use nix::poll::{PollFd, PollFlags, poll};
+
         let (reader, writer) = std::io::pipe().expect("a pipe");
-        let writer = std::os::fd::OwnedFd::from(writer);
-        let mut reporter = Reporter::new(File::from(writer));
+        let writer = File::from(std::os::fd::OwnedFd::from(writer));
         drop(reader);
+        // A program another test starts at this moment has the reader too,
+        // until it runs.
+        let gone = PollFlags::POLLERR | PollFlags::POLLHUP;
+        let start = Instant::now();
+        loop {
+            let mut files = [PollFd::new(writer.as_fd(), PollFlags::POLLOUT)];
+            poll(&mut files, 100_u16).expect("the pipe's state");
+            let [file] = files;
+            if file.revents().is_some_and(|state| state.intersects(gone)) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "it stays");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut reporter = Reporter::new(writer);
         begin(&mut reporter, Phase::Change);
         assert!(reporter.file.is_none());
         begin(&mut reporter, Phase::Finish);
