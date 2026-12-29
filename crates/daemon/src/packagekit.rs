@@ -3225,6 +3225,9 @@ fn do_get_distro_upgrades(reporter: &Reporter) -> Result<()> {
     Ok(())
 }
 
+/// How long the answer to the call that starts a worker can take.
+const ANSWER_TIME: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Spawns a worker thread and reports the outcome through signals.
 ///
 /// Every transaction method funnels through here. Centralising it is what
@@ -3238,6 +3241,7 @@ where
     // Cloned so the thread owns its own handle. `Reporter` is a cheap handle
     // over shared state, not the state itself.
     let worker = reporter.clone();
+    let begun = Instant::now();
 
     std::thread::spawn(move || {
         // A `zoi` run elsewhere since (a sync, an install) is not seen
@@ -3250,6 +3254,9 @@ where
         } else {
             work(&worker)
         };
+        // The call has to be answered first: clients ignore a `Finished` that
+        // comes before the answer, and wait for good.
+        std::thread::sleep(ANSWER_TIME.saturating_sub(begun.elapsed()));
 
         // A cancellation is reported as cancelled rather than failed: the user
         // asked for it, so it is not an error condition. A change to the
@@ -3941,8 +3948,11 @@ impl PackageKitTransaction {
         Ok(())
     }
 
-    /// Answers a request for something Zoi does not do over D-Bus. Without a
-    /// worker: there is no work, and the client waits for `Finished`.
+    /// Answers a request for something Zoi does not do over D-Bus.
+    ///
+    /// # Errors
+    ///
+    /// Returns the answer: this is always an error (see [`Self::turn_down`]).
     fn refuse(
         &self,
         role: u32,
@@ -3950,42 +3960,58 @@ impl PackageKitTransaction {
         message: &str
     ) -> zbus::fdo::Result<()> {
         self.claim(role, header)?;
-        self.reporter()
-            .fail(error_code::NOT_SUPPORTED, message.to_string());
-        Ok(())
+        Err(self.turn_down(error_code::NOT_SUPPORTED, message))
+    }
+
+    /// Fails the transaction before it began, and returns the error that is
+    /// the answer to the call.
+    ///
+    /// Clients made with `PackageKit`'s library wait for `Finished` only once
+    /// the call is answered. They would miss the one sent here and wait for
+    /// good, if the answer was not an error.
+    fn turn_down(&self, code: u32, message: &str) -> zbus::fdo::Error {
+        self.reporter().fail(code, message.to_string());
+        if code == error_code::NOT_SUPPORTED {
+            zbus::fdo::Error::NotSupported(message.to_string())
+        } else {
+            zbus::fdo::Error::InvalidArgs(message.to_string())
+        }
     }
 
     /// Fails the transaction with `PACKAGE_ID_INVALID` when one of `sources`,
     /// made from the ids a client sent, is not a registry's package (see
-    /// [`is_registry_source`]). Returns whether to go on.
-    fn accept_sources(&self, sources: &[String]) -> bool {
+    /// [`is_registry_source`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the answer to the call then.
+    fn accept_sources(&self, sources: &[String]) -> zbus::fdo::Result<()> {
         let Some(bad) = sources.iter().find(|s| !is_registry_source(s)) else {
-            return true;
+            return Ok(());
         };
-        self.reporter().fail(
+        Err(self.turn_down(
             error_code::PACKAGE_ID_INVALID,
-            format!(
+            &format!(
                 "'{bad}' is not a package of a registry. Files are installed \
                  with InstallFiles or 'zoi install'."
             )
-        );
-        false
+        ))
     }
 
     /// Records the caller's transaction flags (the `TransactionFlags`
     /// property), and fails the transaction with `NOT_SUPPORTED` when they
-    /// ask for something Zoi cannot do. Returns whether to go on.
-    fn accept_flags(&self, flags: u64) -> bool {
+    /// ask for something Zoi cannot do.
+    ///
+    /// # Errors
+    ///
+    /// Returns the answer to the call then.
+    fn accept_flags(&self, flags: u64) -> zbus::fdo::Result<()> {
         if let Ok(mut state) = self.state.lock() {
             state.transaction_flags = flags;
         }
-        match unsupported_flags(flags) {
-            Some(message) => {
-                self.reporter().fail(error_code::NOT_SUPPORTED, message);
-                false
-            }
-            None => true
-        }
+        unsupported_flags(flags).map_or(Ok(()), |message| {
+            Err(self.turn_down(error_code::NOT_SUPPORTED, &message))
+        })
     }
 
     /// Prepares an offline update of `package_ids` (every update when
@@ -4496,15 +4522,11 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::INSTALL_PACKAGES, &header)?;
-        if !self.accept_flags(transaction_flags) {
-            return Ok(());
-        }
+        self.accept_flags(transaction_flags)?;
         // The version and repository a full id names are kept, so the
         // package the client picked is the one installed.
         let packages = install_sources(&package_ids);
-        if !self.accept_sources(&packages) {
-            return Ok(());
-        }
+        self.accept_sources(&packages)?;
         if transaction_flags & transaction_flag::SIMULATE != 0 {
             spawn(&self.reporter(), move |r| simulate_install(&packages, r));
             return Ok(());
@@ -4528,9 +4550,7 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::REMOVE_PACKAGES, &header)?;
-        if !self.accept_flags(transaction_flags) {
-            return Ok(());
-        }
+        self.accept_flags(transaction_flags)?;
         if transaction_flags & transaction_flag::SIMULATE != 0 {
             spawn(&self.reporter(), move |r| {
                 r.set_status(status::DEP_RESOLVE);
@@ -4560,18 +4580,14 @@ impl PackageKitTransaction {
         // An update moves to the newest build, so only the name and
         // repository of an id matter.
         let packages = update_sources(&package_ids);
-        if !self.accept_sources(&packages) {
-            return Ok(());
-        }
+        self.accept_sources(&packages)?;
         if transaction_flags & transaction_flag::SIMULATE == 0
             && transaction_flags & transaction_flag::ONLY_DOWNLOAD != 0
         {
             self.prepare_offline(transaction_flags, package_ids, &header);
             return Ok(());
         }
-        if !self.accept_flags(transaction_flags) {
-            return Ok(());
-        }
+        self.accept_flags(transaction_flags)?;
         if transaction_flags & transaction_flag::SIMULATE != 0 {
             spawn(&self.reporter(), move |r| simulate_update(&package_ids, r));
             return Ok(());
@@ -4618,9 +4634,7 @@ impl PackageKitTransaction {
         #[zbus(header)] header: zbus::message::Header<'_>
     ) -> zbus::fdo::Result<()> {
         self.claim(role::INSTALL_FILES, &header)?;
-        if !self.accept_flags(transaction_flags) {
-            return Ok(());
-        }
+        self.accept_flags(transaction_flags)?;
         if transaction_flags & transaction_flag::SIMULATE != 0 {
             spawn(&self.reporter(), move |r| {
                 validate_file_paths(&full_paths)?;
@@ -4663,9 +4677,7 @@ impl PackageKitTransaction {
             self.prepare_offline(transaction_flags, Vec::new(), &header);
             return Ok(());
         }
-        if !self.accept_flags(transaction_flags) {
-            return Ok(());
-        }
+        self.accept_flags(transaction_flags)?;
         if transaction_flags & transaction_flag::SIMULATE != 0 {
             spawn(&self.reporter(), |r| simulate_update(&[], r));
             return Ok(());
@@ -6100,7 +6112,7 @@ mod tests {
             let ids = [id.to_string()];
             for sources in [install_sources(&ids), update_sources(&ids)] {
                 let (transaction, state) = transaction(":1.5");
-                let accepted = transaction.accept_sources(&sources);
+                let accepted = transaction.accept_sources(&sources).is_ok();
                 // An update drops the version, whatever it was.
                 if id.starts_with("x;1.") && sources == ["x"] {
                     assert!(accepted, "{id}");
@@ -6126,7 +6138,10 @@ mod tests {
             let ids = [id.to_string()];
             for sources in [install_sources(&ids), update_sources(&ids)] {
                 let (transaction, state) = transaction(":1.5");
-                assert!(transaction.accept_sources(&sources), "{sources:?}");
+                assert!(
+                    transaction.accept_sources(&sources).is_ok(),
+                    "{sources:?}"
+                );
                 assert_eq!(failure(&state), None);
             }
         }
