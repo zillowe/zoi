@@ -511,14 +511,7 @@ enum Commands {
                             shell hook activate this project and the project \
                             add its registries, with its zoi.lua as it is \
                             now; `zoi env deny` takes that back.")]
-    Env {
-        /// The alias of the environment to set up, or `allow` or `deny`
-        env_alias: Option<String>,
-
-        /// Export environment variables for the current shell
-        #[arg(long, value_enum, hide = true)]
-        export_shell: Option<Shell>
-    },
+    Env(EnvArgs),
 
     /// Enter a development shell for the current project
     #[command(
@@ -528,14 +521,7 @@ enum Commands {
                       environment variables (PATH, LD_LIBRARY_PATH, etc.), \
                       and drops you into a subshell."
     )]
-    Dev {
-        /// Command to run in the dev shell instead of an interactive shell
-        #[arg(short, long)]
-        run: Option<String>,
-        /// Temporary clone a repository and enter its development shell
-        #[arg(long)]
-        repo: Option<String>
-    },
+    Dev(DevArgs),
 
     /// Upgrades the Zoi binary to the latest version
     #[command(
@@ -552,14 +538,7 @@ enum Commands {
     Autoremove(AutoremoveArgs),
 
     /// Explains why a package is installed
-    Why {
-        /// The package identifier.
-        #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package_name: String,
-        /// Only the copy installed in this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>
-    },
+    Why(WhyArgs),
 
     /// Find which package owns a file
     #[command(alias = "owns")]
@@ -570,14 +549,7 @@ enum Commands {
     },
 
     /// List all files owned by a package
-    Files {
-        /// The package identifier.
-        #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: String,
-        /// Only the copy installed in this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>
-    },
+    Files(FilesArgs),
 
     /// Inspect and choose alternative implementations
     ///
@@ -629,14 +601,7 @@ enum Commands {
     Exec(ExecArgs),
 
     /// Clones the git repository of a package
-    Clone {
-        /// The package identifier (e.g. @repo/name, path, or URL)
-        #[arg(value_name = "ALL_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
-        package: String,
-        /// The location to clone the repository to
-        #[arg(value_name = "LOCATION")]
-        location: Option<String>
-    },
+    Clone(CloneArgs),
 
     /// Manage Zoi's local cache
     Cache {
@@ -691,13 +656,7 @@ enum Commands {
     },
 
     /// Create an application using a package template
-    Create {
-        /// The package source identifier.
-        #[arg(value_name = "ALL_SOURCES", help = PKG_SOURCE_HELP)]
-        source: String,
-        /// The application name to substitute into template commands
-        app_name: Option<String>
-    },
+    Create(CreateArgs),
 
     /// Downgrade a package to a specific version from local cache or store
     #[command(
@@ -714,14 +673,7 @@ enum Commands {
     Extension(ExtensionCommand),
 
     /// Rollback a package to the previously installed version
-    Rollback {
-        /// The package identifier.
-        #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: String,
-        /// Only the copy installed in this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>
-    },
+    Rollback(RollbackArgs),
 
     /// Shows a manual page: a package's, a program's, or one by name
     Man(ManArgs),
@@ -749,6 +701,82 @@ enum Commands {
     /// Execute an external subcommand.
     #[command(external_subcommand)]
     External(Vec<String>)
+}
+
+/// What `zoi env` can be given.
+#[derive(clap::Args)]
+struct EnvArgs {
+    /// The alias of the environment to set up, or `allow` or `deny`
+    env_alias: Option<String>,
+
+    /// Export environment variables for the current shell
+    #[arg(long, value_enum, hide = true)]
+    export_shell: Option<Shell>
+}
+
+/// What `zoi dev` can be given.
+#[derive(clap::Args)]
+struct DevArgs {
+    /// Command to run in the dev shell instead of an interactive shell
+    #[arg(short, long)]
+    run: Option<String>,
+    /// Temporary clone a repository and enter its development shell
+    #[arg(long)]
+    repo: Option<String>
+}
+
+/// What `zoi why` can be given.
+#[derive(clap::Args)]
+struct WhyArgs {
+    /// The package identifier.
+    #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
+    package_name: String,
+    /// Only the copy installed in this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>
+}
+
+/// What `zoi files` can be given.
+#[derive(clap::Args)]
+struct FilesArgs {
+    /// The package identifier.
+    #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
+    package: String,
+    /// Only the copy installed in this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>
+}
+
+/// What `zoi clone` can be given.
+#[derive(clap::Args)]
+struct CloneArgs {
+    /// The package identifier (e.g. @repo/name, path, or URL)
+    #[arg(value_name = "ALL_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
+    package: String,
+    /// The location to clone the repository to
+    #[arg(value_name = "LOCATION")]
+    location: Option<String>
+}
+
+/// What `zoi create` can be given.
+#[derive(clap::Args)]
+struct CreateArgs {
+    /// The package source identifier.
+    #[arg(value_name = "ALL_SOURCES", help = PKG_SOURCE_HELP)]
+    source: String,
+    /// The application name to substitute into template commands
+    app_name: Option<String>
+}
+
+/// What `zoi rollback` can be given.
+#[derive(clap::Args)]
+struct RollbackArgs {
+    /// The package identifier.
+    #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
+    package: String,
+    /// Only the copy installed in this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>
 }
 
 /// What `zoi complete` can be given.
@@ -1636,20 +1664,20 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Install(_) => "install",
         Commands::Uninstall(_) => "uninstall",
         Commands::Run { .. } => "run",
-        Commands::Env { .. } => "env",
-        Commands::Dev { .. } => "dev",
+        Commands::Env(_) => "env",
+        Commands::Dev(_) => "dev",
         Commands::Upgrade(_) => "upgrade",
         Commands::Autoremove(_) => "autoremove",
-        Commands::Why { .. } => "why",
+        Commands::Why(_) => "why",
         Commands::Owner { .. } => "owner",
-        Commands::Files { .. } => "files",
+        Commands::Files(_) => "files",
         Commands::Alt(_) => "alt",
         Commands::History(_) => "history",
         Commands::Search(_) => "search",
         Commands::Service(_) => "service",
         Commands::Shell(_) => "shell",
         Commands::Exec(_) => "exec",
-        Commands::Clone { .. } => "clone",
+        Commands::Clone(_) => "clone",
         Commands::Cache { .. } => "cache",
         Commands::Transaction { .. } => "transaction",
         Commands::Repo(_) => "repo",
@@ -1658,11 +1686,11 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Home(_) => "home",
         Commands::System { .. } => "system",
         Commands::Telemetry { .. } => "telemetry",
-        Commands::Create { .. } => "create",
+        Commands::Create(_) => "create",
         Commands::Init { .. } => "init",
         Commands::Downgrade(_) => "downgrade",
         Commands::Extension(_) => "extension",
-        Commands::Rollback { .. } => "rollback",
+        Commands::Rollback(_) => "rollback",
         Commands::Man(_) => "man",
         Commands::Package(_) => "package",
         Commands::Pgp(_) => "pgp",
@@ -1678,10 +1706,10 @@ fn command_name(command: &Commands) -> &'static str {
 fn runs_in_a_hook(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Env {
+        Commands::Env(EnvArgs {
             export_shell: Some(_),
             ..
-        } | Commands::Shell(ShellArgs { hook: true, .. })
+        }) | Commands::Shell(ShellArgs { hook: true, .. })
             | Commands::CommandNotFound(_)
             | Commands::Complete(_)
     )
@@ -1697,10 +1725,10 @@ fn runs_in_a_hook(command: &Commands) -> bool {
 /// Installing a missing command starts another Zoi, which prepares it all.
 fn run_hook_command(command: &Commands) -> Option<anyhow::Result<()>> {
     Some(match command {
-        Commands::Env {
+        Commands::Env(EnvArgs {
             env_alias,
             export_shell: shell @ Some(_)
-        } => cmd::env::run(env_alias.as_deref(), *shell),
+        }) => cmd::env::run(env_alias.as_deref(), *shell),
         Commands::Shell(ShellArgs {
             shell: named,
             hook: true,
@@ -1758,7 +1786,7 @@ fn uses_project_registries(command: &Commands) -> bool {
                 | Commands::Config(_)
                 | Commands::System(_)
                 | Commands::Helper(_)
-                | Commands::Env { .. }
+                | Commands::Env(_)
                 | Commands::Telemetry { .. }
         )
 }
@@ -2258,11 +2286,11 @@ fn run_command_line() -> anyhow::Result<()> {
                 };
                 cmd::run::run(task, args)
             }
-            Commands::Env {
+            Commands::Env(EnvArgs {
                 env_alias,
                 export_shell
-            } => cmd::env::run(env_alias.as_deref(), export_shell),
-            Commands::Dev { run, repo } => cmd::dev::run(run, repo),
+            }) => cmd::env::run(env_alias.as_deref(), export_shell),
+            Commands::Dev(DevArgs { run, repo }) => cmd::dev::run(run, repo),
             Commands::Upgrade(UpgradeArgs {
                 check: true, json, ..
             }) => {
@@ -2324,13 +2352,13 @@ fn run_command_line() -> anyhow::Result<()> {
                     Some(&plugin_manager)
                 )
             }
-            Commands::Why {
+            Commands::Why(WhyArgs {
                 package_name,
                 scope
-            } => cmd::why::run(&package_name, scope.map(Into::into)),
+            }) => cmd::why::run(&package_name, scope.map(Into::into)),
             Commands::Owner { path } => cmd::owner::run(&path),
             Commands::Alt(ref args) => cmd::alt::run(args),
-            Commands::Files { package, scope } => {
+            Commands::Files(FilesArgs { package, scope }) => {
                 cmd::files::run(&package, scope.map(Into::into))
             }
             Commands::History(HistoryArgs {
@@ -2447,7 +2475,7 @@ fn run_command_line() -> anyhow::Result<()> {
                     Ok(())
                 }
             }
-            Commands::Clone { package, location } => {
+            Commands::Clone(CloneArgs { package, location }) => {
                 cmd::clone::run(&package, location, cli.yes)
             }
             Commands::Cache { command } => match command {
@@ -2519,11 +2547,13 @@ fn run_command_line() -> anyhow::Result<()> {
                 };
                 run(cmd)
             }
-            Commands::Create { source, app_name } => cmd::create::run(
-                cmd::create::CreateCommand { source, app_name },
-                cli.yes,
-                Some(&plugin_manager)
-            ),
+            Commands::Create(CreateArgs { source, app_name }) => {
+                cmd::create::run(
+                    cmd::create::CreateCommand { source, app_name },
+                    cli.yes,
+                    Some(&plugin_manager)
+                )
+            }
             Commands::Init { force } => cmd::init::run(cli.yes, force),
             Commands::Downgrade(DowngradeArgs {
                 package,
@@ -2539,12 +2569,14 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Extension(args) => {
                 cmd::extension::run(args, cli.yes, Some(&plugin_manager))
             }
-            Commands::Rollback { package, scope } => cmd::rollback::run(
-                &package,
-                scope.map(Into::into),
-                cli.yes,
-                Some(&plugin_manager)
-            ),
+            Commands::Rollback(RollbackArgs { package, scope }) => {
+                cmd::rollback::run(
+                    &package,
+                    scope.map(Into::into),
+                    cli.yes,
+                    Some(&plugin_manager)
+                )
+            }
             Commands::Man(ManArgs {
                 package_name,
                 upstream,
@@ -2705,14 +2737,16 @@ fn needs_store_lock(command: &Commands) -> bool {
         | Commands::Uninstall { .. }
         | Commands::Update(_)
         | Commands::Autoremove(_)
-        | Commands::Rollback { .. }
+        | Commands::Rollback(_)
         | Commands::Downgrade(_)
         | Commands::Mark(_)
         | Commands::Unpin { .. }
-        | Commands::Doctor(DoctorArgs {
-            rebuild_db: true, ..
-        })
-        | Commands::Doctor(DoctorArgs { fix: Some(_), .. })
+        | Commands::Doctor(
+            DoctorArgs {
+                rebuild_db: true, ..
+            }
+            | DoctorArgs { fix: Some(_), .. }
+        )
         | Commands::Cache {
             command: CacheCommands::Clear { store: true, .. }
         }
