@@ -70,9 +70,9 @@ impl Fixture {
         }
     }
 
-    /// Adds `names` to the synced index, their archives published under the
-    /// names `file` returns, as a sync does.
-    fn index<S: AsRef<str>>(&self, names: &[S], file: impl Fn(&str) -> String) {
+    /// Adds `names` to the synced index, with their archives, as a sync
+    /// does.
+    fn index<S: AsRef<str>>(&self, names: &[S]) {
         let conn = zoi_db::open_connection(REGISTRY).expect("index");
         conn.execute_batch("BEGIN").expect("begin");
         for name in names {
@@ -89,7 +89,7 @@ impl Fixture {
             zoi_db::set_package_hash(&conn, id, &"ab".repeat(64))
                 .expect("hash");
             zoi_db::set_package_sizes(&conn, id, 100, 300).expect("sizes");
-            zoi_db::set_package_archive_name(&conn, id, &file(name))
+            zoi_db::set_package_archive_name(&conn, id, &new_name(name))
                 .expect("name");
         }
         conn.execute_batch("COMMIT").expect("commit");
@@ -221,12 +221,6 @@ fn new_name(name: &str) -> String {
     format!("{name}-1.0-2-{platform}.zpa")
 }
 
-/// That of a build from before the names had the revision.
-fn old_name(name: &str) -> String {
-    let platform = zoi_core::utils::get_platform().expect("platform");
-    format!("{name}-1.0-{platform}.zpa")
-}
-
 /// A server that has the archives `files`, each holding its own name, and
 /// what is published next to them.
 fn archives(
@@ -301,7 +295,7 @@ fn a_plan_asks_only_about_what_the_index_does_not_have() {
     drop(fixture);
 
     let fixture = Fixture::new(archives(&files));
-    fixture.index(&names, new_name);
+    fixture.index(&names);
     let plan = create_install_plan(&all, None, false).expect("plan");
     assert_eq!(unpublished_downloads(&all, &plan), Vec::<String>::new());
     let asked = fixture.asked();
@@ -321,13 +315,7 @@ fn a_plan_asks_only_about_what_the_index_does_not_have() {
     let hash = |file: String| format!("/{file}.hash");
     let mut asked = fixture.asked();
     asked.retain(|path| is_hash(path));
-    let mut expected = vec![
-        hash(new_name("fresh")),
-        hash(new_name("unbuilt")),
-        hash(old_name("unbuilt")),
-    ];
-    expected.sort();
-    assert_eq!(asked, expected);
+    assert_eq!(asked, ["fresh", "unbuilt"].map(|name| hash(new_name(name))));
 
     // A check of the archives takes nobody's word.
     let one = nodes(&["tool-1"]);
@@ -340,7 +328,7 @@ fn a_plan_asks_only_about_what_the_index_does_not_have() {
 #[test]
 fn another_build_than_the_indexed_one_is_asked_about() {
     let fixture = Fixture::new(archives(&[new_name("tool")]));
-    fixture.index(&["tool"], new_name);
+    fixture.index(&["tool"]);
     let mut all = nodes(&["tool"]);
     for node in all.values_mut() {
         node.revision = "3".to_string();
@@ -352,47 +340,9 @@ fn another_build_than_the_indexed_one_is_asked_about() {
 }
 
 #[test]
-fn an_archive_with_an_old_name_is_found_with_and_without_the_index() {
-    let files = [old_name("tool"), old_name("other")];
-    let fixture = Fixture::new(archives(&files));
-    fixture.index(&["tool"], old_name);
-    let all = nodes(&["tool", "other"]);
-    let plan = create_install_plan(&all, None, false).expect("plan");
-    for name in ["tool", "other"] {
-        assert_eq!(file(&plan, name), old_name(name));
-    }
-    let asked = fixture.asked();
-    assert!(!asked.iter().any(|path| path.contains("tool")), "{asked:?}");
-    assert_eq!(download(&plan, "tool").expect("download"), old_name("tool"));
-}
-
-#[test]
-fn a_wrong_name_in_the_index_does_not_fail_the_download() {
-    let files = [new_name("was-old"), old_name("was-new")];
-    let fixture = Fixture::new(archives(&files));
-    fixture.index(&["was-old"], old_name);
-    fixture.index(&["was-new"], new_name);
-    let all = nodes(&["was-old", "was-new"]);
-    let plan = create_install_plan(&all, None, false).expect("plan");
-    assert_eq!(fixture.asked(), Vec::<String>::new());
-    assert_eq!(
-        download(&plan, "was-old").expect("download"),
-        new_name("was-old")
-    );
-    assert_eq!(
-        download(&plan, "was-new").expect("download"),
-        old_name("was-new")
-    );
-    // Now it is known.
-    let plan = create_install_plan(&all, None, false).expect("plan");
-    assert_eq!(file(&plan, "was-old"), new_name("was-old"));
-    assert_eq!(file(&plan, "was-new"), old_name("was-new"));
-}
-
-#[test]
 fn an_index_that_is_out_of_date_is_told_at_the_download() {
     let fixture = Fixture::new(archives(&[]));
-    fixture.index(&["tool"], new_name);
+    fixture.index(&["tool"]);
     let all = nodes(&["tool"]);
     let plan = create_install_plan(&all, None, false).expect("plan");
     assert_eq!(unpublished_downloads(&all, &plan), Vec::<String>::new());
@@ -409,7 +359,7 @@ fn an_index_that_is_out_of_date_is_told_at_the_download() {
 fn archives_that_are_here_are_not_part_of_the_download() {
     let fixture = Fixture::new(archives(&[]));
     let names = ["one", "two", "three"];
-    fixture.index(&names, new_name);
+    fixture.index(&names);
     let all = nodes(&names);
     let mut plan = create_install_plan(&all, None, false).expect("plan");
     // The same archive for a second entry.

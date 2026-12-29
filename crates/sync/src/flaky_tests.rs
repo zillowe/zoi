@@ -369,8 +369,7 @@ fn a_sync_neither_repeats_a_404_nor_waits_for_a_dead_server() {
     registry.state.lock().expect("state").files.clear();
     let (valid_until, _) = registry.sync();
     assert!(valid_until > 0, "not published is an answer");
-    // Four files, each also under the name without the revision.
-    assert_eq!(registry.heal().len(), 40 * 8);
+    assert_eq!(registry.heal().len(), 40 * 4);
 
     registry.fail("", Fault::Hangup, usize::MAX);
     let (valid_until, took) = registry.sync();

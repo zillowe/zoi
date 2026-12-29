@@ -301,6 +301,18 @@ mod tests {
         );
     }
 
+    /// Keeps `base` as the original of `config.txt` in `version_dir`, as an
+    /// install does.
+    fn write_original(version_dir: &Path, base: &str) {
+        let original = zoi_core::utils::backup_original_path(
+            version_dir,
+            &version_dir.join("config.txt")
+        );
+        fs::create_dir_all(original.parent().expect("a directory"))
+            .expect("Failed to create its directory");
+        fs::write(original, base).expect("Failed to write base");
+    }
+
     #[test]
     fn test_merge_case_a_unmodified() {
         let dir = tempdir().expect("Failed to create temp dir");
@@ -311,8 +323,7 @@ mod tests {
 
         let base = "line1\nline2\n";
 
-        fs::write(old_dir.join("config.txt.zoiorig"), base)
-            .expect("Failed to write base");
+        write_original(&old_dir, base);
         fs::write(old_dir.join("config.txt"), base)
             .expect("Failed to write yours");
         fs::write(new_dir.join("config.txt"), "line1\nline2\nline3\n")
@@ -343,8 +354,7 @@ mod tests {
         fs::create_dir_all(&new_dir).expect("Failed to create new dir");
 
         let base = "line1\nline2\n";
-        fs::write(old_dir.join("config.txt.zoiorig"), base)
-            .expect("Failed to write base");
+        write_original(&old_dir, base);
         fs::write(old_dir.join("config.txt"), "line1\nline2\nuser_mod\n")
             .expect("Failed to write yours");
         fs::write(new_dir.join("config.txt"), base)
@@ -375,8 +385,7 @@ mod tests {
         fs::create_dir_all(&new_dir).expect("Failed to create new dir");
 
         let base = "common\n";
-        fs::write(old_dir.join("config.txt.zoiorig"), base)
-            .expect("Failed to write base");
+        write_original(&old_dir, base);
         fs::write(old_dir.join("config.txt"), "user_pref\ncommon\n")
             .expect("Failed to write yours");
         fs::write(new_dir.join("config.txt"), "common\nupstream_add\n")
@@ -406,8 +415,7 @@ mod tests {
         fs::create_dir_all(&new_dir).expect("Failed to create new dir");
 
         let base = "line\n";
-        fs::write(old_dir.join("config.txt.zoiorig"), base)
-            .expect("Failed to write base");
+        write_original(&old_dir, base);
         fs::write(old_dir.join("config.txt"), "user\n")
             .expect("Failed to write yours");
         fs::write(new_dir.join("config.txt"), "upstream\n")
