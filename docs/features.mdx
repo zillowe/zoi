@@ -678,7 +678,7 @@ Before the question, `zoi install`, `zoi update`, `zoi uninstall`, `zoi autoremo
   @main/plymouth   main          26.134.222-2      → 26.134.222-3          2.1 MiB
 
 :: New dependencies (1)
-  @main/libraqm:main 0.10.5-1
+  @main/libraqm:main 0.10.5-1   62 KiB
 
 :: Removed, no longer needed (3)
   @main/aalib      main          1.4rc5-1                                  481 KiB
@@ -691,7 +691,7 @@ Before the question, `zoi install`, `zoi update`, `zoi uninstall`, `zoi autoremo
 ```
 
 - The number in a heading counts sub-packages, as the progress line does. Sub-packages of one package that go from and to the same version share a row.
-- `Size` is what the packages take once they are installed, or `-` when the registry does not say. `Download` leaves out what is in the archive cache already. `Disk space` is by how much the used space changes, `Needs` what each file system must have free.
+- `Size` is what the packages take once they are installed, or `-` when the registry does not say. Behind a dependency it is empty then. `Download` leaves out what is in the archive cache already. `Disk space` is by how much the used space changes, `Needs` what each file system must have free.
 - A package that is not in your default registry has its registry before it (`#handle@repo/name`). Behind a row, or below it, stands what is special about it: `built from source`, or `advisories -1` when the update has one known security problem less.
 - The list fits the width of the terminal, and is 100 columns wide when the output is not a terminal. In a narrow one, the versions stand below the names. Scripts should read `--plan-json`.
 

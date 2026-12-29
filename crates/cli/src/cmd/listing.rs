@@ -43,7 +43,8 @@ const ARROW: &str = " → ";
 enum Ink {
     /// As the terminal shows text.
     Plain,
-    /// Less important: repositories, sub-packages, headers.
+    /// Less important: repositories, sub-packages, headers, the sizes of
+    /// dependencies.
     Dim,
     /// A heading or a total.
     Strong,
@@ -651,62 +652,114 @@ fn stacked(row: &Row, width: usize) -> Vec<Line> {
     lines
 }
 
-/// Puts `cells`, each a name and what stands behind it, in as many aligned
-/// columns as `width` has room for, filled downwards.
-fn grid(cells: &[(Line, Line)], width: usize) -> Vec<Line> {
-    let whole = |(name, rest): &(Line, Line)| {
-        let mut cell = name.clone();
-        if !rest.is_empty() {
-            cell.push(space(1));
-            cell.extend(rest.iter().cloned());
+/// A package in the columns of a [`grid`].
+struct Cell {
+    /// The name.
+    name: Line,
+    /// The version and what is special about it. Empty for a package of
+    /// another package manager.
+    rest: Line,
+    /// The size, empty when it is not known.
+    size: String
+}
+
+impl Cell {
+    /// The name and what stands behind it, without the size.
+    fn text(&self) -> Line {
+        let mut line = self.name.clone();
+        if !self.rest.is_empty() {
+            line.push(space(1));
+            line.extend(self.rest.iter().cloned());
         }
-        cell
+        line
+    }
+}
+
+/// Ends `line` at `end` with `size`, if there is one.
+fn sized(line: &mut Line, size: &str, end: usize) {
+    if !size.is_empty() {
+        fill(line, end.saturating_sub(size.width()));
+        line.push((Ink::Dim, size.to_string()));
+    }
+}
+
+/// The lines of `cell` in a list of one column and of `width`, whose sizes
+/// end at `end`. What does not fit next to the name stands below it.
+fn alone(cell: &Cell, end: usize, width: usize) -> Vec<Line> {
+    let (end, size) = if cell.size.is_empty() {
+        (width, 0)
+    } else {
+        (end, INDENT + cell.size.width())
     };
-    let widths: Vec<usize> =
-        cells.iter().map(|cell| width_of(&whole(cell))).collect();
+    let mut line = vec![space(INDENT)];
+    line.extend(cell.text());
+    let mut lines = Vec::new();
+    if width_of(&line) + size > end && !cell.rest.is_empty() {
+        let mut name = vec![space(INDENT)];
+        name.extend(cell.name.iter().cloned());
+        lines.push(name);
+        line = vec![space(DEEP)];
+        line.extend(cell.rest.iter().cloned());
+        if width_of(&line) + size > end {
+            lines.push(std::mem::take(&mut line));
+        }
+    }
+    sized(&mut line, &cell.size, end);
+    lines.push(line);
+    lines
+}
+
+/// Puts `cells` in as many aligned columns as `width` has room for, filled
+/// downwards. In each, the names begin and the sizes end below each other.
+fn grid(cells: &[Cell], width: usize) -> Vec<Line> {
+    const GAP: usize = 3;
+
+    let widths: Vec<(usize, usize)> = cells
+        .iter()
+        .map(|cell| (width_of(&cell.text()), cell.size.width()))
+        .collect();
+    // Where the sizes of a column end, and how wide it is: a package without
+    // a size may be longer.
+    let measure = |column: &[(usize, usize)]| {
+        let sizes = column.iter().filter(|(_, size)| *size > 0);
+        let (text, size) = sizes.fold((0, 0), |(text, size), cell| {
+            (cell.0.max(text), cell.1.max(size))
+        });
+        let end = if size == 0 { 0 } else { text + GAP + size };
+        let longest = column.iter().map(|(text, _)| *text).max();
+        (end, longest.unwrap_or(0).max(end))
+    };
     let count = cells.len();
     // The narrowest columns there can be are two wide.
     let most = count.min(width / 2).max(1);
-    let (rows, columns) = (1..=most)
-        .rev()
-        .find_map(|columns| {
-            let rows = count.div_ceil(columns).max(1);
-            let columns: Vec<usize> = widths
-                .chunks(rows)
-                .map(|column| column.iter().copied().max().unwrap_or(0))
-                .collect();
-            let gaps = 3 * columns.len().saturating_sub(1);
-            let total = INDENT + columns.iter().sum::<usize>() + gaps;
-            (total <= width).then_some((rows, columns))
-        })
-        .unwrap_or_else(|| (count, vec![0]));
-    if columns.len() <= 1 {
+    let fitting = (2..=most).rev().find_map(|columns| {
+        let rows = count.div_ceil(columns).max(1);
+        let columns: Vec<(usize, usize)> =
+            widths.chunks(rows).map(measure).collect();
+        let gaps = GAP * columns.len().saturating_sub(1);
+        let total = INDENT
+            + columns.iter().map(|(_, width)| width).sum::<usize>()
+            + gaps;
+        (total <= width).then_some((rows, columns))
+    });
+    let Some((rows, columns)) = fitting else {
+        let end = (INDENT + measure(&widths).0).min(width);
         return cells
             .iter()
-            .flat_map(|cell| {
-                let mut line = vec![space(INDENT)];
-                line.extend(whole(cell));
-                if width_of(&line) <= width || cell.1.is_empty() {
-                    return vec![line];
-                }
-                let mut name = vec![space(INDENT)];
-                name.extend(cell.0.iter().cloned());
-                let mut rest = vec![space(DEEP)];
-                rest.extend(cell.1.iter().cloned());
-                vec![name, rest]
-            })
+            .flat_map(|cell| alone(cell, end, width))
             .collect();
-    }
+    };
     (0..rows)
         .map(|row| {
             let mut line = vec![space(INDENT)];
             let mut begin = INDENT;
-            for (index, column) in columns.iter().enumerate() {
+            for (index, (end, column)) in columns.iter().enumerate() {
                 if let Some(cell) = cells.get(index * rows + row) {
                     fill(&mut line, begin);
-                    line.extend(whole(cell));
+                    line.extend(cell.text());
+                    sized(&mut line, &cell.size, begin + end);
                 }
-                begin += column + 3;
+                begin += column + GAP;
             }
             line
         })
@@ -717,8 +770,8 @@ fn grid(cells: &[(Line, Line)], width: usize) -> Vec<Line> {
 enum Body {
     /// A row for each package.
     Table(Vec<Row>),
-    /// Names and versions in columns.
-    Grid(Vec<(Line, Line)>)
+    /// Names, versions and sizes in columns.
+    Grid(Vec<Cell>)
 }
 
 /// A heading and what stands below it.
@@ -790,7 +843,11 @@ impl Listing {
                     rest.extend(package.marks_line());
                     rest.push((Ink::Plain, ")".to_string()));
                 }
-                (name, rest)
+                Cell {
+                    name,
+                    rest,
+                    size: package.size.map(size).unwrap_or_default()
+                }
             })
             .chain(others.into_iter().map(|other| {
                 let name = other.split_once(':').map_or_else(
@@ -802,7 +859,11 @@ impl Listing {
                         ]
                     }
                 );
-                (name, Vec::new())
+                Cell {
+                    name,
+                    rest: Line::new(),
+                    size: String::new()
+                }
             }))
             .collect();
         self.blocks.push(Block {
@@ -972,11 +1033,11 @@ mod tests {
         let mut list = Listing::default();
         list.table("Packages", Kind::Coming, &packages());
         let dependencies = [
-            package("core/bash:main", "5.3.20-7", 1),
-            package("core/acl:main", "2.4.0-6", 1),
-            package("core/acl:libs", "2.4.0-6", 1),
-            package("main/gnome/adwaita-icon-theme:cursors", "51.0-1", 1),
-            package("core/coreutils", "9.12-10", 1)
+            package("core/bash:main", "5.3.20-7", 8_912_896),
+            package("core/acl:main", "2.4.0-6", 411_648),
+            package("core/acl:libs", "2.4.0-6", 48_128),
+            package("main/gnome/adwaita-icon-theme:cursors", "51.0-1", 0),
+            package("core/coreutils", "9.12-10", 17_091_789)
         ];
         list.columns(
             "Dependencies",
@@ -1007,7 +1068,7 @@ mod tests {
         );
         list.columns(
             "New dependencies",
-            &[package("main/libraqm:main", "0.10.5-1", 5)],
+            &[package("main/libraqm:main", "0.10.5-1", 63_488)],
             &[]
         );
         list.table(
@@ -1037,7 +1098,10 @@ mod tests {
         ]);
         list.table("Packages", Kind::Coming, &packages);
         let dependencies: Vec<Package> = (1..=17)
-            .map(|i| package(&format!("main/dependency-{i:02}"), "1.0-1", 1))
+            .map(|i| {
+                let id = format!("main/dependency-{i:02}");
+                package(&id, "1.0-1", 1 << i)
+            })
             .collect();
         list.columns("Dependencies", &dependencies, &[]);
         list
@@ -1055,11 +1119,11 @@ mod tests {
   @main/parlex/desktop   gnome-live              2026.12-7         -
 
 :: Dependencies (6)
-  @core/acl:main 2.4.0-6     @core/coreutils 9.12-10
-  @core/acl:libs 2.4.0-6     @main/gnome/adwaita-icon-theme:cursors 51.0-1
-  @core/bash:main 5.3.20-7   npm:typescript
+  @core/acl:main 2.4.0-6     402 KiB   @core/coreutils 9.12-10   16.3 MiB
+  @core/acl:libs 2.4.0-6      47 KiB   @main/gnome/adwaita-icon-theme:cursors 51.0-1
+  @core/bash:main 5.3.20-7   8.5 MiB   npm:typescript
 
-──────────────────────────────────────────────────────────────────────────
+────────────────────────────────────────────────────────────────────────────────────
   Download    12.0 MiB (1.0 MiB already downloaded)
   Disk space  30.0 MiB
 "
@@ -1072,10 +1136,10 @@ mod tests {
   @main/parlex/desktop   gnome-live              2026.12-7         -
 
 :: Dependencies (6)
-  @core/acl:main 2.4.0-6   @core/bash:main 5.3.20-7   @main/gnome/adwaita-icon-theme:cursors 51.0-1
-  @core/acl:libs 2.4.0-6   @core/coreutils 9.12-10    npm:typescript
+  @core/acl:main 2.4.0-6   402 KiB   @core/bash:main 5.3.20-7    8.5 MiB   @main/gnome/adwaita-icon-theme:cursors 51.0-1
+  @core/acl:libs 2.4.0-6    47 KiB   @core/coreutils 9.12-10    16.3 MiB   npm:typescript
 
-───────────────────────────────────────────────────────────────────────────────────────────────────
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   Download    12.0 MiB (1.0 MiB already downloaded)
   Disk space  30.0 MiB
 ");
@@ -1095,7 +1159,7 @@ mod tests {
     Updating it may affect: @core/a, @core/b
 
 :: New dependencies (1)
-  @main/libraqm:main 0.10.5-1
+  @main/libraqm:main 0.10.5-1   62 KiB
 
 :: Removed, no longer needed (2)
   @main/cups    main, libs    2.4.21-2                                 14.2 MiB
@@ -1113,7 +1177,7 @@ mod tests {
     Updating it may affect: @core/a, @core/b
 
 :: New dependencies (1)
-  @main/libraqm:main 0.10.5-1
+  @main/libraqm:main 0.10.5-1   62 KiB
 
 :: Removed, no longer needed (2)
   @main/cups    main, libs    2.4.21-2                                 14.2 MiB
@@ -1138,10 +1202,10 @@ mod tests {
     2026.12-7                          -
 
 :: Dependencies (6)
-  @core/acl:main 2.4.0-6
-  @core/acl:libs 2.4.0-6
-  @core/bash:main 5.3.20-7
-  @core/coreutils 9.12-10
+  @core/acl:main 2.4.0-6      402 KiB
+  @core/acl:libs 2.4.0-6       47 KiB
+  @core/bash:main 5.3.20-7    8.5 MiB
+  @core/coreutils 9.12-10    16.3 MiB
   @main/gnome/adwaita-icon-theme:cursors
     51.0-1
   npm:typescript
@@ -1168,7 +1232,7 @@ mod tests {
     @core/b
 
 :: New dependencies (1)
-  @main/libraqm:main 0.10.5-1
+  @main/libraqm:main 0.10.5-1   62 KiB
 
 :: Removed, no longer needed (2)
   @main/cups  main, libs
@@ -1203,15 +1267,15 @@ mod tests {
              B
 
 :: Dependencies (17)
-  @main/dependency-01 1.0-1   @main/dependency-10 1.0-1
-  @main/dependency-02 1.0-1   @main/dependency-11 1.0-1
-  @main/dependency-03 1.0-1   @main/dependency-12 1.0-1
-  @main/dependency-04 1.0-1   @main/dependency-13 1.0-1
-  @main/dependency-05 1.0-1   @main/dependency-14 1.0-1
-  @main/dependency-06 1.0-1   @main/dependency-15 1.0-1
-  @main/dependency-07 1.0-1   @main/dependency-16 1.0-1
-  @main/dependency-08 1.0-1   @main/dependency-17 1.0-1
-  @main/dependency-09 1.0-1
+  @main/dependency-01 1.0-1     2 B   @main/dependency-10 1.0-1     1 KiB
+  @main/dependency-02 1.0-1     4 B   @main/dependency-11 1.0-1     2 KiB
+  @main/dependency-03 1.0-1     8 B   @main/dependency-12 1.0-1     4 KiB
+  @main/dependency-04 1.0-1    16 B   @main/dependency-13 1.0-1     8 KiB
+  @main/dependency-05 1.0-1    32 B   @main/dependency-14 1.0-1    16 KiB
+  @main/dependency-06 1.0-1    64 B   @main/dependency-15 1.0-1    32 KiB
+  @main/dependency-07 1.0-1   128 B   @main/dependency-16 1.0-1    64 KiB
+  @main/dependency-08 1.0-1   256 B   @main/dependency-17 1.0-1   128 KiB
+  @main/dependency-09 1.0-1   512 B
 "
         );
         assert_eq!(
@@ -1230,23 +1294,23 @@ mod tests {
                                       3-1          3 B
 
 :: Dependencies (17)
-  @main/dependency-01 1.0-1
-  @main/dependency-02 1.0-1
-  @main/dependency-03 1.0-1
-  @main/dependency-04 1.0-1
-  @main/dependency-05 1.0-1
-  @main/dependency-06 1.0-1
-  @main/dependency-07 1.0-1
-  @main/dependency-08 1.0-1
-  @main/dependency-09 1.0-1
-  @main/dependency-10 1.0-1
-  @main/dependency-11 1.0-1
-  @main/dependency-12 1.0-1
-  @main/dependency-13 1.0-1
-  @main/dependency-14 1.0-1
-  @main/dependency-15 1.0-1
-  @main/dependency-16 1.0-1
-  @main/dependency-17 1.0-1
+  @main/dependency-01 1.0-1       2 B
+  @main/dependency-02 1.0-1       4 B
+  @main/dependency-03 1.0-1       8 B
+  @main/dependency-04 1.0-1      16 B
+  @main/dependency-05 1.0-1      32 B
+  @main/dependency-06 1.0-1      64 B
+  @main/dependency-07 1.0-1     128 B
+  @main/dependency-08 1.0-1     256 B
+  @main/dependency-09 1.0-1     512 B
+  @main/dependency-10 1.0-1     1 KiB
+  @main/dependency-11 1.0-1     2 KiB
+  @main/dependency-12 1.0-1     4 KiB
+  @main/dependency-13 1.0-1     8 KiB
+  @main/dependency-14 1.0-1    16 KiB
+  @main/dependency-15 1.0-1    32 KiB
+  @main/dependency-16 1.0-1    64 KiB
+  @main/dependency-17 1.0-1   128 KiB
 "
         );
     }
