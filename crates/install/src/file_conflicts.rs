@@ -21,7 +21,7 @@ use colored::Colorize;
 use rayon::prelude::*;
 use zoi_core::progress::{BlockedFile, Code, Details};
 use zoi_core::utils::real_location;
-use zoi_core::{hash, types, utils};
+use zoi_core::{types, utils};
 use zoi_db as db;
 use zoi_resolver::local;
 

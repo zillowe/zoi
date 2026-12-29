@@ -804,7 +804,7 @@ fn restore_version_completions(
                 );
             }
             continue;
-        };
+        }
         let Ok(root) = core_utils::get_completions_dir(scope, &shell) else {
             continue;
         };
