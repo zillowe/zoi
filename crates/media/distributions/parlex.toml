@@ -4,7 +4,7 @@
 schema = 1
 id = "parlex"
 name = "Parlex Linux"
-description = "A ZoiOS distribution that keeps itself up to date."
+description = "A Linux system that always gets the newest software, with a way back if an update goes wrong."
 website = "https://zillowe.qzz.io"
 logo = "parlex-light.svg"
 logo_dark = "parlex.svg"
@@ -63,4 +63,9 @@ description = "A full desktop, simple and calm."
 [[profile]]
 id = "minimal"
 name = "Minimal"
-description = "No desktop. Installs in a text screen."
+description = "No desktop, only the base system. Installs in a text screen."
+
+[[profile]]
+id = "server"
+name = "Server"
+description = "No desktop. Has SSH and tools for servers. Installs in a text screen."
