@@ -1,5 +1,6 @@
 //! While the newest build of a package is not published, Zoi installs its
-//! last published one, from the registry's index.
+//! last published one, from the registry's index. An older version that is
+//! asked for comes from its list of those it still keeps.
 
 use zoi_core::progress::Code;
 
@@ -200,24 +201,11 @@ fn an_older_build_brings_the_older_library_it_needs() {
 #[test]
 fn an_index_without_older_builds_works_as_before() {
     let registry = waiting();
-    let path = registry
-        .path()
-        .join("index")
-        .join(format!("{}.jsonl", registry.platform));
-    let text = std::fs::read_to_string(&path).expect("index");
-    let without: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let mut entry: serde_json::Value =
-                serde_json::from_str(line).expect("a line");
-            if let Some(entry) = entry.as_object_mut() {
-                entry.remove("previous");
-            }
-            entry.to_string()
-        })
-        .collect();
-    std::fs::write(&path, without.join("\n") + "\n").expect("index");
-    registry.sync();
+    registry.edit_index(|entry| {
+        if let Some(entry) = entry.as_object_mut() {
+            entry.remove("previous");
+        }
+    });
     let (code, message) = told(install(&["abc"]));
     assert_eq!(code, Some(Code::NotPublished), "{message}");
 }
@@ -233,4 +221,239 @@ fn a_download_takes_the_last_published_build() {
     let name = registry.archive("abc", "1.19");
     let name = name.file_name().expect("name");
     assert!(out.path().join(name).is_file(), "{}", name.display());
+}
+
+/// A registry with `abc` 1.18, 1.19 and 1.20 published, one after the other.
+fn three_versions() -> Registry {
+    let registry = Registry::new();
+    for version in ["1.18", "1.19", "1.20"] {
+        registry.release("abc", version, Build::default());
+        registry.index();
+    }
+    registry
+}
+
+/// How many of the files `asked` for have names that end with `end`.
+fn ending(asked: &[String], end: &str) -> usize {
+    asked.iter().filter(|name| name.ends_with(end)).count()
+}
+
+/// How often the list of older versions was `asked` for.
+fn lists(asked: &[String]) -> usize {
+    ending(asked, ".versions.json.zst")
+}
+
+/// The versions the list of the registry has of `abc`.
+fn listed() -> Vec<String> {
+    zoi_install::versions::of(
+        "idx",
+        "main",
+        "abc",
+        zoi_install::versions::Fetch::IfNeeded
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .map(|package| package.build.version)
+    .collect()
+}
+
+#[test]
+fn an_older_version_that_is_asked_for_is_installed() {
+    let _registry = three_versions();
+    assert_eq!(listed(), ["1.19-1", "1.18-1"]);
+    for (source, version) in [
+        ("abc@1.18", "1.18"),
+        ("abc@1.19-1", "1.19"),
+        ("abc@<1.19", "1.18"),
+        ("abc@1.20", "1.20")
+    ] {
+        let graph = resolve(&[source]);
+        let versions: Vec<&str> =
+            graph.nodes.values().map(|n| n.version.as_str()).collect();
+        assert_eq!(versions, [version], "{source}");
+        assert!(graph.older.is_empty(), "{source}");
+    }
+    install(&["abc@1.18"]).expect("install");
+    let manifest = installed("abc").expect("installed");
+    assert_eq!(manifest.version, "1.18");
+    assert_eq!(manifest.description, "abc 1.18");
+    update(&[]).expect("update");
+    assert_eq!(version_of("abc").as_deref(), Some("1.20"));
+}
+
+#[test]
+fn a_version_that_is_not_there_names_those_that_are() {
+    let registry = three_versions();
+    let (_, message) = told(install(&["abc@1.17-1"]));
+    assert!(message.contains("1.20, 1.19, 1.18"), "{message}");
+    let (_, message) = told(install(&["abc@1.17"]));
+    assert!(message.contains("1.19"), "{message}");
+    assert_eq!(version_of("abc"), None);
+
+    // The registry removes 1.18 when it publishes 1.21.
+    registry.prune("abc", "1.18");
+    registry.release("abc", "1.21", Build::default());
+    registry.index();
+    assert_eq!(listed(), ["1.20-1", "1.19-1"]);
+}
+
+#[test]
+fn a_first_list_comes_from_the_history_of_the_index() {
+    let registry = Registry::new();
+    for version in ["1.18", "1.19", "1.20"] {
+        registry.release("abc", version, Build::default());
+        registry.index();
+        registry.commit_index();
+    }
+    // As an index has it that was made before there were such lists.
+    let dir = registry.path().join("index");
+    for entry in std::fs::read_dir(&dir).expect("index").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".versions.") {
+            std::fs::remove_file(entry.path()).expect("remove");
+        }
+    }
+    let path = dir.join(format!("{}.jsonl", registry.platform));
+    let text = std::fs::read_to_string(&path).expect("index");
+    let (header, rest) = text.split_once('\n').expect("a header");
+    let mut header: serde_json::Value =
+        serde_json::from_str(header).expect("a header");
+    header
+        .as_object_mut()
+        .and_then(|header| header.remove("versions"))
+        .expect("a list");
+    std::fs::write(&path, format!("{header}\n{rest}")).expect("index");
+    registry.index();
+    assert_eq!(listed(), ["1.19-1", "1.18-1"]);
+}
+
+#[test]
+fn the_list_is_fetched_once_and_only_when_it_is_needed() {
+    let registry = Registry::new();
+    let out = registry.published();
+    let options = || zoi_sync::index::IndexOptions {
+        versions_url: Some(registry.url("{file}")),
+        versions_out: Some(out.clone()),
+        ..Default::default()
+    };
+    for version in ["1.18", "1.19", "1.20"] {
+        registry.release("once", version, Build::default());
+        registry.index_with(options());
+    }
+    registry.sync();
+    install(&["once"]).expect("install");
+    update(&[]).expect("update");
+    assert_eq!(lists(&registry.take_asked()), 0);
+    plan_install(&["once@1.19"]).expect("a plan");
+    plan_install(&["once@1.18"]).expect("a plan");
+    assert_eq!(lists(&registry.take_asked()), 1);
+}
+
+#[test]
+fn an_older_version_brings_the_older_library_it_needs() {
+    let registry = Registry::new();
+    let library = |provides| Build {
+        provides,
+        ..Default::default()
+    };
+    let app = |requires| Build {
+        deps: &["lib"],
+        requires,
+        ..Default::default()
+    };
+    let (one, two) = (&["so:libx.so.1"], &["so:libx.so.2"]);
+    registry.release("lib", "1.0", library(one));
+    registry.release("app", "1.0", app(one));
+    registry.index();
+    registry.release("lib", "2.0", library(two));
+    registry.release("app", "2.0", app(two));
+    registry.index();
+    install(&["app@1.0"]).expect("install");
+    assert_eq!(version_of("app").as_deref(), Some("1.0"));
+    assert_eq!(version_of("lib").as_deref(), Some("1.0"));
+
+    // The later library is installed: nothing that needs it is broken.
+    update(&[]).expect("update");
+    assert_eq!(version_of("lib").as_deref(), Some("2.0"));
+    let (_, message) = told(install(&["app@1.0"]));
+    assert!(message.contains("app 1.0 cannot be installed"), "{message}");
+    assert_eq!(version_of("app").as_deref(), Some("2.0"));
+}
+
+#[test]
+fn a_downgrade_takes_a_build_the_registry_still_has() {
+    let _registry = three_versions();
+    install(&["abc"]).expect("install");
+    let downgrade = |version| {
+        zoi::cmd::downgrade::run("@main/abc", version, None, true, None)
+    };
+    let (_, message) = told(downgrade(None));
+    assert!(message.contains("to download: 1.19-1, 1.18-1"), "{message}");
+    downgrade(Some("1.18")).expect("downgrade");
+    assert_eq!(version_of("abc").as_deref(), Some("1.18"));
+}
+
+#[test]
+fn deltas_are_chained_from_a_cached_build() {
+    let registry = Registry::new();
+    registry.release("abc", "1.18", Build::default());
+    registry.index();
+    install(&["abc"]).expect("install");
+    for (from, to) in [("1.18", "1.19"), ("1.19", "1.20")] {
+        registry.push("abc", to, Build::default());
+        registry.publish("abc", to, Build::default());
+        registry.delta("abc", from, to);
+        registry.index();
+    }
+    update(&[]).expect("update");
+    assert_eq!(version_of("abc").as_deref(), Some("1.20"));
+    let asked = registry.take_asked();
+    assert_eq!(ending(&asked, ".zdelta"), 2, "{asked:?}");
+    assert_eq!(ending(&asked, ".zpa"), 0, "{asked:?}");
+    assert_eq!(lists(&asked), 0, "{asked:?}");
+}
+
+#[test]
+fn a_delta_that_is_hardly_smaller_is_not_downloaded() {
+    for in_index in [true, false] {
+        let registry = Registry::new();
+        registry.release("abc", "1.19", Build::default());
+        registry.index();
+        install(&["abc"]).expect("install");
+        registry.release("abc", "1.20", Build::default());
+        registry.delta("abc", "1.19", "1.20");
+        let size = std::fs::metadata(registry.archive("abc", "1.20"))
+            .expect("archive")
+            .len();
+        let path = registry.archive("abc", "1.20");
+        let path = path.with_extension("zdelta.size");
+        // The index does not have a delta that was not there yet.
+        let line = if in_index { "from: 1.19-1\n" } else { "" };
+        std::fs::write(&path, format!("{}\n{line}", size * 9 / 10))
+            .expect("size");
+        registry.index();
+        if !in_index {
+            registry.without_deltas();
+        }
+        update(&[]).expect("update");
+        assert_eq!(version_of("abc").as_deref(), Some("1.20"));
+        let asked = registry.take_asked();
+        assert_eq!(ending(&asked, ".zdelta"), 0, "{asked:?}");
+        assert_eq!(ending(&asked, ".zpa"), 1, "{asked:?}");
+    }
+}
+
+#[test]
+fn the_build_after_the_last_published_one_comes_as_a_delta() {
+    let registry = waiting();
+    install(&["abc"]).expect("install");
+    registry.publish("abc", "1.20", Build::default());
+    registry.delta("abc", "1.19", "1.20");
+    registry.serve_at("later");
+    registry.index();
+    update(&[]).expect("update");
+    assert_eq!(version_of("abc").as_deref(), Some("1.20"));
+    let asked = registry.take_asked();
+    assert_eq!(ending(&asked, ".zdelta"), 1, "{asked:?}");
+    assert_eq!(ending(&asked, ".zpa"), 0, "{asked:?}");
 }

@@ -13,6 +13,7 @@ use zoi_core::utils;
 use zoi_core::version::{
     FullVersion, display_version, split_epoch, split_revision
 };
+use zoi_install::versions::{self, Fetch};
 use zoi_resolver::local;
 
 use crate::asks;
@@ -38,6 +39,8 @@ pub struct Copy {
     /// The older builds Zoi has, the newest first. Empty for one with
     /// several parts, which can each have others.
     pub older: Vec<Older>,
+    /// Whether its registry may have more of them.
+    pub more: More,
     /// The packages it needs.
     pub needs: Vec<Linked>,
     /// The packages that need it.
@@ -55,10 +58,33 @@ pub struct Copy {
 pub struct Older {
     /// Its name in the store.
     pub build: String,
-    /// Whether it is still in place, not only its download.
-    pub stored: bool,
+    /// Where it is.
+    pub at: At,
     /// Its known security problems, a sentence each.
     pub problems: Vec<String>
+}
+
+/// Where an older build is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    /// Still in place.
+    Store,
+    /// Downloaded before.
+    Downloads,
+    /// In its registry, a download of so many bytes, if that is known.
+    Registry(Option<u64>)
+}
+
+/// Whether a registry has older builds that are not listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum More {
+    /// Those it has are listed, or it does not say which it has.
+    #[default]
+    No,
+    /// Its list of them was not downloaded yet.
+    Unasked,
+    /// Its list of them could not be downloaded.
+    Failed
 }
 
 /// Another package.
@@ -96,9 +122,23 @@ fn full(build: &str) -> Option<FullVersion<'_>> {
         .then_some(FullVersion::new(epoch, version, revision?))
 }
 
-/// Reads the copies of the package `source` that are `installed`.
+/// Reads the copies of the package `source` that are `installed`, without
+/// the network.
 #[must_use]
 pub fn read(source: &str, installed: &[Installed]) -> Inside {
+    read_with(source, installed, Fetch::Never)
+}
+
+/// [`read`], after downloading the list of the older builds its registry
+/// has, if that is not here.
+#[must_use]
+pub fn read_with_list(source: &str, installed: &[Installed]) -> Inside {
+    read_with(source, installed, Fetch::IfNeeded)
+}
+
+/// [`read`], where `fetch` tells whether the list of the older builds its
+/// registry has may be downloaded.
+fn read_with(source: &str, installed: &[Installed], fetch: Fetch) -> Inside {
     let Some((registry, repo, name, sub)) = asks::parts(source) else {
         return Inside::default();
     };
@@ -115,14 +155,18 @@ pub fn read(source: &str, installed: &[Installed]) -> Inside {
                         sub.is_none() || m.sub_package.as_deref() == sub
                     })
                     .collect();
-            copy_of(&dir, &manifests)
+            copy_of(&dir, &manifests, fetch)
         })
         .collect();
     Inside { copies }
 }
 
 /// What the parts `manifests` of the package in `dir` are together.
-fn copy_of(dir: &Path, manifests: &[InstallManifest]) -> Option<Copy> {
+fn copy_of(
+    dir: &Path,
+    manifests: &[InstallManifest],
+    fetch: Fetch
+) -> Option<Copy> {
     let first = manifests.first()?;
     let own: Vec<String> = manifests.iter().map(source_of).collect();
     let mut needs = BTreeSet::new();
@@ -150,14 +194,23 @@ fn copy_of(dir: &Path, manifests: &[InstallManifest]) -> Option<Copy> {
         .map(|id| linked(id))
         .filter(|l| l.source.as_ref().is_none_or(|s| !own.contains(s)))
         .collect();
+    let (older, more) = if manifests.len() == 1 {
+        let listed = in_registry(first, fetch);
+        let more = match (&listed, fetch) {
+            (Some(_), _) => More::No,
+            (None, _) if !has_list(first) => More::No,
+            (None, Fetch::Never) => More::Unasked,
+            (None, Fetch::IfNeeded) => More::Failed
+        };
+        (older(dir, first, listed.unwrap_or_default()), more)
+    } else {
+        (Vec::new(), More::No)
+    };
     Some(Copy {
         scope: first.scope,
         build: first.store_version(),
-        older: if manifests.len() == 1 {
-            older(dir, first)
-        } else {
-            Vec::new()
-        },
+        older,
+        more,
         parts: own,
         needs: needs.into_iter().collect(),
         needed_by: needed_by.into_iter().collect(),
@@ -239,9 +292,35 @@ fn services_of(manifest: &InstallManifest) -> Vec<String> {
     declared.chain(shipped).collect()
 }
 
-/// The builds older than the installed `current` that `zoi downgrade` finds
-/// on this computer: those kept in its store at `dir`, and downloads.
-fn older(dir: &Path, current: &InstallManifest) -> Vec<Older> {
+/// Whether the registry of `manifest` has a list of older builds.
+fn has_list(manifest: &InstallManifest) -> bool {
+    zoi_db::version_list(&manifest.registry_handle)
+        .is_ok_and(|list| list.is_some())
+}
+
+/// The older builds of `current` that its registry has, with the size of
+/// their downloads; `None` when that is not known.
+fn in_registry(
+    current: &InstallManifest,
+    fetch: Fetch
+) -> Option<Vec<(String, Option<u64>)>> {
+    versions::downloads(
+        &current.registry_handle,
+        &current.repo,
+        &current.name,
+        current.sub_package.as_deref().unwrap_or_default(),
+        fetch
+    )
+}
+
+/// The builds older than the installed `current` that `zoi downgrade` finds:
+/// those kept in its store at `dir`, downloads, and those `listed` by its
+/// registry.
+fn older(
+    dir: &Path,
+    current: &InstallManifest,
+    listed: Vec<(String, Option<u64>)>
+) -> Vec<Older> {
     let now = current.store_version();
     let is_older = |build: &str| {
         full(build)
@@ -256,7 +335,7 @@ fn older(dir: &Path, current: &InstallManifest) -> Vec<Older> {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect()
     };
-    let mut builds: Vec<(String, bool)> = names(dir)
+    let mut builds: Vec<(String, At)> = names(dir)
         .into_iter()
         .filter(|name| {
             is_older(name)
@@ -266,7 +345,7 @@ fn older(dir: &Path, current: &InstallManifest) -> Vec<Older> {
                 )
                 .is_some()
         })
-        .map(|name| (name, true))
+        .map(|name| (name, At::Store))
         .collect();
     // The administrator's downloads are elsewhere.
     let downloads = if current.scope == Scope::System {
@@ -280,16 +359,22 @@ fn older(dir: &Path, current: &InstallManifest) -> Vec<Older> {
             && is_older(build)
             && !builds.iter().any(|(known, _)| known == build)
         {
-            builds.push((build.to_string(), false));
+            builds.push((build.to_string(), At::Downloads));
+        }
+    }
+    for (build, size) in listed {
+        if is_older(&build) && !builds.iter().any(|(known, _)| *known == build)
+        {
+            builds.push((build, At::Registry(size)));
         }
     }
     builds.sort_by(|(a, _), (b, _)| full(b).cmp(&full(a)));
     builds
         .into_iter()
-        .map(|(build, stored)| Older {
+        .map(|(build, at)| Older {
             problems: asks::known_problems(&source_of(current), &build),
             build,
-            stored
+            at
         })
         .collect()
 }
@@ -431,11 +516,21 @@ mod tests {
         }
         // What an install that was stopped leaves is no build.
         fs::create_dir(dir.path().join("1.5-1")).expect("a directory");
-        let builds: Vec<String> = older(dir.path(), &manifest("2.0"))
-            .into_iter()
-            .map(|older| older.build)
-            .collect();
-        assert_eq!(builds, ["1.10-1", "1.9-1", "1.2-1"]);
+        let listed = [("1.10-1", 5), ("1.8-1", 7), ("2.1-1", 9)]
+            .map(|(build, size)| (build.to_string(), Some(size)));
+        let builds: Vec<(String, At)> =
+            older(dir.path(), &manifest("2.0"), listed.to_vec())
+                .into_iter()
+                .map(|older| (older.build, older.at))
+                .collect();
+        let expected = [
+            ("1.10-1", At::Store),
+            ("1.9-1", At::Store),
+            ("1.8-1", At::Registry(Some(7))),
+            ("1.2-1", At::Store)
+        ]
+        .map(|(build, at)| (build.to_string(), at));
+        assert_eq!(builds, expected);
     }
 
     #[test]

@@ -929,6 +929,51 @@ fn installed_capabilities() -> FxHashSet<String> {
     caps
 }
 
+/// Whether something installed provides all that `need` asks for.
+pub(crate) fn installed_provide(
+    need: &zoi_core::autodeps::Requirement
+) -> bool {
+    let installed = installed_capabilities();
+    need.capabilities()
+        .iter()
+        .all(|cap| installed.contains(cap))
+}
+
+/// Whether the newest builds of the synced registries provide all that `need`
+/// asks for. Only packages that `counts` accepts (registry, repository and
+/// name) are looked at. One whose build did not record what it provides is
+/// found by the library file it ships.
+pub(crate) fn newest_provide(
+    need: &zoi_core::autodeps::Requirement,
+    counts: impl Fn(&str, &str, &str) -> bool
+) -> bool {
+    let handles = registry_handles();
+    let any =
+        |rows: &dyn Fn(&str) -> anyhow::Result<Vec<db::CapabilityProvider>>| {
+            handles.iter().any(|handle| {
+                rows(handle).is_ok_and(|rows| {
+                    rows.iter().any(|row| counts(handle, &row.repo, &row.name))
+                })
+            })
+        };
+    let recorded = need
+        .capabilities()
+        .iter()
+        .all(|cap| any(&|handle| db::find_capability_providers(handle, cap)));
+    recorded
+        || need
+            .key
+            .strip_prefix(zoi_core::autodeps::SO_PREFIX)
+            .is_some_and(|file| {
+                any(&|handle| {
+                    let mut rows =
+                        db::find_library_file_providers(handle, file)?;
+                    rows.retain(|row| !row.recorded);
+                    Ok(rows)
+                })
+            })
+}
+
 /// A staged path (`pkgstore/bin/foo`) as people know it (`bin/foo`).
 fn display_needed_by(path: &str) -> &str {
     ["pkgstore/", "usrroot/", "usrhome/"]
@@ -969,7 +1014,7 @@ pub fn registry_supplements() -> Vec<(String, Vec<DepExpr>)> {
 
 /// Whether `req` names a channel (`stable`, `lts`, `latest`): those are
 /// mapped to versions elsewhere, so as a range they allow every version.
-fn is_channel_name(req: &str) -> bool {
+pub(crate) fn is_channel_name(req: &str) -> bool {
     req.starts_with(|c: char| c.is_ascii_alphabetic())
         && !(req.starts_with('v')
             && req

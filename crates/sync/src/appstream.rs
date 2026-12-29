@@ -409,7 +409,7 @@ pub fn install_catalog(
         );
     }
 
-    let catalog = index::fetch_verified(&catalog_location, MAX_CATALOG_BYTES)?;
+    let catalog = catalog_location.fetch(MAX_CATALOG_BYTES)?;
     let origin = catalog_origin(&catalog)?;
     if origin != handle {
         bail!(
@@ -419,7 +419,7 @@ pub fn install_catalog(
     }
     let icons = icons_location
         .as_ref()
-        .map(|l| index::fetch_verified(l, MAX_ICONS_BYTES))
+        .map(|l| l.fetch(MAX_ICONS_BYTES))
         .transpose()?;
 
     // The icons go into a fresh directory first, which then replaces the

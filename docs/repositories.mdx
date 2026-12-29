@@ -503,7 +503,7 @@ Delta patches are configured explicitly in the `delta` section of `repo.yaml`. E
 - `url`: The delta patch URL template (must contain `{version}` placeholder for the target version).
 - `hash`: URL to the delta patch's SHA-512 hash file (mandatory for integrity).
 - `pgp`: URL to the delta patch's detached PGP signature (recommended for authenticity).
-- `size`: URL to the delta patch's size file (for progress reporting).
+- `size`: URL to the delta patch's size file (for progress reporting, and needed for the index to know the delta).
 
 **Example delta configuration:**
 
@@ -521,7 +521,7 @@ delta:
 
 When upgrading, Zoi looks up the delta URL using the **target version** (the version being upgraded to). The delta patch is verified against its hash and signature before application. If no delta is configured, unavailable, or fails verification, Zoi silently falls back to downloading the full archive.
 
-When the cached version is more than one release behind the target, Zoi applies deltas sequentially: each intermediate delta is downloaded, verified, and applied on top of the previously rebuilt archive until the target version is reached (for example cached `149` with target `151` applies `149 -> 150`, then `150 -> 151`). Intermediate versions are read from the package database. The number of steps is limited by the [`max_delta_steps`](/docs/zds/zoi/config) user config (default `3`); anything beyond that falls back to a full download.
+When several builds lie between the cached one and the target, Zoi applies one delta after the other, each verified and applied to the archive rebuilt before (cached `149`, target `151`: `149 -> 150`, then `150 -> 151`). Since Zoi 1.44.0, the registry's [index](#publishing-a-registry-index) says which deltas there are, from which build each is made and how large it is, so the whole chain is planned before anything is downloaded. It is used when it begins at a cached build, has at most [`max_delta_steps`](/docs/zds/zoi/config#max_delta_steps) deltas (default `3`; an index lists at most three), and all of them together are at most 80 % of the archive's size. Otherwise, or when a step fails, the full archive is downloaded. Without this in the index, only the target's own delta is tried, on the newest cached build, unless its `.size` says that it is above 80 % too.
 
 **Creating delta patches:**
 
@@ -535,7 +535,7 @@ zoi package delta old-package-1.0.0-linux-amd64.zpa new-package-1.1.0-linux-amd6
 zoi package delta --sign <KEY> old-package-1.0.0-linux-amd64.zpa new-package-1.1.0-linux-amd64.zpa
 ```
 
-This creates the `.zdelta` file plus sidecar files: `.zdelta.hash`, `.zdelta.size`, and `.zdelta.sig` (if `--sign` is used). Distribute these alongside your package archives in the registry.
+This creates the `.zdelta` file plus sidecar files: `.zdelta.hash`, `.zdelta.size`, and `.zdelta.sig` (if `--sign` is used). Distribute these alongside your package archives in the registry. Make each delta from the build published before; since Zoi 1.44.0, `.zdelta.size` says which one that was (`from: 1.0.0-1`), and the index takes it from there. For a delta that does not say it, the index assumes the newest older build with a version of the same form. A delta that is hardly smaller than the archive is not worth publishing: Zoi does not use one above 80 %.
 
 ## Registry Metadata Files
 
@@ -590,6 +590,10 @@ zoi registry generate-metadata --index linux-amd64 --index linux-arm64
 zoi registry generate-metadata --index linux-amd64 \
   --filelists-url 'https://example.com/index/{file}' --filelists-out filelists
 
+# The same for the list of older builds
+zoi registry generate-metadata --index linux-amd64 \
+  --versions-url 'https://example.com/index/{file}' --versions-out versions
+
 # After rebuilding a package in place (same version), look it up again
 zoi registry generate-metadata --index linux-amd64 --refresh core/foo/foo.pkg.lua
 ```
@@ -597,6 +601,15 @@ zoi registry generate-metadata --index linux-amd64 --refresh core/foo/foo.pkg.lu
 Commit `index/` with the recipes (or include it in the `.zrepo` snapshot): it is verified with them, by the commit or snapshot signature. Generation is incremental: a recipe whose content did not change and whose archives were all found, with everything `repo.yaml` says is published about them (`.hash`, `.size`, `.files`), is carried over without being evaluated or looked up again; archives not published yet, or without one of these files, are looked up on every run until they have them, so run it again after your builds upload.
 
 A recipe reaches the registry before its build does. Meanwhile the entry of such a package also has its last published build (since Zoi 1.44.0), and `zoi install` [installs that one](/docs/zds/zoi/features#builds-that-are-not-published-yet). For that, the command takes the recipe the build was made from out of the registry's Git history, so give it a full clone (in GitLab CI, `GIT_DEPTH: "0"`), run it after a push as well as after the builds, and commit the index each time: which build was the last one is known from the index before. Without the history the command says which packages have no earlier build to offer.
+
+### Older builds
+
+Since Zoi 1.44.0 the command also writes a list of the older builds that the registry still has, `index/<platform>.versions.json.zst`, or with `--versions-url` a file in `--versions-out` for you to upload where the URL points before you commit the index. Clients download it when an [older version](/docs/zds/zoi/features#older-versions) is asked for. There is nothing to configure about how many builds are kept: the list has those whose archives are there.
+
+- Each run adds the build that a new one replaced, and leaves out those whose archives are gone. That is asked for the packages this run looks up, so run the command after your CI has removed old builds; `--refresh-all` asks for all. When the server gives no clear answer, the build stays in the list.
+- The first run takes the builds from the Git history of `index/<platform>.jsonl`, and their recipes from the history too. It needs a full clone.
+- The list before is needed to go on from: keep the file at its URL at least until the next one is committed.
+- A build whose recipe reads files next to it is left out, as only the recipe itself is in the list.
 
 Since Zoi 1.40.0, a lookup that fails (the server is overloaded or limits requests, or the connection breaks) is made again up to four times, after a pause or the time the server asks for (`Retry-After`, up to a minute). An archive one of whose lookups still fails is left out of the index, never written with only a part of its data: clients look it up themselves, and so does the next run. The file lists of the previous index are needed to carry anything over. When they cannot be loaded, the command stops with an error and leaves the index as it is; run it again later, or with `--refresh-all`, which looks every archive up again and needs none.
 
@@ -607,6 +620,8 @@ A client syncing a registry with an index for its platform:
 - takes a package from the index when its recipe is the one the entry was made from, it read nothing about the host while its metadata was evaluated (`host_keys` is empty), and the index was made by a Zoi at least as new as the client; otherwise it evaluates the recipe itself;
 - takes the archives' hash and sizes from the index when they are for the same build, and makes no request for them; archives the index does not know are fetched as before;
 - installs the last published build of a package whose newest one is not published, when that fits (since Zoi 1.44.0);
+- installs an older version from the list of older builds when one is asked for (since Zoi 1.44.0);
+- applies the chain of deltas the index names, if there is one from a cached build (since Zoi 1.44.0);
 - downloads the file lists only when a command needs them (`zoi provides`, `zoi search --files`, `zoi man`), checking them against the digest in the index.
 
 Registries without an index, and clients that do not know it, work as before. See the [format](/docs/zds/zoi/specs#7-indexplatformjsonl-published-index).

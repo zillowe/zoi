@@ -567,6 +567,11 @@ pub fn unoffered_versions<
             if offered.contains(&node.version) {
                 return None;
             }
+            let offered = crate::versions::offered(
+                &node.registry_handle,
+                &node.pkg.repo,
+                &node.pkg.name
+            );
             Some(format!(
                 "{} {} (the registry offers {})",
                 node.pkg.name,

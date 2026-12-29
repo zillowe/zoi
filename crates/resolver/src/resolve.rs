@@ -2271,7 +2271,7 @@ fn cached_builds(name: &str, full_version: &str) -> Vec<String> {
 
 /// Whether the archive cache holds a prebuilt archive of `name` at the full
 /// version `full_version`, or of one of its sub-packages.
-fn cached_build_exists(name: &str, full_version: &str) -> bool {
+pub fn cached_build_exists(name: &str, full_version: &str) -> bool {
     !cached_builds(name, full_version).is_empty()
 }
 

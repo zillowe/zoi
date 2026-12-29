@@ -25,7 +25,7 @@ use walkdir::WalkDir;
 use zoi_core::progress::{self, Code, Phase, State};
 use zoi_core::screen::{Live, Step};
 use zoi_core::{
-    config, offline, pgp, project_trust, types, utils as core_utils
+    config, offline, pgp, project_trust, retry, types, utils as core_utils
 };
 use zoi_db as db;
 use zoi_install::util as install_util;
@@ -36,8 +36,8 @@ mod copy;
 mod guard;
 pub mod index;
 pub mod offline_set;
-mod retry;
 mod sparing;
+mod versions;
 pub mod zrepo;
 
 pub use copy::copy_registries;
@@ -320,6 +320,23 @@ fn refresh_registry_db(
         &published
             .as_ref()
             .map(index::PublishedIndex::older_packages)
+            .unwrap_or_default()
+    )?;
+    // Those it still keeps besides, for when one is asked for, and which
+    // deltas lead to the newest.
+    db::set_version_list(
+        &tx,
+        published
+            .as_ref()
+            .and_then(|index| index.header.versions.as_ref())
+            .and_then(|list| index::locate_file_lists(registry_path, list))
+            .as_ref()
+    )?;
+    db::set_deltas(
+        &tx,
+        &published
+            .as_ref()
+            .map(index::PublishedIndex::deltas)
             .unwrap_or_default()
     )?;
 
@@ -847,7 +864,7 @@ fn archive_template<'a>(
 /// Fetches a text file published next to the package's archive (`.files`,
 /// `.size`), of sub-package `sub`'s archive when given. `Ok(None)` when the
 /// registry publishes none or the file does not exist (HTTP 404); `Err` when
-/// the lookup failed, also when it was made again (see [`retry`]).
+/// the lookup failed, also when it was made again (see [`zoi_core::retry`]).
 fn fetch_archive_info<'a>(
     ctx: &'a IndexContext,
     pkg: &types::Package,
@@ -945,7 +962,9 @@ fn resolve_archive_url(
     // Sub-package archives are named `<name>-<version>-<platform>.<sub>.zpa`,
     // as the installer downloads them.
     match sub {
-        Some(sub) => url.replace(".zpa", &format!(".{sub}.zpa")),
+        Some(sub) => url
+            .replace(".zpa", &format!(".{sub}.zpa"))
+            .replace(".zdelta", &format!(".{sub}.zdelta")),
         None => url
     }
 }

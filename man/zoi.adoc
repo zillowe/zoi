@@ -56,9 +56,11 @@ authoritative per-command help.
 *Delta upgrades*::
   When a previous version of an archive is cached, upgrades try to fetch
   and apply `.zdelta` patches instead of re-downloading the full archive.
-  If the cached version is several releases behind, each intermediate delta
-  is applied in sequence, up to the *max_delta_steps* configuration value
-  (default 3). Any failure falls back silently to a full download.
+  If the cached version is several releases behind and the registry's index
+  names the deltas from it, they are applied one after the other, up to the
+  *max_delta_steps* configuration value (default 3), when together they are
+  clearly smaller than the archive. Any failure falls back silently to a full
+  download.
 
 == Global options
 
@@ -164,6 +166,11 @@ one that zoi.lua or zoi.lock asks for, a warning names both versions.
 While the newest build of a package is not published yet, its last published
 build is installed, if everything fits (since Zoi 1.44.0). A version that is
 asked for is never replaced by another one.
++
+_name_@_version_ installs an older version (*abc@1.19* its newest build,
+*abc@1.19-2* that build) if the registry still has it, with the older
+versions of others that it needs (since Zoi 1.44.0). *zoi show --versions*
+lists them. If not everything fits, nothing is installed.
 +
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with
@@ -302,10 +309,11 @@ distribution (os-release's *VERSION_ID*, last seen in
 *downgrade*, *dg* _PACKAGE_ [_VERSION_] [*--scope*=_SCOPE_]::
   Install an older version of an installed package, in the scope it is
   installed in. Without _VERSION_, the versions in the local store and archive
-  cache (full versions, *[epoch_]version-revision*) are offered in a selection
-  prompt. _VERSION_ is a version (its newest build kept here), a full version
-  or a channel; one that is not kept here is asked of the registry, and one
-  that is not older than the installed one is an error. It is required without
+  cache (full versions, *[epoch_]version-revision*) and, since Zoi 1.44.0,
+  those the registry still has are offered in a selection prompt. _VERSION_
+  is a version (its newest build kept here), a full version or a channel; one
+  that is not kept here is downloaded from the registry, if that still has
+  it, and one that is not older than the installed one is an error. It is required without
   a terminal or with *-y*. The package keeps its install reason. A
   version in the local store is activated from there, unless it needs its
   archive (it has files outside the store, or is a system package and you are
@@ -430,8 +438,9 @@ package (as `name:sub`) instead of one row per package.
   counted; *zoi tree* lists them.
 +
 *--raw*:: Print the unformatted package definition. *--purl*:: Resolve
-using the PURL specification. *--scope*=_SCOPE_:: Show the status of the
-package installed in _SCOPE_.
+using the PURL specification. *--versions*:: List the versions its registry
+has: the newest and the older ones it still keeps, with their download sizes.
+*--scope*=_SCOPE_:: Show the status of the package installed in _SCOPE_.
 
 *search*, *s* _TERM_ [_OPTIONS_]::
   Search for packages by name or description.
@@ -857,7 +866,8 @@ detached `.sig` sidecar, signed with secret key files as for *build*.
 +
 Publish the delta next to the new archive, where the registry's delta URL
 template points: *install* and *update* fetch and apply it automatically
-when the previous build is in the archive cache.
+when the build it is made from is in the archive cache. The second line of
+`.size` names that build (*from: 1.19-1*).
 
 *abi-diff* _OLD_ _NEW_::
   Compare the shared libraries of two builds (`.zpa` archives) and report
@@ -935,14 +945,17 @@ instead of writing.
 *init* [_PATH_]::
   Initialize a new registry layout (default: current directory).
 
-*generate-metadata*, *gen-meta* [*--index*=_PLATFORM_]... [*--filelists-url*=_URL_ *--filelists-out*=_DIR_] [*--refresh*=_RECIPE_]... [*--refresh-all*]::
+*generate-metadata*, *gen-meta* [*--index*=_PLATFORM_]... [*--filelists-url*=_URL_ *--filelists-out*=_DIR_] [*--versions-url*=_URL_ *--versions-out*=_DIR_] [*--refresh*=_RECIPE_]... [*--refresh-all*]::
   Generate `packages.json` and `advisories.json` for a registry. With
   *--index*, also write `index/<platform>.jsonl` for each platform: every
   package evaluated, with its archives' hash and sizes, so a sync needs
   neither to evaluate recipes nor to fetch each archive's `.hash`, `.size`
   and `.files`. The archives' file lists go to
   `index/<platform>.files.json.zst`, or with *--filelists-url* (where
-  `{file}` is their name) to *--filelists-out*, to be uploaded there. Only
+  `{file}` is their name) to *--filelists-out*, to be uploaded there. The list of
+  the older builds the registry still has goes to
+  `index/<platform>.versions.json.zst`, or likewise with *--versions-url* to
+  *--versions-out* (since Zoi 1.44.0). Only
   changed recipes and archives not published yet are looked up again;
   *--refresh* looks up a recipe's archives again after a rebuild. A lookup
   that fails is made again a few times; an archive that still cannot be

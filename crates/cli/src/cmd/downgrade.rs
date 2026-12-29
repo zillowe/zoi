@@ -1,7 +1,7 @@
 //! Implementation of the `downgrade` command for switching to older package
 //! versions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 
@@ -10,7 +10,8 @@ use colored::Colorize;
 use dialoguer::Select;
 use dialoguer::theme::ColorfulTheme;
 use zoi_core::progress::Code;
-use zoi_core::utils as core_utils;
+use zoi_core::utils::{self as core_utils, format_bytes};
+use zoi_install::versions;
 
 use crate::pkg::{cache, local, resolve, types};
 
@@ -126,8 +127,7 @@ fn check_older(name: &str, wanted: &str, current: &str) -> Result<()> {
 
 /// Runs the `downgrade` command to switch to an older version of a package
 /// (the one in the scope `only`, when it is given): `version`, or the one the
-/// user selects. A version that is not kept here
-/// is asked of the registry.
+/// user selects among those kept here and those its registry still has.
 ///
 /// # Errors
 ///
@@ -239,9 +239,27 @@ pub fn run(
     // newer one that happens to be cached.
     versions.retain(|v| is_downgrade_candidate(v, &current_version));
 
+    // Those the registry still has. A version that is named and is here does
+    // not need the list.
+    let is_here = version.is_some_and(|wanted| {
+        let here: Vec<String> = versions.iter().cloned().collect();
+        matching_candidate(&here, wanted).is_some()
+    });
+    let mut downloads: HashMap<String, Option<u64>> = HashMap::new();
+    if !is_here {
+        for (build, size) in in_registry(&installed, recipe.as_ref()) {
+            if is_downgrade_candidate(&build, &current_version)
+                && versions.insert(build.clone())
+            {
+                downloads.insert(build, size);
+            }
+        }
+    }
+
     if versions.is_empty() && version.is_none() {
         return Err(anyhow!(
-            "No older versions of '{}' found in the local store or cache.",
+            "No older versions of '{}' found in the local store or cache, or \
+             in registry '{handle}'.",
             installed.name
         ));
     }
@@ -268,15 +286,37 @@ pub fn run(
         }
     } else {
         if yes || !std::io::stdin().is_terminal() {
+            let (there, here): (Vec<&str>, Vec<&str>) = sorted_versions
+                .iter()
+                .map(String::as_str)
+                .partition(|build| downloads.contains_key(*build));
+            let list = |what: &str, builds: &[&str]| {
+                if builds.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Older versions {what}: {}.", builds.join(", "))
+                }
+            };
             return Err(anyhow!(
                 "Name the version to downgrade to: zoi downgrade \
-                 {package_name} <version>. Older versions here: {}.",
-                sorted_versions.join(", ")
+                 {package_name} <version>.{}{}",
+                list("here", &here),
+                list("to download", &there)
             ));
         }
+        let rows: Vec<String> = sorted_versions
+            .iter()
+            .map(|build| match downloads.get(build) {
+                Some(Some(size)) => {
+                    format!("{build} (download {})", format_bytes(*size))
+                }
+                Some(None) => format!("{build} (download)"),
+                None => build.clone()
+            })
+            .collect();
         let selection = Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Select version to install")
-            .items(&sorted_versions)
+            .items(&rows)
             .default(0)
             .interact_opt()?
             .ok_or_else(|| anyhow!("No version selected."))?;
@@ -307,6 +347,28 @@ pub fn run(
         yes,
         plugin_manager
     )
+}
+
+/// The older builds of the package `installed` that its registry still has,
+/// each with its download size. `recipe` is its recipe there, if there is one.
+fn in_registry(
+    installed: &types::InstallManifest,
+    recipe: Option<&types::Package>
+) -> Vec<(String, Option<u64>)> {
+    let key = recipe
+        .and_then(|pkg| {
+            pkg.effective_sub_package(installed.sub_package.as_deref())
+        })
+        .or(installed.sub_package.as_deref())
+        .unwrap_or_default();
+    versions::downloads(
+        &installed.registry_handle,
+        &installed.repo,
+        &installed.name,
+        key,
+        versions::Fetch::IfNeeded
+    )
+    .unwrap_or_default()
 }
 
 /// Why this user cannot activate the stored `build` from the store, or `None`

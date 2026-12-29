@@ -895,8 +895,9 @@ pub fn exact_dependency(
 ///   (dependencies).
 ///
 /// A package whose newest build is not published yet is in it at its last
-/// published build when that fits (see [`crate::older`]). `update` tells
-/// that the packages asked for are installed, and to be updated.
+/// published build when that fits, and one asked for at an older version at
+/// that build (see [`crate::older`]). `update` tells that the packages asked
+/// for are installed, and to be updated.
 ///
 /// # Errors
 ///
@@ -944,8 +945,12 @@ pub fn resolve_with(
     inputs: &Inputs<'_>,
     policy: &crate::older::Policy<'_>
 ) -> Result<(DependencyGraph, Vec<String>)> {
-    let first = inputs.resolve(None)?;
-    let resolved = crate::older::settle(first, inputs, policy);
+    let asked = crate::older::asked(inputs)?;
+    let resolved = if asked.is_empty() {
+        crate::older::settle(inputs.resolve(None)?, inputs, policy)
+    } else {
+        crate::older::resolve_asked(inputs, policy, asked)?
+    };
     for (_, message) in &resolved.unknown {
         print_unknown(message);
     }

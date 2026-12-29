@@ -273,7 +273,14 @@ pub fn get_expected_size(size_url: &str) -> Result<(u64, u64)> {
         }
     }
 
-    if !found_fields && let Ok(num) = resp.trim().parse::<u64>() {
+    // That of a delta has a second line since Zoi 1.44.0.
+    if !found_fields
+        && let Some(Ok(num)) = resp
+            .trim()
+            .lines()
+            .next()
+            .map(|line| line.trim().parse::<u64>())
+    {
         download_size = num;
     }
 
@@ -631,7 +638,8 @@ pub fn find_source_bundle_info_for_package(
     find_registry_info_for_package(pkg, registry_handle, version, true)
 }
 
-/// Finds delta patch info for upgrading from one version to another.
+/// Finds the info of the delta that makes the build with the full version
+/// `to_version` of `pkg`.
 ///
 /// # Errors
 ///
@@ -639,15 +647,10 @@ pub fn find_source_bundle_info_for_package(
 pub fn find_delta_info(
     pkg: &types::Package,
     registry_handle: &str,
-    _from_version: &str,
     to_version: &str
 ) -> Result<Option<types::DeltaInfo>> {
     let platform = zoi_core::utils::get_platform()?;
-    let to_version = zoi_core::version::FullVersion::new(
-        pkg.epoch,
-        to_version,
-        &pkg.revision
-    );
+    let to_version = zoi_core::version::FullVersion::parse(to_version);
 
     let repo_config = registry_config(registry_handle)?;
 
@@ -733,26 +736,24 @@ pub fn find_delta_info(
     Ok(None)
 }
 
-/// Finds delta patch info for one upgrade step of an install node, from
-/// `base_version` to `to_version`.
+/// Finds the info of the delta for one upgrade step of an install node.
 ///
-/// `to_version` is the version this particular step produces. In a
-/// multi-step chain it is an intermediate version rather than the node's
-/// final target, and the delta URL is keyed by it.
+/// `to_version` is the full version this particular step produces. In a
+/// chain it is that of an earlier build rather than the node's final target,
+/// and the delta URL is keyed by it.
 ///
 /// # Errors
 ///
 /// Returns an error if the registry information cannot be retrieved.
 pub fn find_delta_info_for_node(
     node: &InstallNode,
-    base_version: &str,
     to_version: &str
 ) -> Result<Option<types::DeltaInfo>> {
     let mut pkg = node.pkg.clone();
     if pkg.sub_package.is_none() && node.sub_package.is_some() {
         pkg.sub_package.clone_from(&node.sub_package);
     }
-    find_delta_info(&pkg, &node.registry_handle, base_version, to_version)
+    find_delta_info(&pkg, &node.registry_handle, to_version)
 }
 
 /// Finds prebuilt info for an install node.

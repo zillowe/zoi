@@ -11673,6 +11673,7 @@ dependencies = [
  "yaml_serde",
  "zoi-core",
  "zoi-db",
+ "zoi-install",
  "zoi-plugins",
  "zoi-resolver",
  "zoi-sync",

@@ -48,7 +48,7 @@ pub(crate) fn installed_definition(
 /// PURL), and prints metadata such as description, version, dependencies, and
 /// installation status: of the copy in the scope `only`, when it is given.
 /// Dependencies are only counted: `zoi tree` lists
-/// them.
+/// them. With `versions`, the versions its registry has are listed instead.
 ///
 /// # Errors
 ///
@@ -60,6 +60,7 @@ pub fn run(
     source: &str,
     raw: bool,
     purl: bool,
+    versions: bool,
     only: Option<types::Scope>
 ) -> Result<()> {
     let mut source_str = source.trim().to_string();
@@ -159,10 +160,81 @@ pub fn run(
                 .and_then(|m| m.detected_deps.clone())
         });
 
+    if versions {
+        return print_versions(
+            &pkg,
+            sub.as_deref(),
+            registry_handle.as_deref(),
+            installed_manifest.as_ref()
+        );
+    }
     print_beautiful(&pkg, installed_manifest.as_ref());
     println!("{}", dependency_summary(&pkg, source));
     if let Some(detected) = &detected {
         print_detected(detected);
+    }
+    Ok(())
+}
+
+/// Prints the builds of `pkg` that registry `handle` has, the newest first:
+/// of the archive of sub-package `sub`, its version, its download size and
+/// which one is installed.
+///
+/// # Errors
+///
+/// Returns an error if the package is from no registry.
+fn print_versions(
+    pkg: &types::Package,
+    sub: Option<&str>,
+    handle: Option<&str>,
+    installed: Option<&types::InstallManifest>
+) -> Result<()> {
+    use zoi_install::versions;
+
+    let handle =
+        handle.ok_or_else(|| anyhow!("'{}' is from no registry.", pkg.name))?;
+    let newest = crate::pkg::db::get_indexed_full_version(
+        handle, &pkg.name, None, &pkg.repo
+    )?;
+    let archive =
+        crate::pkg::db::get_indexed_archive(handle, &pkg.name, sub, &pkg.repo)?;
+    let known = versions::downloads(
+        handle,
+        &pkg.repo,
+        &pkg.name,
+        sub.unwrap_or_default(),
+        versions::Fetch::IfNeeded
+    );
+    println!("{}", format!("@{}/{}", pkg.repo, pkg.name).bold());
+    let is_installed = |build: &str| {
+        if installed.is_some_and(|m| m.store_version() == build) {
+            format!("  {}", "installed".green())
+        } else {
+            String::new()
+        }
+    };
+    if let Some(newest) = &newest {
+        let what = if archive.is_none() && known.is_some() {
+            "newest, still being built".yellow()
+        } else {
+            "newest".cyan()
+        };
+        println!(
+            "  {}  {what}{}",
+            versions::shown(newest),
+            is_installed(newest)
+        );
+    }
+    for (build, size) in known.iter().flatten() {
+        let size = size.map_or_else(String::new, |size| {
+            format!("  {}", zoi_core::utils::format_bytes(size).dimmed())
+        });
+        println!("  {}{size}{}", versions::shown(build), is_installed(build));
+    }
+    if known.is_none() {
+        println!(
+            "Registry '{handle}' does not say which older versions it has."
+        );
     }
     Ok(())
 }

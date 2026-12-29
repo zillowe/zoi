@@ -12,16 +12,24 @@
 //!
 //! An exact version stays what it is, whether it was asked for or is locked,
 //! and what is installed is never replaced by an older build.
+//!
+//! A version that is asked for and is not the newest is resolved the same
+//! way ([`asked`], [`resolve_asked`]): with that build in the place of the
+//! newest, from the list of those the registry still keeps (see
+//! [`crate::versions`]). What it needs that only older builds have, such as
+//! the library of an earlier version, is taken from that list too. If not
+//! everything fits, that is an error, as nothing else was asked for.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use colored::Colorize;
 use rayon::prelude::*;
+use zoi_core::progress::Code;
 use zoi_core::types::{self, InstallReason};
-use zoi_core::version::{FullVersion, display_version, is_newer};
+use zoi_core::version::{FullVersion, is_newer};
 use zoi_db::OlderPackage;
 use zoi_resolver::{local, older, resolve};
 
@@ -29,6 +37,7 @@ use crate::resolver::{
     DependencyGraph, Inputs, InstallNode, Resolved, outdated_dependencies
 };
 use crate::util;
+use crate::versions::{self, Fetch, shown};
 
 /// How often a resolution with older builds is made again without some of
 /// them.
@@ -136,16 +145,9 @@ impl DependencyGraph {
     }
 }
 
-/// A full version as shown to people.
-fn shown(full: &str) -> String {
-    let version = FullVersion::parse(full);
-    display_version(version.epoch, version.version, version.revision)
-}
-
 /// `name[:sub] version` of `node`, for messages.
 fn label(node: &InstallNode) -> String {
-    let version =
-        display_version(node.pkg.epoch, &node.version, &node.revision);
+    let version = shown(&node.store_version());
     match &node.sub_package {
         Some(sub) => format!("{}:{sub} {version}", node.pkg.name),
         None => format!("{} {version}", node.pkg.name)
@@ -164,29 +166,74 @@ fn key_of(node: &InstallNode) -> PackageKey {
     )
 }
 
-/// The published checksums of older builds this process resolved, by package
-/// and full version. The synced index only gives that of the newest.
-static CHECKSUMS: LazyLock<Mutex<HashMap<String, String>>> =
+/// What the registries say about the archives of older builds this process
+/// resolved, by package and full version. The synced index only has that of
+/// the newest.
+static ARCHIVES: LazyLock<Mutex<HashMap<String, zoi_db::ArchiveInfo>>> =
     LazyLock::new(Mutex::default);
 
-/// What the checksum of `node`'s archive is kept under in [`CHECKSUMS`].
-fn checksum_key(node: &InstallNode) -> String {
+/// What the archive of `node` is kept under in [`ARCHIVES`].
+fn archive_key(node: &InstallNode) -> String {
     format!("{} {}", node.progress_name(), node.store_version())
+}
+
+/// What the registry says about the archive of the older build `node`
+/// installs.
+fn archive(node: &InstallNode) -> Option<zoi_db::ArchiveInfo> {
+    ARCHIVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&archive_key(node))
+        .cloned()
 }
 
 /// The checksum the registry's index has for the older build `node`
 /// installs.
 pub(crate) fn checksum(node: &InstallNode) -> Option<String> {
-    CHECKSUMS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&checksum_key(node))
-        .cloned()
+    archive(node)?.hash
 }
 
-/// A package that can be taken at its last published build.
+/// The deltas that lead to the archive `node` installs (see
+/// [`zoi_db::ArchiveInfo::deltas`]), from its registry's index. `None` when
+/// they are not known.
+pub(crate) fn deltas(node: &InstallNode) -> Option<Vec<zoi_db::DeltaStep>> {
+    // They become parts of file names.
+    let are_versions = |deltas: &Vec<zoi_db::DeltaStep>| {
+        deltas.iter().all(|delta| !delta.from.contains(['/', '\\']))
+    };
+    if let Some(archive) = archive(node) {
+        return archive.deltas.filter(are_versions);
+    }
+    let sub = node
+        .pkg
+        .effective_sub_package(node.sub_package.as_deref())
+        .unwrap_or_default();
+    zoi_db::deltas_to(
+        &node.registry_handle,
+        &node.pkg.repo,
+        &node.pkg.name,
+        sub,
+        &node.store_version()
+    )
+    .ok()
+    .flatten()
+    .filter(are_versions)
+}
+
+/// Why a package is taken at an older build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Why {
+    /// Its newest is not published yet.
+    Unpublished,
+    /// It was asked for.
+    Asked,
+    /// Another older build (`name version`) needs something only it has.
+    NeededBy(String)
+}
+
+/// A package that can be taken at an older build.
 #[derive(Clone)]
-struct Candidate {
+pub(crate) struct Candidate {
     /// The registry it is from.
     registry: String,
     /// The build, as the index gives it.
@@ -196,7 +243,11 @@ struct Candidate {
     /// The package the recipe describes.
     pkg: types::Package,
     /// The full version of the newest build.
-    newest: String
+    newest: String,
+    /// Why it is taken.
+    why: Why,
+    /// The archives of it that are meant, by sub-package.
+    archives: Vec<String>
 }
 
 impl Candidate {
@@ -207,6 +258,11 @@ impl Candidate {
             self.older.repo.clone(),
             self.older.name.clone()
         )
+    }
+
+    /// `name version`, for messages.
+    fn label(&self) -> String {
+        format!("{} {}", self.older.name, shown(&self.older.build.version))
     }
 
     /// Whether `node` is this build.
@@ -256,7 +312,9 @@ impl Candidate {
             older,
             recipe,
             pkg,
-            newest
+            newest,
+            why: Why::Unpublished,
+            archives: Vec::new()
         })
     }
 }
@@ -539,20 +597,7 @@ fn candidates(
     older
         .into_iter()
         .filter(|(registry, package)| {
-            let later = installed.iter().any(|manifest| {
-                scope.is_none_or(|scope| manifest.scope == scope)
-                    && manifest.registry_handle.eq_ignore_ascii_case(registry)
-                    && manifest.repo == package.repo
-                    && manifest.name == package.name
-                    && is_newer(
-                        FullVersion::parse(&package.build.version),
-                        FullVersion::new(
-                            manifest.epoch,
-                            &manifest.version,
-                            &manifest.revision
-                        )
-                    )
-            });
+            let later = has_later(&installed, registry, package, scope);
             !later
                 && !exact.contains(&(
                     registry.clone(),
@@ -603,7 +648,7 @@ fn attempt(
         }
         let installs =
             to_install(&second.graph, inputs.scope, policy.reinstall);
-        check(first, &second, &installs, &candidates)?;
+        check(&first.unknown, &second, &installs, &candidates)?;
         take(&mut second, &installs, &candidates, policy.silent);
         return Ok(second);
     }
@@ -611,25 +656,26 @@ fn attempt(
 }
 
 /// Checks that everything `second` installs (`installs`) is there, and that
-/// it needs no library the resolution `first`, with the newest builds, did
-/// not miss as well.
+/// it needs no library but those that the newest builds miss as well
+/// (`missed`).
 ///
 /// # Errors
 ///
 /// Returns what does not fit.
 fn check(
-    first: &Resolved,
+    missed: &[(Option<String>, String)],
     second: &Resolved,
     installs: &HashSet<String>,
     candidates: &[Candidate]
 ) -> Result<()> {
-    let missed = |message: &String| {
-        first.unknown.iter().any(|(_, known)| known == message)
-    };
+    let missed =
+        |message: &String| missed.iter().any(|(_, known)| known == message);
     for (node, message) in &second.unknown {
         let matters = node.as_ref().is_none_or(|id| installs.contains(id));
         if matters && !missed(message) {
-            bail!("{message}");
+            // Not followed by what an install goes on with.
+            let what = message.split("; ").next().unwrap_or(message);
+            bail!("{what}");
         }
     }
     let mut nodes: Vec<&InstallNode> = second
@@ -664,7 +710,8 @@ fn check(
         let gone = crate::published::carefully_missing(&info)
             .unwrap_or_else(|| crate::published::archive_missing(&info));
         if gone {
-            bail!("the registry no longer has {}", label(node));
+            return Err(Code::NotFound
+                .mark(anyhow!("the registry no longer has {}", label(node))));
         }
     }
     let missing = crate::published::asking(|| {
@@ -673,9 +720,9 @@ fn check(
             .find_map_first(|node| is_unpublished(node).then(|| label(node)))
     });
     if let Some(missing) = missing {
-        bail!(
+        return Err(Code::NotPublished.mark(anyhow!(
             "{missing} is not published, and no earlier build of it is known"
-        );
+        )));
     }
     Ok(())
 }
@@ -711,11 +758,26 @@ fn take(
             node.pkg.archive_size = Some(download);
             node.pkg.installed_size = Some(installed);
         }
-        if let Some(hash) = archive.and_then(|a| a.hash.clone()) {
-            CHECKSUMS
+        if let Some(archive) = archive {
+            ARCHIVES
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(checksum_key(node), hash);
+                .insert(archive_key(node), archive.clone());
+        }
+        match &candidate.why {
+            Why::Unpublished => {}
+            Why::Asked => continue,
+            Why::NeededBy(by) => {
+                if !silent && installs.contains(id) {
+                    eprintln!(
+                        "{} {by} needs {}, installing that instead of {}",
+                        "::".bold().yellow(),
+                        label(node),
+                        shown(&candidate.newest)
+                    );
+                }
+                continue;
+            }
         }
         let older = OlderBuild {
             registry: node.registry_handle.clone(),
@@ -771,4 +833,460 @@ fn announce(older: &OlderBuild, node: &InstallNode) {
             problem.summary
         );
     }
+}
+
+/// How many older builds one resolution takes for others at most.
+const MAX_NEEDED: usize = 64;
+
+/// The older build that the request `source` asks for, if it names a version
+/// that is not the registry's newest and the registry still has one. With
+/// `dependency` the request is of another package.
+///
+/// # Errors
+///
+/// Returns an error if the request names one build and neither the registry
+/// nor the archive cache has it, or if the recipe of the build cannot be read
+/// here.
+fn asked_for(
+    source: &str,
+    dependency: bool,
+    scope: Option<types::Scope>
+) -> Result<Option<Candidate>> {
+    let is_zoi = zoi_deps::parse_dependency_string(source)
+        .map_or(true, |dep| dep.manager == "zoi");
+    let Ok(request) = resolve::parse_source_string(source) else {
+        return Ok(None);
+    };
+    let Some(spec) = request.version_spec.as_deref().filter(|_| is_zoi) else {
+        return Ok(None);
+    };
+    // What cannot be resolved is reported by the resolution itself.
+    let asked = resolve::Asked {
+        dependency,
+        with: &[]
+    };
+    let Ok(resolved) =
+        resolve::resolve_source_for(source, asked, scope, true, true)
+    else {
+        return Ok(None);
+    };
+    let (Some(registry), Some(repo)) =
+        (&resolved.registry_handle, &resolved.repo_name)
+    else {
+        return Ok(None);
+    };
+    let in_registry = resolve::registry_dir(registry)
+        .is_ok_and(|dir| resolved.path.starts_with(dir));
+    if !in_registry {
+        return Ok(None);
+    }
+    let pkg = resolve::parse_recipe(&resolved.path, None, scope, true)?;
+    // A channel, or a version the recipe has.
+    let of_recipe = |version: &str| {
+        versions::accepts(
+            spec,
+            &zoi_core::version::file_version(pkg.epoch, version, &pkg.revision)
+        )
+    };
+    let channels = pkg.versions.iter().flatten();
+    let newest = pkg.version.clone().or_else(|| {
+        resolve::get_default_version(&pkg, Some(registry.as_str())).ok()
+    });
+    if crate::pubgrub::is_channel_name(spec.trim_start_matches('@'))
+        || pkg.versions.as_ref().is_some_and(|v| v.contains_key(spec))
+        || newest.is_some_and(|version| of_recipe(&version))
+        || channels.map(|(_, version)| version).any(|v| of_recipe(v))
+    {
+        return Ok(None);
+    }
+
+    let key = pkg
+        .effective_sub_package(request.sub_package.as_deref())
+        .unwrap_or_default()
+        .to_string();
+    let is_it = |package: &OlderPackage| {
+        package.name == pkg.name
+            && package.repo == *repo
+            && versions::accepts(spec, &package.build.version)
+            // Before a package was split it had one archive.
+            && (package.build.archives.contains_key(&key)
+                || (request.sub_package.is_none()
+                    && package.build.archives.contains_key("")))
+    };
+    // The build that stands in for an unpublished one is in the index.
+    let known = zoi_db::older_packages(registry).unwrap_or_default();
+    let is_cached = versions::names_build(spec)
+        && resolve::cached_build_exists(&pkg.name, spec);
+    let fetch = if is_cached {
+        Fetch::Never
+    } else {
+        Fetch::IfNeeded
+    };
+    let mut listed = None;
+    let found = known.into_iter().find(is_it).or_else(|| {
+        listed = versions::of(registry, repo, &pkg.name, fetch);
+        listed
+            .iter()
+            .flatten()
+            .find(|package| is_it(package))
+            .cloned()
+    });
+    let Some(found) = found else {
+        if versions::names_build(spec) && !is_cached && listed.is_some() {
+            return Err(no_such_version(registry, repo, &pkg.name, spec));
+        }
+        return Ok(None);
+    };
+    let label = format!("{} {}", found.name, shown(&found.build.version));
+    let mut candidate =
+        Candidate::read(registry, found).with_context(|| {
+            format!("the recipe of {label} cannot be used on this system")
+        })?;
+    candidate.why = Why::Asked;
+    candidate.archives =
+        vec![if candidate.older.build.archives.contains_key(&key) {
+            key
+        } else {
+            String::new()
+        }];
+    Ok(Some(candidate))
+}
+
+/// The error that the registry has no version `spec` of a package.
+fn no_such_version(
+    registry: &str,
+    repo: &str,
+    name: &str,
+    spec: &str
+) -> anyhow::Error {
+    Code::NotFound.mark(anyhow!(
+        "No such version: {name} {spec} (the registry offers {}).",
+        versions::offered(registry, repo, name).join(", ")
+    ))
+}
+
+/// The older builds that `inputs` asks for by their version.
+///
+/// # Errors
+///
+/// Returns an error if one of them is known not to exist, or cannot be
+/// installed here.
+pub(crate) fn asked(inputs: &Inputs<'_>) -> Result<Vec<Candidate>> {
+    let builds = inputs
+        .build_type
+        .is_some_and(|kind| !matches!(kind, "pre-compiled" | "pre-built"));
+    if builds || zoi_core::utils::is_mini_mode() {
+        return Ok(Vec::new());
+    }
+    let mut asked: Vec<Candidate> = Vec::new();
+    for source in inputs.sources {
+        let Some(candidate) = asked_for(source, false, inputs.scope)? else {
+            continue;
+        };
+        let known = asked.iter_mut().find(|c| c.key() == candidate.key());
+        match known {
+            // Two sub-packages of one build.
+            Some(known)
+                if known.older.build.version
+                    == candidate.older.build.version =>
+            {
+                known.archives.extend(candidate.archives);
+            }
+            Some(known) => bail!(
+                "{} and {} cannot be installed together",
+                known.label(),
+                candidate.label()
+            ),
+            None => asked.push(candidate)
+        }
+    }
+    Ok(asked)
+}
+
+/// Adds to `candidates` the older builds of other packages that they need:
+/// of declared dependencies whose newest version is not accepted, and of
+/// libraries (and pkg-config packages) that no newest build and nothing
+/// installed provides. What is installed at a later build is left alone;
+/// what does not fit then is found when all of it was resolved.
+///
+/// # Errors
+///
+/// Returns an error if the recipe of such a build cannot be read here, or if
+/// there are too many.
+fn add_needed(
+    candidates: &mut Vec<Candidate>,
+    from: usize,
+    scope: Option<types::Scope>
+) -> Result<()> {
+    let mut next = from;
+    while let Some(candidate) = candidates.get(next).cloned() {
+        next += 1;
+        if candidates.len() > MAX_NEEDED {
+            bail!("{} needs too many older builds", candidate.label());
+        }
+        let mut groups: Vec<&types::DependencyGroup> = candidate
+            .pkg
+            .dependencies
+            .iter()
+            .filter_map(|deps| deps.runtime.as_ref())
+            .collect();
+        if let Some(types::DependencyGroup::Complex(all)) = groups.first()
+            && let Some(of_subs) = &all.sub_packages
+        {
+            groups.extend(
+                candidate.archives.iter().filter_map(|sub| of_subs.get(sub))
+            );
+        }
+        let mut found = Vec::new();
+        for entry in groups.iter().flat_map(|group| group.required()) {
+            // Of alternatives, another one may do.
+            if !zoi_deps::is_rich_dependency(entry)
+                && let Some(needed) = zoi_deps::parse_dependency_string(entry)
+                    .ok()
+                    .map(|dep| match dep.version_str {
+                        Some(version) => format!("{}@{version}", dep.package),
+                        None => dep.package.to_string()
+                    })
+                && let Ok(Some(needed)) = asked_for(&needed, true, scope)
+            {
+                found.push(needed);
+            }
+        }
+        let needs = candidate
+            .archives
+            .iter()
+            .filter_map(|key| candidate.older.build.archives.get(key))
+            .filter_map(|archive| archive.deps.as_ref())
+            .flat_map(zoi_core::autodeps::DetectedDeps::requirements);
+        for need in needs {
+            if is_met(&need, candidates) {
+                continue;
+            }
+            let Some((package, key)) =
+                versions::provider(&candidate.registry, &need)
+            else {
+                continue;
+            };
+            let mut provider = Candidate::read(&candidate.registry, package)?;
+            provider.archives = vec![key];
+            found.push(provider);
+        }
+        for mut needed in found {
+            let is_known = candidates.iter().any(|c| c.key() == needed.key());
+            if !is_known && !is_installed_later(&needed, scope) {
+                needed.why = Why::NeededBy(candidate.label());
+                candidates.push(needed);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether one of `candidates`, a newest build, something installed or the
+/// host meets `need`.
+fn is_met(
+    need: &zoi_core::autodeps::Requirement,
+    candidates: &[Candidate]
+) -> bool {
+    let wanted = need.capabilities();
+    let by_candidate = candidates.iter().any(|candidate| {
+        candidate.older.build.archives.values().any(|archive| {
+            archive.deps.as_ref().is_some_and(|deps| {
+                wanted.iter().all(|cap| deps.provides.contains(cap))
+            })
+        })
+    });
+    by_candidate
+        || crate::pubgrub::newest_provide(need, |registry, repo, name| {
+            // Not a package that is taken at an older build.
+            !candidates.iter().any(|candidate| {
+                candidate.registry == registry
+                    && candidate.older.repo == repo
+                    && candidate.older.name == name
+            })
+        })
+        || crate::pubgrub::installed_provide(need)
+        || crate::pubgrub::ZoiDependencyProvider::host_meets(need)
+}
+
+/// Whether the package of `candidate` is installed (in `scope`) at a later
+/// build.
+fn is_installed_later(
+    candidate: &Candidate,
+    scope: Option<types::Scope>
+) -> bool {
+    let installed = local::get_installed_packages().unwrap_or_default();
+    has_later(&installed, &candidate.registry, &candidate.older, scope)
+}
+
+/// Whether `installed` has a later build of `package` of `registry` (in
+/// `scope`).
+fn has_later(
+    installed: &[types::InstallManifest],
+    registry: &str,
+    package: &OlderPackage,
+    scope: Option<types::Scope>
+) -> bool {
+    installed.iter().any(|manifest| {
+        scope.is_none_or(|scope| manifest.scope == scope)
+            && manifest.registry_handle.eq_ignore_ascii_case(registry)
+            && manifest.repo == package.repo
+            && manifest.name == package.name
+            && is_newer(
+                FullVersion::parse(&package.build.version),
+                FullVersion::new(
+                    manifest.epoch,
+                    &manifest.version,
+                    &manifest.revision
+                )
+            )
+    })
+}
+
+/// Resolves `inputs` with the older builds `asked` (see [`asked`]) in the
+/// place of the newest ones, and with those they need.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be resolved, or if not everything it
+/// installs is there and fits together.
+pub(crate) fn resolve_asked(
+    inputs: &Inputs<'_>,
+    policy: &Policy<'_>,
+    asked: Vec<Candidate>
+) -> Result<Resolved> {
+    let labels: Vec<String> = asked.iter().map(Candidate::label).collect();
+    let refused = |error: anyhow::Error| {
+        let message =
+            anyhow!("{} cannot be installed: {error:#}", labels.join(" and "));
+        Code::Dependencies.mark(Code::keep(&error, message))
+    };
+    let mut candidates = asked;
+    add_needed(&mut candidates, 0, inputs.scope).map_err(refused)?;
+    let mut choices = None;
+    for _ in 0..MAX_ROUNDS {
+        let opened = Opened::open(&candidates)?;
+        let mut resolved = inputs.resolve(choices.take())?;
+        choices = Some(resolved.choices.clone());
+        let mut installs =
+            to_install(&resolved.graph, inputs.scope, policy.reinstall);
+        // What is asked for is installed whatever is there now.
+        installs.extend(
+            resolved
+                .graph
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    candidates.iter().any(|c| c.why == Why::Asked && c.is(node))
+                        && installed_build(node, inputs.scope).is_none_or(
+                            |installed| {
+                                installed.store_version()
+                                    != node.store_version()
+                            }
+                        )
+                })
+                .map(|(id, _)| id.clone())
+        );
+        drop(opened);
+
+        // The others may wait for their newest build, as always.
+        let more = instead_of_unpublished(
+            &resolved,
+            &installs,
+            &candidates,
+            inputs.scope,
+            policy
+        );
+        if !more.is_empty() {
+            let from = candidates.len();
+            candidates.extend(more);
+            add_needed(&mut candidates, from, inputs.scope).map_err(refused)?;
+            continue;
+        }
+        let missed = if resolved.unknown.is_empty() {
+            Vec::new()
+        } else {
+            missed_by_newest(inputs)
+        };
+        check(&missed, &resolved, &installs, &candidates).map_err(refused)?;
+        take(&mut resolved, &installs, &candidates, policy.silent);
+        return Ok(resolved);
+    }
+    Err(refused(anyhow!("what it needs does not fit together")))
+}
+
+/// The last published builds of the packages that `resolved` installs
+/// (`installs`) and whose newest is not published, besides `candidates`.
+fn instead_of_unpublished(
+    resolved: &Resolved,
+    installs: &HashSet<String>,
+    candidates: &[Candidate],
+    scope: Option<types::Scope>,
+    policy: &Policy<'_>
+) -> Vec<Candidate> {
+    let others: Vec<&InstallNode> = resolved
+        .graph
+        .nodes
+        .iter()
+        .filter(|(id, node)| {
+            installs.contains(*id)
+                && !candidates.iter().any(|c| c.is(node))
+                && !policy.newest_only.is_some_and(|tells| tells(node))
+        })
+        .map(|(_, node)| node)
+        .collect();
+    let unpublished: HashSet<PackageKey> = crate::published::asking(|| {
+        others
+            .par_iter()
+            .filter(|node| is_unpublished(node))
+            .map(|node| key_of(node))
+            .collect()
+    });
+    let older = unpublished
+        .iter()
+        .flat_map(|key| {
+            zoi_db::older_packages(&key.0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|package| {
+                    package.repo == key.1 && package.name == key.2
+                })
+                .map(|package| (key.0.clone(), package))
+        })
+        .collect();
+    let mut more = self::candidates(older, &resolved.exact, scope);
+    for candidate in &mut more {
+        candidate.archives =
+            candidate.older.build.archives.keys().cloned().collect();
+    }
+    more
+}
+
+/// The requirements nothing is known to provide when what `inputs` asks for
+/// is resolved with the newest builds: those are nothing about the older
+/// ones.
+fn missed_by_newest(inputs: &Inputs<'_>) -> Vec<(Option<String>, String)> {
+    let sources: Vec<String> = inputs
+        .sources
+        .iter()
+        .map(|source| {
+            resolve::parse_source_string(source)
+                .ok()
+                .and_then(|request| request.version_spec)
+                .and_then(|spec| source.strip_suffix(&format!("@{spec}")))
+                .map_or_else(|| source.clone(), str::to_string)
+        })
+        .collect();
+    Inputs {
+        sources: &sources,
+        scope: inputs.scope,
+        yes: inputs.yes,
+        all_optional: inputs.all_optional,
+        build_type: inputs.build_type,
+        quiet: true,
+        project_config: inputs.project_config.clone()
+    }
+    .resolve(Some(crate::resolver::Choices::default()))
+    .map(|resolved| resolved.unknown)
+    .unwrap_or_default()
 }

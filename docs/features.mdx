@@ -60,7 +60,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Transaction Inspection:** Inspect recorded package operations and touched files with `zoi transaction list`, `zoi transaction show`, and `zoi transaction files`.
 
-- **Delta Upgrades:** When a previous version of an archive is cached, upgrades automatically try to fetch and apply a `.zdelta` (bsdiff-based) instead of re-downloading the full archive. When the cached version is several releases behind, Zoi applies each intermediate delta in sequence until the target version is reached, limited by the `max_delta_steps` config (default `3`). Delta patches are explicitly configured in the registry's `repo.yaml` (delta section) with their own URLs, hash files, and PGP signatures. Each delta patch is verified for integrity and authenticity before application, falling back silently to a full download whenever a delta is unavailable or fails verification.
+- **Delta Upgrades:** When a previous version of an archive is cached, upgrades automatically try to fetch and apply a `.zdelta` (bsdiff-based) instead of re-downloading the full archive. When the cached version is several releases behind, Zoi applies up to `max_delta_steps` (default `3`) deltas one after the other, if the registry's index says which there are and they are together clearly smaller than the archive (since Zoi 1.44.0). Delta patches are explicitly configured in the registry's `repo.yaml` (delta section) with their own URLs, hash files, and PGP signatures. Each delta patch is verified for integrity and authenticity before application, falling back silently to a full download whenever a delta is unavailable or fails verification.
 
 - **Embedded Signatures:** Packages can be signed so the signature travels inside the archive itself (`manifest.sig`), in addition to the legacy detached `.sig` sidecar which remains fully supported. Delta patches can also be signed and verified.
 
@@ -399,12 +399,12 @@ Without `-o`, an archive already in the cache is not downloaded again.
 
 (alias: `dg`)
 
-Install an older version of an installed package. Without a version, choose one from the local store or archive cache. Zoi finds the installed package first (asking which one when it is installed in several scopes), offers the full versions (`[epoch_]version-revision`) of its older builds (never the installed one, nor a newer build that happens to be cached) and the recipe's channels, shows the installed one as the current version, and installs the chosen version into the same scope. With no older build available it says so and exits without prompting.
+Install an older version of an installed package. Without a version, choose one from the local store, the archive cache or, since Zoi 1.44.0, those its registry still has (with the size of the download). Zoi finds the installed package first (asking which one when it is installed in several scopes), offers the full versions (`[epoch_]version-revision`) of its older builds (never the installed one, nor a newer build that happens to be cached) and the recipe's channels, shows the installed one as the current version, and installs the chosen version into the same scope. With no older build available it says so and exits without prompting.
 
 **Arguments:**
 
 - `<package>`: The name of the package to downgrade.
-- `[version]`: The version to install, without a question which one: `1.2.0` (its newest build kept here), `1.2.0-2` (that build) or a channel. A version that is not kept here is asked of the registry. A version that is not older than the installed one is an error. Without a terminal, or with `-y`, a version is required.
+- `[version]`: The version to install, without a question which one: `1.2.0` (its newest build kept here), `1.2.0-2` (that build) or a channel. A version that is not kept here is downloaded from the registry, always as a full archive, if it [still has it](#older-versions). A version that is not older than the installed one is an error. Without a terminal, or with `-y`, a version is required.
 - `--scope <user|system|project>`: The scope of the installed package, when it is in several (since Zoi 1.40.0).
 
 An older build can have known security problems that the installed one has not: Zoi asks before it goes back to such a build, as before an install (since Zoi 1.40.0).
@@ -594,7 +594,7 @@ Installs one or more packages. For split packages, you can specify a sub-package
 
 A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-package. Since Zoi 1.43.0 an archive that its name or its `platforms` say is for another platform is refused. A package installed from a local archive or recipe is recorded as installed directly, like one from a registry.
 
-`name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache (as `zoi downgrade` offers it), and is an error otherwise. A version the registry does not offer is reported as such.
+`name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache or the registry [still has it](#older-versions). A version the registry does not offer is an error that names those it does.
 
 Zoi resolves dependencies, checks for conflicts, and then downloads, verifies and installs the packages as a pipeline: each package is installed as soon as its archive is verified and the packages it depends on are installed, while the others are still downloading (`download_jobs` downloads and `jobs` installs at a time). A system-scope install, and one that may write files outside the package store, downloads and verifies every archive before it changes anything, then installs them in dependency order.
 
@@ -611,6 +611,25 @@ Zoi lists the files with their owners and asks. Since Zoi 1.40.0, `-y` does not 
 These are no conflicts: a file with the same content, a file that moves from one package of the update to another or to the package that `replaces` its owner, configuration files (`backup`; yours is kept and the new one is written next to it as `.zoinew`), directories, and a file two packages already shared before an update.
 
 Dependencies outside Zoi (`native:`, `npm:`, ...) are installed after this check. A package that is built from source and needs one of them to build has to declare it as a build dependency: those are installed for the build, which comes first. Packages you install that are built from source are checked with the others. Those built because another build needs them are checked one at a time, each before it is installed: their files are only known once they are built, and building one can need the others installed.
+
+#### Older versions
+
+A registry keeps the last builds of its packages for some time ([Zoidberg](/docs/zds/zoi/zoidberg#build-pipeline-deltas--retention) three). Since Zoi 1.44.0 you can install those that are not the newest:
+
+```sh
+zoi install abc@1.19      # the newest build of 1.19
+zoi install abc@1.19-2    # that build
+zoi install 'abc@<1.20'   # the newest version below 1.20
+zoi show --versions abc   # which there are
+```
+
+- The recipe's own version and its channels come first: an older build is only looked for when none of them is what you asked for.
+- It is the earlier build with its own recipe, dependencies and hooks. When it needs an earlier library or an earlier version of another package, that one is taken too. If not everything fits, for example because a later library is installed that others need, nothing is installed and the error says what does not fit.
+- Its checksum and signature are checked like those of any archive, and its known security problems are told before you are asked.
+- `zoi update` brings the newest version again, unless you pin the package (`zoi pin`).
+- The list of older builds is downloaded the first time one is asked for, and again after it changed. It is kept in Zoi's cache for use offline; the archive itself is needed too, of course.
+
+The registry has to publish [such a list](/docs/zds/zoi/repositories#older-builds). Without one, only a build in the archive cache can be installed.
 
 #### Builds that are not published yet
 
@@ -813,9 +832,9 @@ Build, create, and manage Zoi packages.
   - `--scope <user|system>`: Scope to verify (installed mode).
   - `--file <PATH>`: Path to the `.zpa` archive to verify (required in archive mode).
   - `--json`: Output results as JSON. The exit status is `1` when a file fails verification, with and without `--json`.
-- `delta <old_archive> <new_archive>`: Generate a `.zdelta` patch between an older and a newer `.zpa` archive. The delta contains only the changed content as bsdiff patches, transferred through a zstd-compressed tar container. Also generates `.zdelta.hash`, `.zdelta.size`, and optionally `.zdelta.sig` sidecar files.
+- `delta <old_archive> <new_archive>`: Generate a `.zdelta` patch between an older and a newer `.zpa` archive. The delta contains only the changed content as bsdiff patches, transferred through a zstd-compressed tar container. Also generates `.zdelta.hash`, `.zdelta.size`, and optionally `.zdelta.sig` sidecar files. Since Zoi 1.44.0 the second line of `.zdelta.size` names the build the delta is made from (`from: 1.19-1`).
   - `-o, --output <PATH>`: Output path for the `.zdelta` file. Defaults to the new archive's name with `.zpa` replaced by `.zdelta` (`<name>-<full_version>-<platform>[.<sub>].zdelta`), the name a registry's delta URL template (`{name}-{full_version}-{platform}.zdelta`) uses.
-  - Publish the delta next to the new archive, where the registry's `delta` URL template points: `zoi install` and `zoi update` fetch and apply it automatically when the previous build is in the archive cache.
+  - Publish the delta next to the new archive, where the registry's `delta` URL template points: `zoi install` and `zoi update` fetch and apply it automatically when the build it is made from is in the archive cache.
   - `--sign <KEYS>`: Sign the delta patch with one or more secret key files (comma-separated, or `env:VAR`). Generates a `.zdelta.sig` file.
 - `migrate scoop <input>`: Convert an external package manifest (such as Scoop `.json`/JSON5) into a Zoi `.pkg.lua` package file with broad field coverage.
   - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua` (default: `<name>.pkg.lua`). An existing file is not overwritten.
@@ -1137,6 +1156,7 @@ Shows detailed information about a package. Its dependencies are only counted (`
 
 - `--raw`: Display the raw, unformatted package file.
 - `--purl`: Treat `<package_name>` as a Package URL (PURL) spec and resolve the package from it, e.g. `zoi show --purl pkg:zoi/zoidberg/core/curl`.
+- `--versions`: List the versions its registry has instead: the newest and the [older ones](#older-versions) it still keeps, with their download sizes (since Zoi 1.44.0).
 - `--scope <user|system|project>`: Show the status of the package installed in this scope (since Zoi 1.40.0).
 
 If the package is installed more than once across scopes or registries, Zoi will prompt you to choose which installed package status to display.

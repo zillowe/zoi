@@ -32,7 +32,7 @@ use crate::archive::Archive;
 use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
-use crate::inside::{Copy, Inside, Linked, Older};
+use crate::inside::{At, Copy, Inside, Linked, More, Older};
 use crate::look::{Holder, Holders, Manual};
 use crate::machine::Personal;
 use crate::model::{
@@ -447,12 +447,12 @@ pub fn inside(scopes: &[Scope]) -> Inside {
         older: vec![
             Older {
                 build: "1.4.4-2".to_string(),
-                stored: true,
+                at: At::Store,
                 problems: Vec::new()
             },
             Older {
                 build: "1.3.2-1".to_string(),
-                stored: false,
+                at: At::Downloads,
                 problems: vec![
                     "btop 1.3.2 has a known security problem: A long name can \
                      end it (ZSA-2026-3, low). Fixed in 1.4.0."
@@ -460,6 +460,7 @@ pub fn inside(scopes: &[Scope]) -> Inside {
                 ]
             },
         ],
+        more: More::No,
         needs: vec![linked("core/glibc"), linked("core/openssl")],
         needed_by: vec![linked("main/kate")],
         files: (0..60)

@@ -42,6 +42,13 @@ pub enum RegistryCommands {
         /// Where to write file lists published at --filelists-url
         #[arg(long, value_name = "DIR", requires = "filelists_url")]
         filelists_out: Option<std::path::PathBuf>,
+        /// Publish the list of the older builds the registry still keeps at
+        /// this URL instead of in the tree, like --filelists-url
+        #[arg(long, value_name = "URL", requires = "index")]
+        versions_url: Option<String>,
+        /// Where to write the list published at --versions-url
+        #[arg(long, value_name = "DIR", requires = "versions_url")]
+        versions_out: Option<std::path::PathBuf>,
         /// Look up the archives of this recipe again, even when the index
         /// has them (after a rebuild; path relative to the registry,
         /// repeatable)
@@ -104,6 +111,8 @@ pub fn run(args: RegistryCommand) -> Result<()> {
             index,
             filelists_url,
             filelists_out,
+            versions_url,
+            versions_out,
             refresh,
             refresh_all
         } => {
@@ -117,6 +126,8 @@ pub fn run(args: RegistryCommand) -> Result<()> {
                     platforms: index,
                     filelists_url,
                     filelists_out,
+                    versions_url,
+                    versions_out,
                     refresh,
                     refresh_all
                 }
@@ -165,6 +176,13 @@ fn generate_index(
         );
         if let Some(lists) = &report.filelists {
             println!("   file lists: {}", lists.display());
+        }
+        if let Some(list) = &report.versions {
+            println!(
+                "   older versions: {} ({})",
+                list.display(),
+                report.older_builds
+            );
         }
     }
     Ok(())

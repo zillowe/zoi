@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use zoi_core::types;
 
 use crate::{
-    IndexCacheEntry, SubArchiveInfo, delete_indexed_package, get_meta,
-    get_package_id, index_package_files, read_connection, set_meta,
+    DeltaStep, IndexCacheEntry, SubArchiveInfo, delete_indexed_package,
+    get_meta, get_package_id, index_package_files, read_connection, set_meta,
     set_package_archive_name, set_package_hash, set_package_sizes,
     setup_schema, update_package
 };
@@ -42,7 +42,17 @@ pub struct ArchiveInfo {
     /// [`zoi_core::autodeps`]). Absent for archives built without
     /// detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deps: Option<zoi_core::autodeps::DetectedDeps>
+    pub deps: Option<zoi_core::autodeps::DetectedDeps>,
+    /// The deltas that lead to it from the builds before: the one that makes
+    /// it, the one that makes the build that is applied to, and so on. Empty
+    /// when there is no delta, absent when that is not known. Since Zoi
+    /// 1.44.0.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::versions::lenient_deltas"
+    )]
+    pub deltas: Option<Vec<DeltaStep>>
 }
 
 /// A published build of a package that is not its newest: all that is needed

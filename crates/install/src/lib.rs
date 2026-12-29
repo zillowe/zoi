@@ -66,3 +66,5 @@ pub mod stale_files;
 pub mod util;
 /// Module for integrity verification of packages and archives.
 pub mod verify;
+/// The older builds registries still keep.
+pub mod versions;

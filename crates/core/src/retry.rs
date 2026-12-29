@@ -21,7 +21,7 @@ const FIRST_PAUSE: Duration = Duration::from_millis(500);
 
 /// How patient requests are.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Policy {
+pub struct Policy {
     /// The attempts one request gets.
     attempts: u32,
     /// The longest pause before another attempt. A server that asks for a
@@ -40,7 +40,7 @@ pub(crate) struct Policy {
 impl Policy {
     /// For `zoi sync`: somebody is waiting, and what is missing is looked up
     /// again by the next sync.
-    pub(crate) const SYNC: Self = Self {
+    pub const SYNC: Self = Self {
         attempts: 3,
         longest_pause: Duration::from_secs(5),
         window: Duration::from_secs(20),
@@ -50,7 +50,7 @@ impl Policy {
 
     /// For making a registry's index: every client makes up for what is
     /// missing in it.
-    pub(crate) const GENERATE: Self = Self {
+    pub const GENERATE: Self = Self {
         attempts: 5,
         longest_pause: Duration::from_mins(1),
         window: Duration::from_mins(10),
@@ -59,7 +59,7 @@ impl Policy {
     };
 
     /// One attempt.
-    pub(crate) const ONCE: Self = Self {
+    pub const ONCE: Self = Self {
         attempts: 1,
         longest_pause: Duration::ZERO,
         window: Duration::ZERO,
@@ -70,7 +70,7 @@ impl Policy {
 
 /// Why an attempt failed.
 #[derive(Debug)]
-pub(crate) enum Failure {
+pub enum Failure {
     /// Another attempt would fail the same way.
     Final(Error),
     /// The server cannot answer right now, and may have said when to ask
@@ -88,7 +88,7 @@ pub(crate) enum Failure {
 impl Failure {
     /// The failure of a request without a whole answer, described by
     /// `error`.
-    pub(crate) fn silent(cause: &reqwest::Error, error: Error) -> Self {
+    pub fn silent(cause: &reqwest::Error, error: Error) -> Self {
         Self::Silent {
             error,
             timed_out: cause.is_timeout()
@@ -96,7 +96,7 @@ impl Failure {
     }
 
     /// The failure that `response`'s status means, described by `error`.
-    pub(crate) fn status(response: &Response, error: Error) -> Self {
+    pub fn status(response: &Response, error: Error) -> Self {
         let status = response.status();
         let busy = status.is_server_error()
             || status == StatusCode::TOO_MANY_REQUESTS
@@ -126,7 +126,7 @@ impl Failure {
 
 /// The requests to one registry's server, which share a [`Policy`].
 #[derive(Debug)]
-pub(crate) struct Retries {
+pub struct Retries {
     /// How patient they are.
     policy: Policy,
     /// Until when they are repeated, set by the first failure.
@@ -137,7 +137,7 @@ pub(crate) struct Retries {
 
 impl Retries {
     /// Requests that follow `policy`.
-    pub(crate) const fn new(policy: Policy) -> Self {
+    pub const fn new(policy: Policy) -> Self {
         Self {
             policy,
             until: OnceLock::new(),
@@ -152,7 +152,7 @@ impl Retries {
     ///
     /// Returns the last attempt's error, or one that says the server is not
     /// asked any more.
-    pub(crate) fn run<T>(
+    pub fn run<T>(
         &self,
         mut attempt: impl FnMut() -> Result<T, Failure>
     ) -> Result<T, Error> {

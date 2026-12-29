@@ -212,7 +212,26 @@ fn dest_map(manifest: &PooledZpaManifest) -> BTreeMap<String, HashSet<String>> {
     map
 }
 
-/// Generates a `.zdelta` transforming `old_zpa` into `new_zpa`.
+/// The full version of the build that the pooled `manifest.json` in
+/// `manifest` names; `None` when it was built before Zoi 1.40.0.
+fn built_version(manifest: &[u8]) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+    let identity = manifest.get(crate::build::PACKAGE_IDENTITY_KEY)?;
+    let epoch = identity
+        .get("epoch")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|epoch| u32::try_from(epoch).ok())
+        .unwrap_or_default();
+    Some(zoi_core::version::file_version(
+        epoch,
+        identity.get("version")?.as_str()?,
+        identity.get("revision")?.as_str()?
+    ))
+}
+
+/// Generates a `.zdelta` transforming `old_zpa` into `new_zpa`, with its
+/// `.hash`, its `.size` (whose second line names the build it is made from,
+/// `from: <full version>`) and, with `sign_key`, its `.sig`.
 ///
 /// # Errors
 ///
@@ -333,7 +352,9 @@ pub fn create_zpa_delta(
 
     // Write .size file
     let size_path = output.with_extension("zdelta.size");
-    std::fs::write(&size_path, format!("{delta_size}\n"))?;
+    let from = built_version(&old.manifest_raw)
+        .map_or_else(String::new, |version| format!("from: {version}\n"));
+    std::fs::write(&size_path, format!("{delta_size}\n{from}"))?;
 
     // Write .sig file if signing key provided
     if let Some(key_id) = sign_key {

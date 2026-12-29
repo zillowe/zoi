@@ -602,6 +602,10 @@ enum Commands {
         /// Use PURL (Package URL) specification for resolving package
         #[arg(long)]
         purl: bool,
+        /// List the versions its registry has: the newest and the older ones
+        /// it still keeps
+        #[arg(long, conflicts_with = "raw")]
+        versions: bool,
         /// Show the installed copy of this scope
         #[arg(long, value_enum)]
         scope: Option<InstallScope>
@@ -2040,10 +2044,15 @@ fn run_command_line() -> anyhow::Result<()> {
                 package_name,
                 raw,
                 purl,
+                versions,
                 scope
-            } => {
-                cmd::show::run(&package_name, raw, purl, scope.map(Into::into))
-            }
+            } => cmd::show::run(
+                &package_name,
+                raw,
+                purl,
+                versions,
+                scope.map(Into::into)
+            ),
             Commands::Pin {
                 package,
                 version,

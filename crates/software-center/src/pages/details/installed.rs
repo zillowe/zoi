@@ -13,13 +13,14 @@ use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
 use crate::app::{Dialog, Load, SoftwareCenter, View};
-use crate::inside::{Copy, Linked, Older, shown};
+use crate::inside::{self, At, Copy, Linked, More, Older, shown};
 use crate::model::{Action, Installed, Purpose, Software, Task, scope_name};
 use crate::pages::maintenance::Tab;
 use crate::pages::setup::setting;
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, link, list, panel, row, terminal_note, text
+    Look, button, column, heading, link, list, panel, row, size, terminal_note,
+    text
 };
 use crate::zoi::whole_package;
 
@@ -67,6 +68,9 @@ fn go_back(title: &str, copy: &Copy, older: &Older) -> Dialog {
          again, unless you hold this one.",
         shown(&copy.build)
     );
+    if let At::Registry(Some(bytes)) = older.at {
+        about = format!("{about} {} are downloaded.", size(bytes));
+    }
     for problem in &older.problems {
         about.push_str("\n\n");
         about.push_str(problem);
@@ -367,6 +371,7 @@ impl SoftwareCenter {
                 .gap(px(4.))
                 .child(quiet(now))
                 .child(quiet(why))
+                .children(Self::more_versions(software, copy, cx))
                 .into_any_element();
         }
         let busy = self.is_busy(&software.source);
@@ -375,10 +380,13 @@ impl SoftwareCenter {
             .iter()
             .enumerate()
             .map(|(index, older)| {
-                let mut about = if older.stored {
-                    "Kept on this PC".to_string()
-                } else {
-                    "Downloaded before".to_string()
+                let mut about = match older.at {
+                    At::Store => "Kept on this PC".to_string(),
+                    At::Downloads => "Downloaded before".to_string(),
+                    At::Registry(Some(bytes)) => {
+                        format!("To download, {}", size(bytes))
+                    }
+                    At::Registry(None) => "To download".to_string()
                 };
                 if !older.problems.is_empty() {
                     about.push_str(", with known security problems");
@@ -409,7 +417,73 @@ impl SoftwareCenter {
             .gap(px(10.))
             .child(quiet(now))
             .child(list(rows))
+            .children(Self::more_versions(software, copy, cx))
             .into_any_element()
+    }
+
+    /// Finding the older versions that the source of `software` still has,
+    /// if it may have others than those listed.
+    fn more_versions(
+        software: &Software,
+        copy: &Copy,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        let about = match copy.more {
+            More::No => return None,
+            More::Unasked => "Its source may still have others.",
+            More::Failed => {
+                "The list of the others its source has could not be downloaded."
+            }
+        };
+        let source = software.source.clone();
+        let installed = software.installed.clone();
+        Some(
+            row()
+                .gap(px(10.))
+                .child(quiet(about))
+                .child(
+                    button(
+                        id("more-versions", copy.scope),
+                        "Find them",
+                        Look::Open
+                    )
+                    .aria_label("Find other versions")
+                    .on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            Self::list_versions(
+                                source.clone(),
+                                installed.clone(),
+                                cx
+                            );
+                        }
+                    ))
+                )
+                .into_any_element()
+        )
+    }
+
+    /// Downloads the list of the older versions there are of the package
+    /// `source`, and shows them if its page is still open then.
+    fn list_versions(
+        source: String,
+        installed: Vec<Installed>,
+        cx: &mut Context<Self>
+    ) {
+        cx.spawn(async move |this, cx| {
+            let of = source.clone();
+            let read = cx
+                .background_spawn(async move {
+                    inside::read_with_list(&source, &installed)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.inside.as_ref().is_some_and(|(shown, _)| *shown == of) {
+                    this.inside = Some((of, Load::Ready(read)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Packages, those on offer as links to their pages.

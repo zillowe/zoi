@@ -67,12 +67,18 @@ fn package_identity(
     sub: &str,
     version: &str
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut identity = serde_json::json!({
         "name": pkg.name,
         "sub_package": sub,
         "version": version,
         "revision": pkg.revision
-    })
+    });
+    if pkg.epoch > 0
+        && let Some(identity) = identity.as_object_mut()
+    {
+        identity.insert("epoch".to_string(), pkg.epoch.into());
+    }
+    identity
 }
 
 /// Serializes a pooled manifest for an archive whose bundled package

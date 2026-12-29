@@ -152,10 +152,12 @@ impl Registry {
     /// learned about whether they are published is about their address, and
     /// lasts: this stands for another run of Zoi.
     pub(crate) fn serve_at(&self, at: &str) {
-        let archive = format!(
-            "{}/{at}/{{name}}-{{full_version}}-{{platform}}.zpa",
+        let build = format!(
+            "{}/{at}/{{name}}-{{full_version}}-{{platform}}",
             self.base
         );
+        let archive = format!("{build}.zpa");
+        let delta = format!("{build}.zdelta");
         fs::write(
             self.path().join("repo.yaml"),
             format!(
@@ -163,7 +165,9 @@ impl Registry {
                  test\nrepos:\n  - name: main\n    type: official\n    \
                  active: true\npkg:\n  - type: main\n    url: \
                  \"{archive}\"\n    hash: \"{archive}.hash\"\n    size: \
-                 \"{archive}.size\"\n    files: \"{archive}.files\"\n"
+                 \"{archive}.size\"\n    files: \"{archive}.files\"\ndelta:\n  - \
+                 type: main\n    url: \"{delta}\"\n    hash: \
+                 \"{delta}.hash\"\n    size: \"{delta}.size\"\n"
             )
         )
         .expect("repo.yaml");
@@ -184,9 +188,26 @@ impl Registry {
         fs::create_dir_all(path.parent().expect("directory")).expect("mkdir");
         fs::write(&path, recipe(name, version, build)).expect("recipe");
 
+        self.commit(&rel);
+    }
+
+    /// Commits the index, as the registry's CI does.
+    pub(crate) fn commit_index(&self) {
+        self.commit(
+            &Path::new("index").join(format!("{}.jsonl", self.platform))
+        );
+    }
+
+    /// The address of `file` among what is published.
+    pub(crate) fn url(&self, file: &str) -> String {
+        format!("{}/{file}", self.base)
+    }
+
+    /// Commits the file `rel` of the registry.
+    fn commit(&self, rel: &Path) {
         let repo = git2::Repository::open(self.path()).expect("repository");
         let mut files = repo.index().expect("index");
-        files.add_path(&rel).expect("add");
+        files.add_path(rel).expect("add");
         files.write().expect("write index");
         let tree = files.write_tree().expect("tree");
         let tree = repo.find_tree(tree).expect("tree");
@@ -194,7 +215,7 @@ impl Registry {
         let parent =
             repo.head().ok().and_then(|head| head.peel_to_commit().ok());
         let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
-        repo.commit(Some("HEAD"), &who, &who, version, &tree, &parents)
+        repo.commit(Some("HEAD"), &who, &who, "t", &tree, &parents)
             .expect("commit");
     }
 
@@ -211,7 +232,10 @@ impl Registry {
             &archive,
             name,
             &recipe(name, version, build),
-            &[("${pkgstore}/share/data.txt", &format!("{name} {version}"))]
+            &[
+                ("${pkgstore}/share/data.txt", &format!("{name} {version}")),
+                ("${pkgstore}/share/same.txt", &same())
+            ]
         );
         let sidecar = |ext: &str, content: String| {
             fs::write(format!("{}.{ext}", archive.display()), content)
@@ -237,6 +261,18 @@ impl Registry {
         if !deps.is_empty() {
             sidecar("deps", serde_json::to_string(&deps).expect("deps"));
         }
+    }
+
+    /// Publishes the delta from the build of `name` at `from` to that at
+    /// `to`.
+    pub(crate) fn delta(&self, name: &str, from: &str, to: &str) {
+        zoi_package::delta::create_zpa_delta(
+            &self.archive(name, from),
+            &self.archive(name, to),
+            &self.archive(name, to).with_extension("zdelta"),
+            None
+        )
+        .expect("delta");
     }
 
     /// Removes the archive of `name` at `version` from what is published.
@@ -280,6 +316,36 @@ impl Registry {
         self.take_asked();
     }
 
+    /// Changes each line of the index with `edit`, and syncs it.
+    pub(crate) fn edit_index(&self, edit: impl Fn(&mut serde_json::Value)) {
+        let path = self
+            .path()
+            .join("index")
+            .join(format!("{}.jsonl", self.platform));
+        let text = fs::read_to_string(&path).expect("index");
+        let mut edited = String::new();
+        for line in text.lines() {
+            let mut line = serde_json::from_str(line).expect("a line");
+            edit(&mut line);
+            edited.push_str(&line.to_string());
+            edited.push('\n');
+        }
+        fs::write(&path, edited).expect("index");
+        self.sync();
+    }
+
+    /// Has the index not know about deltas, as one made before Zoi 1.44.0.
+    pub(crate) fn without_deltas(&self) {
+        self.edit_index(|entry| {
+            if let Some(archive) = entry.pointer_mut("/archives/") {
+                archive
+                    .as_object_mut()
+                    .and_then(|archive| archive.remove("deltas"))
+                    .expect("deltas");
+            }
+        });
+    }
+
     /// The entries of the index, by the package's name.
     pub(crate) fn entries(&self) -> BTreeMap<String, serde_json::Value> {
         let path = self
@@ -311,6 +377,13 @@ impl Registry {
             .as_str()
             .map(str::to_string)
     }
+}
+
+/// What all archives contain, so that a delta is much smaller than one.
+fn same() -> String {
+    (0..200)
+        .map(|n: u32| zoi_core::hash::bytes_digest(&n.to_le_bytes()))
+        .collect()
 }
 
 /// The recipe of `build` of `name` at `version`.

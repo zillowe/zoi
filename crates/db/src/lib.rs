@@ -21,10 +21,15 @@ use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 
 mod older;
+mod versions;
 
 pub use older::{
     ArchiveInfo, LastPublished, OlderPackage, PublishedBuild, older_packages,
     set_older_packages, write_indexed_package, write_older_index
+};
+pub use versions::{
+    DeltaStep, Deltas, PackageVersions, VERSION_LIST_FORMAT, VersionList,
+    deltas_to, set_deltas, set_version_list, version_list
 };
 
 /// Gets the path to the database for a specific registry. While this thread

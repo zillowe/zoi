@@ -63,8 +63,12 @@ pub mod process;
 pub mod progress;
 /// Projects the user approved, and project databases the user synced.
 pub mod project_trust;
+/// Files a registry publishes outside its tree, by their digest.
+pub mod published_file;
 /// Transaction recording and playback.
 pub mod recorder;
+/// Asking a server again when a small request failed.
+pub mod retry;
 /// `SELinux` labels for installed files.
 pub mod selinux;
 /// Background services of packages, on systemd, OpenRC, launchd and

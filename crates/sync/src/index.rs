@@ -36,12 +36,13 @@ use colored::Colorize;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
-use zoi_core::{config, offline, types, utils as core_utils};
+use zoi_core::published_file::{Kind, PublishedFile};
+use zoi_core::retry::{Policy, Retries};
+use zoi_core::{config, types, utils as core_utils};
 use zoi_db as db;
 pub use zoi_db::{ArchiveInfo, PublishedBuild};
 
-use crate::IndexContext;
-use crate::retry::{Failure, Policy, Retries};
+use crate::{IndexContext, versions};
 
 /// The index format this Zoi reads and writes.
 pub const INDEX_FORMAT: u32 = 1;
@@ -50,26 +51,27 @@ pub const INDEX_FORMAT: u32 = 1;
 pub const INDEX_DIR: &str = "index";
 
 /// The `registry_meta` key holding where the file lists named by the
-/// synced index are, as a [`FileListsLocation`] in JSON.
+/// synced index are, as a [`PublishedFile`] in JSON.
 pub const FILELISTS_META_KEY: &str = "index_filelists";
 
 /// The `registry_meta` key holding the SHA-512 of the file lists last
 /// loaded into the database.
 pub const FILELISTS_LOADED_META_KEY: &str = "index_filelists_loaded";
 
-/// The largest file-lists file downloaded, compressed.
-const MAX_FILELISTS_BYTES: u64 = 512 * 1024 * 1024;
+/// The file-lists files.
+const FILELISTS: Kind = Kind {
+    what: "file lists",
+    dir: "filelists",
+    suffix: ".files.json.zst",
+    max: 512 * 1024 * 1024
+};
 
 /// The largest file-lists file read, decompressed.
 const MAX_FILELISTS_JSON_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// The zstd level the file lists are compressed with: fixed, so unchanged
-/// lists give the same file (and digest) again.
-const FILELISTS_ZSTD_LEVEL: i32 = 15;
-
-/// How many commits of the registry's history are searched at most for the
-/// recipe of an earlier build.
-const MAX_COMMITS: usize = 5000;
+/// The zstd level the lists are compressed with: fixed, so unchanged lists
+/// give the same file (and digest) again.
+const ZSTD_LEVEL: i32 = 15;
 
 /// How many archive lookups `generate` runs at a time.
 const LOOKUP_JOBS: usize = 16;
@@ -92,7 +94,11 @@ pub struct IndexHeader {
     pub generator: Option<String>,
     /// The file lists of the archives, when published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filelists: Option<FileListsRef>
+    pub filelists: Option<FileListsRef>,
+    /// The list of the older builds the registry still keeps, when it has
+    /// any ([`db::VersionList`]). Since Zoi 1.44.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<FileListsRef>
 }
 
 /// Where the file lists are and what they hash to.
@@ -203,6 +209,28 @@ impl PublishedIndex {
         packages.sort_by(|a, b| a.path.cmp(&b.path));
         packages
     }
+
+    /// The deltas that lead to its newest builds, as far as it knows them.
+    #[must_use]
+    pub fn deltas(&self) -> db::Deltas {
+        let mut deltas = db::Deltas::new();
+        for entry in self.entries.values() {
+            let known: BTreeMap<_, _> = entry
+                .archives
+                .iter()
+                .filter_map(|(key, info)| {
+                    let deltas = info.as_ref()?.deltas.clone()?;
+                    let version = full_version(&entry.package);
+                    Some((key.clone(), (version, deltas)))
+                })
+                .collect();
+            if !known.is_empty() {
+                let pkg = &entry.package;
+                deltas.insert(format!("{}/{}", pkg.repo, pkg.name), known);
+            }
+        }
+        deltas
+    }
 }
 
 /// The version of this Zoi.
@@ -295,24 +323,13 @@ fn render_index(
     Ok(out)
 }
 
-/// Where file lists are, as recorded for [`ensure_file_lists`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileListsLocation {
-    /// A URL or an absolute local path.
-    pub location: String,
-    /// SHA-512 of the file (hex).
-    pub sha512: String,
-    /// Size of the file in bytes.
-    pub size: u64
-}
-
 /// Where the file lists `filelists` names are, for the registry tree at
 /// `registry_root`. `None` for a path that leaves the tree.
 #[must_use]
 pub fn locate_file_lists(
     registry_root: &Path,
     filelists: &FileListsRef
-) -> Option<FileListsLocation> {
+) -> Option<PublishedFile> {
     let location = if let Some(url) = &filelists.url {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return None;
@@ -332,11 +349,41 @@ pub fn locate_file_lists(
             fs::canonicalize(registry_root).unwrap_or(registry_root.into());
         root.join(rel).to_string_lossy().into_owned()
     };
-    Some(FileListsLocation {
+    Some(PublishedFile {
         location,
         sha512: filelists.sha512.to_ascii_lowercase(),
         size: filelists.size
     })
+}
+
+/// The older builds the index `previous` of `platform` lists.
+///
+/// # Errors
+///
+/// Returns an error if it names a list that cannot be fetched or read, or
+/// does not match: what it knows cannot always be found again.
+fn previous_versions(
+    registry_root: &Path,
+    platform: &str,
+    previous: Option<&PublishedIndex>,
+    retries: &Retries
+) -> Result<versions::Before> {
+    let Some(location) = previous
+        .and_then(|p| p.header.versions.as_ref())
+        .and_then(|list| locate_file_lists(registry_root, list))
+    else {
+        return Ok(versions::Before::Unknown);
+    };
+    let list = location
+        .fetch_with(zoi_install::versions::VERSIONS.max, retries)
+        .and_then(|bytes| zoi_install::versions::decode(&bytes))
+        .with_context(|| {
+            format!(
+                "could not load the list of older versions of the {platform} \
+                 index; try again later, or make it anew with --refresh-all"
+            )
+        })?;
+    Ok(versions::Before::Listed(list.packages))
 }
 
 /// The file lists the index `previous` of `platform` names, by recipe path;
@@ -361,7 +408,8 @@ fn previous_file_lists(
     else {
         return Ok(HashMap::new());
     };
-    let lists = fetch_verified_with(&location, MAX_FILELISTS_BYTES, retries)
+    let lists = location
+        .fetch_with(FILELISTS.max, retries)
         .and_then(|bytes| decode_file_lists(&bytes))
         .with_context(|| {
             format!(
@@ -375,218 +423,6 @@ fn previous_file_lists(
         .into_iter()
         .map(|e| (e.path.clone(), e))
         .collect())
-}
-
-/// Reads the file at `location` (a URL or a local path, see
-/// [`locate_file_lists`]), at most `max` bytes, checking its size and
-/// SHA-512 against what the registry tree gives. Used for every file a
-/// registry publishes outside its tree and names from it: file lists, the
-/// `AppStream` catalog and its icons.
-///
-/// # Errors
-///
-/// Returns an error if it cannot be fetched or read, or does not match.
-pub(crate) fn fetch_verified(
-    location: &FileListsLocation,
-    max: u64
-) -> Result<Vec<u8>> {
-    fetch_verified_with(location, max, &Retries::new(Policy::ONCE))
-}
-
-/// [`fetch_verified`], asking the server again as `retries` allows.
-///
-/// # Errors
-///
-/// Returns an error if it cannot be fetched or read, or does not match.
-fn fetch_verified_with(
-    location: &FileListsLocation,
-    max: u64,
-    retries: &Retries
-) -> Result<Vec<u8>> {
-    if location.size > max {
-        return Err(anyhow!(
-            "{} is {} bytes, more than the {max} accepted",
-            location.location,
-            location.size
-        ));
-    }
-    let limit = location.size;
-    let bytes = if is_remote(location) {
-        if offline::is_offline() {
-            return Err(anyhow!("Zoi is offline"));
-        }
-        // Errors name the server, not the whole URL: the URL is long and
-        // says nothing the user can act on.
-        let host = reqwest::Url::parse(&location.location)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
-            .unwrap_or_else(|| location.location.clone());
-        let client = core_utils::get_http_client()?;
-        retries.run(|| {
-            let response =
-                client.get(&location.location).send().map_err(|e| {
-                    let error =
-                        anyhow!("could not reach {host}: {}", root_cause(&e));
-                    Failure::silent(&e, error)
-                })?;
-            if !response.status().is_success() {
-                let error = anyhow!("{host} answered {}", response.status());
-                return Err(Failure::status(&response, error));
-            }
-            let mut bytes = Vec::new();
-            response
-                .take(limit + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| Failure::Silent {
-                    timed_out: e.kind() == std::io::ErrorKind::TimedOut,
-                    error: e.into()
-                })?;
-            Ok(bytes)
-        })?
-    } else {
-        let mut bytes = Vec::new();
-        fs::File::open(&location.location)?
-            .take(limit + 1)
-            .read_to_end(&mut bytes)?;
-        bytes
-    };
-    let digest = format!("sha512-{}", location.sha512);
-    if u64::try_from(bytes.len()).ok() != Some(location.size)
-        || !zoi_core::hash::bytes_match_digest(&bytes, &digest)
-    {
-        return Err(anyhow!(
-            "{} does not match the digest the registry gives",
-            location.location
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Whether `location` is fetched over HTTP(S) rather than read from disk.
-fn is_remote(location: &FileListsLocation) -> bool {
-    location.location.starts_with("http://")
-        || location.location.starts_with("https://")
-}
-
-/// The innermost cause of `error`: for a failed request, what actually went
-/// wrong (`Connection refused`, a DNS failure), without the URL the
-/// outermost error repeats.
-fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut cause = error;
-    while let Some(next) = cause.source() {
-        cause = next;
-    }
-    cause.to_string()
-}
-
-/// Zoi's cache directory for the file lists of registry `handle`:
-/// `<cache>/filelists/<handle>`, or a digest of the handle when it is not a
-/// plain name.
-fn file_lists_cache_dir(handle: &str) -> Option<PathBuf> {
-    let plain = !handle.is_empty()
-        && !handle.starts_with('.')
-        && handle
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    let name = if plain {
-        handle.to_string()
-    } else {
-        let digest = zoi_core::hash::bytes_digest(handle.as_bytes());
-        let hex = digest.trim_start_matches("sha512-");
-        hex.get(..32).unwrap_or(hex).to_string()
-    };
-    let root = zoi_core::cache::get_cache_root().ok()?;
-    Some(root.join("filelists").join(name))
-}
-
-/// The cached file of the file lists at `location`, named by their SHA-512.
-fn cached_file_lists_path(
-    handle: &str,
-    location: &FileListsLocation
-) -> Option<PathBuf> {
-    // The digest names the file: it must be one, not a path.
-    if location.sha512.is_empty()
-        || !location.sha512.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(
-        file_lists_cache_dir(handle)?
-            .join(format!("{}.files.json.zst", location.sha512))
-    )
-}
-
-/// The file lists at `location` from Zoi's cache, when they were fetched
-/// before and still match their size and digest. A cached file that does
-/// not match is removed.
-fn read_cached_file_lists(
-    handle: &str,
-    location: &FileListsLocation
-) -> Option<Vec<u8>> {
-    let path = cached_file_lists_path(handle, location)?;
-    let bytes = fs::read(&path).ok()?;
-    let digest = format!("sha512-{}", location.sha512);
-    if u64::try_from(bytes.len()).ok() == Some(location.size)
-        && zoi_core::hash::bytes_match_digest(&bytes, &digest)
-    {
-        return Some(bytes);
-    }
-    let _ = fs::remove_file(&path);
-    None
-}
-
-/// Keeps the file lists fetched from `location` in Zoi's cache, removing
-/// the ones cached for registry `handle` before (other syncs' lists). A
-/// failure only means they are fetched again next time.
-fn write_cached_file_lists(
-    handle: &str,
-    location: &FileListsLocation,
-    bytes: &[u8]
-) {
-    let Some(path) = cached_file_lists_path(handle, location) else {
-        return;
-    };
-    let Some(dir) = path.parent() else {
-        return;
-    };
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.path() != path {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-    let _ = zoi_core::atomic::write(&path, bytes, 0o644);
-}
-
-/// The file lists at `location` for registry `handle`: from Zoi's cache
-/// when they were fetched before, else read (fetched and cached when they
-/// are published at a URL). Offline, only the cache is used.
-///
-/// # Errors
-///
-/// Returns an error if they are neither cached nor can be fetched, or do
-/// not match their digest.
-fn file_lists_bytes(
-    handle: &str,
-    location: &FileListsLocation
-) -> Result<Vec<u8>> {
-    if !is_remote(location) {
-        return fetch_verified(location, MAX_FILELISTS_BYTES);
-    }
-    if let Some(bytes) = read_cached_file_lists(handle, location) {
-        return Ok(bytes);
-    }
-    if offline::is_offline() {
-        return Err(anyhow!("Zoi is offline and they are not cached"));
-    }
-    eprintln!(
-        "{} Fetching the file lists of registry '{handle}'...",
-        "::".bold().blue()
-    );
-    let bytes = fetch_verified(location, MAX_FILELISTS_BYTES)?;
-    write_cached_file_lists(handle, location, &bytes);
-    Ok(bytes)
 }
 
 /// Decompresses and parses a file-lists file.
@@ -644,12 +480,10 @@ pub fn record_file_lists(
 /// # Errors
 ///
 /// Returns an error if the database cannot be read.
-fn pending_file_lists(
-    conn: &db::Connection
-) -> Result<Option<FileListsLocation>> {
+fn pending_file_lists(conn: &db::Connection) -> Result<Option<PublishedFile>> {
     let Some(location) = db::get_meta(conn, FILELISTS_META_KEY)?
         .filter(|v| !v.is_empty())
-        .and_then(|v| serde_json::from_str::<FileListsLocation>(&v).ok())
+        .and_then(|v| serde_json::from_str::<PublishedFile>(&v).ok())
     else {
         return Ok(None);
     };
@@ -691,7 +525,7 @@ pub fn ensure_file_lists(handle: &str) -> Result<bool> {
     let Some(location) = pending_file_lists(&conn)? else {
         return Ok(false);
     };
-    let lists = decode_file_lists(&file_lists_bytes(handle, &location)?)?;
+    let lists = decode_file_lists(&FILELISTS.read(handle, &location)?)?;
     load_file_lists(conn, handle, &lists)?;
     let conn = db::open_connection(handle)?;
     db::set_meta(&conn, FILELISTS_LOADED_META_KEY, &location.sha512)?;
@@ -857,6 +691,11 @@ pub struct IndexOptions {
     /// Where to write the file lists when they are published at
     /// `filelists_url`.
     pub filelists_out: Option<PathBuf>,
+    /// Where the list of older builds will be published, like
+    /// `filelists_url`.
+    pub versions_url: Option<String>,
+    /// Where to write that list when it is published at `versions_url`.
+    pub versions_out: Option<PathBuf>,
     /// Recipes (paths relative to the registry root) whose archives are
     /// looked up again even when the index has them, as after a rebuild.
     pub refresh: Vec<String>,
@@ -880,7 +719,11 @@ pub struct PlatformReport {
     /// Recipes whose metadata depends on the host.
     pub host_dependent: usize,
     /// The file-lists file written, when there is one.
-    pub filelists: Option<PathBuf>
+    pub filelists: Option<PathBuf>,
+    /// The older builds the registry still keeps.
+    pub older_builds: usize,
+    /// The file with the list of them, when there are any.
+    pub versions: Option<PathBuf>
 }
 
 /// Makes (or brings up to date) the index of the registry at
@@ -892,8 +735,9 @@ pub struct PlatformReport {
 /// their hash, sizes and file list, is carried over without being evaluated
 /// or looked up again. Archives not published yet, or without one of these,
 /// are looked up on every run until they have them. Until then the entry of
-/// such a package has its last published build ([`IndexEntry::previous`]),
-/// which takes the recipe of that build from the registry's Git history.
+/// such a package has its last published build ([`IndexEntry::previous`]).
+/// All older builds that are still there are listed in a file of their own,
+/// with their recipes from the registry's Git history (see `versions.rs`).
 ///
 /// A lookup that fails is made again a few times. An archive one of whose
 /// lookups keeps failing is left out: clients look it up themselves, and so
@@ -995,11 +839,13 @@ pub(crate) fn generate_with(
         };
         let mut entries = Vec::new();
         let mut lists = Vec::new();
+        let mut changed = HashSet::new();
         for (entry, list, reused) in results {
             if reused {
                 report.reused += 1;
             } else {
                 report.looked_up += 1;
+                changed.insert(entry.path.clone());
             }
             if entry.host_keys.as_ref().is_none_or(|k| !k.is_empty()) {
                 report.host_dependent += 1;
@@ -1012,8 +858,49 @@ pub(crate) fn generate_with(
             lists.extend(list);
         }
 
+        let before = if opts.refresh_all {
+            versions::Before::Unknown
+        } else if offline {
+            // Nothing is added offline, so its list is not needed.
+            versions::Before::Listed(Vec::new())
+        } else {
+            previous_versions(
+                registry_root,
+                platform,
+                previous.as_ref(),
+                &retries
+            )?
+        };
+        let older = pool.install(|| {
+            versions::update(
+                &ctx,
+                previous.as_ref(),
+                before,
+                &mut entries,
+                &changed,
+                opts.refresh_all
+            )
+        });
+        report.older_builds = older.iter().map(|p| p.builds.len()).sum();
+
         let index_dir = registry_root.join(INDEX_DIR);
         fs::create_dir_all(&index_dir)?;
+        let versions = if offline {
+            previous.as_ref().and_then(|p| p.header.versions.clone())
+        } else if older.is_empty() {
+            None
+        } else {
+            let (reference, written) = write_published(
+                registry_root,
+                platform,
+                &versions::encode(platform, older)?,
+                zoi_install::versions::VERSIONS,
+                opts.versions_url.as_deref(),
+                opts.versions_out.as_deref()
+            )?;
+            report.versions = Some(written);
+            Some(reference)
+        };
         let filelists = if offline {
             // No list is new, and each names the version it is for.
             previous.and_then(|p| p.header.filelists)
@@ -1029,7 +916,8 @@ pub(crate) fn generate_with(
             format: INDEX_FORMAT,
             platform: platform.clone(),
             generator: Some(format!("zoi {}", own_version())),
-            filelists
+            filelists,
+            versions
         };
         zoi_core::atomic::write(
             &registry_root.join(index_rel_path(platform)),
@@ -1050,9 +938,7 @@ pub(crate) fn generate_with(
     Ok(reports)
 }
 
-/// Writes the file lists of `platform`: in the tree, or to
-/// `opts.filelists_out` named after their digest when they are published at
-/// `opts.filelists_url`. Returns their reference and the file written.
+/// Writes the file lists of `platform` (see [`write_published`]).
 fn write_file_lists(
     registry_root: &Path,
     platform: &str,
@@ -1064,29 +950,46 @@ fn write_file_lists(
         platform: platform.to_string(),
         packages
     };
-    let json = serde_json::to_vec(&lists)?;
-    let bytes =
-        zstd::stream::encode_all(json.as_slice(), FILELISTS_ZSTD_LEVEL)?;
+    write_published(
+        registry_root,
+        platform,
+        &serde_json::to_vec(&lists)?,
+        FILELISTS,
+        opts.filelists_url.as_deref(),
+        opts.filelists_out.as_deref()
+    )
+}
+
+/// Writes `json`, a file of `kind` about `platform`, compressed: in the
+/// tree, or to `out` named after its digest when it is published at `url`
+/// (see [`IndexOptions::filelists_url`]). Returns its reference and the file
+/// written.
+fn write_published(
+    registry_root: &Path,
+    platform: &str,
+    json: &[u8],
+    kind: Kind,
+    url: Option<&str>,
+    out: Option<&Path>
+) -> Result<(FileListsRef, PathBuf)> {
+    let bytes = zstd::stream::encode_all(json, ZSTD_LEVEL)?;
     let digest = zoi_core::hash::bytes_digest(&bytes);
     let sha512 = digest.trim_start_matches("sha512-").to_string();
     let size = u64::try_from(bytes.len())?;
-    if let Some(template) = &opts.filelists_url {
+    let in_tree = format!("{INDEX_DIR}/{platform}{}", kind.suffix);
+    if let Some(template) = url {
         let short = sha512.get(..16).unwrap_or(&sha512);
-        let name = format!("{platform}-{short}.files.json.zst");
-        let out_dir = opts
-            .filelists_out
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("."));
-        fs::create_dir_all(&out_dir)?;
+        let name = format!("{platform}-{short}{}", kind.suffix);
+        let out_dir = out.unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(out_dir)?;
         let written = out_dir.join(&name);
         zoi_core::atomic::write(&written, &bytes, 0o644)?;
         let url = template
             .replace("{file}", &name)
             .replace("{platform}", platform)
             .replace("{digest}", short);
-        // Lists published elsewhere do not stay in the tree.
-        let _ =
-            fs::remove_file(registry_root.join(in_tree_file_lists(platform)));
+        // What is published elsewhere does not stay in the tree.
+        let _ = fs::remove_file(registry_root.join(in_tree));
         return Ok((
             FileListsRef {
                 url: Some(url),
@@ -1097,23 +1000,17 @@ fn write_file_lists(
             written
         ));
     }
-    let rel = in_tree_file_lists(platform);
-    let written = registry_root.join(&rel);
+    let written = registry_root.join(&in_tree);
     zoi_core::atomic::write(&written, &bytes, 0o644)?;
     Ok((
         FileListsRef {
             url: None,
-            path: Some(rel),
+            path: Some(in_tree),
             sha512,
             size
         },
         written
     ))
-}
-
-/// The file lists of `platform` in the tree, relative to its root.
-fn in_tree_file_lists(platform: &str) -> String {
-    format!("{INDEX_DIR}/{platform}.files.json.zst")
 }
 
 /// The full version of `pkg` (`[epoch_]version-revision`).
@@ -1135,7 +1032,7 @@ pub(crate) fn archive_keys(pkg: &types::Package) -> Vec<String> {
 }
 
 /// Whether `pkg` is built for `platform` at all.
-fn builds_for(pkg: &types::Package, platform: &str) -> bool {
+pub(crate) fn builds_for(pkg: &types::Package, platform: &str) -> bool {
     pkg.platforms.as_ref().is_none_or(|platforms| {
         platforms.is_empty()
             || core_utils::is_platform_compatible(platform, platforms)
@@ -1144,7 +1041,7 @@ fn builds_for(pkg: &types::Package, platform: &str) -> bool {
 
 /// Whether the registry publishes files about its archives, but there is no
 /// client to look them up with (Zoi is offline).
-fn cannot_look_up(ctx: &IndexContext) -> bool {
+pub(crate) fn cannot_look_up(ctx: &IndexContext) -> bool {
     ctx.client.is_none() && crate::publishes_archive_info(ctx)
 }
 
@@ -1232,7 +1129,8 @@ fn index_entry(
                 name: info.name,
                 hash: info.hash,
                 size: info.sizes,
-                deps: info.deps
+                deps: info.deps,
+                deltas: None
             })
         );
     }
@@ -1251,7 +1149,7 @@ fn index_entry(
         ),
         files
     });
-    let mut entry = IndexEntry {
+    let entry = IndexEntry {
         path: rel,
         recipe,
         host_keys,
@@ -1259,125 +1157,14 @@ fn index_entry(
         archives,
         previous: None
     };
-    if built && let Some((before, _)) = before {
-        entry.previous = previous_build(ctx, &entry, before);
-    }
     Some((entry, lists, false))
 }
 
 /// Whether every archive of `entry` is published.
-fn is_published(entry: &IndexEntry) -> bool {
+pub(crate) fn is_published(entry: &IndexEntry) -> bool {
     archive_keys(&entry.package)
         .iter()
         .all(|key| matches!(entry.archives.get(key), Some(Some(_))))
-}
-
-/// The last published build of the package of `entry`, whose entry in the
-/// index before was `before`. `None` when the newest build is published, when
-/// there is no older one, and when its recipe is not known any more.
-fn previous_build(
-    ctx: &IndexContext,
-    entry: &IndexEntry,
-    before: &IndexEntry
-) -> Option<PublishedBuild> {
-    if is_published(entry) {
-        return None;
-    }
-    let newest = full_version(&entry.package);
-    let is_older = |version: &str| {
-        zoi_core::version::is_newer(
-            zoi_core::version::FullVersion::parse(version),
-            zoi_core::version::FullVersion::parse(&newest)
-        )
-    };
-    let kept = before.previous.clone().filter(|b| is_older(&b.version));
-    // A complete build is better than the parts of a later one.
-    if before.recipe == entry.recipe
-        || (kept.is_some() && !is_published(before))
-    {
-        return kept;
-    }
-    let version = full_version(&before.package);
-    let archives: BTreeMap<String, ArchiveInfo> = before
-        .archives
-        .iter()
-        .filter_map(|(key, info)| Some((key.clone(), info.clone()?)))
-        .collect();
-    if archives.is_empty() || !is_older(&version) {
-        return kept;
-    }
-    let recipe = recipe_in_history(ctx, before, &version).or_else(|| {
-        eprintln!(
-            "{} The recipe of {} {version} cannot be read from the registry's \
-             Git history: that build is not offered until {newest} is \
-             published.",
-            "Warning:".yellow(),
-            before.path
-        );
-        None
-    });
-    recipe
-        .map(|recipe| PublishedBuild {
-            version,
-            recipe,
-            archives
-        })
-        .or(kept)
-}
-
-/// The text of the recipe `before` was made from, of the build `version`,
-/// from the registry's Git history. `None` when it is not there, or does not
-/// describe that build by itself: it may read files next to it that have
-/// changed since.
-fn recipe_in_history(
-    ctx: &IndexContext,
-    before: &IndexEntry,
-    version: &str
-) -> Option<String> {
-    let root = ctx.registry_path.canonicalize().ok()?;
-    let repo = git2::Repository::discover(&root).ok()?;
-    let workdir = repo.workdir()?.canonicalize().ok()?;
-    let path = root.strip_prefix(&workdir).ok()?.join(&before.path);
-    let mut walk = repo.revwalk().ok()?;
-    walk.push_head().ok()?;
-    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
-        .ok()?;
-    let mut last = None;
-    let text = walk.flatten().take(MAX_COMMITS).find_map(|commit| {
-        let blob = repo
-            .find_commit(commit)
-            .and_then(|commit| commit.tree())
-            .and_then(|tree| tree.get_path(&path))
-            .ok()?
-            .id();
-        // Most commits leave the recipe alone.
-        if last.replace(blob) == Some(blob) {
-            return None;
-        }
-        let blob = repo.find_blob(blob).ok()?;
-        zoi_core::hash::bytes_match_digest(blob.content(), &before.recipe)
-            .then(|| String::from_utf8(blob.content().to_vec()).ok())
-            .flatten()
-    })?;
-
-    let scratch = tempfile::Builder::new()
-        .prefix("zoi-index-")
-        .tempdir()
-        .ok()?;
-    let alone = scratch.path().join(Path::new(&before.path).file_name()?);
-    fs::write(&alone, &text).ok()?;
-    let (pkg, _) = zoi_lua::parser::parse_lua_package_traced(
-        alone.to_str()?,
-        ctx.platform,
-        None,
-        None,
-        true
-    )
-    .ok()?;
-    (pkg.name == before.package.name
-        && full_version(&pkg) == version
-        && archive_keys(&pkg) == archive_keys(&before.package))
-    .then_some(text)
 }
 
 #[cfg(test)]
@@ -1413,7 +1200,8 @@ mod tests {
             format: INDEX_FORMAT,
             platform: "linux-amd64".into(),
             generator: Some(format!("zoi {}", own_version())),
-            filelists: None
+            filelists: None,
+            versions: None
         };
         let mut archives = BTreeMap::new();
         archives.insert(
@@ -1422,7 +1210,8 @@ mod tests {
                 name: "a-1.0-1-linux-amd64.zpa".into(),
                 hash: Some("ab".repeat(64)),
                 size: Some((10, 20)),
-                deps: None
+                deps: None,
+                deltas: None
             })
         );
         let text = render_index(
