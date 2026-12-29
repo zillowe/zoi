@@ -2252,36 +2252,40 @@ fn an_update_renames_packages_and_what_needs_them() {
     }
 }
 
-/// `zoi update <old name>` and an old name in an installation do the same.
+/// `zoi update <old name>` and an old name in an installation do the same,
+/// and so does an update of everything at once.
 #[test]
 fn a_renamed_package_can_be_updated_by_either_name() {
-    for name in ["@core/alsa-utils", "@core/alsa-lib"] {
+    for name in [Some("@core/alsa-utils"), Some("@core/alsa-lib"), None] {
         let fixture = Fixture::new();
         fixture.publish_old_names();
         install("@core/alsa-utils");
         install("@core/app");
         fixture.publish_new_names();
 
-        let names = [name.to_string()];
-        cmd::update::run(
-            false, &names, true, false, false, false, false, false
-        )
-        .expect("update");
+        if let Some(name) = name {
+            let name = name.to_string();
+            let names = std::slice::from_ref(&name);
+            cmd::update::run(
+                false, names, true, false, false, false, false, false
+            )
+            .expect("update");
 
-        assert!(!ids(false).contains(&name.to_string()), "{name}");
-        assert_eq!(build_of("app").version, "1.0.0");
-        assert_eq!(read(SOUND).as_deref(), Some("2"));
-        assert!(owners(SOUND).contains(&"lib:libs".to_string()));
+            assert!(!ids(false).contains(&name), "{name}");
+            assert_eq!(build_of("app").version, "1.0.0");
+            assert_eq!(read(SOUND).as_deref(), Some("2"));
+            assert!(owners(SOUND).contains(&"lib:libs".to_string()));
+            // The old `app` needs all of what was `alsa-lib`.
+            assert!(ids(false).contains(&"@core/alsa/lib:main".to_string()));
+        }
         update_all();
+        // The new one needs its library only, and nobody asked for the rest.
         assert_eq!(
             ids(false),
-            [
-                "@core/alsa/lib:libs",
-                "@core/alsa/lib:main",
-                "@core/alsa/utils",
-                "@core/app"
-            ]
+            ["@core/alsa/lib:libs", "@core/alsa/utils", "@core/app"],
+            "{name:?}"
         );
+        assert!(unused().is_empty(), "{:?}", unused());
         assert_eq!(ids(true), ["@core/alsa/utils", "@core/app"]);
         update_again();
     }
