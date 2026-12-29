@@ -4,7 +4,7 @@
 schema = 1
 id = "parlex"
 name = "Parlex Linux"
-description = "A Linux system that always gets the newest software, with a way back if an update goes wrong."
+description = "The Declarative Transactional Linux Distro"
 website = "https://zillowe.qzz.io"
 logo = "parlex-light.svg"
 logo_dark = "parlex.svg"
