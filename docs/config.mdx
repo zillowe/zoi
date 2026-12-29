@@ -26,7 +26,7 @@ The files are loaded and merged in the following order of precedence (lower numb
    - **Path:** `./.zoi/pkgs/config.yaml` (relative to the current directory)
    - Anyone can put this file into a repository you clone, so it cannot change where packages come from or what is trusted. Zoi ignores these settings there, with a warning that names them: `default_registry`, `registry`, `added_registries`, `pkg_dirs`, `cache_mirrors`, `policy` and `remote_policy`. Its `git_repos` are added to yours only once you have [approved the project](/docs/zds/zoi/project-config#approving-a-project). Set them in your own configuration, or declare a project's registries in [`zoi.lua`](/docs/zds/zoi/project-config).
 
-When Zoi works on another root (`--root`, `zoi system distro build`), it reads these files inside that root. Since Zoi 1.42.1, `jobs` and `download_jobs` come from the machine Zoi runs on when the files in that root do not set them.
+When Zoi works on another root (`--root`, `zoi system distro build`), it reads these files inside that root. Since Zoi 1.43.0, `jobs` and `download_jobs` come from the machine Zoi runs on when the files in that root do not set them.
 
 A setting without a value (`jobs:`) counts as not set. Zoi stops with an error when the system's or your configuration is not valid, rather than running without its policy; a project's file that is not valid is ignored with a warning. [`zoi config check`](#checking-the-files) finds the mistakes.
 
