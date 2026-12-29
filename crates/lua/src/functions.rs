@@ -191,7 +191,14 @@ pub fn setup_lua_environment_with_mode(
         lua.set_app_data(api::http::NoNetwork);
     }
 
-    set_print(lua)?;
+    if mode == LuaEnvMode::Index {
+        // Nobody asked for these recipes, and what reads them may answer a
+        // program on the same output.
+        let silent = lua.create_function(|_, _: mlua::MultiValue| Ok(()))?;
+        lua.globals().set("print", silent)?;
+    } else {
+        set_print(lua)?;
+    }
 
     // Initialize the global PKG table for script use
     let pkg_table = if let Ok(table) = lua.globals().get::<mlua::Table>("PKG") {

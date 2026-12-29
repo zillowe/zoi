@@ -1,7 +1,10 @@
+use std::path::Path;
+
 use clap::Args;
 use zoi_common::Runnable;
 
 use crate::cli::InstallScope;
+use crate::pkg::install::local_archive::{LocalArchive, Trust};
 use crate::pkg::plugin::PluginManager;
 
 /// Arguments for the `install` command.
@@ -95,7 +98,22 @@ pub struct InstallArgs {
     /// Leave installed sub-packages of the same package at their build
     /// instead of updating them to the build being installed
     #[arg(long)]
-    pub keep_siblings: bool
+    pub keep_siblings: bool,
+
+    /// Install the one package archive (.zpa) given only if this is its
+    /// SHA-256 digest, as `zoi package info` tells it
+    #[arg(
+        long,
+        value_name = "DIGEST",
+        requires = "sources",
+        conflicts_with_all = &["save", "purl", "build", "frozen"]
+    )]
+    pub sha256: Option<String>,
+
+    /// Install the archive only if it is signed by a key that is trusted
+    /// here
+    #[arg(long, requires = "sha256")]
+    pub require_signature: bool
 }
 
 impl Runnable for InstallArgs {
@@ -121,8 +139,16 @@ impl InstallArgs {
         yes: bool,
         plugin_manager: Option<&PluginManager>
     ) -> anyhow::Result<()> {
+        // Holds the copy that is installed until that is done.
+        let (sources, _copy) = match &self.sha256 {
+            Some(sha256) => {
+                let (source, copy) = self.looked_at(sha256)?;
+                (vec![source], Some(copy))
+            }
+            None => (self.sources.clone(), None)
+        };
         super::run(
-            &self.sources,
+            &sources,
             self.repo.clone(),
             self.force,
             self.all_optional,
@@ -147,5 +173,32 @@ impl InstallArgs {
             None
         )
         .map(|_| ())
+    }
+
+    /// The source to install for the one archive given, which has to have the
+    /// digest `sha256`, and the copy of it that is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it is another file, or must not be installed.
+    fn looked_at(
+        &self,
+        sha256: &str
+    ) -> anyhow::Result<(String, LocalArchive)> {
+        let [source] = self.sources.as_slice() else {
+            anyhow::bail!("--sha256 is for one package archive (.zpa)");
+        };
+        let mut copy = LocalArchive::copy(Path::new(source), Some(sha256))?;
+        let about = copy.about()?;
+        if self.require_signature
+            && matches!(about.signature, Trust::Unproven { .. })
+        {
+            anyhow::bail!(
+                "the file {source} is not signed by a key that is trusted \
+                 here. Nothing was installed"
+            );
+        }
+        let source = copy.named(&about)?;
+        Ok((source, copy))
     }
 }

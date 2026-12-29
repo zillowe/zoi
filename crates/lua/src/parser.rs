@@ -240,6 +240,31 @@ pub fn parse_lua_package_for_index(file_path: &str) -> Result<types::Package> {
         .map(|(package, _)| package)
 }
 
+/// Parses the recipe at `file_path`, of an archive nobody agreed to install
+/// yet, for this platform and as the version `version_override`: without a
+/// network, commands or writing, and without keeping anything of it.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or evaluated.
+pub fn parse_lua_package_sealed(
+    file_path: &str,
+    version_override: Option<&str>
+) -> Result<types::Package> {
+    let platform = utils::get_platform()?;
+    let lua_code = fs::read_to_string(file_path)?;
+    evaluate_lua_package(
+        functions::LuaEnvMode::Index,
+        file_path,
+        &lua_code,
+        &platform,
+        version_override,
+        None,
+        true
+    )
+    .map(|(package, _)| package)
+}
+
 /// Evaluates the recipe at `file_path` for `platform` without network access
 /// (never reusing a kept evaluation) and returns the package with what the
 /// evaluation read from the host ([`EvalTrace::host_keys`] tells whether the

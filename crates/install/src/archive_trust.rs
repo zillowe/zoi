@@ -26,6 +26,10 @@ pub use zoi_package::build::{
     LEGACY_PKG_LUA_HASH_KEY, PACKAGE_IDENTITY_KEY, PKG_LUA_HASH_KEY
 };
 
+/// The most bytes that are read of one trust-relevant entry: a small archive
+/// can unpack to far more than fits in memory.
+const LARGEST_ENTRY: u64 = 256 * 1024 * 1024;
+
 /// The kind of a trust-relevant archive entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustEntryKind {
@@ -215,6 +219,12 @@ pub fn scan_archive(archive_path: &Path) -> Result<ArchiveTrustEntries> {
         };
         let is_file = entry.header().entry_type().is_file();
         let data = if top_level.is_some() && is_file {
+            if entry.size() > LARGEST_ENTRY {
+                return Err(anyhow!(
+                    "'{}' in the archive is too large",
+                    path.display()
+                ));
+            }
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)?;
             Some(buf)

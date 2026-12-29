@@ -1313,7 +1313,7 @@ fn requires_identity(registry_handle: &str) -> Result<bool> {
 /// The keys a configured registry's archives must be signed by: its
 /// `authorities` and its `signing_keys` (pinned from its `repo.yaml`).
 /// `None` when it has neither.
-fn registry_authorities(
+pub(crate) fn registry_authorities(
     config: &types::Config,
     registry_handle: &str
 ) -> Option<Vec<String>> {
@@ -1574,6 +1574,14 @@ fn prepare(
                     None => (PathBuf::new(), "meta".to_string(), false)
                 }
             } else {
+                crate::local_archive::check_platform(
+                    pkg,
+                    crate::local_archive::named_platform(archive_path)
+                        .as_deref()
+                )
+                .map_err(|e| {
+                    anyhow!("Refusing to install '{}': {e}", pkg.name)
+                })?;
                 if !enforcement_enabled {
                     signature_verified = check_local_archive_signature(
                         node,

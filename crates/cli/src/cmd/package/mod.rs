@@ -16,6 +16,8 @@ pub mod bundle;
 pub mod delta;
 /// Doctor command module.
 pub mod doctor;
+/// Info command module.
+pub mod info;
 /// Init-LSP command module.
 pub mod init_lsp;
 /// Inspect command module.
@@ -72,6 +74,9 @@ enum Commands {
     Doctor(doctor::DoctorCommand),
     /// Initialize LSP support for .pkg.lua files
     InitLsp(init_lsp::InitLspCommand),
+    /// Say what a package archive is and who signed it, without installing
+    /// anything
+    Info(info::InfoCommand),
     /// Inspect a package definition and output metadata
     Inspect(inspect::InspectCommand),
     /// Migrate external manifests into Zoi package definitions
@@ -95,6 +100,7 @@ pub fn run(args: PackageCommand) -> Result<()> {
         Commands::Verify(cmd) => verify::run(&cmd),
         Commands::Doctor(cmd) => doctor::run(&cmd),
         Commands::InitLsp(cmd) => init_lsp::run(&cmd),
+        Commands::Info(cmd) => info::run(&cmd),
         Commands::Inspect(cmd) => inspect::run(cmd),
         Commands::Migrate(cmd) => crate::cmd::migrate::run(cmd)
     }

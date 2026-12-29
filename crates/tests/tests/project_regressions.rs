@@ -132,7 +132,9 @@ fn project_install(dry_run: bool) -> cmd::install::args::InstallArgs {
         retry: 3,
         verbose: false,
         purl: false,
-        keep_siblings: false
+        keep_siblings: false,
+        sha256: None,
+        require_signature: false
     }
 }
 

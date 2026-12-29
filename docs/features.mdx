@@ -158,6 +158,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi package abi-diff`: Report libraries a new build no longer provides, or that lost symbol versions, compared with the previous build.
   - `zoi package install`: Install a package from a local archive for testing.
   - `zoi package doctor`: Lint and validate `.pkg.lua` definitions before testing/building.
+  - `zoi package info`: Say what a `.zpa` file is and who signed it before it is installed (supports JSON).
   - `zoi package inspect`: Parse a package definition and output resolved metadata (supports JSON).
   - `zoi package verify`: Verify integrity. With no arguments it checks every installed package's files against the digests recorded at install time; with `verify archive --file <PATH>` it checks a `.zpa` against its internal pooled manifest.
   - `zoi package delta`: Generate a `.zdelta` patch between an older and a newer `.zpa`, transferring only changed content as bsdiff patches.
@@ -591,7 +592,7 @@ Notes:
 
 Installs one or more packages. For split packages, you can specify a sub-package using the `package:sub-package` syntax. If you specify a base package, Zoi installs every sub-package its `main_subs` lists. Asking for a sub-package the package does not have is an error that names the ones it has.
 
-A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-package. A package installed from a local archive or recipe is recorded as installed directly, like one from a registry.
+A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-package. Since Zoi 1.43.0 an archive that its name or its `platforms` say is for another platform is refused. A package installed from a local archive or recipe is recorded as installed directly, like one from a registry.
 
 `name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache (as `zoi downgrade` offers it), and is an error otherwise. A version the registry does not offer is reported as such.
 
@@ -650,6 +651,8 @@ Zoi asks before it installs. Without a terminal to ask on (a CI job, cron, a Doc
 - `--deps-only`: Install only the dependencies of the given packages, not the packages themselves.
 - `--build-deps-only`: Install only the build dependencies declared by the given packages. Works for any source type (local `.pkg.lua`, registry package, URL, or git).
 - `--keep-siblings`: Leave installed sub-packages of the same package at their build. By default, installing a sub-package (`zoi install zoi:installer`) first updates the package's installed sub-packages that are at an older build (`zoi:main`) to the build being installed, so a package's sub-packages come from the same build (see [Split Packages](/docs/zds/zoi/creating-packages#6-split-packages)). Use it when the sub-package you install does not need the others updated.
+- `--sha256 <DIGEST>`: Install the one `.zpa` file given only if this is its SHA-256 digest, as `zoi package info` tells it (since Zoi 1.43.0). Zoi copies the file into a directory of its own first, checks that copy and installs it, so a file that is changed or replaced meanwhile is never installed. Cannot be combined with `--save`, `--purl`, `--build` or `--frozen`.
+- `--require-signature`: With `--sha256`: install the file only if it is signed by a key that is trusted here, as `zoi package info` tells it (since Zoi 1.43.0).
 - `--type <TYPE>`: The type of package to build if building from source. Specifying a type other than `pre-compiled` or `pre-built` will force a local build.
 - `--build` (alias: `-b`): Force building from source even if a pre-compiled archive is available in the registry.
 - `--frozen`: Install exactly what is pinned in `zoi.lock` (project scope only, lockfile must already exist, no lockfile updates are allowed, and recorded sub-package/dependency selections are preserved). Fails when `zoi.lua` changed since `zoi.lock` was written. A package installed at another version is replaced with the locked one. Afterwards every locked package must be installed at its locked version.
@@ -781,6 +784,9 @@ Build, create, and manage Zoi packages.
   - `--strict`: Fail on warnings too.
   - `--json`: Output the findings as JSON.
 - `abi-diff <old_archive> <new_archive>`: Compare the shared libraries of two builds of a package and report each library the new build no longer provides, or that lost symbol versions or symbols (which would stop programs linked against the old build from starting). Exits with status 2 when there is any, 0 otherwise. Copies of C++ inline functions and templates that are gone, as LTO removes them, are mentioned but do not count since Zoi 1.41.0: programs have their own.
+- `info <archive>`: Say what a `.zpa` file is and who signed it, before it is installed (since Zoi 1.43.0). Nothing of it is run or installed: its definition is read without a network. A file that must not be installed is an error that says why: it is damaged, its signature does not verify, it is for another platform, or the [signature policy](/docs/zds/zoi/config) does not allow it.
+  - `--json`: Output as JSON: `name`, `repo`, `sub_package`, `version` (the full version), `description`, `scopes` (empty: any), `platform` (if the file name has one), `size`, `installed_size`, `sha256`, `runs_commands` (hooks or a service), `signature` and `installed`, the installed copies with their `scope`, `registry`, `repo`, `version` and what the file is to them in `file_is` (`newer`, `older`, `same`).
+  - `signature.state` is `signed` when one of the keys (`authorities` or `signing_keys`) of the registry in `signature.registry` signed the file; without a registry, only the signature policy names the key. It is `unproven` when nothing proves who made the file, with `signature.reason`: `unsigned`, `unknown-key` (the key is not in the keyring), `other-key` (it is, but no registry is signed with it) or `partly-signed` (an older version of Zoi built it, and the signature does not cover its definition or its name).
 - `inspect <package_file>`: Parse a package definition and output its fully resolved metadata.
   - `--json`: Output as pretty-printed JSON (ideal for CI/CD and automation).
   - `--platform <PLATFORM>`: Resolve metadata for a specific platform.

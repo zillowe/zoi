@@ -24,6 +24,8 @@ pub mod file_conflicts;
 pub mod installer;
 /// What an install changes, to undo it if it does not finish.
 pub mod journal;
+/// Package archives handed over as files.
+pub mod local_archive;
 /// Module for managing lockfiles.
 pub mod lockfile;
 /// Module for package manifests.

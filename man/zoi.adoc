@@ -179,6 +179,12 @@ one that zoi.lua or zoi.lock asks for, a warning names both versions.
   their build. By default, installing a sub-package first updates the
   package's sub-packages installed at an older build to the build being
   installed.
+*--sha256*=_DIGEST_:: Install the one `.zpa` file given only if this is its
+  SHA-256 digest, as *zoi package info* tells it. Zoi installs a copy of its
+  own, so a file that is changed meanwhile is never installed (since Zoi
+  1.43.0).
+*--require-signature*:: With *--sha256*: install the file only if it is signed
+  by a key that is trusted here (since Zoi 1.43.0).
 *--type*=_TYPE_:: Build type when building from source.
 *--dry-run*:: Show what would be done without changing anything.
 *-b*, *--build*:: Force building from source.
@@ -882,6 +888,12 @@ _PACKAGES_... (default: all), *--scope*=_user|system_, *--json*. For
   Initialize Lua language-server support (`.luarc.json` plus type
   definitions) for authoring `.pkg.lua` files. Defaults to the current
   directory.
+
+*info* _FILE_ [*--json*]::
+  Say what a `.zpa` file is and who signed it, without running or installing
+  anything of it (since Zoi 1.43.0). A file that must not be installed is an
+  error that says why: it is damaged, its signature does not verify, it is for
+  another platform, or the signature policy does not allow it.
 
 *inspect* _FILE_ [_OPTIONS_]::
   Inspect a package definition and its output metadata.

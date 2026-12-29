@@ -1205,6 +1205,12 @@ zoi package verify archive --file /path/to/your-package-1.0.0-linux-amd64.zpa
 
 This checks that every pool entry hashes correctly and the manifest is internally consistent.
 
+`zoi package info` (since Zoi 1.43.0) shows what somebody sees who is given the file: what it says of itself, and who signed it as far as this computer knows.
+
+```sh
+zoi package info /path/to/your-package-1.0.0-linux-amd64.zpa
+```
+
 Then install the built archive to ensure it works for end-users.
 
 ```sh
