@@ -2,11 +2,11 @@
 Description=ZoiOS Privileged System Daemon
 Documentation=man:zoid(8)
 
-# The daemon itself needs no network at startup, but PackageKit clients expect
-# the bus to be up before they call it, and `zoi sync` from a transaction needs
-# the network. Ordering only costs a few milliseconds of boot.
-After=dbus.service network-online.target
-Wants=network-online.target
+# Not ordered after network-online.target: the daemon needs no network to
+# start, and what does (`zoi sync` in a transaction) reports a missing one
+# itself. Waiting for it delayed the end of the boot, and with it Bootvine's
+# hand-over to the login, by two minutes on a computer without a network.
+After=dbus.service
 
 # Restart limits belong to [Unit]; in [Service] systemd ignores them. They must
 # allow more than the default five restarts in ten seconds, or a persistent
