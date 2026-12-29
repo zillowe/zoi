@@ -1633,17 +1633,52 @@ fn print_livepatch_status(status: &zoi_system::livepatch::Status) {
 }
 
 /// `zoi system boot confirm`: ends a new kernel's trial with Limine, or with
-/// BIOS the time its hidden menu is shown for it.
+/// BIOS the time its hidden menu is shown for it, and deletes the previous
+/// initramfs once a new one has started.
 ///
 /// # Errors
 ///
 /// Returns an error if there is neither, or the default entry or the menu
 /// cannot be changed.
 fn confirm_boot(root: &std::path::Path) -> Result<()> {
+    use zoi_system::kernel::{NewInitramfs, confirm_new_initramfs};
     use zoi_system::limine::{LoaderVariables, Trial, confirm, running_kernel};
 
     let running = running_kernel()
         .ok_or_else(|| anyhow!("cannot tell which kernel is running"))?;
+    let read = |file: &str| std::fs::read_to_string(file).unwrap_or_default();
+    let (initramfs, notes) = confirm_new_initramfs(
+        root,
+        &running,
+        &read("/proc/cmdline"),
+        read("/proc/sys/kernel/random/boot_id").trim()
+    )?;
+    match &initramfs {
+        NewInitramfs::None => {}
+        NewInitramfs::Waiting => println!(
+            "The previous initramfs is kept until the new one has started."
+        ),
+        NewInitramfs::PreviousStarted(version) => {
+            eprintln!(
+                "{} the system started with the previous initramfs of \
+                 {version}. If the new one does not start, fix what it is \
+                 made from (a driver, dracut's settings) and run 'sudo zoi \
+                 system boot regenerate'. Both stay in the boot menu until a \
+                 new one has started.",
+                "Warning:".yellow()
+            );
+            // It says nothing about a kernel that was to be tried, either.
+            return Ok(());
+        }
+        NewInitramfs::Works(version) => println!(
+            "{} the new initramfs started: the previous one of {version} is \
+             deleted.",
+            "Success:".green()
+        )
+    }
+    for note in notes {
+        eprintln!("{} {note}", "Warning:".yellow());
+    }
     if zoi_system::limine::menu_shown_for(root).is_some() {
         let (trial, notes) =
             zoi_system::kernel::confirm_shown_menu(root, &running)?;
@@ -1666,9 +1701,14 @@ fn confirm_boot(root: &std::path::Path) -> Result<()> {
         }
         return Ok(());
     }
-    let variables = LoaderVariables::of_this_machine().ok_or_else(|| {
-        anyhow!("only machines started with UEFI try a new kernel")
-    })?;
+    let Some(variables) = LoaderVariables::of_this_machine() else {
+        if initramfs != NewInitramfs::None {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "only machines started with UEFI try a new kernel"
+        ));
+    };
     match confirm(root, &variables, &running)? {
         Trial::None => println!("No kernel is on trial."),
         Trial::Booted(version) => println!(

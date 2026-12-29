@@ -2229,6 +2229,41 @@ impl Limine {
         Ok(block)
     }
 
+    /// `entries` with the kernel whose initramfs was replaced also listed with
+    /// the previous one ([`crate::kernel::previous_initramfs`]), right after
+    /// its own entry. While that still starts the copy, it is the one.
+    fn with_previous_initramfs(&self, entries: &[BootEntry]) -> Vec<BootEntry> {
+        let mut entries = entries.to_vec();
+        let Some(kept) = crate::kernel::previous_initramfs(&self.root) else {
+            return entries;
+        };
+        let Some((at, entry)) = entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.version == kept.version)
+        else {
+            return entries;
+        };
+        let previous = BootEntry {
+            version: kept.version,
+            kernel: kept.image,
+            initrd: kept.initrd,
+            cmdline: format!(
+                "{} {}",
+                entry.cmdline.trim(),
+                crate::kernel::PREVIOUS_OPTION
+            ),
+            label: Some(format!("{} (previous initramfs)", self.title(entry)))
+        };
+        if entry.initrd == previous.initrd {
+            entries.remove(at);
+            entries.insert(at, previous);
+        } else {
+            entries.insert(at + 1, previous);
+        }
+        entries
+    }
+
     /// Adds `systems` (a title and an EFI loader on the ESP each) after
     /// everything else in the menu, in place of those listed before.
     ///
@@ -2534,7 +2569,9 @@ impl BootloaderManager for Limine {
             .map(|e| e.version)
             .collect();
         let mut config = self.read_config()?;
-        config.kernels = Some(self.kernel_block(&newest_first)?);
+        config.kernels = Some(
+            self.kernel_block(&self.with_previous_initramfs(&newest_first))?
+        );
         self.write_parts(&config)?;
         if let Err(e) =
             self.try_new_kernel(&before, &config.preamble, &newest_first)

@@ -207,7 +207,7 @@ Works on the boot entries of the running system (or of `--root`).
 
 - **`zoi system boot regenerate`**: runs the kernel pipeline again (module index, [DKMS modules](#modules-built-with-dkms), initramfs, one boot entry per kernel, signatures) for every installed kernel, with the bootloader `system.lua` configures. It builds every initramfs and unified kernel image again, also those that are up to date. Use it after a transaction whose boot step failed (see [When the boot step fails](#updates)). Needs root.
 - **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`; with GRUB and systemd-boot also a snapshot, `zoios-snapshot-3`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`, and with Limine on UEFI (since Zoi 1.40.0) it sets the EFI variable `LoaderEntryOneShot`. Limine on BIOS has no one-shot entry.
-- **`zoi system boot confirm`**: makes the running kernel the default if it was on trial with Limine (see [Bootloaders and Kernels](#bootloaders-and-kernels)). On BIOS it hides the menu again that is shown for a changed kernel (since Zoi 1.43.0). `zoi-limine-boot-success.service` runs it at boot; since Zoi 1.40.0.
+- **`zoi system boot confirm`**: makes the running kernel the default if it was on trial with Limine (see [Bootloaders and Kernels](#bootloaders-and-kernels)). On BIOS it hides the menu again that is shown for a changed kernel, and it deletes the previous initramfs once a new one has started (since Zoi 1.43.0). `zoi-limine-boot-success.service` runs it at boot; since Zoi 1.40.0.
 
 ```sh
 sudo zoi system boot regenerate
@@ -997,6 +997,22 @@ started: `limine.conf` gets `timeout: 5` and `quiet: no`, and `zoi system boot
 confirm` hides the menu again once the system reached its default target. A menu
 you show yourself keeps its timeout, and `tries = 0`, a `default_entry` or a
 `remember_last_entry` turn this off too, as does a signed boot chain.
+
+**A new initramfs has a way back.** With Limine (since Zoi 1.43.0), when the
+initramfs of an installed kernel is generated again (a driver built with DKMS,
+an update of dracut, `zoi system boot regenerate`), Zoi first copies that kernel
+with its present initramfs to `/boot/zoi-retained/<version>/` and lists it as
+`<system> <version> (previous initramfs)`, right after the kernel itself. This
+also works with a single kernel, signed or not, and whatever `kernel_retention`
+is. One previous initramfs is kept: the running kernel's when that one gets a
+new one. When the system has started with a new initramfs and reached its default
+target, `zoi system boot confirm` deletes the copy and its entry. Started with
+the previous one (`zoi.initramfs=previous` on the kernel's command line), it
+stays. If `/boot` does not have the room for the copy and the new initramfs, Zoi
+says so and generates the new one all the same, without a way back but the other
+kernels in the menu; with a signed boot chain it leaves the boot files as they
+are instead, as the menu could stop working. `sudo zoi system kernel prune
+<version>` deletes the copy at once.
 
 **A hidden menu.** `bootloader({ menu = "hidden" })` (the installer's desktop
 profiles) hides the menu: systemd-boot gets `timeout menu-hidden` (a key held or

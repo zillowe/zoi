@@ -1158,7 +1158,8 @@ btrfs), systemd-boot *bootctl set-oneshot*, Limine on UEFI the EFI
 variable *LoaderEntryOneShot*. Both accept *--root* (*once*: GRUB only).
 *boot confirm*:: Make the running kernel the default if it was on trial
 with Limine, which tries a new kernel once, or, on BIOS, hide the menu again
-that is shown until a changed kernel has started; run at boot by
+that is shown until a changed kernel has started. Also deletes the previous
+initramfs, which Limine's menu lists until a new one has started; run at boot by
 *zoi-limine-boot-success.service*.
 *kernel list*:: List the kernels in /boot with their size: installed, or kept
 from an earlier update, and which one is running.

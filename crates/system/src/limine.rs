@@ -516,7 +516,9 @@ pub fn confirm_unit() -> String {
         "[Unit]",
         "Description=Confirm that the new kernel booted",
         "After=multi-user.target graphical.target boot-complete.target",
-        &format!("ConditionPathExists=/{TRIAL_FILE}"),
+        // One of them.
+        &format!("ConditionPathExists=|/{TRIAL_FILE}"),
+        &format!("ConditionPathExists=|/{}", crate::kernel::PREVIOUS_FILE),
         "",
         "[Service]",
         "Type=oneshot",
@@ -530,7 +532,7 @@ pub fn confirm_unit() -> String {
 }
 
 /// Writes and enables [`CONFIRM_UNIT`] in the system under `root`.
-fn install_confirm_unit(root: &Path) -> Result<()> {
+pub(crate) fn install_confirm_unit(root: &Path) -> Result<()> {
     let units = root.join("etc/systemd/system");
     let wants = units.join("multi-user.target.wants");
     fs::create_dir_all(&wants)
@@ -888,7 +890,7 @@ mod tests {
         let unit = root.path().join("etc/systemd/system").join(CONFIRM_UNIT);
         let unit = fs::read_to_string(unit).expect("unit");
         assert!(
-            unit.contains("ConditionPathExists=/var/lib/zoi/limine-trial\n"),
+            unit.contains("ConditionPathExists=|/var/lib/zoi/limine-trial\n"),
             "{unit}"
         );
         assert!(unit.contains("\n\n[Service]\nType=oneshot\n"), "{unit}");

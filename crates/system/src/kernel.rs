@@ -1041,7 +1041,12 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
     } else {
         kernels_to_copy(root)?
     };
-    if let Err(e) = check_boot_space(root, &boot, &to_copy) {
+    let fits = || {
+        check_boot_space(root, &boot, &to_copy).context(
+            "There is no room for an update of the kernel. Nothing was changed"
+        )
+    };
+    if let Err(e) = fits() {
         // The kernels over the limit go anyway: now rather than later when
         // that makes the room.
         let victims =
@@ -1050,7 +1055,7 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
             return Err(e);
         }
         drop_kernels(root, &boot, &victims)?;
-        check_boot_space(root, &boot, &to_copy)?;
+        fits()?;
     }
     if limit == 0 {
         return Ok(Vec::new());
@@ -1067,6 +1072,7 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
                 boot.bootloader.as_ref()
             )
         {
+            forget_previous(root, &victims);
             list_kernels(root, bootloader.as_ref(), &settings, &menu)
                 .context("Failed to add the kept kernels to the boot menu")?;
         }
@@ -1255,6 +1261,157 @@ fn stage_modules(root: &Path, kernel: &KernelImage) -> Result<()> {
     Ok(())
 }
 
+/// The record, relative to the system root, of the kernel whose previous
+/// initramfs is kept: its version, `boot <id>` of the boot in which an
+/// initramfs was last replaced, and `new <version>` of each kernel that got a
+/// new one since.
+pub(crate) const PREVIOUS_FILE: &str = "var/lib/zoi/previous-initramfs";
+
+/// The kernel parameter by which a start with the previous initramfs is
+/// known: the kernel is the same.
+pub(crate) const PREVIOUS_OPTION: &str = "zoi.initramfs=previous";
+
+/// A kernel in `/boot/zoi-retained` with the initramfs it had before that was
+/// generated again (host paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreviousInitramfs {
+    /// The version of the kernel, which is still installed.
+    pub(crate) version: String,
+    /// The copy of its image.
+    pub(crate) image: PathBuf,
+    /// Its previous initramfs.
+    pub(crate) initrd: PathBuf
+}
+
+/// The kernel whose previous initramfs is kept until a new one has started
+/// ([`confirm_new_initramfs`]), if its files are there.
+pub(crate) fn previous_initramfs(root: &Path) -> Option<PreviousInitramfs> {
+    let text = fs::read_to_string(root.join(PREVIOUS_FILE)).ok()?;
+    let version = text.lines().next()?.to_string();
+    let dir = retained_boot_dir(root, &version);
+    let (image, initrd) = (dir.join("vmlinuz"), dir.join("initramfs.img"));
+    (!version.is_empty() && image.is_file() && initrd.is_file()).then_some(
+        PreviousInitramfs {
+            version,
+            image,
+            initrd
+        }
+    )
+}
+
+/// Records that the copy of kernel `version` has the initramfs from before
+/// those of the kernels `replaced` are generated again.
+fn record_previous(
+    root: &Path,
+    version: &str,
+    replaced: &[&str]
+) -> Result<()> {
+    let record = root.join(PREVIOUS_FILE);
+    // Several times before the next start: any of them may be the one that
+    // starts then.
+    let mut new: BTreeSet<String> = fs::read_to_string(&record)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("new "))
+        .map(str::to_string)
+        .collect();
+    new.extend(replaced.iter().map(|version| (*version).to_string()));
+    let mut lines = vec![
+        version.to_string(),
+        format!("boot {}", crate::limine::boot_id()),
+    ];
+    lines.extend(new.iter().map(|version| format!("new {version}")));
+    crate::limine::install_confirm_unit(root)?;
+    zoi_core::atomic::write(&record, lines.join("\n") + "\n", 0o644)
+}
+
+/// Forgets the previous initramfs when it is of one of the kernels
+/// `versions`: the menu no longer lists it. Its files are for the caller to
+/// delete.
+fn forget_previous(root: &Path, versions: &[String]) {
+    let record = root.join(PREVIOUS_FILE);
+    if fs::read_to_string(&record).is_ok_and(|text| {
+        text.lines()
+            .next()
+            .is_some_and(|kept| versions.iter().any(|v| v == kept))
+    }) {
+        let _ = fs::remove_file(&record);
+    }
+}
+
+/// Which of the kernels `replaced`, about to get a new initramfs, keeps its
+/// previous one: the kernel it is kept of already, as that one started this
+/// machine, else the running one, else the newest.
+fn previous_to_keep(root: &Path, replaced: &[&str]) -> Option<String> {
+    let newest = replaced
+        .iter()
+        .max_by(|a, b| compare_kernel_versions(a, b))?
+        .to_string();
+    Some(previous_initramfs(root).map_or_else(
+        || {
+            running_kernel_of(root)
+                .filter(|running| replaced.contains(&running.as_str()))
+                .unwrap_or(newest)
+        },
+        |kept| kept.version
+    ))
+}
+
+/// What this start says about the new initramfs ([`confirm_new_initramfs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewInitramfs {
+    /// None was generated since the last one that started.
+    None,
+    /// Nothing yet: the system has not started with one.
+    Waiting,
+    /// The system started with the previous one of this kernel.
+    PreviousStarted(String),
+    /// It started, and the previous one of this kernel is deleted.
+    Works(String)
+}
+
+/// Deletes the previous initramfs once `running` has started with a new one,
+/// going by `cmdline`, the kernel's command line, and `boot`, this start's id:
+/// first its menu entry, then its files. Returns also what else is worth
+/// telling.
+///
+/// # Errors
+///
+/// Returns an error if the menu cannot be written: it is still kept then, and
+/// the next start tries again.
+pub fn confirm_new_initramfs(
+    root: &Path,
+    running: &str,
+    cmdline: &str,
+    boot: &str
+) -> Result<(NewInitramfs, Vec<String>)> {
+    let Some(kept) = previous_initramfs(root) else {
+        // Its files are gone: nothing is left to wait for.
+        let _ = fs::remove_file(root.join(PREVIOUS_FILE));
+        return Ok((NewInitramfs::None, Vec::new()));
+    };
+    let version = kept.version;
+    if cmdline.split_whitespace().any(|o| o == PREVIOUS_OPTION) {
+        return Ok((NewInitramfs::PreviousStarted(version), Vec::new()));
+    }
+    let record = root.join(PREVIOUS_FILE);
+    let text = fs::read_to_string(&record)
+        .with_context(|| format!("reading {}", record.display()))?;
+    let has = |wanted: String| text.lines().any(|line| line == wanted);
+    if has(format!("boot {boot}")) || !has(format!("new {running}")) {
+        return Ok((NewInitramfs::Waiting, Vec::new()));
+    }
+    let settings = menu_settings(root)?;
+    let versions = [version.clone()];
+    if let Err(e) = unlist_kernels(root, &settings, &versions) {
+        zoi_core::atomic::write(&record, text, 0o644)?;
+        return Err(e);
+    }
+    remove_retained_files(root, &version);
+    let notes = copy_checked_esp(root, &settings);
+    Ok((NewInitramfs::Works(version), notes))
+}
+
 /// Space left free on `/boot` and the EFI partition: for the menu's own
 /// files, and because sizes are rounded up to the filesystem's blocks.
 const SPACE_MARGIN: u64 = 8 * 1024 * 1024;
@@ -1335,9 +1492,9 @@ fn fits(dir: &Path, needed: u64, free: u64) -> Result<()> {
     }
     let shown = zoi_core::utils::format_bytes;
     bail!(
-        "{} has {} free, and updating the kernel needs about {}. Nothing was \
-         changed. 'zoi system kernel list' shows the kernels there, and 'sudo \
-         zoi system kernel prune <version>' removes one.",
+        "{} has {} free, and about {} are needed. 'zoi system kernel list' \
+         shows the kernels there, and 'sudo zoi system kernel prune \
+         <version>' removes one.",
         dir.display(),
         shown(free),
         shown(needed)
@@ -1505,12 +1662,28 @@ pub fn settle_retained_kernels(root: &Path) -> Result<Vec<String>> {
 }
 
 /// Deletes the retained kernels `versions`, after taking them out of the
-/// boot menu: one that lists a kernel without files does not start it.
+/// boot menu ([`unlist_kernels`]).
 fn drop_kernels(
     root: &Path,
     boot: &BootSettings,
     versions: &[String]
 ) -> Result<()> {
+    unlist_kernels(root, boot, versions)?;
+    for version in versions {
+        remove_retained_files(root, version);
+        println!("{} Pruned retained kernel {version}", "::".dimmed());
+    }
+    Ok(())
+}
+
+/// Takes the retained kernels `versions` out of the boot menu: one that lists
+/// a kernel without files does not start it.
+fn unlist_kernels(
+    root: &Path,
+    boot: &BootSettings,
+    versions: &[String]
+) -> Result<()> {
+    forget_previous(root, versions);
     if let Ok(bootloader) =
         crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())
     {
@@ -1526,10 +1699,6 @@ fn drop_kernels(
         let menu = those_with_modules(root, menu);
         list_kernels(root, bootloader.as_ref(), &settings, &menu)
             .context("Failed to rewrite the boot menu")?;
-    }
-    for version in versions {
-        remove_retained_files(root, version);
-        println!("{} Pruned retained kernel {version}", "::".dimmed());
     }
     Ok(())
 }
@@ -1582,9 +1751,12 @@ pub fn prune_kernel(root: &Path, version: &str) -> Result<()> {
         }
         bail!("no kernel {version} is kept: see 'zoi system kernel list'");
     }
-    let running = running_kernel_of(root);
-    let bootable = all_bootable_kernels(root)?;
-    check_prunable(version, running.as_deref(), &bootable)?;
+    // The copy with the previous initramfs is not what makes it start.
+    if previous_initramfs(root).is_none_or(|kept| kept.version != version) {
+        let running = running_kernel_of(root);
+        let bootable = all_bootable_kernels(root)?;
+        check_prunable(version, running.as_deref(), &bootable)?;
+    }
     let boot = configured_boot(root);
     drop_kernels(root, &boot, &[version.to_string()])?;
     let mut problems = Vec::from_iter(sync_snapshot_entries(root));
@@ -1656,10 +1828,12 @@ fn prune_redundant_except(
     failed: &[String]
 ) -> Result<Vec<String>> {
     let live = discover_kernels(root)?;
+    let previous = previous_initramfs(root).map(|kept| kept.version);
     let mut reclaimed = Vec::new();
     for retained in retained_kernels(root) {
         let version = retained.version;
         if failed.contains(&version)
+            || previous.as_ref() == Some(&version)
             || !live.iter().any(|k| k.version == version)
         {
             continue;
@@ -2328,21 +2502,27 @@ pub fn rebuild_all_in(root: &Path, boot: &BootSettings) -> Result<SyncReport> {
     regenerate_all_in(root, boot)
 }
 
-/// Keeps a signed Limine menu working while the initramfs images of the
-/// kernels `replaced` are generated again. Limine stops at a file whose hash
+/// Keeps Limine's menu working while the initramfs images of the
+/// kernels `replaced` are generated again, and records the one of the kernel
+/// `previous` as the previous initramfs, which the menu lists until a new one
+/// has started ([`confirm_new_initramfs`]).
+///
+/// A signed Limine stops at a file whose hash
 /// is not the one in its configuration, and at a configuration that is not
 /// enrolled into it: were enrolling the new one to fail after the files were
 /// replaced, these kernels would not start. So they are copied, as for an
 /// upgrade, and the menu starts the copies until the final one is written.
+/// Without signatures, only `previous` needs to be.
 ///
 /// # Errors
 ///
 /// Returns an error if there is no room, or the copies or the menu cannot be
 /// written. The files the menu names are then as before.
-fn protect_signed_menu(
+fn protect_menu(
     root: &Path,
     boot: &BootSettings,
-    replaced: &[&str]
+    replaced: &[&str],
+    previous: Option<&str>
 ) -> Result<()> {
     if replaced.is_empty() {
         return Ok(());
@@ -2361,8 +2541,12 @@ fn protect_signed_menu(
         .map(|kernel| kernel.version)
         .collect();
     let mut kernels = discover_kernels(root)?;
+    let signed =
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref())
+            .sign;
     kernels.retain(|kernel| {
-        replaced.contains(&kernel.version.as_str())
+        let version = kernel.version.as_str();
+        (previous == Some(version) || (signed && replaced.contains(&version)))
             && kernel.initrd.is_some()
             && !copied.contains(&kernel.version)
     });
@@ -2384,6 +2568,9 @@ fn protect_signed_menu(
             let _ = fs::remove_dir_all(&partial);
             return Err(e);
         }
+    }
+    if let Some(previous) = previous {
+        record_previous(root, previous, replaced)?;
     }
     let mut menu = menu_of_copies(root, &[])?;
     // A new kernel is listed once its files are there.
@@ -2462,19 +2649,32 @@ fn regenerate_with(
         .iter()
         .map(|version| (version, initramfs_step(root, version)))
         .collect();
-    if signing.is_some() {
-        let replaced: Vec<&str> = steps
-            .iter()
-            .filter(|(_, step)| matches!(step, InitramfsStep::Generate(..)))
-            .map(|(version, _)| version.as_str())
-            .filter(|version| has_own_files(root, version))
-            .collect();
-        if let Err(e) = protect_signed_menu(root, boot, &replaced) {
+    let replaced: Vec<&str> = steps
+        .iter()
+        .filter(|(_, step)| matches!(step, InitramfsStep::Generate(..)))
+        .map(|(version, _)| version.as_str())
+        .filter(|version| has_own_files(root, version))
+        .collect();
+    // Only the running system starts with what is made now, and can tell.
+    let had_previous = previous_initramfs(root).is_some();
+    let previous =
+        previous_to_keep(root, &replaced).filter(|_| root == Path::new("/"));
+    if (signing.is_some() || previous.is_some())
+        && let Err(e) = protect_menu(root, boot, &replaced, previous.as_deref())
+    {
+        if signing.is_some() {
             report.errors.push(format!(
                 "Failed to keep the boot menu working while the initramfs \
                  images are replaced: {e:#}. The boot files stay as they are"
             ));
             return Ok(report);
+        }
+        if previous_initramfs(root).is_none() {
+            report.warnings.push(format!(
+                "The previous initramfs is not kept, so if the new one does \
+                 not start, only another kernel in the boot menu or a live \
+                 system helps: {e:#}"
+            ));
         }
     }
     let snapshots = snapshot_kernel_versions(root);
@@ -2502,6 +2702,24 @@ fn regenerate_with(
                     failed.push(version.clone());
                 }
             }
+        }
+    }
+
+    // Kept for nothing: it was not replaced after all, or the kernel is
+    // another package's now, or gone.
+    let kept = previous_initramfs(root).map(|kept| kept.version);
+    let mut orphan = None;
+    if let Some(kept) = kept {
+        let installed =
+            discover_kernels(root)?.iter().any(|k| k.version == kept);
+        if !installed
+            || (!had_previous && !report.initramfs_rebuilt.contains(&kept))
+        {
+            forget_previous(root, std::slice::from_ref(&kept));
+        }
+        // An earlier kernel then, unless it has no modules.
+        if !installed && !has_modules(root, &kept) {
+            orphan = Some(kept);
         }
     }
 
@@ -2557,6 +2775,11 @@ fn regenerate_with(
     // kernels that are installed again (hundreds of megabytes for nothing),
     // and the initramfs images of deleted snapshots.
     if written {
+        if let Some(version) = orphan
+            && !menu.iter().any(|kernel| kernel.version == version)
+        {
+            remove_retained_files(root, &version);
+        }
         if let Err(e) = prune_redundant_except(root, &failed) {
             report.warnings.push(format!(
                 "Failed to prune redundant retained kernels: {e}"
@@ -4031,9 +4254,9 @@ mod tests {
         let boot = BootSettings::default();
         let read = || fs::read_to_string(&config).expect("limine.conf");
 
-        protect_signed_menu(root.path(), &boot, &[]).expect("nothing to do");
+        protect_menu(root.path(), &boot, &[], None).expect("nothing to do");
         assert_eq!(read(), "timeout: 5\n");
-        protect_signed_menu(root.path(), &boot, &["6.11.0"]).expect("menu");
+        protect_menu(root.path(), &boot, &["6.11.0"], None).expect("menu");
         assert!(read().contains("zoi-retained/6.11.0/initramfs.img#"));
 
         // The menu written for the new file fails: this one still works.
@@ -4043,6 +4266,95 @@ mod tests {
             crate::menu_check::problems(root.path(), &boot, true),
             Vec::new()
         );
+    }
+
+    /// A new initramfs is started first, and the one before stays in the menu
+    /// until it has, also with one kernel.
+    #[test]
+    #[cfg(unix)]
+    fn the_previous_initramfs_stays_until_the_new_one_started() {
+        let dir = root_with_kernel("6.11.0");
+        let root = dir.path();
+        let config = root.join("boot/limine/limine.conf");
+        fs::create_dir_all(config.parent().expect("parent")).expect("dir");
+        fs::write(&config, "timeout: 5\n").expect("limine.conf");
+        let boot = BootSettings::default();
+        let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+        let initrd = root.join("boot/initramfs-6.11.0.img");
+        let copy = root.join("boot/zoi-retained/6.11.0/initramfs.img");
+        let judge = |running: &str, cmdline: &str, id: &str| {
+            confirm_new_initramfs(root, running, cmdline, id)
+                .expect("judged")
+                .0
+        };
+        let write = || {
+            let menu = all_bootable_kernels(root).expect("kernels");
+            write_menu_of(root, &boot, &menu).expect("menu");
+        };
+        assert_eq!(judge("6.11.0", "quiet", "a"), NewInitramfs::None);
+        let version = previous_to_keep(root, &["6.11.0"]);
+        assert_eq!(version.as_deref(), Some("6.11.0"));
+        assert_eq!(previous_to_keep(root, &[]), None);
+
+        // While it is replaced, the menu only starts the copy.
+        protect_menu(root, &boot, &["6.11.0"], version.as_deref())
+            .expect("kept");
+        let entry = "\n/ZoiOS 6.11.0 (previous initramfs)\n";
+        assert!(read(&config).contains(entry), "{}", read(&config));
+        assert!(!read(&config).contains("/initramfs-6.11.0.img"));
+        fs::write(&initrd, "second").expect("rebuild");
+        write();
+        let menu = read(&config);
+        let place = |part: &str| menu.find(part).expect("listed");
+        assert!(place("/initramfs-6.11.0.img") < place(entry), "{menu}");
+        assert_eq!(menu.matches(PREVIOUS_OPTION).count(), 1, "{menu}");
+
+        // Replaced again before a start: the one that is known to work stays.
+        protect_menu(root, &boot, &["6.11.0"], version.as_deref())
+            .expect("kept");
+        fs::write(&initrd, "third").expect("rebuild");
+        write();
+        assert_eq!(read(&copy), "initrd");
+        prune_redundant_retention(root).expect("prune");
+        assert_eq!(read(&copy), "initrd");
+
+        let now = crate::limine::boot_id();
+        assert_eq!(judge("6.11.0", "quiet", &now), NewInitramfs::Waiting);
+        assert_eq!(judge("6.10.0", "quiet", "later"), NewInitramfs::Waiting);
+        let option = format!("quiet {PREVIOUS_OPTION}");
+        assert_eq!(
+            judge("6.11.0", &option, "later"),
+            NewInitramfs::PreviousStarted("6.11.0".to_string())
+        );
+        assert_eq!(read(&copy), "initrd");
+        assert_eq!(
+            judge("6.11.0", "quiet", "later"),
+            NewInitramfs::Works("6.11.0".to_string())
+        );
+        let menu = read(&config);
+        assert!(!menu.contains("previous"), "{menu}");
+        assert!(menu.contains("/initramfs-6.11.0.img"), "{menu}");
+        assert!(!copy.exists() && !root.join(PREVIOUS_FILE).exists());
+        assert_eq!(read(&initrd), "third");
+    }
+
+    /// Pruning it frees the room at once, also of the only kernel.
+    #[test]
+    #[cfg(unix)]
+    fn the_previous_initramfs_can_be_pruned() {
+        let dir = root_with_kernel("6.11.0");
+        let root = dir.path();
+        let config = root.join("boot/limine/limine.conf");
+        fs::create_dir_all(config.parent().expect("parent")).expect("dir");
+        fs::write(&config, "").expect("limine.conf");
+        let boot = BootSettings::default();
+        protect_menu(root, &boot, &["6.11.0"], Some("6.11.0")).expect("kept");
+        prune_kernel(root, "6.11.0").expect("pruned");
+        let menu = fs::read_to_string(&config).expect("menu");
+        assert!(menu.contains("/initramfs-6.11.0.img"), "{menu}");
+        assert!(!menu.contains("zoi-retained"), "{menu}");
+        assert_eq!(previous_initramfs(root), None);
+        assert_eq!(retained_kernels(root).len(), 0);
     }
 
     #[test]
