@@ -66,7 +66,7 @@ pub fn run_shim(
 
 /// Finds the install manifest of the package that ships `bin_path`: the
 /// nearest directory above it holding store manifests (`manifest.json`,
-/// `manifest-<sub>.json`, or a legacy YAML one) is its version directory.
+/// `manifest-<sub>.json`) is its version directory.
 /// Of a split package's manifests there, the one listing the program wins.
 ///
 /// Returns the manifest and its version directory.
@@ -81,16 +81,7 @@ fn owning_manifest(
                 .into_iter()
                 .flatten()
                 .flatten()
-                .filter(|entry| {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    name.starts_with("manifest")
-                        && std::path::Path::new(&name).extension().is_some_and(
-                            |ext| {
-                                ext.eq_ignore_ascii_case("json")
-                                    || ext.eq_ignore_ascii_case("yaml")
-                            }
-                        )
-                })
+                .filter(|entry| local::is_store_manifest(&entry.path()))
                 .filter_map(|entry| {
                     local::read_store_manifest(&entry.path()).ok()
                 })

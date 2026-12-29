@@ -78,30 +78,16 @@ pub fn manifest_filename(sub_package: Option<&str>) -> String {
     }
 }
 
-/// Returns the legacy YAML manifest filename, kept for reading stores
-/// written before the JSON migration.
-fn legacy_manifest_filename(sub_package: Option<&str>) -> String {
-    if let Some(sub) = sub_package {
-        format!("manifest-{sub}.yaml")
-    } else {
-        "manifest.yaml".to_string()
-    }
-}
-
-/// Reads a store manifest, accepting the current JSON format as well as
-/// legacy YAML files so existing stores keep working.
+/// Reads a store manifest.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be read or is neither valid JSON
-/// nor valid YAML.
+/// Returns an error if the file cannot be read or is not a manifest.
 pub fn read_store_manifest(path: &Path) -> Result<InstallManifest> {
     let content = fs::read_to_string(path)?;
-    serde_json::from_str(&content)
-        .or_else(|_| serde_yaml::from_str(&content))
-        .map_err(|e| {
-            anyhow!("Failed to parse store manifest '{}': {e}", path.display())
-        })
+    serde_json::from_str(&content).map_err(|e| {
+        anyhow!("Failed to parse store manifest '{}': {e}", path.display())
+    })
 }
 
 /// Parsed manifests by path, each reused only while its file is unchanged.
@@ -168,118 +154,14 @@ fn read_listed_manifest(path: &Path) -> Result<InstallManifest> {
     }
 }
 
-/// Marker written in a store once its version directories carry the full
-/// version (`[epoch_]version-revision`), so the rename runs only once.
-const STORE_LAYOUT_MARKER: &str = ".layout-full-version";
-
-/// Renames a store's version directories from the version alone (`1.2.3`)
-/// to the full version (`1.2.3-1`), read from the manifest inside each, and
-/// points `latest` at the new name. Runs once per store: a marker records
-/// that it is done. Installed files are recorded relative to their version
-/// directory (`${pkgstore}`), so they follow the rename.
-///
-/// The system store is only migrated when it is writable (as root); a
-/// missing store is nothing to do.
-///
-/// # Errors
-///
-/// Returns an error if the store cannot be read or the marker written. A
-/// directory that cannot be renamed is reported and left as it is.
-pub fn migrate_store_to_full_versions(scope: Scope) -> Result<()> {
-    let store_root = get_store_base_dir(scope)?;
-    if !store_root.is_dir() || store_root.join(STORE_LAYOUT_MARKER).exists() {
-        return Ok(());
-    }
-    if scope == Scope::System && !zoi_core::utils::is_effective_root() {
-        return Ok(());
-    }
-    for package in fs::read_dir(&store_root)?.flatten() {
-        let package_dir = package.path();
-        if !package_dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&package_dir) else {
-            continue;
-        };
-        let latest = package_dir.join("latest");
-        let latest_target = fs::read_link(&latest).ok();
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "latest"
-                || name == "dependents"
-                || name.starts_with('.')
-                || dir.is_symlink()
-                || !dir.is_dir()
-            {
-                continue;
-            }
-            let Some(manifest) = dir_manifest(&dir) else {
-                continue;
-            };
-            let full = manifest.store_version();
-            // Only an old-style directory, named after the version alone.
-            if name == full || name != manifest.version {
-                continue;
-            }
-            let target = package_dir.join(&full);
-            if target.exists() {
-                eprintln!(
-                    "Warning: not renaming {} to {full}: it already exists.",
-                    dir.display()
-                );
-                continue;
-            }
-            if let Err(e) = fs::rename(&dir, &target) {
-                eprintln!(
-                    "Warning: could not rename {} to {full}: {e}",
-                    dir.display()
-                );
-                continue;
-            }
-            if latest_target
-                .as_deref()
-                .is_some_and(|t| t == Path::new(&name))
-            {
-                zoi_core::utils::link_latest(&package_dir, &full)?;
-            }
-        }
-    }
-    fs::write(store_root.join(STORE_LAYOUT_MARKER), b"")?;
-    Ok(())
-}
-
-/// Reads one install manifest from a version directory (split packages keep
-/// one per sub-package there; they share the version and revision).
-fn dir_manifest(dir: &Path) -> Option<InstallManifest> {
-    fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_manifest = name.starts_with("manifest")
-            && Path::new(&name).extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("json")
-                    || ext.eq_ignore_ascii_case("yaml")
-            });
-        if is_manifest {
-            read_store_manifest(&entry.path()).ok()
-        } else {
-            None
-        }
-    })
-}
-
-/// Locates a store manifest inside a version directory, preferring JSON
-/// over legacy YAML.
+/// Locates a store manifest inside a version directory.
 #[must_use]
 pub fn find_store_manifest(
     version_dir: &Path,
     sub_package: Option<&str>
 ) -> Option<PathBuf> {
-    let json = version_dir.join(manifest_filename(sub_package));
-    if json.exists() {
-        return Some(json);
-    }
-    let legacy = version_dir.join(legacy_manifest_filename(sub_package));
-    legacy.exists().then_some(legacy)
+    let path = version_dir.join(manifest_filename(sub_package));
+    path.exists().then_some(path)
 }
 
 /// What is in the directory `dir`; nothing when it does not exist.
@@ -297,50 +179,32 @@ fn read_dir_entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
     entries.map_err(|e| anyhow!("Could not read {}: {e}", dir.display()))
 }
 
-/// Lists store manifest paths inside a `latest/` directory, preferring JSON
-/// when both formats exist for the same manifest.
+/// Lists store manifest paths inside a `latest/` directory.
 ///
 /// # Errors
 ///
 /// Returns an error if the directory exists but cannot be read.
 fn manifest_paths_in_latest(latest: &Path) -> Result<Vec<PathBuf>> {
-    let mut json_paths = Vec::new();
-    let mut yaml_paths = Vec::new();
-    for entry in read_dir_entries(latest)? {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !name.starts_with("manifest") {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_lowercase();
-        if ext == "json" {
-            json_paths.push(path);
-        } else if ext == "yaml" || ext == "yml" {
-            yaml_paths.push(path);
-        }
-    }
-    for yaml_path in yaml_paths {
-        let dominated = yaml_path.file_stem().is_some_and(|stem| {
-            json_paths.iter().any(|json_path| {
-                json_path.file_stem().is_some_and(|js| js == stem)
-            })
-        });
-        if !dominated {
-            json_paths.push(yaml_path);
-        }
-    }
-    json_paths.sort();
-    Ok(json_paths)
+    let mut paths: Vec<PathBuf> = read_dir_entries(latest)?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| is_store_manifest(path))
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+/// Whether the file name of `path` is that of a store manifest.
+#[must_use]
+pub fn is_store_manifest(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("manifest"))
+        && path.extension().is_some_and(|ext| ext == "json")
 }
 
 /// The sub-package a store manifest file name records: `Some(sub)` for
-/// `manifest-{sub}.json` (or `.yaml`), `None` for the package's own
+/// `manifest-{sub}.json`, `None` for the package's own
 /// `manifest.json` and for files that are not manifests.
 fn manifest_file_sub(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
@@ -1325,13 +1189,6 @@ fn save_manifest(manifest: &InstallManifest, activate: bool) -> Result<()> {
 
     let content = serde_json::to_string_pretty(&manifest)?;
     write_file_atomic(&manifest_path, content.as_bytes())?;
-
-    // Clean up the legacy YAML twin so readers never see both formats.
-    let legacy_path = version_dir
-        .join(legacy_manifest_filename(manifest.sub_package.as_deref()));
-    if legacy_path != manifest_path {
-        let _ = fs::remove_file(legacy_path);
-    }
 
     let package_dir = get_package_dir(
         manifest.scope,

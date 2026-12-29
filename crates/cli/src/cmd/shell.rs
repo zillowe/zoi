@@ -1481,14 +1481,9 @@ fn remove_empty_package_dir(package_dir: &std::path::Path) {
 /// package: only those have an install manifest.
 fn is_installed_dir(version_dir: &std::path::Path) -> bool {
     fs::read_dir(version_dir).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("manifest")
-                && std::path::Path::new(name.as_ref())
-                    .extension()
-                    .is_some_and(|ext| ext == "json" || ext == "yaml")
-        })
+        entries
+            .flatten()
+            .any(|entry| crate::pkg::local::is_store_manifest(&entry.path()))
     })
 }
 

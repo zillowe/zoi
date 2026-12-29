@@ -2842,17 +2842,6 @@ pub fn hand_back_store_configs(
     Ok(())
 }
 
-/// Returns whether a top-level version-directory file name is an install
-/// manifest (current JSON or legacy YAML naming).
-pub(crate) fn is_store_manifest_name(name: &str) -> bool {
-    name.starts_with("manifest")
-        && Path::new(name).extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("json")
-                || ext.eq_ignore_ascii_case("yaml")
-                || ext.eq_ignore_ascii_case("yml")
-        })
-}
-
 /// Moves a fully staged store tree into place as `version_dir`.
 ///
 /// A fresh install renames the staging directory into place. A reinstall of
@@ -2938,11 +2927,7 @@ fn place_with(
 
     let mut own_manifests = HashSet::new();
     for sub in own_subs {
-        let json = local::manifest_filename(sub.as_deref());
-        let stem = json.trim_end_matches(".json").to_string();
-        own_manifests.insert(format!("{stem}.yaml"));
-        own_manifests.insert(format!("{stem}.yml"));
-        own_manifests.insert(json);
+        own_manifests.insert(local::manifest_filename(sub.as_deref()));
     }
 
     let mut carried = Vec::new();
@@ -2957,7 +2942,7 @@ fn place_with(
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if is_store_manifest_name(&name) {
+            if local::is_store_manifest(Path::new(&name)) {
                 if own_manifests.contains(&name) {
                     carried.push(name);
                 } else {
@@ -3001,7 +2986,10 @@ fn place_with(
     }
 
     let mut own_files = Vec::new();
-    for name in carried.iter().filter(|n| is_store_manifest_name(n)) {
+    for name in carried
+        .iter()
+        .filter(|n| local::is_store_manifest(Path::new(n)))
+    {
         let Ok(installed) = local::read_store_manifest(&version_dir.join(name))
         else {
             continue;

@@ -920,9 +920,8 @@ fn newest_version(
         .max()
 }
 
-/// Reads every install manifest (`manifest.json`, `manifest-<sub>.json`, or
-/// their legacy YAML twins when no JSON one exists) in a version directory
-/// (or `latest`).
+/// Reads every install manifest (`manifest.json`, `manifest-<sub>.json`) in a
+/// version directory (or `latest`).
 fn latest_manifests(latest: &Path) -> Vec<crate::types::InstallManifest> {
     let Ok(entries) = fs::read_dir(latest) else {
         return Vec::new();
@@ -930,32 +929,17 @@ fn latest_manifests(latest: &Path) -> Vec<crate::types::InstallManifest> {
     let mut names: Vec<String> = entries
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("manifest"))
+        .filter(|n| {
+            n.starts_with("manifest")
+                && Path::new(n).extension().is_some_and(|ext| ext == "json")
+        })
         .collect();
     names.sort();
     let mut manifests = Vec::new();
     for name in &names {
-        let path = Path::new(name);
-        let ext = path.extension().and_then(|e| e.to_str());
-        let content = match ext {
-            Some("json") => fs::read_to_string(latest.join(name)).ok(),
-            Some("yaml" | "yml") => {
-                let stem = path.file_stem().and_then(|s| s.to_str());
-                let has_json = stem.is_some_and(|stem| {
-                    names.iter().any(|n| *n == format!("{stem}.json"))
-                });
-                (!has_json)
-                    .then(|| fs::read_to_string(latest.join(name)).ok())
-                    .flatten()
-            }
-            _ => None
-        };
-        let Some(content) = content else {
-            continue;
-        };
-        let parsed = serde_json::from_str(&content)
+        let parsed = fs::read_to_string(latest.join(name))
             .ok()
-            .or_else(|| serde_yaml::from_str(&content).ok());
+            .and_then(|content| serde_json::from_str(&content).ok());
         if let Some(manifest) = parsed {
             manifests.push(manifest);
         }

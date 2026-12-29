@@ -246,11 +246,9 @@ impl StoreChange {
         }
         let has_manifest = || {
             fs::read_dir(&self.version_dir).is_ok_and(|entries| {
-                entries.flatten().any(|entry| {
-                    crate::pkg_install::is_store_manifest_name(
-                        &entry.file_name().to_string_lossy()
-                    )
-                })
+                entries
+                    .flatten()
+                    .any(|entry| local::is_store_manifest(&entry.path()))
             })
         };
         if self.fresh && !has_manifest() {

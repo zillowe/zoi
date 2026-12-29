@@ -198,25 +198,12 @@ fn test_store_manifest_json_roundtrip_with_yaml_fallback() {
     .expect("unwrap failed");
     fs::create_dir_all(&version_dir).expect("unwrap failed");
 
-    // Legacy YAML stores stay readable.
-    fs::write(
-        version_dir.join("manifest.yaml"),
-        serde_yaml::to_string(&manifest).expect("unwrap failed")
-    )
-    .expect("unwrap failed");
-    let found = local::find_store_manifest(&version_dir, None)
-        .expect("legacy manifest should be found");
-    assert!(found.ends_with("manifest.yaml"));
-    let read_back = local::read_store_manifest(&found).expect("unwrap failed");
-    assert_eq!(read_back.name, "json-pkg");
-
-    // New writes use JSON and clean up the legacy twin.
     local::write_manifest(&manifest).expect("unwrap failed");
-    assert!(version_dir.join("manifest.json").exists());
-    assert!(!version_dir.join("manifest.yaml").exists());
     let found = local::find_store_manifest(&version_dir, None)
         .expect("json manifest should be found");
     assert!(found.ends_with("manifest.json"));
+    let read_back = local::read_store_manifest(&found).expect("unwrap failed");
+    assert_eq!(read_back.name, "json-pkg");
 
     // Sub-package manifests use the suffixed JSON name.
     assert_eq!(local::manifest_filename(Some("dev")), "manifest-dev.json");

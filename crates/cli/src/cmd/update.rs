@@ -5663,14 +5663,9 @@ fn store_manifests(dir: &std::path::Path) -> Vec<types::InstallManifest> {
     };
     entries
         .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_str()?;
-            let extension = path.extension()?.to_str()?;
-            (name.starts_with("manifest")
-                && matches!(extension, "json" | "yaml"))
-            .then(|| local::read_store_manifest(&path).ok())?
-        })
+        .map(|entry| entry.path())
+        .filter(|path| local::is_store_manifest(path))
+        .filter_map(|path| local::read_store_manifest(&path).ok())
         .collect()
 }
 

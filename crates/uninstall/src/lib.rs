@@ -545,13 +545,6 @@ fn remove_stored_version_dir(
     if manifest_path.exists() {
         fs::remove_file(&manifest_path)?;
     }
-    let legacy_path = version_dir.join(format!(
-        "manifest{}.yaml",
-        sub_package.map_or_else(String::new, |sub| format!("-{sub}"))
-    ));
-    if legacy_path != manifest_path && legacy_path.exists() {
-        fs::remove_file(&legacy_path)?;
-    }
     if !has_store_manifests(&version_dir) {
         fs::remove_dir_all(&version_dir)?;
         return Ok(manifest);
@@ -912,8 +905,8 @@ fn activate_stored_files(
             "Failed to point 'latest' at version '{version}': {e}"
         ));
     }
-    // Persist through the canonical writer as well so JSON/legacy twins and
-    // symlink handling stay consistent with installs.
+    // Persist through the canonical writer as well so that the index and
+    // `latest` stay consistent with installs.
     if let Err(e) = local::write_manifest(manifest)
         && !quiet
     {
@@ -2695,14 +2688,6 @@ fn remove_active_version(
     if manifest_path.exists() {
         fs::remove_file(&manifest_path)?;
     }
-    // Remove the legacy YAML twin if an old install left one behind.
-    let legacy_path = version_dir.join(format!(
-        "manifest{}.yaml",
-        sub_package.map_or_else(String::new, |sub| format!("-{sub}"))
-    ));
-    if legacy_path != manifest_path && legacy_path.exists() {
-        fs::remove_file(legacy_path)?;
-    }
     if let Some(package_dir) = version_dir.parent() {
         local::forget_installed(package_dir);
     }
@@ -2789,13 +2774,6 @@ fn store_manifest_paths(version_dir: &std::path::Path) -> Vec<PathBuf> {
     entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name().is_some_and(|name| {
-                name.to_string_lossy().starts_with("manifest")
-            }) && path.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("json")
-                    || ext.eq_ignore_ascii_case("yaml")
-            })
-        })
+        .filter(|path| local::is_store_manifest(path))
         .collect()
 }

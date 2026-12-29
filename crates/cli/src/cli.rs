@@ -1978,23 +1978,6 @@ fn run_command_line() -> anyhow::Result<()> {
         }
     }
 
-    // Store directories are named after the full version since builds
-    // carry their revision; rename the ones an older Zoi created.
-    for scope in [
-        crate::pkg::types::Scope::User,
-        crate::pkg::types::Scope::System,
-        crate::pkg::types::Scope::Project
-    ] {
-        if let Err(e) = crate::pkg::local::migrate_store_to_full_versions(scope)
-        {
-            eprintln!(
-                "{}: Failed to update the {scope:?} store layout: {}",
-                "Warning".yellow(),
-                e
-            );
-        }
-    }
-
     let plugin_manager = crate::pkg::plugin::PluginManager::new()?;
     if !cli.command.as_ref().is_some_and(is_about_plugins)
         && let Err(e) = plugin_manager.load_all(cli.yes)
