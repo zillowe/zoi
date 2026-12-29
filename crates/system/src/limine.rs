@@ -331,7 +331,7 @@ pub fn running_kernel() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Whether the newest of `titles` (version and menu title, newest first) is
+/// Whether the first of `titles` (version and menu title), the default, is
 /// new since `before` (versions) and gets a trial, with the `running`
 /// kernel to go back to. Returns the titles to try and to go back to.
 #[must_use]
@@ -340,8 +340,8 @@ pub fn trial<'a>(
     titles: &'a [(String, String)],
     running: &str
 ) -> Option<(&'a str, &'a str)> {
-    let (newest, title) = titles.first()?;
-    if newest == running || before.is_empty() || before.contains(newest) {
+    let (default, title) = titles.first()?;
+    if default == running || before.is_empty() || before.contains(default) {
         return None;
     }
     let (_, fallback) = titles.iter().find(|(v, _)| v == running)?;

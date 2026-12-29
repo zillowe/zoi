@@ -94,7 +94,9 @@ pub trait BootloaderManager {
     /// Short identifier, matching the `type` field in `system.lua`.
     fn name(&self) -> &str;
 
-    /// Writes or refreshes boot entries.
+    /// Writes or refreshes boot entries, the default one last in `entries`
+    /// ([`crate::kernel::all_bootable_kernels`]). The menu has it first, then
+    /// the others, newest first.
     ///
     /// # Errors
     ///
@@ -146,7 +148,7 @@ pub trait BootloaderManager {
     }
 
     /// Told which kernels got a new image or initramfs (`changed`), before
-    /// the menu with `newest` as its newest kernel is written.
+    /// the menu that starts `default` is written.
     ///
     /// # Errors
     ///
@@ -154,7 +156,7 @@ pub trait BootloaderManager {
     fn kernels_changed(
         &self,
         _changed: &[String],
-        _newest: &str
+        _default: &str
     ) -> Result<()> {
         Ok(())
     }
@@ -193,6 +195,34 @@ const GRUB_SNAPSHOT_MENU: &str = "zoios-snapshots";
 /// `sort-key` of the kernel entries: sorted before the snapshot entries
 /// ([`SNAPSHOT_SORT_KEY`]), so a kernel stays the default.
 const KERNEL_SORT_KEY: &str = "zoios";
+
+/// `sort-key` of the kernel entries after the default one, when one of them is
+/// newer: systemd-boot and [`grub_script`] list the newest first.
+const OTHER_KERNEL_SORT_KEY: &str = "zoios-other";
+
+/// The `sort-key` of the kernel `version` in a menu of `versions`, the default
+/// one last.
+fn kernel_sort_key(version: &str, versions: &[&str]) -> &'static str {
+    match versions.last() {
+        Some(default)
+            if *default != version && has_newer_than_default(versions) =>
+        {
+            OTHER_KERNEL_SORT_KEY
+        }
+        _ => KERNEL_SORT_KEY
+    }
+}
+
+/// Whether one of the kernels `versions` is newer than the default one, the
+/// last: it is kept from before a downgrade.
+pub(crate) fn has_newer_than_default(versions: &[&str]) -> bool {
+    versions.last().is_some_and(|default| {
+        versions.iter().any(|version| {
+            crate::kernel::compare_kernel_versions(version, default)
+                == std::cmp::Ordering::Greater
+        })
+    })
+}
 
 /// `sort-key` of the snapshot entries.
 const SNAPSHOT_SORT_KEY: &str = "zoios-snapshot";
@@ -507,11 +537,12 @@ impl SystemdBoot {
         fs::create_dir_all(&self.entries_dir).with_context(|| {
             format!("Failed to create {}", self.entries_dir.display())
         })?;
+        let all: Vec<&str> = images.iter().map(|(v, _)| v.as_str()).collect();
         for (version, image) in images {
             let content = format!(
-                "title {} {version}\nsort-key {KERNEL_SORT_KEY}\nversion \
-                 {version}\nefi {}\n",
+                "title {} {version}\nsort-key {}\nversion {version}\nefi {}\n",
                 os_name(&self.root),
+                kernel_sort_key(version, &all),
                 path_on_its_filesystem_in(&self.root, image).display()
             );
             self.write_entry(&format!("{ENTRY_PREFIX}{version}"), &content)?;
@@ -697,6 +728,8 @@ impl BootloaderManager for SystemdBoot {
         })?;
 
         let mut installed = Vec::new();
+        let all: Vec<&str> =
+            entries.iter().map(|e| e.version.as_str()).collect();
 
         for entry in entries {
             // The system's name and the kernel's version, as written
@@ -711,8 +744,9 @@ impl BootloaderManager for SystemdBoot {
             // not leave a dangling space, which bootctl rejects.
             let options = entry.cmdline.trim();
             let content = format!(
-                "title {title}\nsort-key {KERNEL_SORT_KEY}\nversion {}\nlinux \
-                 {}\ninitrd {}\noptions{}\n",
+                "title {title}\nsort-key {}\nversion {}\nlinux {}\ninitrd \
+                 {}\noptions{}\n",
+                kernel_sort_key(&entry.version, &all),
                 entry.version,
                 self.entry_path(&entry.kernel).display(),
                 self.entry_path(&entry.initrd).display(),
@@ -988,8 +1022,18 @@ zoi_linux() {
     fi
 }
 @STATE@
+# Newest first, after the default one when that is older.
+zoi_default=
+zoi_others=
 for entry in $(ls -1 @ENTRIES@ 2>/dev/null | sort -rV); do
     case "$entry" in */@SNAPSHOT_PREFIX@*) continue;; esac
+    if grep -q '^sort-key @OTHER_KEY@$' "$entry"; then
+        zoi_others="$zoi_others $entry"
+    else
+        zoi_default="$zoi_default $entry"
+    fi
+done
+for entry in $zoi_default $zoi_others; do
     version=$(sed -n 's/^version //p' "$entry" | head -n 1)
     kernel=$(sed -n 's/^linux //p' "$entry" | head -n 1)
     initrd=$(sed -n 's/^initrd //p' "$entry" | head -n 1)
@@ -1114,8 +1158,8 @@ fi
 "#;
 
 /// The `/etc/grub.d` script that turns Zoi's boot entries
-/// (`/boot/loader/entries/zoios-*.conf`) into GRUB menu entries, newest kernel
-/// first, titled with the distribution's name from `/etc/os-release`.
+/// (`/boot/loader/entries/zoios-*.conf`) into GRUB menu entries, the default
+/// kernel first, titled with the distribution's name from `/etc/os-release`.
 /// `grub-mkconfig` runs it and puts its output into `grub.cfg`, after
 /// `00_header` (which loads `/etc/default/grub`'s theme, fonts, video modes
 /// and timeout), so the boot state it reads ([`GRUB_STATE_SCRIPT`]) decides
@@ -1136,6 +1180,7 @@ pub fn grub_script() -> String {
             &format!("{SYSTEMD_BOOT_ENTRIES}/{SNAPSHOT_ENTRY_PREFIX}*.conf")
         )
         .replace("@SNAPSHOT_PREFIX@", SNAPSHOT_ENTRY_PREFIX)
+        .replace("@OTHER_KEY@", OTHER_KERNEL_SORT_KEY)
         .replace("@SNAPSHOT_MENU@", GRUB_SNAPSHOT_MENU)
         .replace("@ENTRY_PREFIX@", ENTRY_PREFIX)
 }
@@ -1504,7 +1549,7 @@ impl Grub2 {
     }
 
     /// Builds GRUB's signed image(s) on the ESP with a menu of the images
-    /// of `versions` (in `dir`, a host path), newest first.
+    /// of `versions` (in `dir`, a host path), the default one last.
     fn build_signed_images(
         &self,
         versions: &[String],
@@ -1713,10 +1758,11 @@ impl BootloaderManager for Grub2 {
         else {
             return Ok(());
         };
-        let versions = crate::uki::image_versions(&dir);
+        let mut versions = crate::uki::image_versions(&dir);
         if versions.is_empty() {
             return Ok(());
         }
+        crate::kernel::sort_for_menu(&self.root, &mut versions, |v| v);
         self.build_signed_images(&versions, &dir)
     }
 
@@ -2324,10 +2370,10 @@ impl Limine {
         Ok(())
     }
 
-    /// Tries the newest of `entries` once when it is new since `before`
-    /// (the versions listed until now), on the running system with UEFI. A
-    /// `default_entry` or `remember_last_entry` of the user's own decides
-    /// what boots instead.
+    /// Tries the first of `entries`, the default one, once when it is new since
+    /// `before` (the versions listed until now), on the running system with
+    /// UEFI. A `default_entry` or `remember_last_entry` of the user's own
+    /// decides what boots instead.
     fn try_new_kernel(
         &self,
         before: &[String],
@@ -2559,22 +2605,20 @@ impl BootloaderManager for Limine {
     }
 
     fn install_entries(&self, entries: &[BootEntry]) -> Result<Vec<String>> {
-        // Limine starts the first entry: the newest kernel.
-        let mut newest_first = entries.to_vec();
-        newest_first.sort_by(|a, b| {
-            crate::kernel::compare_kernel_versions(&b.version, &a.version)
-        });
+        // Limine starts the first entry.
+        let default_first: Vec<BootEntry> =
+            entries.iter().rev().cloned().collect();
         let before: Vec<String> = read_limine_entries(&self.readable_config())
             .into_iter()
             .map(|e| e.version)
             .collect();
         let mut config = self.read_config()?;
         config.kernels = Some(
-            self.kernel_block(&self.with_previous_initramfs(&newest_first))?
+            self.kernel_block(&self.with_previous_initramfs(&default_first))?
         );
         self.write_parts(&config)?;
         if let Err(e) =
-            self.try_new_kernel(&before, &config.preamble, &newest_first)
+            self.try_new_kernel(&before, &config.preamble, &default_first)
         {
             // The menu is written: the new kernel is just the default.
             eprintln!(
@@ -2582,7 +2626,7 @@ impl BootloaderManager for Limine {
                  fails: {e:#}"
             );
         }
-        Ok(newest_first.into_iter().map(|e| e.version).collect())
+        Ok(default_first.into_iter().map(|e| e.version).collect())
     }
 
     fn remove_entry(&self, version: &str) -> Result<()> {
@@ -2612,14 +2656,14 @@ impl BootloaderManager for Limine {
         self.write_parts(&config)
     }
 
-    fn kernels_changed(&self, changed: &[String], newest: &str) -> Result<()> {
+    fn kernels_changed(&self, changed: &[String], default: &str) -> Result<()> {
         // With UEFI a new kernel is tried once instead.
         if self.root != Path::new("/")
             || Path::new("/sys/firmware/efi").exists()
         {
             return Ok(());
         }
-        self.show_until_started(changed, newest)
+        self.show_until_started(changed, default)
     }
 
     fn refresh(&self) -> Result<()> {
@@ -2824,7 +2868,7 @@ fn make_executable(path: &Path) -> Result<()> {
 ///
 /// Used so a removal can rewrite the file without needing the caller to hold
 /// the full entry list in memory.
-fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
+pub(crate) fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
     // A missing or unreadable config is not an error here: it means Limine has
     // not been provisioned yet, which is the state before the first install.
     let Ok(content) = fs::read_to_string(config_path) else {
@@ -2916,8 +2960,9 @@ const KERNEL_PREFIXES: &[&str] =
     &["vmlinuz-", "bzImage-", "vmlinux-", "Image-"];
 
 /// The menu entries of GRUB's signed image for the unified kernel images
-/// of `versions` in `dir` (a host path) of the system under `root`: newest
-/// first, titled with the system's name, then those of snapshots there.
+/// of `versions` (the default one last) in `dir` (a host path) of the system
+/// under `root`: the default first, titled with the system's name, then those
+/// of snapshots there.
 #[must_use]
 pub fn grub_image_entries(
     root: &Path,
@@ -2925,8 +2970,6 @@ pub fn grub_image_entries(
     dir: &Path
 ) -> Vec<crate::secure_boot::GrubImageEntry> {
     let name = os_name(root);
-    let mut sorted = versions.to_vec();
-    sorted.sort_by(|a, b| crate::kernel::compare_kernel_versions(b, a));
     let entry =
         |title: String, file: String| crate::secure_boot::GrubImageEntry {
             title,
@@ -2935,8 +2978,9 @@ pub fn grub_image_entries(
                 .to_string()
         };
     let snapshots = crate::snapshot_menu::image_numbers(dir);
-    sorted
+    versions
         .iter()
+        .rev()
         .map(|version| {
             entry(format!("{name} {version}"), crate::uki::uki_name(version))
         })
@@ -3471,7 +3515,7 @@ mod tests {
         let mgr = SystemdBoot::new(dir.path().join("entries"));
 
         let installed = mgr
-            .install_entries(&[entry("6.11.1"), entry("6.10.0")])
+            .install_entries(&[entry("6.10.0"), entry("6.11.1")])
             .expect("install");
 
         assert_eq!(installed.len(), 2);
@@ -3555,7 +3599,7 @@ mod tests {
     fn images_replace_every_kernel_entry_of_systemd_boot() {
         let dir = temp_dir();
         let mgr = SystemdBoot::new(dir.path());
-        mgr.install_entries(&[entry("6.11.1"), entry("6.10.0")])
+        mgr.install_entries(&[entry("6.10.0"), entry("6.11.1")])
             .expect("install");
         let foreign = dir.path().join("custom.conf");
         fs::write(&foreign, "foreign\n").expect("foreign");
@@ -3697,7 +3741,7 @@ mod tests {
         let config = dir.path().join("limine.conf");
         let mgr = Limine::new(&config, Some(5)).with_root(dir.path());
 
-        mgr.install_entries(&[entry("6.11.1"), entry("6.10.0")])
+        mgr.install_entries(&[entry("6.10.0"), entry("6.11.1")])
             .expect("install");
 
         let content = fs::read_to_string(&config).expect("config");
@@ -3951,7 +3995,7 @@ mod tests {
         let config = dir.path().join("limine.conf");
         let mgr = Limine::new(&config, None).with_root(dir.path());
 
-        mgr.install_entries(&[entry("6.11.1"), entry("6.10.0")])
+        mgr.install_entries(&[entry("6.10.0"), entry("6.11.1")])
             .expect("install");
         mgr.remove_entry("6.10.0").expect("remove");
 

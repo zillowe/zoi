@@ -269,6 +269,31 @@ fn compare_run(left: &str, right: &str) -> Ordering {
     }
 }
 
+/// Sorts `kernels` of the system under `root` as a boot menu has them, read
+/// from the bottom: oldest first, and last the one the menu starts, the newest
+/// that is installed. After a downgrade, the newer kernel that is kept from
+/// before is not it.
+pub(crate) fn sort_for_menu<T>(
+    root: &Path,
+    kernels: &mut [T],
+    version: impl Fn(&T) -> &str
+) {
+    kernels.sort_by(|a, b| compare_kernel_versions(version(a), version(b)));
+    let default = kernels.iter().rposition(|k| is_installed(root, version(k)));
+    if let Some(newer) = default.and_then(|at| kernels.get_mut(at..)) {
+        newer.rotate_left(1);
+    }
+}
+
+/// Whether kernel `version` is installed in the system under `root`, not only
+/// kept from before an update. Its `/boot` can be a partition that is mounted
+/// elsewhere (`root` is a snapshot): the module tree says so then.
+fn is_installed(root: &Path, version: &str) -> bool {
+    kernel_image_of(root, version).is_some()
+        || (has_modules(root, version)
+            && !is_restored_tree(&root.join(MODULES_DIR).join(version)))
+}
+
 /// Returns the newest discovered kernel, if any.
 ///
 /// # Errors
@@ -1785,7 +1810,8 @@ pub struct KernelStatus {
     pub size: u64
 }
 
-/// The kernels in the `/boot` of the system under `root`, newest first.
+/// The kernels in the `/boot` of the system under `root`: the one the menu
+/// starts, then the others, newest first.
 ///
 /// # Errors
 ///
@@ -1850,7 +1876,8 @@ fn prune_redundant_except(
     Ok(reclaimed)
 }
 
-/// Every kernel that can be booted: installed ones plus retained ones.
+/// Every kernel that can be booted: installed ones plus retained ones, the
+/// one the menu starts last: the newest that is installed.
 ///
 /// The bootloader menu is built from this list, which is what produces a Fedora
 /// style menu where several kernels are selectable after an update.
@@ -1881,7 +1908,7 @@ fn bootable_kernels_except(
         kernels.push(retained_as_kernel_image(root, &retained));
     }
 
-    kernels.sort_by(|a, b| compare_kernel_versions(&a.version, &b.version));
+    sort_for_menu(root, &mut kernels, |k| &k.version);
     Ok(kernels)
 }
 
@@ -1946,8 +1973,9 @@ pub fn only_retains(root: &Path, version: &str) -> bool {
 }
 
 /// The bootable kernels of the system under `root` whose modules it has
-/// ([`has_modules`]), oldest first. A kernel without them starts, but with
-/// no network, graphics or file system driver it has to load.
+/// ([`has_modules`]), in the order of [`all_bootable_kernels`]. A kernel
+/// without them starts, but with no network, graphics or file system driver it
+/// has to load.
 ///
 /// # Errors
 ///
@@ -2753,18 +2781,17 @@ fn regenerate_with(
                 // The menu must not get to the disk before what it names,
                 // also what packages and their hooks wrote.
                 zoi_core::atomic::sync_filesystems(&[root.join(BOOT_DIR)]);
-                let newest = menu
+                let default = menu
                     .iter()
-                    .filter(|kernel| kernel.initrd.is_some())
-                    .map(|kernel| kernel.version.as_str())
-                    .max_by(|a, b| compare_kernel_versions(a, b));
-                if let Some(newest) = newest
+                    .rfind(|kernel| kernel.initrd.is_some())
+                    .map(|kernel| kernel.version.as_str());
+                if let Some(default) = default
                     && let Err(e) = bootloader
-                        .kernels_changed(&report.initramfs_rebuilt, newest)
+                        .kernels_changed(&report.initramfs_rebuilt, default)
                 {
                     report.warnings.push(format!(
                         "The boot menu stays hidden at the first start of \
-                         kernel {newest}: {e:#}"
+                         kernel {default}: {e:#}"
                     ));
                 }
                 written = write_menu(
@@ -4497,6 +4524,145 @@ mod tests {
                 .is_some_and(|i| i.ends_with("6.11.0/initramfs.img"))
         );
         assert_eq!(old.modules.as_deref(), Some(tree.as_path()));
+    }
+
+    /// The system whose `linux` package went from 7.3.10-parlex.4 back to
+    /// 7.3.10-parlex.3, with an even older kernel kept, and the pipeline's
+    /// steps before the menu done.
+    fn downgraded_root() -> tempfile::TempDir {
+        let root = temp_root();
+        let boot = root.path().join(BOOT_DIR);
+        fs::create_dir_all(&boot).expect("boot");
+        let install = |version: &str| {
+            let tree = root.path().join(MODULES_DIR).join(version);
+            fs::create_dir_all(tree.join("kernel")).expect("tree");
+            fs::write(tree.join("pkgbase"), "linux\n").expect("pkgbase");
+            fs::write(tree.join("vmlinuz"), bz_image(version)).expect("image");
+            fs::write(boot.join("initramfs-linux.img"), version)
+                .expect("initramfs");
+            update_kernel_files(
+                root.path(),
+                version,
+                &InitramfsStep::Shipped,
+                &BTreeSet::new()
+            )
+            .expect("image in /boot");
+        };
+        let mut installed: Option<&str> = None;
+        for version in ["7.3.9-parlex.1", "7.3.10-parlex.4", "7.3.10-parlex.3"]
+        {
+            if let Some(old) = installed.replace(version) {
+                retain_current_kernels_in(root.path(), 3).expect("retain");
+                fs::remove_dir_all(root.path().join(MODULES_DIR).join(old))
+                    .expect("the package's files go");
+            }
+            install(version);
+            settle_retained_kernels(root.path()).expect("settle");
+        }
+        root
+    }
+
+    #[test]
+    fn a_downgraded_kernel_is_what_the_menu_starts() {
+        let root = downgraded_root();
+        let image = root.path().join("boot/vmlinuz-linux");
+        assert_eq!(
+            crate::snapshot::image_version(&image).as_deref(),
+            Some("7.3.10-parlex.3")
+        );
+        let menu = all_bootable_kernels(root.path()).expect("menu");
+        let versions: Vec<&str> =
+            menu.iter().map(|k| k.version.as_str()).collect();
+        assert_eq!(
+            versions,
+            ["7.3.9-parlex.1", "7.3.10-parlex.4", "7.3.10-parlex.3"]
+        );
+        let default = menu.last().expect("a kernel");
+        assert_eq!(default.image, image);
+        // The newer one has its own files.
+        assert!(menu.iter().rev().skip(1).all(|kernel| {
+            kernel
+                .image
+                .starts_with(root.path().join(RETAINED_BOOT_DIR))
+                && has_modules(root.path(), &kernel.version)
+        }));
+        let status = kernel_status(root.path()).expect("status");
+        assert_eq!(
+            status.iter().map(|k| k.installed).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+
+        // The next update keeps both, and starts the installed one until its
+        // own kernel is there.
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        let during = menu_of_copies(root.path(), &[]).expect("menu");
+        assert_eq!(
+            during.last().map(|k| k.version.as_str()),
+            Some("7.3.10-parlex.3")
+        );
+    }
+
+    /// Every bootloader starts the kernel that was gone back to, and has the
+    /// newer one next.
+    #[test]
+    fn every_menu_starts_a_downgraded_kernel() {
+        use crate::boot::{BootloaderManager, Limine, SystemdBoot};
+
+        let root = downgraded_root();
+        let menu = all_bootable_kernels(root.path()).expect("menu");
+        let entries = boot_entries(&menu, "quiet").expect("entries");
+        let order = ["7.3.10-parlex.3", "7.3.10-parlex.4", "7.3.9-parlex.1"];
+
+        let config = root.path().join("boot/limine.conf");
+        let limine = Limine::new(&config, None).with_root(root.path());
+        limine.install_entries(&entries).expect("limine.conf");
+        let listed: Vec<String> = crate::boot::read_limine_entries(&config)
+            .into_iter()
+            .map(|entry| entry.version)
+            .collect();
+        assert_eq!(listed, order);
+
+        // systemd-boot sorts by these keys, then the newest version first.
+        let dir = root.path().join("boot/loader/entries");
+        let keys = || {
+            order.map(|version| {
+                fs::read_to_string(dir.join(format!("zoios-{version}.conf")))
+                    .expect("entry")
+                    .lines()
+                    .find_map(|l| l.strip_prefix("sort-key ").map(String::from))
+                    .expect("a key")
+            })
+        };
+        let systemd = SystemdBoot::new(&dir).with_root(root.path());
+        systemd.install_entries(&entries).expect("entries");
+        assert_eq!(keys(), ["zoios", "zoios-other", "zoios-other"]);
+        // GRUB's script lists them in that order too.
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(
+                crate::boot::grub_script()
+                    .replace("/boot/loader/entries", &dir.to_string_lossy())
+            )
+            .output()
+            .expect("sh runs");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let places: Vec<Option<usize>> = order
+            .iter()
+            .map(|version| text.find(&format!("'zoios-{version}'")))
+            .collect();
+        assert!(places.iter().all(Option::is_some), "{text}");
+        assert!(places.is_sorted(), "{text}");
+
+        // An update later, everything is as usual again.
+        let usual: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.version != "7.3.10-parlex.3")
+            .cloned()
+            .collect();
+        systemd.install_entries(&usual).expect("entries");
+        let entry = dir.join("zoios-7.3.9-parlex.1.conf");
+        let text = fs::read_to_string(entry).expect("entry");
+        assert!(text.contains("sort-key zoios\n"), "{text}");
     }
 
     /// No package owns `depmod`'s files, so they outlive the upgrade, and a

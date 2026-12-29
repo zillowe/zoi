@@ -218,7 +218,7 @@ sudo zoi system boot once 6.12.1-1 && sudo reboot
 
 Works on the kernels in `/boot` of the running system (or of `--root`). Since Zoi 1.40.0.
 
-- **`zoi system kernel list`**: the kernels, newest first, with the size of their image and initramfs, whether a package has them installed or they are kept from an earlier update, and which one is running.
+- **`zoi system kernel list`**: the kernels, the one the menu starts first, then newest first, with the size of their image and initramfs, whether a package has them installed or they are kept from an earlier update, and which one is running.
 - **`zoi system kernel prune <version>`**: removes a kernel kept from an earlier update: its boot entry, then its files and modules. Use it when `/boot` is full. It refuses an installed kernel, the running one, and any while the running kernel is not in `/boot` itself, as no other is known to start the machine then. Needs root.
 
 ```sh
@@ -958,8 +958,8 @@ itself is not on the ESP, as both use `/boot/loader/entries`):
 | Type           | Notes                                                                                                                                                                                                                                                                                                                                                          |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`, with a boot counter (see below). The ESP location is probed (`/boot`, `/boot/efi`, `/efi`). `loader.conf` gets `auto-firmware yes`, the menu's entry rebooting into the firmware's setup.                                                                                                                    |
-| `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (newest first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig` inside the system. In a root that has no `grub.cfg` yet (GRUB not installed into it yet), `grub-mkconfig` is left for after `grub-install`. |
-| `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them, newest kernel first (Limine's default). Limine only reads FAT, so `/boot` is a FAT partition, the configuration's own or another.                                                                           |
+| `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (the default first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig` inside the system. In a root that has no `grub.cfg` yet (GRUB not installed into it yet), `grub-mkconfig` is left for after `grub-install`. |
+| `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them, the default kernel first (the one Limine starts). Limine only reads FAT, so `/boot` is a FAT partition, the configuration's own or another.                                                                           |
 
 GRUB's menu is made by `grub-mkconfig`, so everything in `/etc/default/grub` and
 `/etc/default/grub.d/*.cfg` applies: `GRUB_THEME` (with its fonts),
@@ -1100,6 +1100,8 @@ sudo "${ZOI_GRUB_EDITENV:-grub-editenv}" "$ZOI_GRUBENV" set next_entry=zoios-6.1
   all that is needed to recover.
 
 How many are kept is controlled by the [`kernel_retention`](/docs/zds/zoi/config) setting, and defaults to three. A pruned kernel's files, restored module tree and boot entry go with it. The running kernel is never pruned, even when that keeps one more.
+
+The menu starts the newest installed kernel, then lists the others, newest first. After a downgrade (`zoi install linux@<version>`, or an older archive) that is the older kernel you installed, and the newer one is kept below it (since Zoi 1.44.0; before, the newer one stayed the default).
 
 Since Zoi 1.40.0 the boot menu starts these copies from before the upgrade removes anything, so a power loss in the middle of it leaves a kernel that starts. The upgrade first checks that `/boot` and the EFI system partition have room for the copies and the new kernel, and stops before changing anything when they do not. [`zoi system kernel prune`](#zoi-system-kernel) makes room.
 

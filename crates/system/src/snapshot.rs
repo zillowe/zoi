@@ -714,7 +714,8 @@ pub(crate) fn image_version(image: &Path) -> Option<String> {
     String::from_utf8(version).ok().filter(|v| !v.is_empty())
 }
 
-/// The kernels in the `/boot` of the system under `root`, oldest first.
+/// The kernels in the `/boot` of the system under `root`, oldest first, but
+/// last the newest it has installed.
 ///
 /// `/boot` may not belong to that root: the system runs from a snapshot, or
 /// from a root a rollback just restored, while the EFI partition holds the
@@ -757,9 +758,7 @@ fn boot_kernels(root: &Path) -> Vec<KernelImage> {
             modules: None
         });
     }
-    kernels.sort_by(|a, b| {
-        crate::kernel::compare_kernel_versions(&a.version, &b.version)
-    });
+    crate::kernel::sort_for_menu(root, &mut kernels, |k| &k.version);
     kernels
 }
 
@@ -1204,7 +1203,8 @@ impl<'a> SnapshotManager<'a> {
     }
 
     /// The kernels in `/boot` that can start `source` (a root, or a
-    /// snapshot of one), oldest first: those it has the modules of.
+    /// snapshot of one): those it has the modules of, oldest first, but last
+    /// the newest it has installed.
     fn kernels_for(&self, source: &Path) -> Vec<KernelImage> {
         let mut kernels = if self.layout.separate_boot {
             boot_kernels(&self.root)
@@ -1212,6 +1212,7 @@ impl<'a> SnapshotManager<'a> {
             boot_kernels(source)
         };
         kernels.retain(|k| crate::kernel::has_modules(source, &k.version));
+        crate::kernel::sort_for_menu(source, &mut kernels, |k| &k.version);
         kernels
     }
 

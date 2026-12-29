@@ -250,7 +250,9 @@ or `zoi install` of a kernel package already installed) removes a kernel,
 its image and initramfs are copied to `/boot/zoi-retained/<version>/`, where
 the bootloader reads kernels, and its module tree is kept in
 `/var/lib/zoi/kernels` and put back at `/usr/lib/modules/<version>` (marked
-`.zoi-retained`) once the upgrade is done. A bad kernel update can be
+`.zoi-retained`) once the upgrade is done. The menu starts the newest
+installed kernel, also after a downgrade, when a kept one is newer (since Zoi
+1.44.0). A bad kernel update can be
 recovered from by selecting an earlier entry at the next boot (or, with
 *systemd-boot*, automatically). The number kept is controlled by the
 `kernel_retention` setting, and defaults to three; a pruned kernel's files

@@ -112,6 +112,10 @@ pub(crate) fn sign_image(
 /// named `zoios-<version>+<tries>.efi`; an image identical to the one
 /// there keeps that one's name and so its boot counter (or its blessing).
 ///
+/// The last of `kernels` is the default. systemd-boot takes the newest image,
+/// so when that is another one, the others say in their `os-release` that they
+/// come later.
+///
 /// # Errors
 ///
 /// Returns an error if `ukify` is missing, fails, or `dir` cannot be
@@ -134,6 +138,10 @@ pub fn build_ukis(
     fs::create_dir_all(dir).with_context(|| {
         format!("creating {}. Is the ESP mounted?", dir.display())
     })?;
+    let versions: Vec<&str> =
+        kernels.iter().map(|k| k.version.as_str()).collect();
+    let later = crate::boot::has_newer_than_default(&versions)
+        .then(|| later_os_release(root));
     let mut built = Vec::new();
     for kernel in kernels {
         let Some(initrd) = &kernel.initrd else {
@@ -141,13 +149,18 @@ pub fn build_ukis(
         };
         let name = uki_name(&kernel.version);
         let partial = dir.join(format!("{name}.new"));
-        let args = ukify_args(
+        let mut args = ukify_args(
             &guest_path(root, &kernel.image),
             &guest_path(root, initrd),
             cmdline,
             &kernel.version,
             &guest_path(root, &partial)
         );
+        if let Some(text) = &later
+            && versions.last() != Some(&kernel.version.as_str())
+        {
+            args.push(format!("--os-release={text}"));
+        }
         let inputs = crate::unchanged::image_inputs(
             root,
             &kernel.image,
@@ -189,6 +202,33 @@ pub fn build_ukis(
         built.push(kernel.version.clone());
     }
     Ok(built)
+}
+
+/// The `os-release` of the system under `root` for the image of a kernel that
+/// is listed after the default one, though newer: with another `IMAGE_ID`,
+/// which systemd-boot sorts by before the version. Snapshots
+/// (`ID=zz-snapshot`) still come after it.
+fn later_os_release(root: &Path) -> String {
+    let text = ["etc/os-release", "usr/lib/os-release"]
+        .iter()
+        .find_map(|file| fs::read_to_string(root.join(file)).ok())
+        .unwrap_or_default();
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+            .map(|value| value.trim_matches(['"', '\'']).to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let id = value("IMAGE_ID")
+        .or_else(|| value("ID"))
+        .unwrap_or_else(|| "linux".to_string());
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().starts_with("IMAGE_ID="))
+        .collect();
+    let own = format!("IMAGE_ID={id}-other\n");
+    lines.push(&own);
+    lines.join("\n")
 }
 
 /// Whether `dir` has one image of `version`, and it is made from `inputs`.
@@ -350,6 +390,26 @@ mod tests {
         assert_eq!(
             guest_path(Path::new("/"), Path::new("/boot/x")),
             Path::new("/boot/x")
+        );
+    }
+
+    #[test]
+    fn a_later_image_has_another_sort_key() {
+        let root = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(root.path().join("etc")).expect("etc");
+        let write = |text: &str| {
+            fs::write(root.path().join("etc/os-release"), text)
+                .expect("os-release");
+            later_os_release(root.path())
+        };
+        assert_eq!(
+            write("NAME=\"Parlex Linux\"\nID=parlex\nVERSION_ID=1\n"),
+            "NAME=\"Parlex \
+             Linux\"\nID=parlex\nVERSION_ID=1\nIMAGE_ID=parlex-other\n"
+        );
+        assert_eq!(
+            write("ID=parlex\nIMAGE_ID=\"desk\"\n"),
+            "ID=parlex\nIMAGE_ID=desk-other\n"
         );
     }
 
