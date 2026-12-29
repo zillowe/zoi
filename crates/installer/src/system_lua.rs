@@ -424,9 +424,7 @@ pub fn render(
         lua.push_str("})\n\n");
     }
 
-    if !distro.access_controls().is_empty()
-        || config.chosen_access_control().is_some()
-    {
+    if !distro.access_controls().is_empty() || config.access_control.is_some() {
         let _ = writeln!(
             lua,
             "security({{\n\taccess_control = \"{}\",\n\tlockdown = \

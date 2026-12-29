@@ -69,10 +69,6 @@ struct Deferred {
 /// [`is_boot_problem`]).
 const BOOT_PROBLEM: &str = "kernel pipeline";
 
-/// How a failure to repair the units of the boot steps starts. It is no
-/// [`BOOT_PROBLEM`]: making the boot files again does not write them.
-pub const UNIT_PROBLEM: &str = "units of the boot steps";
-
 /// Whether `problem` (one of those [`run`] returns) is a failure of the
 /// kernel pipeline: the boot files (module index, initramfs, unified kernel
 /// images, boot entries) could not be regenerated, so the machine may not
@@ -773,7 +769,7 @@ fn announce_os_version() {
 /// ([`zoi_system::kernel::boot_setup_outdated`]), so a machine updated to a
 /// new Zoi gets its boot entries, boot counting and GRUB boot state even
 /// when the update did not touch a kernel. Returns what failed (printed),
-/// as kernel pipeline problems, or as [`UNIT_PROBLEM`].
+/// as kernel pipeline problems.
 pub fn refresh_boot_setup() -> Vec<String> {
     let mut problems = Vec::new();
     if zoi_core::sysroot::get_sysroot().is_some()
@@ -781,16 +777,6 @@ pub fn refresh_boot_setup() -> Vec<String> {
         || !zoi_core::utils::is_zoios()
     {
         return problems;
-    }
-    match zoi_system::boot::mend_units(std::path::Path::new("/")) {
-        Ok(mended) if mended.is_empty() => {}
-        Ok(mended) => println!(
-            "{} Repaired {}, which an older version of Zoi wrote wrongly: it \
-             takes effect at the next start.",
-            "::".bold().blue(),
-            mended.join(" and ")
-        ),
-        Err(e) => add(&mut problems, format!("{UNIT_PROBLEM}: {e:#}"))
     }
     match zoi_system::kernel::refresh_boot_setup(std::path::Path::new("/")) {
         None => {}

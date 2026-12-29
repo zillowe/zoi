@@ -2340,7 +2340,6 @@ fn do_prepare_offline(ids: &[String], reporter: &Reporter) -> Result<()> {
             package_ids,
             all,
             sources,
-            registries: true,
             prepared_at: jiff::Timestamp::now().to_string()
         }
     )?;

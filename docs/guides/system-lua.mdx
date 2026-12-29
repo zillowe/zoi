@@ -201,7 +201,6 @@ kernel lockdown.
 | Field            | Type      | Description                                                                                                                                           |
 | :--------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `access_control` | `string`  | `"selinux"`, `"apparmor"` or `"none"` (since Zoi 1.40). Optional: see "not set" below.                                                                |
-| `apparmor`       | `boolean` | The setting before Zoi 1.40, still read when `access_control` is not there: `true` is `"apparmor"`, `false` is `"none"`.                              |
 | `lockdown`       | `string`  | `"auto"` (the default): on (integrity) when Secure Boot is, off otherwise. `"integrity"` or `"confidentiality"` turn it on always. `"off"` see below. |
 
 ```lua
@@ -229,8 +228,7 @@ Without the setting, a system uses what it has: SELinux with a policy that
 `/etc/selinux/config` does not turn off, else AppArmor when it is installed.
 With neither, `zoi system apply` warns that nothing limits programs and names
 the packages; `access_control = "none"` says that this is on purpose.
-Before Zoi 1.41.0 only Parlex Linux had a default. The installers always write
-the setting.
+The installers always write the setting.
 
 **AppArmor** loads its profiles with `apparmor.service`, which is enabled with
 it and disabled with the other choices.
@@ -292,8 +290,7 @@ secure_boot({
 The keys are made and enrolled with sbctl, with the firmware in setup mode (its
 own keys cleared in its settings): `sbctl create-keys`, then
 `sbctl enroll-keys --microsoft`. The installers do this when you choose so and the
-firmware is in setup mode. A key in the older `/etc/zoi/secure-boot/` (`DB.key`
-with `/etc/zoi/secure-boot.crt`) is still used when nothing else is there.
+firmware is in setup mode.
 
 What the kernel pipeline then signs, so the firmware verifies every step:
 

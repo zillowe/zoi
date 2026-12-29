@@ -543,7 +543,7 @@ zoi download --deps --for parlex --db /run/media/$USER/ZOIOS-PKGS/parlex-set \
   @main/htop @core/git
 ```
 
-Label the stick's partition `ZOIOS-PKGS` (for example `sudo fatlabel /dev/sdX1 ZOIOS-PKGS` or `exfatlabel`), and the installer finds the set by itself (before Zoi 1.41.0 the label was `PARLEX-PKGS`). Several sets can share one stick: each is its own folder.
+Label the stick's partition `ZOIOS-PKGS` (for example `sudo fatlabel /dev/sdX1 ZOIOS-PKGS` or `exfatlabel`), and the installer finds the set by itself. Several sets can share one stick: each is its own folder.
 
 **2. Install** from the live system: in `zoios-installer`, choose **Packages from** and the set it found (or type its folder, or `LABEL=ZOIOS-PKGS/parlex-set`). The review says the installation is offline and from where. Nothing is synced and the network is never waited for. The same from a saved configuration:
 
@@ -753,7 +753,7 @@ login:
 
 Packages held by `zoi pin` are not counted. `zoi update --all` removes the
 notice. The installer enables the timer in Parlex Linux's `minimal` and `server`
-profiles (before Zoi 1.41.0 also in `gnome`); `sudo systemctl disable --now zoi-update-notice.timer`,
+profiles; `sudo systemctl disable --now zoi-update-notice.timer`,
 or `["zoi-update-notice.timer"] = { enable = false }` in `services({...})`,
 turns it off.
 
@@ -836,7 +836,7 @@ While less of the disk is free than [`snapshots_min_free`](/docs/zds/zoi/config)
 
 **After the installation.** Since Zoi 1.40.0, `zoios-installer` ends with a snapshot of the new system, "after installation", unless the snapshots are turned `off`. It is a manual one: delete it when you do not need it, or pin it to keep it for good. `zoi system snapshot diff <n> /etc` then shows what changed in `/etc` since. Since Zoi 1.44.0 it is in the boot menu before the first start (before that, only after it). Its entry goes like every snapshot's once its kernel is no longer [kept](/docs/zds/zoi/config); the files in it can still be compared and restored.
 
-**What a rollback takes back.** Everything in `/` that is not a [subvolume of its own](#btrfs-subvolumes): besides the system also `/var/lib`, with the databases and Docker's containers there, and on systems installed before Zoi 1.40.0 also `/root`, `/srv`, Podman's containers and libvirt's disk images. What they stored since the snapshot is then only in the snapshot of the replaced root. [Give such data its own subvolume](#btrfs-subvolumes), or keep it in `/home`. Subvolumes inside `/`, as systemd makes for `/var/lib/machines`, are in no snapshot: a rollback moves them to the restored root as they are. Until the reboot they are mounted where they were in the running system, so what uses them goes on.
+**What a rollback takes back.** Everything in `/` that is not a [subvolume of its own](#btrfs-subvolumes): besides the system also `/var/lib`, with the databases and Docker's containers there. What they stored since the snapshot is then only in the snapshot of the replaced root. [Give such data its own subvolume](#btrfs-subvolumes), or keep it in `/home`. Subvolumes inside `/`, as systemd makes for `/var/lib/machines`, are in no snapshot: a rollback moves them to the restored root as they are. Until the reboot they are mounted where they were in the running system, so what uses them goes on.
 
 SELinux labels are part of a snapshot, and Zoi never changes them. The installer mounts `/.snapshots` with `nosuid,nodev` (since Zoi 1.40.0), so that an old set-user-ID program in one, such as a `sudo` with a hole that is fixed since, gives nobody root's rights.
 
@@ -850,7 +850,7 @@ Since Zoi 1.44.0 the snapshot starts below a throw-away layer in memory (`system
 - **To keep the snapshot**, run `sudo zoi system snapshot rollback` there and restart. **To go back**, only restart.
 - A message at login on a console, and a notification on the desktop, say which snapshot runs. They come from `zoi-snapshot-notice.service`, one for the system and one for the user.
 
-An entry has the layer when the Zoi in its snapshot knows it, so with snapshots taken since the system has Zoi 1.44.0 and zoid, and when its initramfs has `systemd-volatile-root` and overlayfs, as those of dracut 108 and later do. Zoi looks into the initramfs for that. Any other snapshot starts read-only, where most desktops do not start: log in on a console and roll back to it, or do that from the running system.
+An entry has the layer when its initramfs has `systemd-volatile-root` and overlayfs, as those of dracut 108 and later do. Zoi looks into the initramfs for that. Any other snapshot starts read-only, where most desktops do not start: log in on a console and roll back to it, or do that from the running system.
 
 **Rolling back.** `zoi system snapshot rollback <n>` (or `zoi system rollback <id> --snapshot`) works from the running system and from a booted snapshot. It snapshots the root a normal boot would start (`@`), makes a writable snapshot of `<n>`, and exchanges the two in one step, so there is always a root to boot. When a step fails, nothing has changed. The replaced root is called `@.zoi-old-<m>`, and is deleted after the reboot. When the filesystem boots its default subvolume rather than `subvol=@`, the new `@` becomes the default. To undo a rollback, roll back to snapshot `<m>`, also before the reboot.
 

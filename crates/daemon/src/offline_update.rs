@@ -119,7 +119,7 @@ fn install(root: &Path, plan: &OfflinePlan, zoi: &str) {
         error_code: Some(code.to_string()),
         error_details: Some(format!("{error:#}"))
     };
-    let checked = check(root, plan, zoi);
+    let checked = check(root, zoi);
     if checked.is_err() && zoi_core::process::end_requested() {
         // It says nothing about the updates: they stay prepared.
         show("Stopped before installing the updates.");
@@ -137,7 +137,7 @@ fn install(root: &Path, plan: &OfflinePlan, zoi: &str) {
         eprintln!("{e:#}");
         failed("update-not-found", &e)
     } else {
-        match run_zoi(root, plan, zoi, &zoi_args(plan), true) {
+        match run_zoi(root, zoi, &zoi_args(plan), true) {
             Ok(()) => {
                 plymouth(&["system-update", "--progress=100"]);
                 show("Updates installed.");
@@ -168,19 +168,19 @@ fn install(root: &Path, plan: &OfflinePlan, zoi: &str) {
     }
 }
 
-/// Checks that `plan` can be installed: its registries are there, and `zoi`
-/// finds and verifies every archive in the cache.
+/// Checks that the prepared update can be installed: its registries are there,
+/// and `zoi` finds and verifies every archive in the cache.
 ///
 /// # Errors
 ///
 /// Returns an error saying what is missing.
-fn check(root: &Path, plan: &OfflinePlan, zoi: &str) -> Result<()> {
-    if plan.registries && !root.join(offline::REGISTRIES).is_dir() {
+fn check(root: &Path, zoi: &str) -> Result<()> {
+    if !root.join(offline::REGISTRIES).is_dir() {
         anyhow::bail!("/{} is missing", offline::REGISTRIES);
     }
     let args: Vec<String> =
         CHECK_ARGS.iter().map(|arg| (*arg).to_string()).collect();
-    run_zoi(root, plan, zoi, &args, false).map_err(|failure| failure.error)
+    run_zoi(root, zoi, &args, false).map_err(|failure| failure.error)
 }
 
 /// A run of `zoi` that failed.
@@ -201,7 +201,8 @@ impl From<anyhow::Error> for Failure {
     }
 }
 
-/// Runs the program `zoi` with `args` and the registries of `plan`. With
+/// Runs the program `zoi` with `args` and the registries of the
+/// prepared update. With
 /// `progress` Plymouth's progress bar moves with what it tells
 /// (`--progress-fd`).
 ///
@@ -210,15 +211,12 @@ impl From<anyhow::Error> for Failure {
 /// Returns an error with the end of `zoi`'s output when it fails.
 fn run_zoi(
     root: &Path,
-    plan: &OfflinePlan,
     zoi: &str,
     args: &[String],
     progress: bool
 ) -> Result<(), Failure> {
     let mut cmd = Command::new(zoi);
-    if plan.registries {
-        cmd.env("ZOI_DB_DIR", root.join(offline::REGISTRIES));
-    }
+    cmd.env("ZOI_DB_DIR", root.join(offline::REGISTRIES));
     // Its messages go to standard error then, the progress to the pipe.
     cmd.args(["--progress-fd", "1"])
         .args(args)
@@ -324,7 +322,6 @@ esac
         let plan = OfflinePlan {
             package_ids: vec!["bash;5.3;amd64;core".to_string()],
             all: true,
-            registries: true,
             ..OfflinePlan::default()
         };
         offline::write_prepared(root, &plan).expect("prepared");

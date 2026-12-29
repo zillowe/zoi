@@ -21,7 +21,6 @@ pub mod services;
 use self::desktop::Desktop;
 use self::dotfile::Dotfile;
 use self::files::Want;
-use self::record::{Entry, Record, State};
 use self::services::HomeService;
 
 /// A fully parsed `home.lua`.
@@ -501,59 +500,6 @@ pub fn wanted_files<'a>(
         }
     }
     Ok((wanted, problems))
-}
-
-/// Takes what the entries of `before` that `touches` names put in `home`
-/// into `record`, when an earlier Zoi, which kept no record, did so.
-///
-/// # Errors
-///
-/// Returns an error if there is no configuration directory for the user.
-pub fn adopt(
-    record: &mut Record,
-    home: &Path,
-    file: &Path,
-    before: &HomeConfig,
-    touches: impl Fn(&str, &str) -> bool
-) -> Result<()> {
-    let mut add = |key: String, state: State| {
-        record.files.entry(key).or_insert_with(|| Entry {
-            state,
-            earlier: None,
-            pending: false,
-            before: None,
-            dir: None,
-            by: file.to_path_buf()
-        });
-    };
-    for (target, dotfile) in &before.dotfiles {
-        let (true, Ok(key), Some(Ok(to))) = (
-            touches("dotfiles", target),
-            files::normal_key(target),
-            dotfile.link_target()
-        ) else {
-            continue;
-        };
-        if fs::read_link(home.join(&key)).is_ok_and(|current| current == to) {
-            add(key, State::Link { to });
-        }
-    }
-    // The only one there was.
-    let key = files::key_of(home, &env::Places::new(home)?.posix);
-    if before.env.keys().any(|name| touches("env", name))
-        && let Ok(content) = fs::read(home.join(&key))
-        && content.starts_with(env::HEADER.as_bytes())
-    {
-        add(
-            key,
-            State::File {
-                hash: files::hash(&content),
-                mode: "0600".to_string(),
-                private: true
-            }
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

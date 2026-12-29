@@ -579,15 +579,10 @@ impl SystemdBoot {
 /// on with a version, and no snapshot's.
 pub const LOADER_DEFAULT: &str = "default zoios-[0-9]*";
 
-/// The `default` line written before [`LOADER_DEFAULT`]. Snapshots' entries
-/// match it: with no tries left on any kernel, one of them was started.
-const OLD_LOADER_DEFAULT: &str = "default zoios-*";
-
 /// `loader.conf` (`existing`) with Zoi's settings: `timeout` (when given,
 /// `menu-hidden` when `hidden`, systemd-boot then showing the menu only on
 /// a key press) and `auto-firmware yes`, the entry rebooting into the
-/// firmware's setup (systemd-boot's default, written so it stays). A
-/// `default` line of an earlier version becomes [`LOADER_DEFAULT`].
+/// firmware's setup (systemd-boot's default, written so it stays).
 #[must_use]
 pub fn loader_conf(
     existing: &str,
@@ -595,9 +590,6 @@ pub fn loader_conf(
     hidden: bool
 ) -> String {
     let mut content = existing.to_string();
-    if existing.lines().any(|l| l.trim() == OLD_LOADER_DEFAULT) {
-        content = set_config_line(&content, "default", LOADER_DEFAULT);
-    }
     if hidden {
         content = set_config_line(&content, "timeout", "timeout menu-hidden");
     } else if let Some(timeout) = timeout {
@@ -1390,54 +1382,6 @@ pub fn grub_boot_success_unit() -> String {
         ""
     ]
     .join("\n")
-}
-
-/// The unit `zoios-installer` leaves to seal encrypted disks to the TPM2 at
-/// the first boot with Secure Boot on.
-const TPM2_ENROLL_UNIT: &str = "zoios-tpm2-enroll.service";
-
-/// `text`, a unit Zoi before 1.40.0 wrote with some line ends as a
-/// backslash and an `n` on the next line, as it was meant; `None` when it
-/// has none of them.
-fn mended_unit(text: &str) -> Option<String> {
-    let mut parts = text.split("\\\n");
-    let mut mended = parts.next()?.to_string();
-    let mut changed = false;
-    for part in parts {
-        if let Some(rest) = part.trim_start_matches(' ').strip_prefix('n') {
-            mended.push('\n');
-            mended.push_str(rest);
-            changed = true;
-        } else {
-            mended.push_str("\\\n");
-            mended.push_str(part);
-        }
-    }
-    changed.then_some(mended)
-}
-
-/// Mends the units of the system under `root` which Zoi before 1.40.0 wrote
-/// in a way systemd cannot read: the one sealing encrypted disks to the
-/// TPM2, and the one telling GRUB that the system started. They work from
-/// the next boot on. Returns the names of those mended.
-///
-/// # Errors
-///
-/// Returns an error if one cannot be written.
-pub fn mend_units(root: &Path) -> Result<Vec<&'static str>> {
-    let mut mended = Vec::new();
-    for name in [TPM2_ENROLL_UNIT, GRUB_BOOT_SUCCESS_UNIT] {
-        let path = root.join("etc/systemd/system").join(name);
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Some(text) = mended_unit(&text)
-        {
-            fs::write(&path, text).with_context(|| {
-                format!("Failed to write {}", path.display())
-            })?;
-            mended.push(name);
-        }
-    }
-    Ok(mended)
 }
 
 /// Stops GRUB's own `10_linux` from listing the kernels as well (Zoi's
@@ -3884,7 +3828,7 @@ mod tests {
         let dir = temp_dir();
         let loader = dir.path().join("loader");
         fs::create_dir_all(&loader).expect("loader dir");
-        fs::write(loader.join("loader.conf"), "default zoios-*\ntimeout 3\n")
+        fs::write(loader.join("loader.conf"), "default @saved\ntimeout 3\n")
             .expect("loader.conf");
         SystemdBoot::new(loader.join("entries"))
             .with_timeout(Some(7))
@@ -3892,11 +3836,7 @@ mod tests {
             .expect("install");
         let conf =
             fs::read_to_string(loader.join("loader.conf")).expect("read");
-        // The default no longer matches the entries of snapshots.
-        assert_eq!(
-            conf,
-            "default zoios-[0-9]*\ntimeout 7\nauto-firmware yes\n"
-        );
+        assert_eq!(conf, "default @saved\ntimeout 7\nauto-firmware yes\n");
     }
 
     /// A system under another root gets paths from that root, and nothing
@@ -4957,52 +4897,6 @@ make_system_path_relative_to_its_root() { echo "/@$1"; }
         install_grub_boot_state(root, &grub, None, false).expect("visible");
         let block = fs::read_to_string(&host_env).expect("grubenv");
         assert!(!block.contains("menu_auto_hide"), "{block}");
-    }
-
-    #[test]
-    fn units_older_versions_split_are_mended() {
-        let dir = temp_dir();
-        let units = dir.path().join("etc/systemd/system");
-        fs::create_dir_all(&units).expect("mkdir");
-        let tpm2 = units.join(TPM2_ENROLL_UNIT);
-        fs::write(
-            &tpm2,
-            [
-                "[Unit]",
-                "ConditionSecurity=uefi-secureboot\\",
-                "         nConditionPathExists=/key",
-                "After=local-fs.target",
-                "\\",
-                "         n[Service]",
-                "Type=oneshot",
-                ""
-            ]
-            .join("\n")
-        )
-        .expect("unit");
-        // A line continued on purpose stays.
-        let grub = units.join(GRUB_BOOT_SUCCESS_UNIT);
-        let own = ["[Service]", "ExecStart=/bin/a \\", "  b", ""].join("\n");
-        fs::write(&grub, &own).expect("unit");
-
-        assert_eq!(mend_units(dir.path()).expect("mend"), [TPM2_ENROLL_UNIT]);
-        assert_eq!(
-            fs::read_to_string(&tpm2).expect("unit"),
-            [
-                "[Unit]",
-                "ConditionSecurity=uefi-secureboot",
-                "ConditionPathExists=/key",
-                "After=local-fs.target",
-                "",
-                "[Service]",
-                "Type=oneshot",
-                ""
-            ]
-            .join("\n")
-        );
-        assert_eq!(fs::read_to_string(&grub).expect("unit"), own);
-        let again: [&str; 0] = [];
-        assert_eq!(mend_units(dir.path()).expect("again"), again);
     }
 
     #[test]

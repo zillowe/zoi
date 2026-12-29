@@ -1555,9 +1555,7 @@ pub fn review(
             plan.describe(machine.secure_boot)
         ));
     }
-    if !distro.access_controls().is_empty()
-        || config.chosen_access_control().is_some()
-    {
+    if !distro.access_controls().is_empty() || config.access_control.is_some() {
         boot.push(format!(
             "Access control: {}, lockdown when Secure Boot is on",
             config.access_control(distro).label()

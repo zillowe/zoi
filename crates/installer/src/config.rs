@@ -200,9 +200,6 @@ pub struct InstallConfig {
     /// the distribution has the feature of that name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_control: Option<AccessControl>,
-    /// `AppArmor` on or off: `access_control` before Zoi 1.40, which wins.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apparmor: Option<bool>,
     /// The firewall guarding the new system.
     #[serde(default, skip_serializing_if = "Firewall::is_default")]
     pub firewall: Firewall
@@ -1558,8 +1555,7 @@ impl InstallConfig {
             firewall: Firewall::default(),
             recovery_key: false,
             recovery_key_certificate: None,
-            access_control: None,
-            apparmor: None
+            access_control: None
         }
     }
 
@@ -1639,25 +1635,11 @@ impl InstallConfig {
         }
     }
 
-    /// The access control asked for, if any.
-    #[must_use]
-    pub fn chosen_access_control(&self) -> Option<AccessControl> {
-        self.access_control.or_else(|| {
-            self.apparmor.map(|on| {
-                if on {
-                    AccessControl::Apparmor
-                } else {
-                    AccessControl::Off
-                }
-            })
-        })
-    }
-
     /// What confines programs in the installed system: as configured, else
     /// the first that `distro` has.
     #[must_use]
     pub fn access_control(&self, distro: &Distro) -> AccessControl {
-        self.chosen_access_control().unwrap_or_else(|| {
+        self.access_control.unwrap_or_else(|| {
             distro
                 .access_controls()
                 .first()
@@ -1990,7 +1972,7 @@ impl InstallConfig {
                 ));
             }
         }
-        if let Some(chosen) = self.chosen_access_control()
+        if let Some(chosen) = self.access_control
             && chosen != AccessControl::Off
             && !distro.features.contains_key(chosen.name())
         {
@@ -2851,7 +2833,7 @@ mod tests {
         let read: InstallConfig = serde_json::from_str(
             r#"{"hostname": "h", "timezone": "UTC", "locale": "C.UTF-8",
                 "keymap": "us", "profile": "minimal",
-                "secure_boot": {"microsoft": false}, "apparmor": false}"#
+                "secure_boot": {"microsoft": false}, "access_control": "none"}"#
         )
         .expect("parses");
         assert_eq!(

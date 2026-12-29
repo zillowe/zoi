@@ -77,22 +77,13 @@ pub fn access_control(
     root: &Path,
     security: Option<&SecurityConfig>
 ) -> Option<AccessControl> {
-    let old = |on| {
-        if on {
-            AccessControl::Apparmor
+    security.and_then(|s| s.access_control).or_else(|| {
+        if selinux::file_contexts(root).is_some() {
+            Some(AccessControl::Selinux)
         } else {
-            AccessControl::Off
+            has_apparmor(root).then_some(AccessControl::Apparmor)
         }
-    };
-    security
-        .and_then(|s| s.access_control.or_else(|| s.apparmor.map(old)))
-        .or_else(|| {
-            if selinux::file_contexts(root).is_some() {
-                Some(AccessControl::Selinux)
-            } else {
-                has_apparmor(root).then_some(AccessControl::Apparmor)
-            }
-        })
+    })
 }
 
 /// The `lockdown` of the `security({...})` of `config`.
@@ -715,7 +706,8 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
         );
         fs::write(
             &path,
-            "security({ apparmor = false, lockdown = \"confidentiality\" })\n"
+            "security({ access_control = \"none\", lockdown = \
+             \"confidentiality\" })\n"
         )
         .expect("write");
         let config = crate::config::load_system_lua(&path).expect("parse");
@@ -761,7 +753,7 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
         assert_eq!(selinux("disabled"), Some(AccessControl::Apparmor));
         assert_eq!(selinux("enforcing"), Some(AccessControl::Selinux));
         let mut asked = SecurityConfig {
-            apparmor: Some(false),
+            access_control: Some(AccessControl::Off),
             ..Default::default()
         };
         assert_eq!(

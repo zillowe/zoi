@@ -201,9 +201,6 @@ pub struct SecurityConfig {
     /// [`crate::security::access_control`].
     #[serde(default)]
     pub access_control: Option<AccessControl>,
-    /// `AppArmor` on or off: `access_control` before Zoi 1.40, which wins.
-    #[serde(default)]
-    pub apparmor: Option<bool>,
     /// Kernel lockdown. Unset is [`Lockdown::Auto`].
     #[serde(default)]
     pub lockdown: Option<Lockdown>

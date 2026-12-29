@@ -71,11 +71,6 @@ const RESYNC_FILE: &str = "zoi-boot-resync";
 /// which takes all changes and is gone at the next start.
 const OVERLAY_PARAMETER: &str = "systemd.volatile=overlay";
 
-/// The unit that tells of a booted snapshot (`zoi system snapshot notice`),
-/// inside a root. The Zoi that runs in a booted snapshot is the snapshot's
-/// own: one that has this unit knows its `/` below such a layer.
-const NOTICE_UNIT: &str = "usr/lib/systemd/system/zoi-snapshot-notice.service";
-
 /// What the name of a root subvolume that a rollback replaces gets, followed
 /// by the number of its snapshot.
 const OLD_ROOT: &str = ".zoi-old-";
@@ -901,9 +896,8 @@ fn menu_title(snapshot: &SnapshotInfo) -> String {
 /// The boot entries for `snapshots`: each boots the kernel it recorded,
 /// when that kernel (with an initramfs) is still among `kernels`, with
 /// `cmdline` changed to mount the snapshot as `/`: below a throw-away layer
-/// when `overlay` says that the snapshot of this number and this initramfs
-/// can do that. Returns the entries and a note for each snapshot that gets
-/// none.
+/// when `overlay` says that this initramfs can do that. Returns the entries and
+/// a note for each snapshot that gets none.
 #[must_use]
 pub fn snapshot_boot_entries(
     layout: &BtrfsLayout,
@@ -911,7 +905,7 @@ pub fn snapshot_boot_entries(
     kernels: &[crate::kernel::KernelImage],
     cmdline: &str,
     root: &Path,
-    overlay: &dyn Fn(u32, &Path) -> bool
+    overlay: &dyn Fn(&Path) -> bool
 ) -> (Vec<SnapshotBootEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut notes = Vec::new();
@@ -939,7 +933,7 @@ pub fn snapshot_boot_entries(
             cmdline: snapshot_cmdline(
                 cmdline,
                 &layout.snapshot_subvolume(snapshot.number),
-                overlay(snapshot.number, initrd)
+                overlay(initrd)
             )
         });
     }
@@ -1236,12 +1230,11 @@ impl<'a> SnapshotManager<'a> {
     ) -> Result<(Vec<SnapshotBootEntry>, Vec<String>)> {
         // Snapshots share initramfs images, and reading one takes a while.
         let read = RefCell::new(BTreeMap::new());
-        let overlay = |number: u32, initrd: &Path| {
-            self.knows_overlay(number)
-                && *read
-                    .borrow_mut()
-                    .entry(initrd.to_path_buf())
-                    .or_insert_with(|| can_overlay(initrd))
+        let overlay = |initrd: &Path| {
+            *read
+                .borrow_mut()
+                .entry(initrd.to_path_buf())
+                .or_insert_with(|| can_overlay(initrd))
         };
         Ok(snapshot_boot_entries(
             &self.layout,
@@ -1251,15 +1244,6 @@ impl<'a> SnapshotManager<'a> {
             root,
             &overlay
         ))
-    }
-
-    /// Whether the Zoi in snapshot `number` works below a throw-away layer:
-    /// an older one could not roll back there.
-    fn knows_overlay(&self, number: u32) -> bool {
-        self.snapshot_dir(number)
-            .join(SNAPSHOT_SUBVOLUME)
-            .join(NOTICE_UNIT)
-            .exists()
     }
 
     /// Takes a read-only snapshot of the running root.
@@ -2200,11 +2184,10 @@ impl<'a> SnapshotManager<'a> {
                             cmdline: snapshot_cmdline(
                                 &earlier.cmdline,
                                 &self.layout.snapshot_subvolume(number),
-                                self.knows_overlay(number)
-                                    && kernel
-                                        .initrd
-                                        .as_deref()
-                                        .is_some_and(can_overlay)
+                                kernel
+                                    .initrd
+                                    .as_deref()
+                                    .is_some_and(can_overlay)
                             )
                         }
                     );
@@ -3699,23 +3682,13 @@ mod tests {
         assert!(!manager.finish_rollback(|_| Ok(())).expect("once"));
     }
 
-    /// Puts the unit that tells of a booted snapshot in `root`, as a Zoi that
-    /// knows the throw-away layer does.
-    fn add_notice(root: &Path) {
-        let unit = root.join(NOTICE_UNIT);
-        fs::create_dir_all(unit.parent().expect("dir")).expect("mkdir");
-        fs::write(unit, "[Unit]").expect("unit");
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_layer_needs_the_zoi_in_the_snapshot_and_its_initramfs() {
+    fn a_layer_needs_an_initramfs_that_can_make_it() {
         use crate::initramfs_scan::samples::{CAPABLE, archive};
 
         let initrd = "boot/initramfs-6.12.1.img";
-        for (knows, able) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for able in [false, true] {
             for kind in [MenuKind::Grub, MenuKind::Images] {
                 let fixture = Fixture::new();
                 let runner = FakeRunner {
@@ -3724,9 +3697,6 @@ mod tests {
                 };
                 for root in [fixture.dir.path().join("root"), fixture.top("@")]
                 {
-                    if knows {
-                        add_notice(&root);
-                    }
                     if able {
                         fs::write(root.join(initrd), archive(&CAPABLE))
                             .expect("initramfs");
@@ -3741,7 +3711,7 @@ mod tests {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(
                     entries.iter().all(|entry| layered(&entry.cmdline)),
-                    knows && able
+                    able
                 );
                 // The way back from a rollback is one as well.
                 manager.rollback(1, "", false).expect("rollback");
@@ -3757,7 +3727,7 @@ mod tests {
                 };
                 assert_eq!(
                     layered(&undo.expect("the way back")),
-                    knows && able,
+                    able,
                     "{kind:?}"
                 );
             }
@@ -4496,7 +4466,7 @@ mod tests {
             &kernels,
             "root=/dev/vda2 rootflags=subvol=@ rw",
             Path::new("/"),
-            &|_, _| false
+            &|_| false
         );
         assert_eq!(entries.len(), 1);
         let entry = entries.first().expect("entry");

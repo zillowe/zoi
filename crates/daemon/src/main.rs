@@ -1137,22 +1137,17 @@ mod tests {
             vec![
                 "kernel pipeline: no such module".to_string(),
                 "hook 'fonts' failed".to_string(),
-                format!(
-                    "{}: no space left",
-                    zoi::cmd::post_transaction::UNIT_PROBLEM
-                ),
             ]
         };
         let mut report = zoi_system::kernel::SyncReport::default();
         let mut problems = earlier();
         settle_boot(&mut problems, &report);
-        // It does not write the units.
         assert_eq!(Some(problems.as_slice()), earlier().get(1..));
 
         report.errors.push("the menu is full".to_string());
         let mut problems = earlier();
         settle_boot(&mut problems, &report);
-        assert_eq!(problems.len(), 4);
+        assert_eq!(problems.len(), 3);
     }
 
     #[test]

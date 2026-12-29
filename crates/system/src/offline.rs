@@ -107,9 +107,6 @@ pub struct OfflinePlan {
     /// Update everything (`zoi update --all`).
     #[serde(default)]
     pub all: bool,
-    /// Whether [`REGISTRIES`] belongs to it. A Zoi before 1.40 kept none.
-    #[serde(default)]
-    pub registries: bool,
     /// When it was prepared (RFC 3339).
     #[serde(default)]
     pub prepared_at: String

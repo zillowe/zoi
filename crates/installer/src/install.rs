@@ -809,7 +809,7 @@ pub(crate) fn defaulted_access_control_checked(
     zoi: &str,
     offline: Option<&str>
 ) -> Result<Option<InstallConfig>> {
-    if config.chosen_access_control().is_some() || runner.dry_run() {
+    if config.access_control.is_some() || runner.dry_run() {
         return Ok(None);
     }
     let mut left_off = Vec::new();
@@ -1297,7 +1297,7 @@ fn install_steps(
         sync_registries(runner, distro, config, zoi)?;
         None
     };
-    let defaulted = config.chosen_access_control().is_none();
+    let defaulted = config.access_control.is_none();
     let checked = defaulted_access_control_checked(
         runner,
         distro,

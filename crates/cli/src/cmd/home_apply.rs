@@ -302,13 +302,6 @@ pub fn prepare(job: &Job, dry_run: bool) -> Result<Prepared> {
                 &install
             );
             let config = merged(base, job.config, &touched, packages);
-            home::adopt(
-                &mut record,
-                &home,
-                &file,
-                edit.before,
-                |block, key| touched.has(block, key)
-            )?;
             (touched, config, install, dropped)
         }
     };

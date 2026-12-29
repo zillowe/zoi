@@ -379,8 +379,7 @@ distribution has a feature for, SELinux on Parlex) is what limits programs: its
 packages are installed and the new _system.lua_ gets
 `security({ access_control = "selinux", lockdown = "auto" })` (kernel lockdown
 when Secure Boot is on). With SELinux every file is labelled at the end of the
-installation. *apparmor* (true or false), its name before Zoi 1.40, is still
-read.
+installation.
 Absent, the next is used with a warning when the first cannot be installed, but
 never *none*: the installation then stops before the disks are changed.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),

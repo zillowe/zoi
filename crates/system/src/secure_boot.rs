@@ -64,12 +64,6 @@ pub const SBCTL_KEY: &str = "/var/lib/sbctl/keys/db/db.key";
 /// sbctl's db certificate, inside the system.
 pub const SBCTL_CERT: &str = "/var/lib/sbctl/keys/db/db.pem";
 
-/// The older place for a key, still read when it has one.
-const LEGACY_KEY_DIR: &str = "/etc/zoi/secure-boot";
-
-/// The older place for the certificate.
-const LEGACY_CERT: &str = "/etc/zoi/secure-boot.crt";
-
 /// The EFI architecture suffixes boot binaries are built for.
 const EFI_ARCHES: &[&str] = &["x64", "ia32", "aa64"];
 
@@ -242,31 +236,14 @@ impl SigningKey {
     }
 }
 
-/// The signing key of the system under `root` from `source`, else from
-/// the older `/etc/zoi/secure-boot/`, if a key and its certificate are
-/// there.
+/// The signing key of the system under `root` from `source`, if a key and its
+/// certificate are there.
 #[must_use]
 pub fn find_key(root: &Path, source: &KeySource) -> Option<SigningKey> {
     let in_root = |guest: &str| root.join(guest.trim_start_matches('/'));
-    let legacy = ["DB.key", "db.key", "MOK.key", "mok.key"]
-        .iter()
-        .map(|name| format!("{LEGACY_KEY_DIR}/{name}"))
-        .find(|key| in_root(key).is_file())
-        .and_then(|key| {
-            [
-                LEGACY_CERT.to_string(),
-                format!("{LEGACY_KEY_DIR}/db.pem"),
-                format!("{LEGACY_KEY_DIR}/db.crt"),
-                format!("{LEGACY_KEY_DIR}/DB.crt")
-            ]
-            .into_iter()
-            .find(|cert| in_root(cert).is_file())
-            .map(|cert| (key, cert))
-        });
     source
         .candidates()
         .into_iter()
-        .chain(legacy)
         .find(|(key, cert)| in_root(key).is_file() && in_root(cert).is_file())
         .map(|(key, cert)| SigningKey {
             key: key.into(),
@@ -1689,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_come_from_sbctl_a_directory_or_the_old_place() {
+    fn keys_come_from_sbctl_or_a_directory() {
         let root = tempfile::tempdir().expect("tempdir");
         let put = |guest: &str| {
             let path = root.path().join(guest.trim_start_matches('/'));
@@ -1699,10 +1676,6 @@ mod tests {
             fs::write(path, "x").expect("write");
         };
         assert_eq!(find_key(root.path(), &KeySource::Sbctl), None);
-        put("/etc/zoi/secure-boot/DB.key");
-        put("/etc/zoi/secure-boot.crt");
-        let legacy = find_key(root.path(), &KeySource::Sbctl).expect("legacy");
-        assert_eq!(legacy.key, Path::new("/etc/zoi/secure-boot/DB.key"));
         put(SBCTL_KEY);
         put(SBCTL_CERT);
         let sbctl = find_key(root.path(), &KeySource::Sbctl).expect("sbctl");
