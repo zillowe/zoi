@@ -26,9 +26,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions, px, size
+    AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px,
+    size
 };
 use zoios_installer::config::{
     CREDS_KEY_ENV, Credentials, InstallConfig, read_config, read_credentials
@@ -337,17 +338,17 @@ pub fn run(args: &Args) -> Result<()> {
     gpui_kit::application().with_assets(ASSETS).run(move |cx| {
         theme::install(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        let window = WindowOptions {
+        let mut window = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Installer".into()),
-                ..Default::default()
-            }),
             window_min_size: Some(size(px(1100.), px(720.))),
-            window_decorations: Some(WindowDecorations::Server),
+            // Not every desktop draws buttons for a window: GNOME does not.
+            window_decorations: Some(WindowDecorations::Client),
             app_id: Some(APP_ID.to_string()),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
+        if let Some(bar) = &mut window.titlebar {
+            bar.title = Some("Installer".into());
+        }
         gpui_kit::open_window(window, cx, move |window, cx| {
             cx.new(|cx| Start::new(load, window, cx))
         })

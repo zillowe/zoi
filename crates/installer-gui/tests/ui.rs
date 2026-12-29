@@ -10,8 +10,9 @@ use std::time::Duration;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Context, ElementId, Entity, ScrollDelta, SharedString,
-    TestAppContext, VisualTestContext, Window, WindowHandle, point, px, size
+    AppContext as _, Context, Decorations, ElementId, Entity, ScrollDelta,
+    SharedString, TestAppContext, Tiling, VisualTestContext, Window,
+    WindowHandle, point, px, size
 };
 use napled::ThemeMode;
 use zoi_system::dns::Dns;
@@ -2039,6 +2040,29 @@ fn a_start_that_fails_says_why_and_goes_on_without_answers(
         .read_with(cx, |start, _| start.installer().cloned())
         .expect("the installer");
     assert_eq!(installer.read_with(cx, |i, _| i.screen), Screen::Welcome);
+
+    // Where the desktop draws no buttons for the window, it has its own.
+    VisualTestContext::from_window(window.into(), cx)
+        .simulate_window_decorations_change(
+            window.into(),
+            Decorations::Client {
+                tiling: Tiling::default()
+            }
+        );
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for button in ["minimize", "maximize"] {
+            assert!(window.find(button).label().is_some(), "no {button}");
+        }
+        window.click("close", cx);
+    })
+    .expect("it asks before it closes");
+    cx.run_until_parked();
+    assert_eq!(
+        installer.read_with(cx, |i, _| i.dialog.clone()),
+        Some(Dialog::ConfirmQuit)
+    );
 }
 
 /// Shows an installation that stopped, with what it left open known or not.

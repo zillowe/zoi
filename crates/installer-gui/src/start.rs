@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled,
+    AnyElement, AppContext, Context, Decorations, Entity, InteractiveElement,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     TestSupportExt as _, Window, div, px
 };
 use napled::prelude::{ButtonVariant, IconWell};
@@ -134,6 +135,46 @@ impl Start {
         cx.notify();
     }
 
+    /// The window's title and buttons, unless the desktop draws them.
+    fn render_title_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            return None;
+        }
+        let title = self.installer().map_or_else(
+            || "Installer".to_string(),
+            |installer| format!("Install {}", installer.read(cx).distro().name)
+        );
+        Some(
+            TitleBar::new()
+                // Its button closes the window without asking otherwise.
+                .on_close_window(cx.listener(|this, _, window, cx| {
+                    let may_close =
+                        this.installer().cloned().is_none_or(|installer| {
+                            installer.update(cx, Installer::may_close)
+                        });
+                    if may_close {
+                        window.remove_window();
+                    }
+                }))
+                .h(px(40.))
+                .pl(px(18.))
+                .pr(px(6.))
+                .bg(theme::sidebar())
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(theme::secondary_foreground())
+                        .child(title)
+                )
+                .into_any_element()
+        )
+    }
+
     /// What is shown when it could not start.
     fn render_failed(error: &str, cx: &mut Context<Self>) -> AnyElement {
         column()
@@ -191,9 +232,10 @@ impl Start {
 impl Render for Start {
     fn render(
         &mut self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>
     ) -> impl IntoElement {
+        let title_bar = self.render_title_bar(window, cx);
         let content = match &self.state {
             State::Ready(installer) => installer.clone().into_any_element(),
             State::Failed(error) => Self::render_failed(error, cx),
@@ -211,6 +253,9 @@ impl Render for Start {
             .bg(theme::background())
             .text_color(theme::foreground())
             .text_size(px(14.))
-            .child(content)
+            .flex()
+            .flex_col()
+            .children(title_bar)
+            .child(div().flex_1().min_h_0().child(content))
     }
 }
