@@ -170,7 +170,8 @@ asked for is never replaced by another one.
 _name_@_version_ installs an older version (*abc@1.19* its newest build,
 *abc@1.19-2* that build) if the registry still has it, with the older
 versions of others that it needs (since Zoi 1.44.0). *zoi show --versions*
-lists them. If not everything fits, nothing is installed.
+lists them. If not everything fits, nothing is installed. It replaces an
+installed version that is not the one asked for.
 +
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with

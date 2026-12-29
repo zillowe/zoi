@@ -220,6 +220,29 @@ fn unsatisfied_request(
     })
 }
 
+/// Whether the user asked, with one of the sources `requested`, for a version
+/// of the package `node` that none of the builds in `installed` is.
+fn asks_for_another(
+    installed: &[types::InstallManifest],
+    node: &resolver::InstallNode,
+    requested: &[String]
+) -> bool {
+    let identity = InstalledIdentity::of(node);
+    requested
+        .iter()
+        .filter(|source| identity.matches(source))
+        .filter_map(|source| {
+            zoi_resolver::resolve::parse_source_string(source)
+                .ok()?
+                .version_spec
+        })
+        .any(|spec| {
+            !installed
+                .iter()
+                .any(|m| satisfies_spec(m, &spec, node.pkg.versions.as_ref()))
+        })
+}
+
 /// Whether the project's `lock` names the very build `node` installs.
 fn is_locked(lock: &types::ZoiLockV2, node: &resolver::InstallNode) -> bool {
     lock.installed_packages.values().any(|locked| {
@@ -2129,9 +2152,14 @@ impl<'a> Orchestrator<'a> {
                 // file with another version is how such a package is
                 // upgraded (or downgraded).
                 let is_local = node.registry_handle == "local";
+                // So does asking for another version than the installed one.
+                let is_asked_for = is_direct
+                    && !is_project_install
+                    && !options.deps_only
+                    && asks_for_another(&installed, node, &sources_to_process);
                 // A frozen install brings the project to the locked builds,
                 // so another build does not count as installed.
-                if (options.frozen || (is_direct && is_local))
+                if (options.frozen || (is_direct && is_local) || is_asked_for)
                     && !already_at_target
                 {
                     if !options.plan_json {

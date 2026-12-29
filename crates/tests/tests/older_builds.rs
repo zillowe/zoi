@@ -457,3 +457,102 @@ fn the_build_after_the_last_published_one_comes_as_a_delta() {
     assert_eq!(ending(&asked, ".zdelta"), 1, "{asked:?}");
     assert_eq!(ending(&asked, ".zpa"), 0, "{asked:?}");
 }
+
+/// Where `abc` has a file outside the store.
+const TOOL: &str = "${usrhome}/bin/abc-tool";
+
+/// Where 1.19 of `abc` has a file that 1.20 has not.
+const EXTRA: &str = "${usrhome}/share/abc-extra";
+
+/// Three versions of `abc` with files outside the store, and `dep`, which
+/// needs `abc`.
+fn with_files_and_a_dependent() -> Registry {
+    let registry = Registry::new();
+    for version in ["1.18", "1.19", "1.20"] {
+        let mut files = vec![(TOOL, version)];
+        if version == "1.19" {
+            files.push((EXTRA, version));
+        }
+        let build = Build {
+            files: &files,
+            ..Build::default()
+        };
+        registry.release("abc", version, build);
+        registry.index();
+    }
+    let needing = Build {
+        deps: &["abc"],
+        ..Build::default()
+    };
+    registry.release("dep", "1.0", needing);
+    registry.index();
+    registry
+}
+
+/// The registry and version of each installed record of `abc`.
+fn records() -> Vec<(String, String)> {
+    let mut found: Vec<_> =
+        zoi_resolver::local::get_installed_manifests_in_scope(
+            zoi_core::types::Scope::User
+        )
+        .expect("installed packages")
+        .into_iter()
+        .filter(|manifest| manifest.name == "abc")
+        .map(|manifest| (manifest.registry_handle, manifest.version))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The one record of `abc`, from `registry` at `version`.
+fn only(registry: &str, version: &str) -> Vec<(String, String)> {
+    vec![(registry.to_string(), version.to_string())]
+}
+
+/// What the file `dest` of a package has, if it is there.
+fn text_of(dest: &str) -> Option<String> {
+    let place = zoi_core::utils::expand_placeholders(
+        dest,
+        std::path::Path::new(""),
+        zoi_core::types::Scope::User
+    )
+    .expect("a destination");
+    std::fs::read_to_string(place).ok()
+}
+
+/// The packages that need the installed `abc`.
+fn dependents() -> Vec<String> {
+    let abc = installed("abc").expect("abc");
+    let dir = zoi_resolver::local::get_package_dir(
+        abc.scope,
+        &abc.registry_handle,
+        &abc.repo,
+        &abc.name
+    )
+    .expect("its directory");
+    zoi_resolver::local::get_dependents(&dir).expect("dependents")
+}
+
+#[test]
+fn asking_for_an_older_version_replaces_the_installed_one() {
+    let registry = with_files_and_a_dependent();
+    install(&["dep"]).expect("install");
+    assert_eq!(records(), only("idx", "1.20"));
+    install(&["abc@1.19"]).expect("downgrade");
+    assert_eq!(records(), only("idx", "1.19"));
+    assert_eq!(text_of(TOOL).as_deref(), Some("1.19"));
+    assert_eq!(text_of(EXTRA).as_deref(), Some("1.19"));
+    assert_eq!(dependents().len(), 1);
+
+    // One that fits what was asked for stays, as without a version.
+    registry.take_asked();
+    install(&["abc@<1.20"]).expect("nothing to do");
+    install(&["abc"]).expect("nothing to do");
+    assert_eq!(records(), only("idx", "1.19"));
+    assert_eq!(ending(&registry.take_asked(), ".zpa"), 0);
+
+    install(&["abc@1.20"]).expect("upgrade");
+    assert_eq!(records(), only("idx", "1.20"));
+    assert_eq!(text_of(TOOL).as_deref(), Some("1.20"));
+    assert_eq!(text_of(EXTRA), None);
+}

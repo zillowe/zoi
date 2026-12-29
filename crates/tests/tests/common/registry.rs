@@ -79,7 +79,9 @@ pub(crate) struct Build<'a> {
     /// The capabilities it provides (`so:libx.so.1`).
     pub(crate) provides: &'a [&'a str],
     /// Those it needs.
-    pub(crate) requires: &'a [&'a str]
+    pub(crate) requires: &'a [&'a str],
+    /// More files, with their contents.
+    pub(crate) files: &'a [(&'a str, &'a str)]
 }
 
 /// The registry, in an isolated home.
@@ -228,15 +230,13 @@ impl Registry {
     /// Publishes the archive of `build` of `name` at `version`.
     pub(crate) fn publish(&self, name: &str, version: &str, build: Build<'_>) {
         let archive = self.archive(name, version);
-        write_zpa(
-            &archive,
-            name,
-            &recipe(name, version, build),
-            &[
-                ("${pkgstore}/share/data.txt", &format!("{name} {version}")),
-                ("${pkgstore}/share/same.txt", &same())
-            ]
-        );
+        let (data, same) = (format!("{name} {version}"), same());
+        let mut files = vec![
+            ("${pkgstore}/share/data.txt", data.as_str()),
+            ("${pkgstore}/share/same.txt", same.as_str()),
+        ];
+        files.extend(build.files);
+        write_zpa(&archive, name, &recipe(name, version, build), &files);
         let sidecar = |ext: &str, content: String| {
             fs::write(format!("{}.{ext}", archive.display()), content)
                 .expect("sidecar");
