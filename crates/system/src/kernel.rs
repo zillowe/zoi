@@ -1239,8 +1239,11 @@ fn stage_modules(root: &Path, kernel: &KernelImage) -> Result<()> {
     }
     let _ = fs::remove_dir_all(&partial);
     // Still in use until the upgrade removes it: linked, or copied.
-    let linked = link_tree(modules, &partial)
-        .and_then(|()| fs::rename(&partial, &staged));
+    // On the disk before the upgrade removes the package's.
+    let linked = link_tree(modules, &partial).and_then(|()| {
+        zoi_core::atomic::sync_filesystems(std::slice::from_ref(&partial));
+        fs::rename(&partial, &staged)
+    });
     if let Err(e) = linked {
         let _ = fs::remove_dir_all(&stage);
         return Err(anyhow::Error::from(e).context(format!(
@@ -1248,6 +1251,7 @@ fn stage_modules(root: &Path, kernel: &KernelImage) -> Result<()> {
             modules.display()
         )));
     }
+    zoi_core::atomic::sync_renamed(&staged);
     Ok(())
 }
 
@@ -1377,7 +1381,8 @@ fn copy_symlink(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Moves the tree `src` into `dst`, merging with what `dst` already holds
-/// (its files are replaced), and leaves `src` removed. Entries named in
+/// (its files are replaced). `src` is left, with what was copied, for the
+/// caller to delete once `dst` is on the disk. Entries named in
 /// `skip` at the top level are not moved. A rename is tried first; across
 /// filesystems the tree is copied.
 fn move_tree_into(
@@ -1426,7 +1431,7 @@ fn move_tree_into(
         }
         fs::rename(&partial, &to)?;
     }
-    fs::remove_dir_all(src)
+    Ok(())
 }
 
 /// Deletes the files of retained kernel `version`: its boot directory, its
@@ -1486,6 +1491,11 @@ pub fn settle_retained_kernels(root: &Path) -> Result<Vec<String>> {
             move_tree_into(&staged, &modules, NOT_RESTORED).with_context(
                 || format!("Failed to restore {}", modules.display())
             )?;
+            // Copied, when /var is another filesystem or subvolume.
+            zoi_core::atomic::sync_filesystems(&[modules]);
+            fs::remove_dir_all(&staged).with_context(|| {
+                format!("Failed to remove {}", staged.display())
+            })?;
             settled.push(version.clone());
         }
         // Gone once nothing is left in it.

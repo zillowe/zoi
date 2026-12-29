@@ -207,7 +207,7 @@ Works on the boot entries of the running system (or of `--root`).
 
 - **`zoi system boot regenerate`**: runs the kernel pipeline again (module index, [DKMS modules](#modules-built-with-dkms), initramfs, one boot entry per kernel, signatures) for every installed kernel, with the bootloader `system.lua` configures. It builds every initramfs and unified kernel image again, also those that are up to date. Use it after a transaction whose boot step failed (see [When the boot step fails](#updates)). Needs root.
 - **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`; with GRUB and systemd-boot also a snapshot, `zoios-snapshot-3`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`, and with Limine on UEFI (since Zoi 1.40.0) it sets the EFI variable `LoaderEntryOneShot`. Limine on BIOS has no one-shot entry.
-- **`zoi system boot confirm`**: makes the running kernel the default if it was on trial with Limine (see [Bootloaders and Kernels](#bootloaders-and-kernels)). On BIOS it hides the menu again that is shown for a changed kernel (since Zoi 1.44.0). `zoi-limine-boot-success.service` runs it at boot; since Zoi 1.40.0.
+- **`zoi system boot confirm`**: makes the running kernel the default if it was on trial with Limine (see [Bootloaders and Kernels](#bootloaders-and-kernels)). On BIOS it hides the menu again that is shown for a changed kernel (since Zoi 1.43.0). `zoi-limine-boot-success.service` runs it at boot; since Zoi 1.40.0.
 
 ```sh
 sudo zoi system boot regenerate
@@ -425,8 +425,8 @@ Also since Zoi 1.40.0:
 - Root can have SSH keys, with or without a password (`"root_ssh_keys": ["ssh-ed25519 AAAA... root@desk"]`). They only open something when the new system runs the SSH server, which refuses root's password.
 - `/var` and `/srv` can be partitions of their own when you partition by hand. `/var` is always formatted, as it records which packages are installed, and cannot be separate from a btrfs `/`, whose snapshots would leave that record out.
 - The size of zram, and how it compresses (`zstd`, `lz4` or `lzo-rle`): `"zram": {"size_gib": 4, "algorithm": "lz4"}`. Without it, zram takes in half the RAM, at most 8 GiB, with zstd. The installers show how much RAM the computer has, and offer zram as large as that.
-- zram and a swap file together, without hibernation (since Zoi 1.44.0): `"swap": "zram-and-file"`, with the file's size in `"swap_size_gib": 8`. zram has the higher priority, so the file is used once zram is full.
-- Whether a btrfs disk is checked once a month (since Zoi 1.44.0; earlier installers always turn it on): `"btrfs_scrub": false` leaves `btrfs-scrub@-.timer` out. The check reads everything on the filesystem of `/`, in all its subvolumes, with idle priority, and finds silent damage. On one disk it usually cannot repair files; on a btrfs RAID1 it takes the other disk's copy. A `/home` with a filesystem of its own is not part of it: `btrfs-scrub@home.timer` checks that one.
+- zram and a swap file together, without hibernation (since Zoi 1.43.0): `"swap": "zram-and-file"`, with the file's size in `"swap_size_gib": 8`. zram has the higher priority, so the file is used once zram is full.
+- Whether a btrfs disk is checked once a month (since Zoi 1.43.0; earlier installers always turn it on): `"btrfs_scrub": false` leaves `btrfs-scrub@-.timer` out. The check reads everything on the filesystem of `/`, in all its subvolumes, with idle priority, and finds silent damage. On one disk it usually cannot repair files; on a btrfs RAID1 it takes the other disk's copy. A `/home` with a filesystem of its own is not part of it: `btrfs-scrub@home.timer` checks that one.
 - `"firewall": "ufw"` installs ufw instead of firewalld, with a distribution that has the features `firewalld` and `ufw`, as Parlex Linux does. It refuses every incoming connection, but SSH when the SSH server is enabled. On the desktops firewalld stays installed, turned off.
 - Saved configurations name disks by their link in `/dev/disk/by-id` (since Zoi 1.40.0), which holds the model and serial number: `/dev/sda` can be another disk at the next start. On a computer without that disk nothing is erased, so put its own disk in to use the file there. Any link in `/dev/disk` works, as does a device such as `/dev/nvme0n1`.
 - When an installation stops, `zoios-installer` can go back to the menu with your answers (since Zoi 1.40.0), so you can change one and try again without a restart. In the graphical installer, **Close the disks and go back** leads to the review. The installer first closes what it opened: mounts, encrypted volumes, LVM, RAID arrays and pools. Partitions it added beside other systems are deleted again, but a disk that was erased stays erased. Filesystems you mounted yourself stay mounted.
@@ -992,7 +992,7 @@ turns this off, and so does a `default_entry` or `remember_last_entry` of your
 own in `limine.conf`. On BIOS Limine has no such variables, so no other kernel
 starts by itself: the previous ones are entries in its menu. When Zoi hides that
 menu and the kernel it starts, or that kernel's initramfs, changed, the menu is
-shown for 5 seconds at each start (since Zoi 1.44.0) until that kernel has
+shown for 5 seconds at each start (since Zoi 1.43.0) until that kernel has
 started: `limine.conf` gets `timeout: 5` and `quiet: no`, and `zoi system boot
 confirm` hides the menu again once the system reached its default target. A menu
 you show yourself keeps its timeout, and `tries = 0`, a `default_entry` or a
@@ -1023,7 +1023,12 @@ systems found by the installer are after `# --- Other systems (yours to change)
 **Limine's own files** on the boot partition follow the `limine` package since
 Zoi 1.40.0: its `BOOTX64.EFI` is copied again (and signed) when the package
 changes, and on BIOS `limine-bios.sys` is replaced together with the disk's boot
-code (`limine bios-install`).
+code (`limine bios-install`). Limine only starts when those two are of the same
+version, so do not switch the computer off while they are replaced: Zoi writes
+the new file first and then only renames it, right after the boot code, but a
+power cut in just that moment leaves a disk that does not start (repair it from
+a live system: `limine bios-install`, and the new `limine-bios.sys` beside
+`limine.conf`). Nothing is written when the package did not change.
 
 **Booting a kernel once.** `sudo zoi system boot once <version>` starts that
 kernel at the next boot only (see [`zoi system boot`](#zoi-system-boot)). GRUB's

@@ -182,11 +182,20 @@ pub(crate) fn prune_copies(dir: &Path, text: &str) {
 /// Copies `from` to `to` unless they are the same, never leaving half a
 /// file at `to`. Returns whether it was copied.
 fn copy_if_changed(from: &Path, to: &Path) -> Result<bool> {
-    let new = fs::read(from)
-        .with_context(|| format!("reading {}", from.display()))?;
-    if fs::read(to).is_ok_and(|old| old == new) {
+    if crate::kernel::same_content(from, to) {
         return Ok(false);
     }
+    let staged = copy_beside(from, to)?;
+    fs::rename(&staged, to)
+        .with_context(|| format!("writing {}", to.display()))?;
+    zoi_core::atomic::sync_renamed(to);
+    Ok(true)
+}
+
+/// Copies `from` beside `to`, onto the disk, and returns the copy.
+fn copy_beside(from: &Path, to: &Path) -> Result<PathBuf> {
+    let new = fs::read(from)
+        .with_context(|| format!("reading {}", from.display()))?;
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -196,10 +205,8 @@ fn copy_if_changed(from: &Path, to: &Path) -> Result<bool> {
     let staged = PathBuf::from(staged);
     fs::write(&staged, new)
         .and_then(|()| fs::File::open(&staged)?.sync_all())
-        .and_then(|()| fs::rename(&staged, to))
-        .with_context(|| format!("writing {}", to.display()))?;
-    zoi_core::atomic::sync_renamed(to);
-    Ok(true)
+        .with_context(|| format!("writing {}", staged.display()))?;
+    Ok(staged)
 }
 
 /// The Boot Loader Interface's EFI variables, which Limine reads.
@@ -627,28 +634,55 @@ pub fn update_files(
     }
     // Before anything is replaced.
     bios_disk(&installed)?;
-    let disk = replace_stages(&stage, &installed, install_stages)?;
+    let disk = replace_stages(&stage, &installed, write_stages)?;
     record_current(root, &stage)?;
     updated.push(format!("{} and {disk}", installed.display()));
     Ok(updated)
 }
 
 /// Replaces `installed` with `stage`, both a `limine-bios.sys`, and has
-/// `install` write the disk's first stages. When that fails, the old file
-/// comes back: the stages on the disk only read their own.
+/// `write` write the disk's first stages, which only read their own version
+/// of it, on whatever path: a power cut between the two leaves a disk that
+/// does not start. So the new file is on the disk before, only its name
+/// changes after `write`, and then both are synced at once. When `write`
+/// fails, `installed` is as before.
 fn replace_stages(
     stage: &Path,
     installed: &Path,
-    install: impl FnOnce(&Path) -> Result<String>
+    write: impl FnOnce(&Path) -> Result<String>
 ) -> Result<String> {
-    let old = fs::read(installed)
-        .with_context(|| format!("reading {}", installed.display()))?;
-    copy_if_changed(stage, installed)?;
-    install(installed).or_else(|e| {
-        zoi_core::atomic::write(installed, old, 0o644)
-            .with_context(|| format!("{e:#}, and putting the old file back"))?;
-        Err(e)
-    })
+    let staged = copy_beside(stage, installed)?;
+    let disk = write(installed).inspect_err(|_| {
+        let _ = fs::remove_file(&staged);
+    })?;
+    fs::rename(&staged, installed).with_context(|| {
+        format!(
+            "Limine's boot code on {disk} is new, but {} is not: copy {} \
+             there before the next boot",
+            installed.display(),
+            stage.display()
+        )
+    })?;
+    sync_disk(&disk);
+    zoi_core::atomic::sync_renamed(installed);
+    Ok(disk)
+}
+
+/// Waits until what was written to `disk` itself is on it. Failing is not
+/// reported: it is written, and `limine-bios.sys` has to follow.
+fn sync_disk(disk: &str) {
+    let _ = fs::File::open(disk).and_then(|file| file.sync_all());
+}
+
+/// [`write_stages`], and waits until they are on the disk.
+///
+/// # Errors
+///
+/// Returns an error if [`write_stages`] does.
+pub(crate) fn install_stages(installed: &Path) -> Result<String> {
+    let disk = write_stages(installed)?;
+    sync_disk(&disk);
+    Ok(disk)
 }
 
 /// Writes Limine's BIOS stages to the disk `installed` (its
@@ -658,7 +692,7 @@ fn replace_stages(
 ///
 /// Returns an error if the disk cannot be told, or `limine bios-install`
 /// fails.
-pub(crate) fn install_stages(installed: &Path) -> Result<String> {
+fn write_stages(installed: &Path) -> Result<String> {
     let (disk, partition) = bios_disk(installed)?;
     let mut command = Command::new("limine");
     command.arg("bios-install").arg(&disk);
@@ -675,10 +709,6 @@ pub(crate) fn install_stages(installed: &Path) -> Result<String> {
              boot"
         );
     }
-    // It does not wait for the disk itself, and the stages there have to
-    // match `limine-bios.sys`. They are written, so failing is no reason to
-    // put the old one back.
-    let _ = fs::File::open(&disk).and_then(|file| file.sync_all());
     Ok(disk)
 }
 
@@ -934,15 +964,21 @@ mod tests {
         fs::write(&installed, "Limine 1").expect("old");
         let read = || fs::read_to_string(&installed).expect("file");
         let failed = replace_stages(&stage, &installed, |_| {
-            assert_eq!(read(), "Limine 2");
+            assert_eq!(read(), "Limine 1");
             bail!("no room")
         });
         assert_eq!(failed.expect_err("failed").to_string(), "no room");
         assert_eq!(read(), "Limine 1");
-        let disk =
-            replace_stages(&stage, &installed, |_| Ok("/dev/vda".to_string()));
-        assert_eq!(disk.expect("installed"), "/dev/vda");
+        let new = dir.path().join("limine-bios.sys.zoi-new");
+        assert!(!new.exists());
+        let disk = replace_stages(&stage, &installed, |_| {
+            // Ready: only its name is still to change.
+            assert_eq!(fs::read_to_string(&new).expect("new"), "Limine 2");
+            Ok(dir.path().join("disk").display().to_string())
+        });
+        disk.expect("installed");
         assert_eq!(read(), "Limine 2");
+        assert!(!new.exists());
     }
 
     #[test]
