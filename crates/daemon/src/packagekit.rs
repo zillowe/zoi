@@ -2651,17 +2651,10 @@ fn configured_repos() -> Vec<(String, String)> {
         return Vec::new();
     };
 
-    let mut repos: Vec<(String, String)> = cfg
-        .repos
-        .iter()
-        .map(|r| (r.clone(), String::new()))
-        .collect();
-
-    if let Some(registry) = cfg.registry.clone() {
-        repos.insert(0, (registry, "active".to_string()));
-    }
-
-    repos
+    cfg.repos
+        .into_iter()
+        .map(|repo| (repo, String::new()))
+        .collect()
 }
 
 /// Answers `GetPackages`.
