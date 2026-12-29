@@ -2,7 +2,6 @@
 
 use std::fs;
 
-use sha2::Digest;
 use tempfile::tempdir;
 use zoi::pkg::plugin;
 

@@ -295,7 +295,7 @@ fn read_config_from_path(path: &Path) -> Result<Config> {
 ///
 /// `git_repos` is not one of them: those of a project the user approved are
 /// added to the configured ones.
-pub const PROJECT_IGNORED_KEYS: [&str; 7] = [
+pub const PROJECT_IGNORED_KEYS: [&str; 6] = [
     "default_registry",
     "added_registries",
     "pkg_dirs",
@@ -690,7 +690,6 @@ fn read_config_uncached() -> Result<Config> {
         .native_package_manager
         .or(user_cfg.native_package_manager)
         .or(system_cfg.native_package_manager);
-    merged_cfg.registry = user_cfg.registry.or(system_cfg.registry);
 
     merged_cfg.remote_policy = system_cfg.remote_policy;
 
