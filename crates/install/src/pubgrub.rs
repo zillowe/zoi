@@ -792,6 +792,9 @@ pub struct ZoiDependencyProvider {
         RefCell<FxHashMap<(String, String), (bool, Vec<String>)>>,
     /// Do not print warnings (the solves that look for suggested fixes).
     pub silent: bool,
+    /// Note the requirements no known package provides even when silent (see
+    /// [`ZoiDependencyProvider::take_unknown_provider_warnings`]).
+    pub notes_unknown: bool,
     /// Give up past this instant (see [`ZoiSolverError::Cancelled`]).
     pub deadline: Option<std::time::Instant>,
     /// Treat a version of a package whose dependencies cannot be resolved as
@@ -1274,6 +1277,7 @@ impl ZoiDependencyProvider {
             supplement_parents: FxHashMap::default(),
             option_groups: RefCell::new(FxHashMap::default()),
             silent: false,
+            notes_unknown: false,
             deadline: None,
             skip_unresolvable: false,
             quiet_depth: std::cell::Cell::new(0),
@@ -2756,7 +2760,7 @@ impl ZoiDependencyProvider {
     ) {
         let key = format!("{package} {}", req.key);
         if !self.warned_requirements.borrow_mut().insert(key)
-            || self.silent
+            || (self.silent && !self.notes_unknown)
             || self.quiet_depth.get() > 0
         {
             return;
@@ -2777,10 +2781,9 @@ impl ZoiDependencyProvider {
                  continuing because its declared dependencies are used"
             )
         };
-        self.unknown_provider_warnings.borrow_mut().push((
-            package.clone(),
-            format!("{} {message}", "Warning:".yellow().bold())
-        ));
+        self.unknown_provider_warnings
+            .borrow_mut()
+            .push((package.clone(), message));
     }
 
     /// The warnings about requirements no known package provides, each

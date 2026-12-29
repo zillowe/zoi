@@ -310,113 +310,18 @@ fn refresh_registry_db(
         if present {
             db::delete_indexed_package(&tx, &pkg.name, &pkg.repo)?;
         }
-        // Each row gets the binaries and provides of what it installs: a
-        // sub-package can declare its own, and the package itself installs
-        // its default sub-package.
-        let for_sub = |sub: Option<&str>| {
-            let mut narrowed = pkg.clone();
-            narrowed.apply_sub_package(sub);
-            narrowed
-        };
-        let pkg_id = db::update_package(
-            &tx,
-            &for_sub(None),
-            registry_handle,
-            None,
-            None,
-            None
-        )?;
-
-        // The package itself installs its first main sub-package's archive
-        // when it is split, so it gets that archive's file list and sizes.
-        let main_sub = pkg
-            .main_subs
-            .as_ref()
-            .and_then(|subs| subs.first().cloned())
-            .unwrap_or_else(|| "main".to_string());
-        let sub_info =
-            |sub: &str| entry.subs.iter().find(|info| info.sub == sub);
-        let main_info = sub_info(main_sub.as_str());
-        let (plain_files, plain_sizes) = if entry.subs.is_empty() {
-            (entry.files.as_ref(), entry.sizes)
-        } else {
-            main_info
-                .map_or((None, None), |info| (info.files.as_ref(), info.sizes))
-        };
-        let (plain_hash, plain_name) = if entry.subs.is_empty() {
-            (entry.hash.as_deref(), entry.name.as_deref())
-        } else {
-            main_info.map_or((None, None), |info| {
-                (info.hash.as_deref(), info.name.as_deref())
-            })
-        };
-        if let Some((down_size, install_size)) = plain_sizes {
-            let _ = db::set_package_sizes(&tx, pkg_id, down_size, install_size);
-        }
-        // The archive's `.hash`, as published when this sync ran. Online,
-        // the installer fetches the `.hash` of the archive it downloads
-        // again; this copy is what an offline install from the cache checks
-        // against. An empty value clears a stale one.
-        let _ = db::set_package_hash(&tx, pkg_id, plain_hash.unwrap_or(""));
-        // With its name, an install knows without asking that it is there.
-        let _ =
-            db::set_package_archive_name(&tx, pkg_id, plain_name.unwrap_or(""));
-
-        if let Some(subs) = &pkg.sub_packages {
-            for sub in subs {
-                if let Err(e) = db::update_package(
-                    &tx,
-                    &for_sub(Some(sub)),
-                    registry_handle,
-                    None,
-                    Some(sub),
-                    None
-                ) {
-                    eprintln!(
-                        "Warning: failed to sync sub-package '{}:{}': {}",
-                        pkg.name, sub, e
-                    );
-                } else if let Ok(sub_id) = db::get_package_id(
-                    &tx,
-                    &pkg.name,
-                    Some(sub),
-                    &pkg.repo,
-                    registry_handle
-                ) {
-                    let info = sub_info(sub.as_str());
-                    if let Some((down_size, install_size)) =
-                        info.and_then(|i| i.sizes)
-                    {
-                        let _ = db::set_package_sizes(
-                            &tx,
-                            sub_id,
-                            down_size,
-                            install_size
-                        );
-                    }
-                    if let Some(list) = info.and_then(|i| i.files.as_ref()) {
-                        let _ = db::index_package_files(&tx, sub_id, list);
-                    }
-                    let _ = db::set_package_hash(
-                        &tx,
-                        sub_id,
-                        info.and_then(|i| i.hash.as_deref()).unwrap_or("")
-                    );
-                    let _ = db::set_package_archive_name(
-                        &tx,
-                        sub_id,
-                        info.and_then(|i| i.name.as_deref()).unwrap_or("")
-                    );
-                }
-            }
-        }
-
-        if let Some(list) = plain_files {
-            let _ = db::index_package_files(&tx, pkg_id, list);
-        }
+        db::write_indexed_package(&tx, pkg, registry_handle, entry)?;
     }
 
     let _ = db::store_index_cache(&tx, &entries);
+    // What can be installed while a newer build is not published yet.
+    db::set_older_packages(
+        &tx,
+        &published
+            .as_ref()
+            .map(index::PublishedIndex::older_packages)
+            .unwrap_or_default()
+    )?;
 
     for (name, repo) in &stale {
         db::delete_indexed_package(&tx, name, repo)?;

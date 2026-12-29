@@ -194,6 +194,9 @@ static PARSED_RECIPES: LazyLock<Mutex<HashMap<RecipeKey, ParsedRecipe>>> =
 /// times. A recipe written moments ago (a downloaded or test recipe) is
 /// evaluated every time, as its timestamp cannot tell a rewrite apart.
 ///
+/// While this thread resolves with older builds, the recipe of a package's
+/// older build is evaluated instead (see [`crate::older`]).
+///
 /// # Errors
 ///
 /// Returns an error if the path is not UTF-8 or the recipe fails to
@@ -204,6 +207,8 @@ pub fn parse_recipe(
     scope: Option<types::Scope>,
     quiet: bool
 ) -> Result<types::Package> {
+    let older = crate::older::recipe(path);
+    let path = older.as_deref().unwrap_or(path);
     let path_str = path.to_str().ok_or_else(|| {
         anyhow!("Path contains invalid UTF-8 characters: {}", path.display())
     })?;
@@ -253,8 +258,9 @@ pub fn parse_recipe(
 }
 
 /// Identifies one source resolution: the source string, scope, sysroot,
-/// database root, configuration token and run cache generation.
-type SourceKey = (String, String, Option<PathBuf>, PathBuf, u64, u64);
+/// database root, configuration token, run cache generation and view of older
+/// builds.
+type SourceKey = (String, String, Option<PathBuf>, PathBuf, u64, u64, u64);
 
 /// One registry source resolution [`resolve_source`] keeps for the run,
 /// with the stamp of the recipe it found.
@@ -699,9 +705,14 @@ fn indexed_provider_candidates(
     registry_path: &Path,
     name: &str
 ) -> Option<Vec<PathBuf>> {
-    let mut db_path = registry_path.as_os_str().to_owned();
-    db_path.push(".db");
-    let db_path = PathBuf::from(db_path);
+    let older = registry_path
+        .file_name()
+        .and_then(|handle| crate::older::database(handle.to_str()?));
+    let db_path = older.unwrap_or_else(|| {
+        let mut db_path = registry_path.as_os_str().to_owned();
+        db_path.push(".db");
+        PathBuf::from(db_path)
+    });
     if !db_path.is_file() {
         return None;
     }
@@ -2100,7 +2111,8 @@ pub fn resolve_source_for(
                 zoi_core::sysroot::get_sysroot(),
                 db_root,
                 token,
-                zoi_core::utils::run_cache_generation()
+                zoi_core::utils::run_cache_generation(),
+                crate::older::number()
             )
         });
     let cached = key.as_ref().and_then(|key| {
@@ -2111,7 +2123,7 @@ pub fn resolve_source_for(
             .filter(|(hit, stamp)| FileStamp::of(&hit.path) == Some(*stamp))
             .map(|(hit, _)| hit.clone())
     });
-    let resolved = if let Some(hit) = cached {
+    let mut resolved = if let Some(hit) = cached {
         hit
     } else {
         let loaded_at = std::time::SystemTime::now();
@@ -2135,6 +2147,9 @@ pub fn resolve_source_for(
         }
         resolved
     };
+    if let Some(older) = crate::older::recipe(&resolved.path) {
+        resolved.path = older;
+    }
 
     if !quiet {
         let confirmation_key = match &resolved.source_type {
@@ -2207,7 +2222,8 @@ pub fn resolve_package_and_version(
         source_str.to_string(),
         format!("{scope:?}"),
         zoi_core::sysroot::get_sysroot(),
-        zoi_core::utils::run_cache_generation()
+        zoi_core::utils::run_cache_generation(),
+        crate::older::number()
     );
     let cache = RESOLVED_PACKAGES.get_or_init(Mutex::default);
     // A recipe fetched from a URL can live in a temporary file that is gone
@@ -2293,10 +2309,13 @@ pub type ResolvedPackage = (
     Option<String>
 );
 
-/// Packages resolved during this run, keyed by source, scope, sysroot and
-/// run cache generation (a sync or configuration write starts a new one).
+/// Identifies one resolution: source, scope, sysroot, run cache generation (a
+/// sync or configuration write starts a new one) and view of older builds.
+type PackageKey = (String, String, Option<PathBuf>, u64, u64);
+
+/// Packages resolved during this run.
 static RESOLVED_PACKAGES: std::sync::OnceLock<
-    Mutex<HashMap<(String, String, Option<PathBuf>, u64), ResolvedPackage>>
+    Mutex<HashMap<PackageKey, ResolvedPackage>>
 > = std::sync::OnceLock::new();
 
 /// [`resolve_package_and_version`] without the per-run cache.

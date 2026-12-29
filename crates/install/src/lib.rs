@@ -30,6 +30,8 @@ pub mod local_archive;
 pub mod lockfile;
 /// Module for package manifests.
 pub mod manifest;
+/// The last published build of packages whose newest is not published yet.
+pub mod older;
 /// Downloading, verifying and installing packages as one pipeline.
 pub mod pipeline;
 /// Module for package installation logic.

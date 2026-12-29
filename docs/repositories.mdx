@@ -596,6 +596,8 @@ zoi registry generate-metadata --index linux-amd64 --refresh core/foo/foo.pkg.lu
 
 Commit `index/` with the recipes (or include it in the `.zrepo` snapshot): it is verified with them, by the commit or snapshot signature. Generation is incremental: a recipe whose content did not change and whose archives were all found, with everything `repo.yaml` says is published about them (`.hash`, `.size`, `.files`), is carried over without being evaluated or looked up again; archives not published yet, or without one of these files, are looked up on every run until they have them, so run it again after your builds upload.
 
+A recipe reaches the registry before its build does. Meanwhile the entry of such a package also has its last published build (since Zoi 1.44.0), and `zoi install` [installs that one](/docs/zds/zoi/features#builds-that-are-not-published-yet). For that, the command takes the recipe the build was made from out of the registry's Git history, so give it a full clone (in GitLab CI, `GIT_DEPTH: "0"`), run it after a push as well as after the builds, and commit the index each time: which build was the last one is known from the index before. Without the history the command says which packages have no earlier build to offer.
+
 Since Zoi 1.40.0, a lookup that fails (the server is overloaded or limits requests, or the connection breaks) is made again up to four times, after a pause or the time the server asks for (`Retry-After`, up to a minute). An archive one of whose lookups still fails is left out of the index, never written with only a part of its data: clients look it up themselves, and so does the next run. The file lists of the previous index are needed to carry anything over. When they cannot be loaded, the command stops with an error and leaves the index as it is; run it again later, or with `--refresh-all`, which looks every archive up again and needs none.
 
 Offline (`zoi --offline`), `packages.json` and `advisories.json` are made as usual. In the index, unchanged recipes stay as they are, and the archives of new and changed ones (or of those given to `--refresh`) are left out, because nothing can be looked up; a warning tells how many. Run the command again online to add them.
@@ -604,6 +606,7 @@ A client syncing a registry with an index for its platform:
 
 - takes a package from the index when its recipe is the one the entry was made from, it read nothing about the host while its metadata was evaluated (`host_keys` is empty), and the index was made by a Zoi at least as new as the client; otherwise it evaluates the recipe itself;
 - takes the archives' hash and sizes from the index when they are for the same build, and makes no request for them; archives the index does not know are fetched as before;
+- installs the last published build of a package whose newest one is not published, when that fits (since Zoi 1.44.0);
 - downloads the file lists only when a command needs them (`zoi provides`, `zoi search --files`, `zoi man`), checking them against the digest in the index.
 
 Registries without an index, and clients that do not know it, work as before. See the [format](/docs/zds/zoi/specs#7-indexplatformjsonl-published-index).

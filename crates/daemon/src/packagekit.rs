@@ -1376,9 +1376,43 @@ impl PkId {
     }
 }
 
-/// The Zoi sources for the ids a client sent.
-fn sources_from_ids(ids: &[String]) -> Vec<String> {
-    ids.iter().map(|id| PkId::parse(id).source()).collect()
+/// The Zoi sources that install the packages of `ids`: the versions they
+/// name, but for a newest one that the synced index does not have the archive
+/// of. The ids have it from the daemon, not from the user, so Zoi may install
+/// the last published build instead, as it does for a plain name.
+fn install_sources(ids: &[String]) -> Vec<String> {
+    let mut published = zoi_db::LastPublished::default();
+    let default = default_registry_handle();
+    ids.iter()
+        .map(|id| {
+            let mut id = PkId::parse(id);
+            let registry = id.registry.as_ref().or(default.as_ref());
+            let is_waiting = registry.zip(id.repo.as_ref()).is_some_and(
+                |(registry, repo)| {
+                    let sub = id.sub.as_deref();
+                    published
+                        .instead_of_newest(registry, repo, &id.name, sub)
+                        .is_some()
+                        && zoi_db::get_indexed_full_version(
+                            registry, &id.name, sub, repo
+                        )
+                        .is_ok_and(|newest| {
+                            newest.is_some_and(|newest| {
+                                let newest =
+                                    zoi_core::version::FullVersion::parse(
+                                        &newest
+                                    );
+                                id.version.as_deref() == Some(newest.version)
+                            })
+                        })
+                }
+            );
+            if is_waiting {
+                id.version = None;
+            }
+            id.source()
+        })
+        .collect()
 }
 
 /// The Zoi sources that update the packages of `ids`, whatever version the
@@ -2871,6 +2905,7 @@ fn update_candidates() -> Vec<(u32, String, String)> {
     let default = default_registry_handle();
     let mut entries = Vec::new();
     let mut blocked: Vec<(u32, String, String)> = Vec::new();
+    let mut published = zoi_db::LastPublished::default();
 
     for manifest in &installed {
         let source = if let Some(sub) = &manifest.sub_package {
@@ -2898,6 +2933,25 @@ fn update_candidates() -> Vec<(u32, String, String)> {
             continue;
         };
 
+        // While the newest build is not published, an update takes the last
+        // one that is.
+        let instead = published.instead_of_newest(
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name,
+            manifest.sub_package.as_deref()
+        );
+        let new_build = instead.as_deref().map_or_else(
+            || {
+                zoi_core::version::FullVersion::new(
+                    new_pkg.epoch,
+                    &new_version,
+                    &new_pkg.revision
+                )
+            },
+            zoi_core::version::FullVersion::parse
+        );
+
         // Only a newer build is an update (epoch, then version, then
         // revision). A new revision of the same version is one too.
         if !zoi_core::version::is_newer(
@@ -2906,11 +2960,7 @@ fn update_candidates() -> Vec<(u32, String, String)> {
                 &manifest.version,
                 &manifest.revision
             ),
-            zoi_core::version::FullVersion::new(
-                new_pkg.epoch,
-                &new_version,
-                &new_pkg.revision
-            )
+            new_build
         ) {
             continue;
         }
@@ -2918,7 +2968,7 @@ fn update_candidates() -> Vec<(u32, String, String)> {
         let id = package_id(
             &manifest.name,
             manifest.sub_package.as_deref(),
-            &new_version,
+            new_build.version,
             &repository_data(
                 added_registry(&manifest.registry_handle, default.as_deref()),
                 &manifest.repo
@@ -4451,7 +4501,7 @@ impl PackageKitTransaction {
         }
         // The version and repository a full id names are kept, so the
         // package the client picked is the one installed.
-        let packages = sources_from_ids(&package_ids);
+        let packages = install_sources(&package_ids);
         if !self.accept_sources(&packages) {
             return Ok(());
         }
@@ -6048,7 +6098,7 @@ mod tests {
             "/tmp/x.manifest.yaml"
         ] {
             let ids = [id.to_string()];
-            for sources in [sources_from_ids(&ids), update_sources(&ids)] {
+            for sources in [install_sources(&ids), update_sources(&ids)] {
                 let (transaction, state) = transaction(":1.5");
                 let accepted = transaction.accept_sources(&sources);
                 // An update drops the version, whatever it was.
@@ -6074,7 +6124,7 @@ mod tests {
             "#zoidberg@core/python/six@1.0"
         ] {
             let ids = [id.to_string()];
-            for sources in [sources_from_ids(&ids), update_sources(&ids)] {
+            for sources in [install_sources(&ids), update_sources(&ids)] {
                 let (transaction, state) = transaction(":1.5");
                 assert!(transaction.accept_sources(&sources), "{sources:?}");
                 assert_eq!(failure(&state), None);

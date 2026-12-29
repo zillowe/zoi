@@ -174,7 +174,9 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             private: graph.private.clone(),
             recommended: graph.recommended.clone(),
             auto: graph.auto.clone(),
-            ranges: graph.ranges.clone()
+            ranges: graph.ranges.clone(),
+            older: graph.older.clone(),
+            older_refused: graph.older_refused.clone()
         };
         install::preflight::check_graph(
             &to_install,

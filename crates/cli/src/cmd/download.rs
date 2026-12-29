@@ -8,7 +8,7 @@ use colored::Colorize;
 use zoi_core::cache;
 use zoi_core::progress::Code;
 use zoi_install::resolver::{
-    DependencyGraph, InstallNode, resolve_dependency_graph
+    DependencyGraph, Inputs, InstallNode, resolve_with
 };
 use zoi_install::util;
 
@@ -19,6 +19,38 @@ pub enum DownloadType {
     Archive,
     /// Download a source bundle (.zsa).
     Source
+}
+
+/// Resolves `sources` and all they need, installed or not: everything is
+/// downloaded. With `newest`, only the newest build of each package does,
+/// though it is not published yet.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be resolved.
+fn resolve_all(
+    sources: &[String],
+    scope: Option<zoi_core::types::Scope>,
+    quiet: bool,
+    newest: bool
+) -> Result<(DependencyGraph, Vec<String>)> {
+    let newest_only = |_: &InstallNode| newest;
+    resolve_with(
+        &Inputs {
+            sources,
+            scope,
+            yes: true,
+            all_optional: false,
+            build_type: None,
+            quiet,
+            project_config: None
+        },
+        &zoi_install::older::Policy {
+            reinstall: zoi_install::older::Reinstall::Everything,
+            newest_only: Some(&newest_only),
+            silent: false
+        }
+    )
 }
 
 /// The packages of `graph` that were asked for, in the order of their IDs:
@@ -57,15 +89,11 @@ pub fn run_one(
         package_source.cyan()
     );
 
-    let (graph, _) = resolve_dependency_graph(
+    let (graph, _) = resolve_all(
         &[package_source.to_string()],
         None,
-        false,
         true,
-        false,
-        None,
-        true,
-        None
+        download_type == DownloadType::Source
     )?;
 
     if graph.nodes.is_empty() {
@@ -390,7 +418,7 @@ pub(crate) fn fresh_root() -> Result<tempfile::TempDir> {
 }
 
 /// `zoi download --deps --check`: whether every archive of `plan` (over
-/// `nodes`) can be had: from its registry, or offline from what is here.
+/// `graph`) can be had: from its registry, or offline from what is here.
 ///
 /// # Errors
 ///
@@ -399,10 +427,11 @@ pub(crate) fn fresh_root() -> Result<tempfile::TempDir> {
 /// installer tells by the code that asking again is of no use. When no server
 /// said whether an archive is there, it has [`Code::Download`] instead.
 fn check_archives(
-    nodes: &HashMap<String, InstallNode>,
+    graph: &DependencyGraph,
     plan: &HashMap<String, zoi_install::plan::InstallAction>,
     lookup: &zoi_install::published::CarefulLookup
 ) -> Result<()> {
+    let nodes = &graph.nodes;
     let missing = if zoi_core::offline::is_offline() {
         zoi_install::plan::missing_offline(nodes, plan)
     } else {
@@ -519,9 +548,11 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
         request.scope
     };
 
-    let (graph, non_zoi_deps) = resolve_dependency_graph(
-        &sources, scope, false, true, false, None, false, None
-    )?;
+    // Resolving and planning ask for the archives already.
+    let lookup = request
+        .check
+        .then(zoi_install::published::CarefulLookup::start);
+    let (graph, non_zoi_deps) = resolve_all(&sources, scope, false, false)?;
     if !request.check && !non_zoi_deps.is_empty() {
         if for_distro.is_some() {
             return Err(anyhow!(
@@ -536,14 +567,10 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
             non_zoi_deps.join(", ")
         );
     }
-    // Planning asks for the archives already.
-    let lookup = request
-        .check
-        .then(zoi_install::published::CarefulLookup::start);
     let plan =
         zoi_install::plan::create_install_plan(&graph.nodes, None, false)?;
     if let Some(lookup) = &lookup {
-        return check_archives(&graph.nodes, &plan, lookup);
+        return check_archives(&graph, &plan, lookup);
     }
     println!(
         "{} {} packages to download into {}",

@@ -11,4 +11,5 @@ pub mod installed_index;
 pub mod local;
 pub mod mini_resolve;
 pub mod moved;
+pub mod older;
 pub mod resolve;

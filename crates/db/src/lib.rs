@@ -20,12 +20,24 @@ use rusqlite::{
 use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 
-/// Gets the path to the database for a specific registry.
+mod older;
+
+pub use older::{
+    ArchiveInfo, LastPublished, OlderPackage, PublishedBuild, older_packages,
+    set_older_packages, write_indexed_package, write_older_index
+};
+
+/// Gets the path to the database for a specific registry. While this thread
+/// resolves with older builds, that is the one that has them (see
+/// [`zoi_resolver::older`]).
 ///
 /// # Errors
 ///
 /// Returns an error if the database root directory cannot be determined.
 pub fn get_db_path(registry_handle: &str) -> Result<PathBuf> {
+    if let Some(path) = zoi_resolver::older::database(registry_handle) {
+        return Ok(path);
+    }
     let target_root = get_db_root()?;
     let target_path = target_root.join(format!("{registry_handle}.db"));
 

@@ -4,7 +4,6 @@
 //! not stop the others, and a project install only replaces an installed
 //! package with `--frozen`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,10 +11,7 @@ use tempfile::{TempDir, tempdir};
 use zoi::cli::InstallScope;
 use zoi::pkg::{config, local, plugin, resolve, transaction, types};
 use zoi::{cmd, project};
-use zoi_core::types::{
-    MappedFile, PoolFileEntry, PooledZpaManifest, Scope, ScopeMapping,
-    SubPackageMapping
-};
+use zoi_core::types::Scope;
 
 mod common;
 
@@ -274,68 +270,7 @@ fn write_archive_of(
     fields: &str,
     files: &[(&str, &str)]
 ) {
-    let mut mapping = ScopeMapping::default();
-    let mut pool = BTreeMap::new();
-    let mut contents = BTreeMap::new();
-    for (dest, content) in files {
-        let hash = zoi_core::hash::bytes_digest(content.as_bytes());
-        mapping.files.push(MappedFile {
-            dest: (*dest).to_string(),
-            hash: hash.clone(),
-            mode: 0o644,
-            mtime: None,
-            owner: None,
-            group: None,
-            capabilities: None
-        });
-        pool.insert(
-            hash.clone(),
-            PoolFileEntry {
-                size: content.len() as u64
-            }
-        );
-        contents.insert(format!("pool/{hash}"), content.as_bytes().to_vec());
-    }
-    let scopes = BTreeMap::from([
-        (Scope::User, mapping.clone()),
-        (Scope::Project, mapping)
-    ]);
-    let manifest = serde_json::to_vec(&PooledZpaManifest {
-        version: "2".to_string(),
-        pool,
-        mappings: BTreeMap::from([(
-            String::new(),
-            SubPackageMapping {
-                scopes,
-                ..Default::default()
-            }
-        )])
-    })
-    .expect("manifest");
-    let mut entries = vec![
-        (
-            format!("{name}.pkg.lua"),
-            recipe(name, version, fields, &[]).into_bytes()
-        ),
-        ("manifest.json".to_string(), manifest),
-    ];
-    entries.extend(contents);
-
-    let file = fs::File::create(path).expect("create archive");
-    let encoder = zstd::stream::write::Encoder::new(file, 0)
-        .expect("zstd encoder")
-        .auto_finish();
-    let mut builder = tar::Builder::new(encoder);
-    for (entry, data) in &entries {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, entry, data.as_slice())
-            .expect("append entry");
-    }
-    builder.into_inner().expect("finish tar");
+    common::write_zpa(path, name, &recipe(name, version, fields, &[]), files);
 }
 
 /// Signs `archive` with the secret key in the file `key`.

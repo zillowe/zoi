@@ -478,18 +478,7 @@ pub fn unpublished_downloads<
     nodes: &std::collections::HashMap<String, InstallNode, S>,
     plan: &std::collections::HashMap<String, InstallAction, T>
 ) -> Vec<String> {
-    if zoi_core::offline::is_offline() {
-        return Vec::new();
-    }
-    let label = |(id, action): (&String, &InstallAction)| {
-        let InstallAction::DownloadAndInstall(details) = action else {
-            return None;
-        };
-        if crate::plan::archive_is_here(details)
-            || !crate::util::archive_missing_cached(&details.info)
-        {
-            return None;
-        }
+    let label = |id: &String| {
         let node = nodes.get(id)?;
         let name = node.sub_package.as_ref().map_or_else(
             || node.pkg.name.clone(),
@@ -502,10 +491,46 @@ pub fn unpublished_downloads<
         ))
     };
     let mut missing: Vec<String> =
-        asking(|| plan.par_iter().filter_map(label).collect());
+        unpublished_nodes(plan).iter().filter_map(label).collect();
     missing.sort();
     missing.dedup();
     missing
+}
+
+/// The IDs of the packages of `plan` that [`unpublished_downloads`] reports.
+#[must_use]
+pub fn unpublished_nodes<S: std::hash::BuildHasher + Sync>(
+    plan: &HashMap<String, InstallAction, S>
+) -> Vec<String> {
+    if zoi_core::offline::is_offline() {
+        return Vec::new();
+    }
+    let missing = |(id, action): (&String, &InstallAction)| {
+        let InstallAction::DownloadAndInstall(details) = action else {
+            return None;
+        };
+        (!crate::plan::archive_is_here(details)
+            && crate::util::archive_missing_cached(&details.info))
+        .then(|| id.clone())
+    };
+    asking(|| plan.par_iter().filter_map(missing).collect())
+}
+
+/// The error that the builds `unpublished` ([`unpublished_downloads`]) of
+/// `graph` cannot be downloaded yet. `instead` is what to do about it.
+#[must_use]
+pub fn not_published(
+    unpublished: &[String],
+    graph: &crate::resolver::DependencyGraph,
+    instead: &str
+) -> anyhow::Error {
+    Code::NotPublished.mark(anyhow::anyhow!(
+        "Not published yet: {}.\nThe registry has the new recipe, but its \
+         build has not been uploaded (it is usually still being built). \
+         {instead}{}",
+        unpublished.join(", "),
+        graph.older_refusal()
+    ))
 }
 
 /// Of the labels [`unpublished_downloads`] reports, those whose version

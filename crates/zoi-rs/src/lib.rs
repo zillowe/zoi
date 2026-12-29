@@ -188,7 +188,9 @@ pub struct SourceInstallOptions {
 pub struct DependencyResolutionOptions {
     /// Optional scope to use when resolving dependencies.
     pub scope_override: Option<Scope>,
-    /// Include packages even when they appear to be installed already.
+    /// Whether the sources are installed packages to be updated: one whose
+    /// newest build is not published is then at its last published one only
+    /// if that is newer than what is installed.
     pub force: bool,
     /// Automatically answer yes to resolver prompts.
     pub yes: bool,

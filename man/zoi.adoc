@@ -161,6 +161,10 @@ one that zoi.lua or zoi.lock asks for, a warning names both versions.
 *--frozen* installs the version in zoi.lock, and
 `zoi update --scope project` _PACKAGE_ updates it.
 +
+While the newest build of a package is not published yet, its last published
+build is installed, if everything fits (since Zoi 1.44.0). A version that is
+asked for is never replaced by another one.
++
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with
   `owner/repo:name`; URL sources use a `#name` fragment.
@@ -256,7 +260,9 @@ them too. Ctrl-C rolls the upgrade back as well, as in *install*. The
 package's *pre_upgrade* and *post_upgrade* hooks run around the
 upgrade. Packages locked to a version or forbidden (*pin*) are skipped,
 whichever way they are named; one held to a range only when the new version
-is outside it.
+is outside it. While the newest build of a package is not published yet, its
+last published one is taken if that is newer than the installed one, and the
+package is kept as it is otherwise (since Zoi 1.44.0).
 Afterwards the old versions are removed from the store, except the newest
 three when *rollback_enabled* is set and the recipe does not say *rollback =
 false*, and any version a sub-package that was not upgraded still uses.

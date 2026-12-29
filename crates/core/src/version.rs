@@ -29,6 +29,14 @@ impl<'a> FullVersion<'a> {
             revision
         }
     }
+
+    /// Reads a full version as [`file_version`] writes it.
+    #[must_use]
+    pub fn parse(full: &'a str) -> Self {
+        let (epoch, rest) = split_epoch(full);
+        let (version, revision) = split_revision(rest);
+        Self::new(epoch, version, revision.unwrap_or("1"))
+    }
 }
 
 impl Ord for FullVersion<'_> {

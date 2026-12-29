@@ -173,7 +173,13 @@ pub struct DependencyGraph {
     pub auto: HashMap<(String, String), String>,
     /// The versions each dependency edge (dependent, dependency) accepts.
     /// Recommendations and supplements are not in it.
-    pub ranges: HashMap<(String, String), Ranges<SemVersion>>
+    pub ranges: HashMap<(String, String), Ranges<SemVersion>>,
+    /// The packages it has at their last published build, as their newest is
+    /// not published yet (see [`crate::older`]).
+    pub older: Vec<crate::older::OlderBuild>,
+    /// Why it has the newest builds although some are not published: what
+    /// does not fit with the last published ones.
+    pub older_refused: Option<String>
 }
 
 /// An installed package that a package about to be installed cannot use: it
@@ -888,6 +894,10 @@ pub fn exact_dependency(
 /// - Returns a `DependencyGraph` containing all nodes (packages) and edges
 ///   (dependencies).
 ///
+/// A package whose newest build is not published yet is in it at its last
+/// published build when that fits (see [`crate::older`]). `update` tells
+/// that the packages asked for are installed, and to be updated.
+///
 /// # Errors
 ///
 /// Returns an error if dependency resolution fails, if any source strings are
@@ -895,13 +905,126 @@ pub fn exact_dependency(
 pub fn resolve_dependency_graph(
     initial_sources: &[String],
     scope_override: Option<types::Scope>,
-    _force: bool,
+    update: bool,
     yes: bool,
     all_optional: bool,
     build_type: Option<&str>,
     quiet: bool,
     project_config: Option<zoi_project::config::ProjectConfig>
 ) -> Result<(DependencyGraph, Vec<String>)> {
+    let reinstall = if update {
+        crate::older::Reinstall::Requested
+    } else {
+        crate::older::Reinstall::Nothing
+    };
+    resolve_with(
+        &Inputs {
+            sources: initial_sources,
+            scope: scope_override,
+            yes,
+            all_optional,
+            build_type,
+            quiet,
+            project_config
+        },
+        &crate::older::Policy {
+            reinstall,
+            ..Default::default()
+        }
+    )
+}
+
+/// [`resolve_dependency_graph`] of `inputs`, with `policy` telling which
+/// packages may be at an older build.
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+pub fn resolve_with(
+    inputs: &Inputs<'_>,
+    policy: &crate::older::Policy<'_>
+) -> Result<(DependencyGraph, Vec<String>)> {
+    let first = inputs.resolve(None)?;
+    let resolved = crate::older::settle(first, inputs, policy);
+    for (_, message) in &resolved.unknown {
+        print_unknown(message);
+    }
+    Ok((resolved.graph, resolved.external))
+}
+
+/// Prints the warning `message` about a requirement no known package
+/// provides.
+fn print_unknown(message: &str) {
+    eprintln!("{} {message}", "Warning:".yellow().bold());
+}
+
+/// What a resolution is asked for.
+pub struct Inputs<'a> {
+    /// The sources asked for.
+    pub sources: &'a [String],
+    /// The scope installed into, if not each package's own.
+    pub scope: Option<types::Scope>,
+    /// Whether to accept defaults without asking.
+    pub yes: bool,
+    /// Whether every optional dependency is included.
+    pub all_optional: bool,
+    /// The build type whose build dependencies are meant.
+    pub build_type: Option<&'a str>,
+    /// Whether to print less.
+    pub quiet: bool,
+    /// The project's `zoi.lua`; that of the current directory when `None`.
+    pub project_config: Option<zoi_project::config::ProjectConfig>
+}
+
+/// What was picked in each `options` group, by package and group name.
+pub(crate) type Choices = FxHashMap<(String, String), Vec<String>>;
+
+/// A finished resolution.
+pub(crate) struct Resolved {
+    /// The packages.
+    pub(crate) graph: DependencyGraph,
+    /// The dependencies other package managers provide.
+    pub(crate) external: Vec<String>,
+    /// Requirements no known package provides, with the node of the package
+    /// that has them.
+    pub(crate) unknown: Vec<(Option<String>, String)>,
+    /// What was picked in the `options` groups.
+    pub(crate) choices: Choices,
+    /// The registry, repository and name of the packages asked for at a
+    /// version.
+    pub(crate) exact: HashSet<(String, String, String)>
+}
+
+impl Inputs<'_> {
+    /// Resolves it with what the registries of this thread have (see
+    /// [`zoi_resolver::older`]). `again` has the choices of an earlier
+    /// resolution, of which this one is another try: it asks and says
+    /// nothing, and suggests no fixes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be resolved.
+    pub(crate) fn resolve(&self, again: Option<Choices>) -> Result<Resolved> {
+        resolve_once(self, again)
+    }
+}
+
+/// See [`Inputs::resolve`].
+fn resolve_once(
+    inputs: &Inputs<'_>,
+    again: Option<Choices>
+) -> Result<Resolved> {
+    let &Inputs {
+        sources: initial_sources,
+        scope: scope_override,
+        all_optional,
+        build_type,
+        ..
+    } = inputs;
+    let is_again = again.is_some();
+    let quiet = inputs.quiet || is_again;
+    let yes = inputs.yes || is_again;
+    let project_config = inputs.project_config.clone();
     if !quiet {
         println!(":: Resolving dependencies...");
     }
@@ -940,7 +1063,9 @@ pub fn resolve_dependency_graph(
             quiet,
             yes
         )?;
-        if let Some(choice) = &resolved.choice {
+        if let Some(choice) = &resolved.choice
+            && !is_again
+        {
             choice.announce();
         }
         if let Some(moved) = resolved.moved_source(&request) {
@@ -1036,8 +1161,15 @@ pub fn resolve_dependency_graph(
         yes,
         all_optional,
         project_config,
-        build_type: build_type.map(std::string::ToString::to_string)
+        build_type: build_type.map(std::string::ToString::to_string),
+        is_again
     };
+    let exact = root_specs
+        .keys()
+        .map(|name| {
+            (name.registry.clone(), name.repo.clone(), name.name.clone())
+        })
+        .collect();
 
     let mut final_nodes: HashMap<String, InstallNode> = HashMap::new();
     let mut final_adj: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1046,7 +1178,12 @@ pub fn resolve_dependency_graph(
     let mut ranges: HashMap<(String, String), Ranges<SemVersion>> =
         HashMap::new();
 
-    let provider = request.provider(&Relaxation::default(), None)?;
+    let given = Relaxation {
+        choices: again.unwrap_or_default(),
+        ..Relaxation::default()
+    };
+    let mut choices = Choices::default();
+    let provider = request.provider(&given, None)?;
     // Warnings about libraries no known package provides, with the node of
     // the package that needs them: printed once host-provided packages
     // are left out, for those that are installed only.
@@ -1058,6 +1195,7 @@ pub fn resolve_dependency_graph(
                     .map(|(name, version)| (name.clone(), version.clone()))
                     .collect();
                 provider.announce_provider_choices(&picked);
+                choices.clone_from(&provider.option_choices.borrow());
                 // The node ID of each solved package. It is built from the
                 // resolved recipe (its real name and version), which for an
                 // archive or a local recipe is not the name the request was
@@ -1371,10 +1509,13 @@ pub fn resolve_dependency_graph(
             Err(SolveFailure::Error(e)) => return Err(e),
             Err(SolveFailure::NoSolution(failure)) => {
                 let (provider, tree) = *failure;
-                for (_, message) in provider.take_unknown_provider_warnings() {
-                    eprintln!("{message}");
-                }
                 let mut message = explain_failure(&provider, &tree);
+                if is_again {
+                    return Err(anyhow!("{message}"));
+                }
+                for (_, unknown) in provider.take_unknown_provider_warnings() {
+                    print_unknown(&unknown);
+                }
                 let fixes = suggest_fixes(&request, &provider, &tree);
                 if !fixes.is_empty() {
                     message.push_str("\n\nPossible solutions:");
@@ -1410,12 +1551,17 @@ pub fn resolve_dependency_graph(
     graph.private = crate::compat::mark_private(&mut graph);
     // A package the host provides is not installed: what it would need
     // does not matter here.
-    for (node, message) in unknown_provider_warnings {
-        if node.is_none_or(|id| graph.nodes.contains_key(&id)) {
-            eprintln!("{message}");
-        }
-    }
-    Ok((graph, non_zoi_deps))
+    let mut unknown = unknown_provider_warnings;
+    unknown.retain(|(node, _)| {
+        node.as_ref().is_none_or(|id| graph.nodes.contains_key(id))
+    });
+    Ok(Resolved {
+        graph,
+        external: non_zoi_deps,
+        unknown,
+        choices,
+        exact
+    })
 }
 
 /// How many times one resolution may solve again: after leaving out a
@@ -1451,7 +1597,10 @@ struct SolveRequest {
     /// The project's `zoi.lua`, if any.
     project_config: Option<zoi_project::config::ProjectConfig>,
     /// The build type whose build dependencies are meant.
-    build_type: Option<String>
+    build_type: Option<String>,
+    /// Whether this is another try, which asks and says nothing (see
+    /// [`Inputs::resolve`]).
+    is_again: bool
 }
 
 impl SolveRequest {
@@ -1480,7 +1629,7 @@ impl SolveRequest {
                     && name.explicit_source == dropped.explicit_source)
             });
         }
-        let silent = deadline.is_some();
+        let silent = deadline.is_some() || self.is_again;
         let mut provider = ZoiDependencyProvider::new(
             root_deps,
             self.initial_sources.clone(),
@@ -1492,6 +1641,7 @@ impl SolveRequest {
             self.build_type.clone()
         )?;
         provider.silent = silent;
+        provider.notes_unknown = self.is_again;
         provider.deadline = deadline;
         if let Some(name) = &relax.unlock {
             provider.locks.retain(|lock| !lock.is_for(name));

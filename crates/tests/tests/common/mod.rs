@@ -1,11 +1,17 @@
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use zoi::pkg::{offline, pkgdir, sysroot};
+use zoi_core::types::{
+    MappedFile, PoolFileEntry, PooledZpaManifest, Scope, ScopeMapping,
+    SubPackageMapping
+};
+
+pub(crate) mod registry;
 
 /// The `file://` URL of the directory `path`.
 pub(crate) fn file_url(path: &Path) -> String {
@@ -60,6 +66,76 @@ pub(crate) fn shell_write(value: &str, file: &str) -> String {
     } else {
         format!("printf %s {value} > '{file}'")
     }
+}
+
+/// Writes a package archive to `path`: of the package `name`, with `recipe`,
+/// for the user's and a project's scope. It installs `files` (destination and
+/// content).
+pub(crate) fn write_zpa(
+    path: &Path,
+    name: &str,
+    recipe: &str,
+    files: &[(&str, &str)]
+) {
+    let mut mapping = ScopeMapping::default();
+    let mut pool = BTreeMap::new();
+    let mut contents = BTreeMap::new();
+    for (dest, content) in files {
+        let hash = zoi_core::hash::bytes_digest(content.as_bytes());
+        mapping.files.push(MappedFile {
+            dest: (*dest).to_string(),
+            hash: hash.clone(),
+            mode: 0o644,
+            mtime: None,
+            owner: None,
+            group: None,
+            capabilities: None
+        });
+        pool.insert(
+            hash.clone(),
+            PoolFileEntry {
+                size: content.len() as u64
+            }
+        );
+        contents.insert(format!("pool/{hash}"), content.as_bytes().to_vec());
+    }
+    let scopes = BTreeMap::from([
+        (Scope::User, mapping.clone()),
+        (Scope::Project, mapping)
+    ]);
+    let manifest = serde_json::to_vec(&PooledZpaManifest {
+        version: "2".to_string(),
+        pool,
+        mappings: BTreeMap::from([(
+            String::new(),
+            SubPackageMapping {
+                scopes,
+                ..Default::default()
+            }
+        )])
+    })
+    .expect("manifest");
+    let mut entries = vec![
+        (format!("{name}.pkg.lua"), recipe.as_bytes().to_vec()),
+        ("manifest.json".to_string(), manifest),
+    ];
+    entries.extend(contents);
+
+    let file = std::fs::File::create(path).expect("create archive");
+    let encoder = zstd::stream::write::Encoder::new(file, 0)
+        .expect("zstd encoder")
+        .auto_finish();
+    let mut builder = tar::Builder::new(encoder);
+    for (entry, data) in &entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, entry, data.as_slice())
+            .expect("append entry");
+    }
+    builder.into_inner().expect("finish tar");
 }
 
 fn test_context_mutex() -> &'static Mutex<()> {

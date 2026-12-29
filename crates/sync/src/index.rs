@@ -15,6 +15,10 @@
 //! search --files`, `zoi man`, `zoi debuginfo`, `zoi package lint`), and
 //! kept in Zoi's cache by their digest.
 //!
+//! A recipe reaches the registry before its build does. Until that is there,
+//! the entry of such a package also has its last published build
+//! ([`IndexEntry::previous`]), which `zoi install` installs meanwhile.
+//!
 //! Every part is optional. An entry is used only for the recipe it was made
 //! from (its digest must match), a package only when the recipe reads
 //! nothing about the host and the index was made by a Zoi at least as new
@@ -34,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use zoi_core::{config, offline, types, utils as core_utils};
 use zoi_db as db;
+pub use zoi_db::{ArchiveInfo, PublishedBuild};
 
 use crate::IndexContext;
 use crate::retry::{Failure, Policy, Retries};
@@ -61,6 +66,10 @@ const MAX_FILELISTS_JSON_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// The zstd level the file lists are compressed with: fixed, so unchanged
 /// lists give the same file (and digest) again.
 const FILELISTS_ZSTD_LEVEL: i32 = 15;
+
+/// How many commits of the registry's history are searched at most for the
+/// recipe of an earlier build.
+const MAX_COMMITS: usize = 5000;
 
 /// How many archive lookups `generate` runs at a time.
 const LOOKUP_JOBS: usize = 16;
@@ -119,26 +128,11 @@ pub struct IndexEntry {
     /// The published archives, by sub-package (`""` for the package's own
     /// archive): `null` when none is published, absent when unknown.
     #[serde(default)]
-    pub archives: BTreeMap<String, Option<ArchiveInfo>>
-}
-
-/// One published archive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveInfo {
-    /// The archive's file name.
-    pub name: String,
-    /// Its digest, as its `.hash` publishes it (hex).
+    pub archives: BTreeMap<String, Option<ArchiveInfo>>,
+    /// The last published build, while the newest one is not (completely)
+    /// published. A Zoi before 1.44.0 does not know it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
-    /// Download and installed size, from its `.size`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<(u64, u64)>,
-    /// What its build detected it provides and needs, from its `.deps`
-    /// (shared libraries, pkg-config packages; see
-    /// [`zoi_core::autodeps`]). Absent for archives built without
-    /// detection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deps: Option<zoi_core::autodeps::DetectedDeps>
+    pub previous: Option<PublishedBuild>
 }
 
 /// The file lists of the archives one recipe publishes.
@@ -189,6 +183,25 @@ impl PublishedIndex {
     #[must_use]
     pub fn entry(&self, rel: &str, digest: &str) -> Option<&IndexEntry> {
         self.entries.get(rel).filter(|e| e.recipe == digest)
+    }
+
+    /// The packages it has an older build of, by recipe path.
+    #[must_use]
+    pub fn older_packages(&self) -> Vec<db::OlderPackage> {
+        let mut packages: Vec<db::OlderPackage> = self
+            .entries
+            .values()
+            .filter_map(|entry| {
+                Some(db::OlderPackage {
+                    path: entry.path.clone(),
+                    name: entry.package.name.clone(),
+                    repo: entry.package.repo.clone(),
+                    build: entry.previous.clone()?
+                })
+            })
+            .collect();
+        packages.sort_by(|a, b| a.path.cmp(&b.path));
+        packages
     }
 }
 
@@ -878,7 +891,9 @@ pub struct PlatformReport {
 /// digest is unchanged, and whose archives were all found last time with
 /// their hash, sizes and file list, is carried over without being evaluated
 /// or looked up again. Archives not published yet, or without one of these,
-/// are looked up on every run until they have them.
+/// are looked up on every run until they have them. Until then the entry of
+/// such a package has its last published build ([`IndexEntry::previous`]),
+/// which takes the recipe of that build from the registry's Git history.
 ///
 /// A lookup that fails is made again a few times. An archive one of whose
 /// lookups keeps failing is left out: clients look it up themselves, and so
@@ -1236,17 +1251,133 @@ fn index_entry(
         ),
         files
     });
-    Some((
-        IndexEntry {
-            path: rel,
+    let mut entry = IndexEntry {
+        path: rel,
+        recipe,
+        host_keys,
+        package: pkg,
+        archives,
+        previous: None
+    };
+    if built && let Some((before, _)) = before {
+        entry.previous = previous_build(ctx, &entry, before);
+    }
+    Some((entry, lists, false))
+}
+
+/// Whether every archive of `entry` is published.
+fn is_published(entry: &IndexEntry) -> bool {
+    archive_keys(&entry.package)
+        .iter()
+        .all(|key| matches!(entry.archives.get(key), Some(Some(_))))
+}
+
+/// The last published build of the package of `entry`, whose entry in the
+/// index before was `before`. `None` when the newest build is published, when
+/// there is no older one, and when its recipe is not known any more.
+fn previous_build(
+    ctx: &IndexContext,
+    entry: &IndexEntry,
+    before: &IndexEntry
+) -> Option<PublishedBuild> {
+    if is_published(entry) {
+        return None;
+    }
+    let newest = full_version(&entry.package);
+    let is_older = |version: &str| {
+        zoi_core::version::is_newer(
+            zoi_core::version::FullVersion::parse(version),
+            zoi_core::version::FullVersion::parse(&newest)
+        )
+    };
+    let kept = before.previous.clone().filter(|b| is_older(&b.version));
+    // A complete build is better than the parts of a later one.
+    if before.recipe == entry.recipe
+        || (kept.is_some() && !is_published(before))
+    {
+        return kept;
+    }
+    let version = full_version(&before.package);
+    let archives: BTreeMap<String, ArchiveInfo> = before
+        .archives
+        .iter()
+        .filter_map(|(key, info)| Some((key.clone(), info.clone()?)))
+        .collect();
+    if archives.is_empty() || !is_older(&version) {
+        return kept;
+    }
+    let recipe = recipe_in_history(ctx, before, &version).or_else(|| {
+        eprintln!(
+            "{} The recipe of {} {version} cannot be read from the registry's \
+             Git history: that build is not offered until {newest} is \
+             published.",
+            "Warning:".yellow(),
+            before.path
+        );
+        None
+    });
+    recipe
+        .map(|recipe| PublishedBuild {
+            version,
             recipe,
-            host_keys,
-            package: pkg,
             archives
-        },
-        lists,
-        false
-    ))
+        })
+        .or(kept)
+}
+
+/// The text of the recipe `before` was made from, of the build `version`,
+/// from the registry's Git history. `None` when it is not there, or does not
+/// describe that build by itself: it may read files next to it that have
+/// changed since.
+fn recipe_in_history(
+    ctx: &IndexContext,
+    before: &IndexEntry,
+    version: &str
+) -> Option<String> {
+    let root = ctx.registry_path.canonicalize().ok()?;
+    let repo = git2::Repository::discover(&root).ok()?;
+    let workdir = repo.workdir()?.canonicalize().ok()?;
+    let path = root.strip_prefix(&workdir).ok()?.join(&before.path);
+    let mut walk = repo.revwalk().ok()?;
+    walk.push_head().ok()?;
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+        .ok()?;
+    let mut last = None;
+    let text = walk.flatten().take(MAX_COMMITS).find_map(|commit| {
+        let blob = repo
+            .find_commit(commit)
+            .and_then(|commit| commit.tree())
+            .and_then(|tree| tree.get_path(&path))
+            .ok()?
+            .id();
+        // Most commits leave the recipe alone.
+        if last.replace(blob) == Some(blob) {
+            return None;
+        }
+        let blob = repo.find_blob(blob).ok()?;
+        zoi_core::hash::bytes_match_digest(blob.content(), &before.recipe)
+            .then(|| String::from_utf8(blob.content().to_vec()).ok())
+            .flatten()
+    })?;
+
+    let scratch = tempfile::Builder::new()
+        .prefix("zoi-index-")
+        .tempdir()
+        .ok()?;
+    let alone = scratch.path().join(Path::new(&before.path).file_name()?);
+    fs::write(&alone, &text).ok()?;
+    let (pkg, _) = zoi_lua::parser::parse_lua_package_traced(
+        alone.to_str()?,
+        ctx.platform,
+        None,
+        None,
+        true
+    )
+    .ok()?;
+    (pkg.name == before.package.name
+        && full_version(&pkg) == version
+        && archive_keys(&pkg) == archive_keys(&before.package))
+    .then_some(text)
 }
 
 #[cfg(test)]
@@ -1271,7 +1402,8 @@ mod tests {
                 revision: "1".into(),
                 ..Default::default()
             },
-            archives
+            archives,
+            previous: None
         }
     }
 

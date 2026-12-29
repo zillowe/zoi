@@ -10,6 +10,7 @@ use colored::Colorize;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table};
 use rayon::prelude::*;
+use zoi_core::version::FullVersion;
 
 use crate::pkg::{config, local, types};
 
@@ -147,6 +148,7 @@ fn outdated_table(
 
     let mut found_outdated = 0;
 
+    let mut published = zoi_db::LastPublished::default();
     for manifest in installed_packages {
         if let Some(registry_f) = registry_filter
             && manifest.registry_handle != registry_f
@@ -183,33 +185,39 @@ fn outdated_table(
             )
         };
 
-        if let Ok((pkg, new_version, _, _, _, _, _)) =
+        let Ok((pkg, version, ..)) =
             crate::pkg::resolve::resolve_package_and_version(
                 &source, None, true, false
             )
-            && zoi_core::version::is_newer(
-                zoi_core::version::FullVersion::new(
-                    manifest.epoch,
-                    &manifest.version,
-                    &manifest.revision
-                ),
-                zoi_core::version::FullVersion::new(
-                    pkg.epoch,
-                    &new_version,
-                    &pkg.revision
-                )
-            )
-        {
+        else {
+            continue;
+        };
+        let instead = published.instead_of_newest(
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name,
+            manifest.sub_package.as_deref()
+        );
+        let latest = instead.as_deref().map_or_else(
+            || FullVersion::new(pkg.epoch, &version, &pkg.revision),
+            FullVersion::parse
+        );
+        let current = FullVersion::new(
+            manifest.epoch,
+            &manifest.version,
+            &manifest.revision
+        );
+        if zoi_core::version::is_newer(current, latest) {
             let current_display = if manifest.revision == "1" {
                 manifest.version.clone()
             } else {
                 format!("{}-{}", manifest.version, manifest.revision)
             };
 
-            let latest_display = if pkg.revision == "1" {
-                new_version
+            let latest_display = if latest.revision == "1" {
+                latest.version.to_string()
             } else {
-                format!("{}-{}", new_version, pkg.revision)
+                format!("{}-{}", latest.version, latest.revision)
             };
 
             table.add_row(vec![

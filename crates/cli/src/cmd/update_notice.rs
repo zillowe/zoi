@@ -74,6 +74,7 @@ fn text(updates: usize, security: usize) -> Option<String> {
 fn count() -> Result<(usize, usize)> {
     let mut updates = 0;
     let mut security = 0;
+    let mut published = zoi_db::LastPublished::default();
     for manifest in local::get_installed_manifests_in_scope(Scope::System)? {
         let sub = manifest
             .sub_package
@@ -108,7 +109,16 @@ fn count() -> Result<(usize, usize)> {
             &manifest.version,
             &manifest.revision
         );
-        let new_build = FullVersion::new(new.epoch, &version, &new.revision);
+        let instead = published.instead_of_newest(
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name,
+            manifest.sub_package.as_deref()
+        );
+        let new_build = instead.as_deref().map_or_else(
+            || FullVersion::new(new.epoch, &version, &new.revision),
+            FullVersion::parse
+        );
         if held || !is_newer(old_build, new_build) {
             continue;
         }

@@ -220,6 +220,21 @@ fn unsatisfied_request(
     })
 }
 
+/// Whether the project's `lock` names the very build `node` installs.
+fn is_locked(lock: &types::ZoiLockV2, node: &resolver::InstallNode) -> bool {
+    lock.installed_packages.values().any(|locked| {
+        locked.name.eq_ignore_ascii_case(&node.pkg.name)
+            && locked
+                .repo
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(&node.pkg.repo)
+            && locked.sub_package == node.sub_package
+            && locked.epoch == node.pkg.epoch
+            && locked.version == node.version
+            && (locked.revision.is_empty() || locked.revision == node.revision)
+    })
+}
+
 /// The command that updates the package of `node` installed in `scope`.
 /// `zoi update` only looks in a project when it is told to.
 fn update_command(node: &resolver::InstallNode, scope: types::Scope) -> String {
@@ -713,7 +728,17 @@ fn outdated_dependencies(
                     true,
                     options.yes
                 )
-                .is_ok_and(|(_, version, ..)| version == dep.resolved)
+                .is_ok_and(|(_, version, ..)| {
+                    version == dep.resolved
+                        // Or its last published build, which `zoi update`
+                        // takes as well.
+                        || graph.older.iter().any(|older| {
+                            older.name == dep.installed.name
+                                && older.repo == dep.installed.repo
+                                && older.sub_package
+                                    == dep.installed.sub_package
+                        })
+                })
         })
         .map(ToString::to_string)
         .collect();
@@ -1879,15 +1904,42 @@ impl<'a> Orchestrator<'a> {
             } else {
                 // A plan tells of the choices nobody made yet.
                 let _presuming = options.plan_json.then(Presuming::start);
-                resolver::resolve_dependency_graph(
-                    &final_sources,
-                    scope_override,
-                    options.force,
-                    options.yes,
-                    options.all_optional,
-                    options.build_type,
-                    options.plan_json,
-                    project_config.clone()
+                let locked = if is_project_install && lockfile_exists {
+                    Some(project::lockfile::read_zoi_lock()?)
+                } else {
+                    None
+                };
+                // What is built here is its newest version, and what zoi.lock
+                // names is the version it names.
+                let newest_only = |node: &resolver::InstallNode| {
+                    locked.as_ref().is_some_and(|lock| is_locked(lock, node))
+                        || node_build_settings(
+                            project_config.as_ref(),
+                            node,
+                            options.build_type,
+                            options.build
+                        )
+                        .is_ok_and(|(_, build)| build)
+                };
+                resolver::resolve_with(
+                    &resolver::Inputs {
+                        sources: &final_sources,
+                        scope: scope_override,
+                        yes: options.yes,
+                        all_optional: options.all_optional,
+                        build_type: options.build_type,
+                        quiet: options.plan_json,
+                        project_config: project_config.clone()
+                    },
+                    &zoi_install::older::Policy {
+                        reinstall: if options.force {
+                            zoi_install::older::Reinstall::Everything
+                        } else {
+                            zoi_install::older::Reinstall::Nothing
+                        },
+                        newest_only: Some(&newest_only),
+                        silent: false
+                    }
                 )?
             };
 
@@ -2445,13 +2497,11 @@ impl<'a> Orchestrator<'a> {
                     unoffered.join(", ")
                 )));
             }
-            return Err(Code::NotPublished.mark(anyhow!(
-                "Not published yet: {}.\nThe registry has the new recipe, but \
-                 its build has not been uploaded (it is usually still being \
-                 built). Try again later, or build it on this machine with \
-                 --build.",
-                unpublished.join(", ")
-            )));
+            return Err(zoi_install::published::not_published(
+                &unpublished,
+                &graph,
+                "Try again later, or build it on this machine with --build."
+            ));
         }
 
         let mut total_download_size: u64 = 0;
@@ -2527,7 +2577,7 @@ impl<'a> Orchestrator<'a> {
                         format!("dependency:{parent}")
                     }
                 };
-                packages.push(json!({
+                let mut package = json!({
                     "id": id,
                     "name": node.pkg.name,
                     "version": node.version,
@@ -2538,7 +2588,16 @@ impl<'a> Orchestrator<'a> {
                     "reason": reason,
                     "action": action_name,
                     "source": node.source,
-                }));
+                });
+                if let Some(older) = graph.older_build(node)
+                    && let Some(package) = package.as_object_mut()
+                {
+                    package.insert(
+                        "newest_not_published".to_string(),
+                        json!(older.newest)
+                    );
+                }
+                packages.push(package);
             }
 
             let (choices, extras) = offers_json(&graph, options.all_optional)?;

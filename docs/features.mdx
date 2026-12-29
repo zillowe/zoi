@@ -612,6 +612,23 @@ These are no conflicts: a file with the same content, a file that moves from one
 
 Dependencies outside Zoi (`native:`, `npm:`, ...) are installed after this check. A package that is built from source and needs one of them to build has to declare it as a build dependency: those are installed for the build, which comes first. Packages you install that are built from source are checked with the others. Those built because another build needs them are checked one at a time, each before it is installed: their files are only known once they are built, and building one can need the others installed.
 
+#### Builds that are not published yet
+
+The recipe of a new version is in the registry before its build is. Until the build is published, Zoi installs the package's last published build (since Zoi 1.44.0) and says so:
+
+```text
+:: abc 1.20 is still being built, installing 1.19
+```
+
+- It is the earlier build with its own recipe, dependencies and hooks, checked like any other archive. When a known security problem affects it, Zoi says which one, and the usual advisory checks are made for the build that is really installed.
+- It is installed only if everything fits: when the earlier build needs an earlier library, that one is taken too if it is published. Otherwise the command fails with `Not published yet` and says what does not fit.
+- An exact version stays exact: `abc@1.20`, `abc@>=1.20`, a version in a `zoi.lock` and a rollback never get another build. `--build` builds the newest version.
+- An installed package is never replaced by an older build.
+- A package that was never published, or whose last build the registry has removed, is `Not published yet`, as before.
+- `--dry-run`, `--plan-json` (`newest_not_published` is the version that is still being built), `zoi download`, the Software Center and PackageKit use the build that is really installed.
+
+The registry has to publish an [index](/docs/zds/zoi/repositories#publishing-a-registry-index) made by Zoi 1.44.0 or later.
+
 #### Package conflicts
 
 A package can declare that it cannot be installed together with another one (`conflicts`). Zoi lists the conflicts with installed packages and between the packages being installed, and asks. Since Zoi 1.40.0, `-y` does not answer that question either: the command fails before anything is downloaded and names both packages. Remove the other one first (`zoi uninstall <package>`), or run the command without `-y`.
@@ -1321,6 +1338,7 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 - **One resolution:** with `--all`, the updates of a scope are resolved together (since Zoi 1.40.0) and installed in dependency order, the system's first. A dependency several of them add is installed once. An update that another update or an installed package cannot work with, because it needs an older version, is held back, together with the updates that need it: they are listed and left at their installed versions. Naming such a package (`zoi update <package>`) is an error. The new dependencies are listed before the question and in a `--dry-run`. When Zoi itself is updated first, the new Zoi resolves the rest, so they are not listed then.
 - **Checks first:** with `--all`, every update is resolved, checked (conflicts, policy, advisories, disk space), downloaded and verified (or built), and its files are checked for [conflicts](#file-conflicts), before the first package changes. The plan, also with `--dry-run`, shows the space needed and free on each file system. When one cannot be prepared, nothing is changed. A package that was moved to another one but could not be replaced (or whose replacement you declined) is left out, and the others are updated.
 - **Hooks:** the package's `pre_upgrade` and `post_upgrade` hooks run around the upgrade.
+- **Builds that are not published yet:** a new version is in the registry before its build is. Since Zoi 1.44.0, an update then takes the package's last published build if that is newer than the installed one, as `zoi install` does. Otherwise the package stays as it is: `--all` lists it as held back (`abc 1.20 is still being built`), with the updates that need it, and updates the others; `zoi update <package>` says so and changes nothing, and is not an error. An installed package never goes back to an older build this way.
 - **Pins:** pinned packages are skipped (see `zoi pin`).
 - **Old versions:** once the upgrade is committed, older versions are removed from the store. The newest three are kept for `zoi rollback` when `rollback_enabled` is set and the recipe does not say `rollback = false` (then only the new one is kept), and so is any version a sub-package that was not upgraded still uses.
 
@@ -1336,7 +1354,7 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 - `--allow-broken`: Update although that breaks installed packages, because a library they were linked against is gone, without asking (since Zoi 1.40.0). `-y` does not accept that: the command fails and names them, before anything is changed.
 - `--explain`: Explain why each package is selected or skipped.
 - `-v`, `--verbose`: Show additional update details.
-- `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew. With `--all`, `packages` lists the updates and `held_back` those that do not fit them, with the `reason` when it is known (since Zoi 1.40.0); when the updates cannot be resolved, `error` says why (otherwise it is `null`).
+- `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew. With `--all`, `packages` lists the updates and `held_back` those that do not fit them, with the `reason` when it is known (since Zoi 1.40.0). A named package that is kept has no `package`, and `skipped` says why: `pinned`, `up_to_date` or, since Zoi 1.44.0, `being_built`. With `--all`, when the updates cannot be resolved, `error` says why (otherwise it is `null`).
 - `--dry-run`: Do not actually perform the update, just show what would be done. With `--all` it fails when the updates cannot be resolved, except with `--plan-json`.
 
 ---

@@ -1163,8 +1163,12 @@ fn noted_checksum(archive: &Path) -> Option<String> {
 
 /// The checksum the registry index has for exactly the build `node`
 /// installs. It only has one per package, that of the version it lists, which
-/// says nothing about any other.
+/// says nothing about any other, and that of an older build taken as the
+/// newest is not published yet (see [`crate::older`]).
 fn indexed_hash(node: &InstallNode) -> Option<String> {
+    if let Some(hash) = crate::older::checksum(node) {
+        return Some(hash);
+    }
     let sub = node.sub_package.as_deref();
     let (handle, name, repo) =
         (&node.registry_handle, &node.pkg.name, &node.pkg.repo);
