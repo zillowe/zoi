@@ -510,10 +510,13 @@ fn migrate(conn: &Connection) -> Result<()> {
         }
         return Ok(());
     }
-    let is_new =
-        conn.query_row("SELECT count(*) = 0 FROM sqlite_master", [], |row| {
-            row.get(0)
-        })?;
+    // The index of the installed packages can have put its own tables into a
+    // new `local.db` already.
+    let is_new = conn.query_row(
+        "SELECT count(*) = 0 FROM sqlite_master WHERE name = 'packages'",
+        [],
+        |row| row.get(0)
+    )?;
     if is_new {
         create_schema(conn)
     } else {
