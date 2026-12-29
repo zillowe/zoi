@@ -1,6 +1,7 @@
 //! The settings and files of an installed Flatpak, on its page: how much
 //! they are, deleting them, and keeping and bringing back a copy.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::*;
@@ -15,7 +16,7 @@ use crate::failure::Failure;
 use crate::flatpak::data::{Label, kept, read_label};
 use crate::flatpak::leftovers::data_dir;
 use crate::flatpak::{Change, OnDisk};
-use crate::model::{Action, Software};
+use crate::model::Action;
 use crate::pages::chores::Press;
 use crate::pages::setup::setting;
 use crate::widgets::{Look, button, row, size};
@@ -108,19 +109,29 @@ impl SoftwareCenter {
         let View::Details(source) = &self.view else {
             return;
         };
-        let id = self
-            .software(source)
-            .and_then(|software| software.copies.first())
-            .map(|copy| copy.installed.reference.id.clone());
-        let Some(id) = id else {
+        let ids: BTreeSet<String> =
+            self.software(source)
+                .map_or_else(BTreeSet::new, |software| {
+                    software
+                        .copies
+                        .iter()
+                        .map(|copy| copy.installed.reference.id.clone())
+                        .collect()
+                });
+        if ids.is_empty() {
             return;
-        };
-        if self.data.as_ref().is_none_or(|(of, _)| *of != id) {
-            self.data = Some((id.clone(), Load::Loading));
         }
-        if !self.options.live {
-            return;
+        self.data.retain(|id, _| ids.contains(id));
+        for id in ids {
+            self.data.entry(id.clone()).or_insert(Load::Loading);
+            if self.options.live {
+                Self::weigh_data(id, cx);
+            }
         }
+    }
+
+    /// Looks how much the application `id` keeps.
+    fn weigh_data(id: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let of = id.clone();
             let found = cx
@@ -130,9 +141,7 @@ impl SoftwareCenter {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // Another page can be open by now.
-                if let Some((of, data)) = &mut this.data
-                    && *of == id
-                {
+                if let Some(data) = this.data.get_mut(&id) {
                     *data = match found {
                         Ok(bytes) => Load::Ready(bytes),
                         Err(e) => Load::Failed(format!("{e:#}"))
@@ -144,19 +153,18 @@ impl SoftwareCenter {
         .detach();
     }
 
-    /// The rows about the data of `software`, of which `copy` is installed.
+    /// The rows about the data of `title`, whose `copies` of one ID share it.
     pub(super) fn data_rows(
         &self,
-        software: &Software,
-        copy: &OnDisk,
+        title: &str,
+        copies: &[OnDisk],
         cx: &mut Context<Self>
     ) -> Vec<AnyElement> {
+        let Some(copy) = copies.first() else {
+            return Vec::new();
+        };
         let id = &copy.installed.reference.id;
-        let data = self
-            .data
-            .as_ref()
-            .filter(|(of, _)| of == id)
-            .map_or(&Load::Loading, |(_, data)| data);
+        let data = self.data.get(id).unwrap_or(&Load::Loading);
         let (says, has_some) = match data {
             Load::Loading => ("Looking how much it is\u{2026}".into(), false),
             Load::Failed(reason) => (reason.clone(), false),
@@ -175,12 +183,12 @@ impl SoftwareCenter {
                 .on_click(move |_, _, cx| cx.open_with_system(&folder))
         });
         let delete = has_some.then(|| {
-            let several = software.copies.len() > 1;
+            let several = copies.len() > 1;
             self.press_button(
                 "flatpak-data-delete".to_string(),
                 "Delete",
                 "Its settings and files",
-                Press::Ask(Box::new(clear(&software.title, id, several))),
+                Press::Ask(Box::new(clear(title, id, several))),
                 cx
             )
         });

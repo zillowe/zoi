@@ -15,7 +15,7 @@ use crate::app::{Load, PAGE, SoftwareCenter, View};
 use crate::catalogue::{Filter, List, Order, Origin};
 use crate::look::{Holder, Holders};
 use crate::model::{Kind, Software};
-use crate::pages::{empty, from_of, loading, page_title, sources};
+use crate::pages::{empty, loading, page_title, sources};
 use crate::theme;
 use crate::widgets::{
     Look, button, column, grid, heading, icon, link, list, pill, pills, row,
@@ -148,7 +148,8 @@ impl SoftwareCenter {
                 r.child(scope_tag(IconName::Unlink, "From no source"))
             })
             .children(
-                from_of(software).map(|(name, from)| scope_tag(name, from))
+                self.source_tag(software)
+                    .map(|(name, from)| scope_tag(name, from))
             )
             .child(scope_tag(place, label))
             // While some are chosen, only that is done here.

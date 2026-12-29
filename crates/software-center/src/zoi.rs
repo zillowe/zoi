@@ -246,8 +246,82 @@ fn system_catalogue(handle: &str) -> CatalogPaths {
     CatalogPaths::new(&zoi_sync::appstream::system_root(), handle)
 }
 
-/// Fetches into `cache` the application catalogues that the system does not
-/// have. Returns whether [`read`] finds more or other ones than before.
+/// The registry `handle` as it was synced last: its files are next to its
+/// database.
+fn tree(handle: &str) -> Option<PathBuf> {
+    Some(zoi_db::get_db_path(handle).ok()?.with_extension(""))
+}
+
+/// Whether `held` is the catalogue that the registry synced at `tree`
+/// publishes for `platform`.
+fn is_published(held: &CatalogPaths, tree: &Path, platform: &str) -> bool {
+    let published = zoi_sync::appstream::read_pointer(tree, platform);
+    let Ok(Some(published)) = published else {
+        return false;
+    };
+    let marker = held.icons.join(zoi_sync::appstream::OWNER_MARKER);
+    let stamp = fs::read_to_string(marker).unwrap_or_default();
+    let digest = |of: &str| {
+        let line = stamp.lines().find_map(|line| line.strip_prefix(of));
+        line.map(|digest| digest.trim().to_ascii_lowercase())
+    };
+    let icons = published
+        .icons
+        .map_or_else(|| "-".to_string(), |icons| icons.sha512);
+    held.xml.is_file()
+        && digest("catalog ")
+            == Some(published.catalog.sha512.to_ascii_lowercase())
+        && digest("icons ") == Some(icons.to_ascii_lowercase())
+}
+
+/// The one of the catalogues `system` and `own` to read: what the registry
+/// synced at `tree` publishes, else the one that was fetched last.
+fn catalogue_to_read(
+    system: CatalogPaths,
+    own: CatalogPaths,
+    tree: Option<&Path>,
+    platform: &str
+) -> CatalogPaths {
+    let is_new = |held: &CatalogPaths| {
+        tree.is_some_and(|t| is_published(held, t, platform))
+    };
+    if is_new(&system) {
+        return system;
+    }
+    let fetched = |held: &CatalogPaths| {
+        fs::metadata(&held.xml)
+            .and_then(|file| file.modified())
+            .ok()
+    };
+    if is_new(&own) || fetched(&own) > fetched(&system) {
+        own
+    } else {
+        system
+    }
+}
+
+/// Fetches the catalogue that the registry `handle`, synced at `tree`,
+/// publishes into `root`, unless `system` or `root` has just that. Returns
+/// whether there is another one now.
+fn fetch_catalogue(
+    handle: &str,
+    tree: &Path,
+    system: &CatalogPaths,
+    root: &Path,
+    platform: &str
+) -> Result<bool> {
+    if is_published(system, tree, platform) {
+        return Ok(false);
+    }
+    let outcome =
+        zoi_sync::appstream::install_catalog(handle, tree, root, platform)?;
+    Ok(matches!(outcome, Outcome::Installed | Outcome::Removed))
+}
+
+/// Fetches into `cache` the application catalogues that the synced
+/// registries publish and the system does not have, or only in an older
+/// version: it gets a new one only when the administrator syncs. Returns
+/// whether [`read`] finds more or other ones than before.
 #[must_use]
 pub fn fetch_catalogues(cache: &Path) -> bool {
     let Ok(platform) = utils::get_platform() else {
@@ -257,19 +331,12 @@ pub fn fetch_catalogues(cache: &Path) -> bool {
     let mut changed = false;
     for registry in registries().0 {
         let handle = &registry.handle;
-        if system_catalogue(handle).xml.is_file() {
-            continue;
-        }
-        // The registry's files are next to its database.
-        let Ok(database) = zoi_db::get_db_path(handle) else {
+        let Some(tree) = tree(handle) else {
             continue;
         };
-        let tree = database.with_extension("");
-        match zoi_sync::appstream::install_catalog(
-            handle, &tree, &root, &platform
-        ) {
-            Ok(Outcome::Unchanged | Outcome::Absent) => {}
-            Ok(Outcome::Installed | Outcome::Removed) => changed = true,
+        let system = system_catalogue(handle);
+        match fetch_catalogue(handle, &tree, &system, &root, &platform) {
+            Ok(is_other) => changed |= is_other,
             Err(e) => {
                 eprintln!("The application catalogue of '{handle}': {e:#}");
             }
@@ -394,15 +461,15 @@ fn by_package(components: Vec<Component>) -> HashMap<String, Vec<Component>> {
     found
 }
 
-/// The applications in the catalogue of the registry `handle`: the system's,
-/// else the one [`fetch_catalogues`] put in `cache`, if any.
+/// The applications in the catalogue of the registry `handle`: the newer one
+/// of the system's and the one [`fetch_catalogues`] put in `cache`, if any.
 fn components(handle: &str, cache: &Path) -> Vec<Component> {
-    let system = system_catalogue(handle);
-    let paths = if system.xml.is_file() {
-        system
-    } else {
-        CatalogPaths::new(&cache.join("catalogues"), handle)
-    };
+    let paths = catalogue_to_read(
+        system_catalogue(handle),
+        CatalogPaths::new(&cache.join("catalogues"), handle),
+        tree(handle).as_deref(),
+        &utils::get_platform().unwrap_or_default()
+    );
     if !paths.xml.is_file() {
         return Vec::new();
     }
@@ -461,7 +528,8 @@ fn software(
         .filter_map(|s| {
             Some(Shot {
                 picture: picture(&s.url)?,
-                caption: s.caption.clone()
+                caption: s.caption.clone(),
+                size: None
             })
         })
         .collect();
@@ -1746,6 +1814,132 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Has the registry at `tree` publish a catalogue with the applications
+    /// `ids`, each from the package of that name.
+    fn publish(tree: &Path, ids: &[&str]) {
+        use std::io::Write as _;
+
+        let dir = tree.join(zoi_sync::appstream::APPSTREAM_DIR);
+        fs::create_dir_all(&dir).expect("a directory");
+        let one = |id: &&str| {
+            format!(
+                "<component \
+                 type=\"desktop-application\"><id>org.example.{id}</\
+                 id><name>{id}</name><pkgname>{id}</pkgname></component>"
+            )
+        };
+        let all = ids.iter().map(one).collect::<Vec<_>>().concat();
+        let mut packed = flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast()
+        );
+        write!(packed, "<components origin=\"z\">{all}</components>")
+            .expect("written");
+        let packed = packed.finish().expect("packed");
+        fs::write(dir.join("z.xml.gz"), &packed).expect("a catalogue");
+        let digest = zoi_core::hash::bytes_digest(&packed);
+        let pointer = serde_json::json!({
+            "format": 1,
+            "origin": "z",
+            "catalog": {
+                "path": "index/appstream/z.xml.gz",
+                "sha512": digest.strip_prefix("sha512-").unwrap_or(&digest),
+                "size": packed.len()
+            }
+        });
+        fs::write(dir.join("catalog.json"), pointer.to_string())
+            .expect("a pointer");
+    }
+
+    #[test]
+    fn an_old_catalogue_of_the_system_hides_nothing() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let [tree, system, own] =
+            ["tree", "system", "own"].map(|name| dir.path().join(name));
+        let paths = |root: &Path| CatalogPaths::new(root, "z");
+        let fetch = || {
+            fetch_catalogue("z", &tree, &paths(&system), &own, "linux-amd64")
+                .map_err(|e| e.to_string())
+        };
+        let read = || {
+            let found = catalogue_to_read(
+                paths(&system),
+                paths(&own),
+                Some(&tree),
+                "linux-amd64"
+            );
+            let mut ids: Vec<String> =
+                appstream::read(&found.xml, &found.icons)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|one| one.package)
+                    .collect();
+            ids.sort();
+            ids
+        };
+        let sync = || {
+            zoi_sync::appstream::install_catalog(
+                "z",
+                &tree,
+                &system,
+                "linux-amd64"
+            )
+            .expect("installed")
+        };
+        publish(&tree, &["draw"]);
+        sync();
+        // The system has what is published: nothing is fetched.
+        assert_eq!(fetch(), Ok(false));
+        assert!(!own.exists());
+        assert_eq!(read(), ["draw"]);
+
+        // The user's sync knows of a new one, which the system lacks.
+        publish(&tree, &["draw", "firefox"]);
+        assert_eq!(read(), ["draw"], "better than nothing until it is here");
+        assert_eq!(fetch(), Ok(true));
+        assert_eq!(read(), ["draw", "firefox"]);
+        // Once is enough, however often it starts.
+        let made = |root: &Path| {
+            fs::metadata(paths(root).xml)
+                .and_then(|file| file.modified())
+                .expect("a time")
+        };
+        let before = made(&own);
+        assert_eq!(fetch(), Ok(false));
+        assert_eq!(made(&own), before);
+
+        // Another one that cannot be fetched changes nothing.
+        publish(&tree, &["draw", "firefox", "zen"]);
+        let file = tree.join("index/appstream/z.xml.gz");
+        let packed = fs::read(&file).expect("a catalogue");
+        fs::remove_file(&file).expect("removed");
+        assert!(fetch().is_err());
+        assert_eq!(read(), ["draw", "firefox"]);
+
+        // The system gets it first: the one fetched before is the old one.
+        fs::write(&file, packed).expect("a catalogue");
+        sync();
+        assert_eq!(fetch(), Ok(false));
+        assert_eq!(read(), ["draw", "firefox", "zen"]);
+    }
+
+    #[test]
+    fn a_registry_can_have_no_catalogue_anywhere() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let paths = CatalogPaths::new(&dir.path().join("system"), "z");
+        let own = dir.path().join("own");
+        let fetched =
+            fetch_catalogue("z", dir.path(), &paths, &own, "linux-amd64");
+        assert!(matches!(fetched, Ok(false)));
+        let found = catalogue_to_read(
+            paths,
+            CatalogPaths::new(&own, "z"),
+            None,
+            "linux-amd64"
+        );
+        assert!(!found.xml.is_file());
+    }
 
     #[test]
     fn recipes_tell_applications_apart_without_a_catalogue() {

@@ -42,6 +42,7 @@ use crate::model::{
     Software, Task, Update
 };
 use crate::opening::{self, APPSTREAM, Opening};
+use crate::pages::details::shots::Shots;
 use crate::pages::flatpak::rights::addition;
 use crate::pages::review::listed;
 use crate::pages::settings::set_up_terminal;
@@ -530,9 +531,9 @@ pub struct SoftwareCenter {
     pub listing: bool,
     /// Whether those are fetched next time however new they are.
     pub fetch_lists: bool,
-    /// How many bytes of settings and files the Flatpak with this ID keeps,
-    /// if any.
-    pub data: Option<(String, Load<Option<u64>>)>,
+    /// How many bytes of settings and files the Flatpaks of the open page
+    /// keep, if any, by ID.
+    pub data: BTreeMap<String, Load<Option<u64>>>,
     /// The versions the open page lists.
     pub builds: Load<Vec<Build>>,
     /// What else there is to know of the source whose page is open.
@@ -631,6 +632,8 @@ pub struct SoftwareCenter {
     pub entry_error: Option<String>,
     /// How far the page is scrolled.
     pub scroll: ScrollHandle,
+    /// The screenshots on it.
+    pub shots: Shots,
     /// The keyboard's place when nothing else has it.
     pub focus: FocusHandle,
     /// Its place in what is over the window.
@@ -701,7 +704,7 @@ impl SoftwareCenter {
             add_ons_open: None,
             listing: false,
             fetch_lists: false,
-            data: None,
+            data: BTreeMap::new(),
             builds: Load::Loading,
             facts: Load::Loading,
             rights: Load::Loading,
@@ -750,6 +753,7 @@ impl SoftwareCenter {
             entries: Vec::new(),
             entry_error: None,
             scroll: ScrollHandle::new(),
+            shots: Shots::default(),
             focus: cx.focus_handle(),
             over: cx.focus_handle(),
             before: None,
@@ -874,8 +878,9 @@ impl SoftwareCenter {
         .detach();
     }
 
-    /// Fetches the application catalogues the system does not have, and
-    /// reads what is on offer again when there are new ones.
+    /// Fetches the application catalogues that the system does not have, or
+    /// only in an older version, and reads what is on offer again when there
+    /// are new ones.
     fn fetch_catalogues(&self, cx: &mut Context<Self>) {
         let cache = self.options.cache.clone();
         let round = self.round;
@@ -1255,6 +1260,7 @@ impl SoftwareCenter {
         self.chosen = None;
         self.shown = PAGE;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.shots.reset();
         if self.view == View::Settings {
             self.look_at_timer(cx);
         }
@@ -2079,10 +2085,12 @@ impl SoftwareCenter {
             return;
         }
         let step = if forward { 1 } else { count - 1 };
-        self.dialog = Some(Dialog::Shot {
-            source: source.clone(),
-            index: (index + step) % count
-        });
+        let (source, index) = (source.clone(), (index + step) % count);
+        // The row under it goes there too once the large view is closed.
+        if let Some(place) = self.shots.place(&source, index) {
+            self.before = Some(place.clone());
+        }
+        self.dialog = Some(Dialog::Shot { source, index });
         cx.notify();
     }
 

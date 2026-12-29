@@ -17,8 +17,9 @@ mod versions;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Context, ElementId, Hsla, IntoElement, ParentElement,
-    SharedString, Styled, Window, px
+    Anchor, AnyElement, Context, ElementId, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, Styled, TestSupportExt as _,
+    Window, px
 };
 use napled::Size;
 use napled::menu::{DropdownMenu as _, PopupMenuItem};
@@ -31,7 +32,7 @@ pub(super) use self::review::{grave, told};
 use self::versions::with_branch;
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::flatpak::permissions::Sandbox;
-use crate::flatpak::{Change, Installation, Newer, Offer, OnDisk};
+use crate::flatpak::{Change, Installation, Newer, Offer, OnDisk, Ref};
 use crate::model::{Action, Software};
 use crate::pages::setup::setting;
 use crate::settings::Prefers;
@@ -94,10 +95,30 @@ pub(super) fn in_short(version: &str, download: Option<String>) -> String {
     parts.join(", ")
 }
 
-/// The name of who offers `offer`, with the branch when it is not the usual
-/// one.
-fn title_of(offer: &Offer) -> String {
-    with_branch(&offer.title, &offer.reference)
+/// `name`, with the ID of `reference` where `several` things of that name
+/// have other ones, and with the branch when it is not the usual one.
+fn exactly(name: &str, reference: &Ref, several: bool) -> String {
+    if several {
+        with_branch(&format!("{name}, {}", reference.id), reference)
+    } else {
+        with_branch(name, reference)
+    }
+}
+
+/// The name of who offers `offer`, one of `all`, with what tells it from the
+/// others.
+fn title_of(offer: &Offer, all: &[Offer]) -> String {
+    let several = all.iter().any(|other| {
+        other.title == offer.title && other.reference.id != offer.reference.id
+    });
+    exactly(&offer.title, &offer.reference, several)
+}
+
+/// Whether `copies` have more than one ID.
+fn are_apart(copies: &[OnDisk]) -> bool {
+    let mut ids = copies.iter().map(|copy| &copy.installed.reference.id);
+    let first = ids.next();
+    ids.any(|id| Some(id) != first)
 }
 
 /// The remote that `software` is from, for people.
@@ -237,6 +258,12 @@ fn about(offer: &Offer, scopes: &[Scope]) -> String {
     if offer.license.as_deref().is_some_and(is_proprietary) {
         says.push("Its code is not open.".to_string());
     }
+    if offer.outdated {
+        says.push(format!(
+            "{} has a newer one, whose ID is written differently.",
+            offer.title
+        ));
+    }
     let end = offer.details.as_ref().and_then(|d| d.end_of_life.as_ref());
     if let Some(end) = end {
         says.push(ended(&end.reason));
@@ -328,7 +355,7 @@ impl SoftwareCenter {
                 .unwrap_or(first);
             let download = offer.details.as_ref().and_then(|d| d.download);
             ways.push(Way {
-                title: title_of(offer),
+                title: title_of(offer, &software.flatpaks),
                 about: in_short(
                     offer.version.as_deref().unwrap_or_default(),
                     download.map(|bytes| format!("about {}", size(bytes)))
@@ -523,6 +550,85 @@ impl SoftwareCenter {
             .into_any_element()
     }
 
+    /// The rows that look after `copies` of `software`, which have one ID.
+    fn care_rows(
+        &self,
+        software: &Software,
+        copies: &[OnDisk],
+        cx: &mut Context<Self>
+    ) -> Vec<AnyElement> {
+        let mut rows = self.version_rows(copies, cx);
+        for copy in copies {
+            rows.extend(self.move_row(software, copy, cx));
+            rows.extend(self.drive_row(copy, cx));
+        }
+        if let Some(copy) = copies.first() {
+            let id = &copy.installed.reference.id;
+            rows.extend(self.data_rows(&software.title, copies, cx));
+            rows.push(self.render_reset(&software.title, id, cx));
+        }
+        for (at, copy) in copies.iter().enumerate() {
+            let of = Box::new(copy.installed.clone());
+            let is_mine = copy.installed.installation == Installation::User;
+            let whose = if copies.len() == 1 {
+                "Files, devices, the network and more."
+            } else if is_mine {
+                "The one only for you."
+            } else {
+                "The one for everyone."
+            };
+            rows.push(setting(
+                "What it may do",
+                whose,
+                button(
+                    SharedString::from(format!("flatpak-rights-{at}")),
+                    "Change",
+                    Look::Open
+                )
+                .aria_label("Change what it may do")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.go(View::Rights(Some(of.clone())), cx);
+                }))
+                .into_any_element()
+            ));
+        }
+        for (at, copy) in copies.iter().enumerate() {
+            rows.push(Self::facts_row(at, copy, cx));
+        }
+        rows
+    }
+
+    /// [`Self::care_rows`] for each ID that the copies of `software` have,
+    /// under it.
+    fn render_care_by_id(
+        &self,
+        software: &Software,
+        cx: &mut Context<Self>
+    ) -> Vec<AnyElement> {
+        let mut groups: Vec<(&str, Vec<OnDisk>)> = Vec::new();
+        for copy in &software.copies {
+            let id = copy.installed.reference.id.as_str();
+            match groups.iter_mut().find(|(other, _)| *other == id) {
+                Some((_, copies)) => copies.push(copy.clone()),
+                None => groups.push((id, vec![copy.clone()]))
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(id, copies)| {
+                // What has a name in each of them is told apart by this one.
+                column()
+                    .id(SharedString::from(format!("flatpak-care-{id}")))
+                    .gap(px(10.))
+                    .mt(px(12.))
+                    .child(heading(id.to_string(), 15.))
+                    .child(list(self.care_rows(software, &copies, cx)))
+                    .test_support()
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     /// Everything Flatpak has of `software`, below what it says of itself.
     pub(super) fn render_flatpaks(
         &self,
@@ -534,8 +640,10 @@ impl SoftwareCenter {
             return None;
         }
         let mut rows = Vec::new();
+        let apart = are_apart(&software.copies);
         for (index, copy) in software.copies.iter().enumerate() {
             let from = copy.from.as_deref().unwrap_or("Flatpak");
+            let from = &exactly(from, &copy.installed.reference, apart);
             let open = copy.launch.clone().map(|launch| {
                 button(
                     SharedString::from(format!("flatpak-open-{index}")),
@@ -573,7 +681,7 @@ impl SoftwareCenter {
                     })
             });
             rows.push(setting(
-                &with_branch(from, &copy.installed.reference),
+                from,
                 &installed(copy),
                 row()
                     .gap(px(8.))
@@ -583,43 +691,8 @@ impl SoftwareCenter {
                     .into_any_element()
             ));
         }
-        rows.extend(self.version_rows(&software.copies, cx));
-        for copy in &software.copies {
-            rows.extend(self.move_row(software, copy, cx));
-            rows.extend(self.drive_row(copy, cx));
-        }
-        if let Some(copy) = software.copies.first() {
-            let id = &copy.installed.reference.id;
-            rows.extend(self.data_rows(software, copy, cx));
-            rows.push(self.render_reset(&software.title, id, cx));
-        }
-        for (at, copy) in software.copies.iter().enumerate() {
-            let of = Box::new(copy.installed.clone());
-            let is_mine = copy.installed.installation == Installation::User;
-            let whose = if software.copies.len() == 1 {
-                "Files, devices, the network and more."
-            } else if is_mine {
-                "The one only for you."
-            } else {
-                "The one for everyone."
-            };
-            rows.push(setting(
-                "What it may do",
-                whose,
-                button(
-                    SharedString::from(format!("flatpak-rights-{at}")),
-                    "Change",
-                    Look::Open
-                )
-                .aria_label("Change what it may do")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.go(View::Rights(Some(of.clone())), cx);
-                }))
-                .into_any_element()
-            ));
-        }
-        for (at, copy) in software.copies.iter().enumerate() {
-            rows.push(Self::facts_row(at, copy, cx));
+        if !apart {
+            rows.extend(self.care_rows(software, &software.copies, cx));
         }
         let ways = self.ways(software);
         let busy = self.is_busy(&software.source);
@@ -677,9 +750,15 @@ impl SoftwareCenter {
                     " It goes beside the one you have, with the same settings \
                      and files, and the menu starts it from then on."
                 );
+            } else if !software.copies.is_empty() {
+                // To Flatpak they are two applications.
+                says.push_str(
+                    " It goes beside the one you have, with settings and \
+                     files of its own."
+                );
             }
             rows.push(setting(
-                &title_of(offer),
+                &title_of(offer, &software.flatpaks),
                 &says,
                 column()
                     .children(way.map(|way| get(at + 1, way, cx)))
@@ -692,12 +771,19 @@ impl SoftwareCenter {
             .then(|| offers.first())
             .flatten()
             .map(|(offer, _)| offer.install().command_line());
+        // To Flatpak each ID is an application, with its own of everything.
+        let cared = if apart {
+            self.render_care_by_id(software, cx)
+        } else {
+            Vec::new()
+        };
         Some(
             column()
                 .gap(px(10.))
                 .mt(px(30.))
                 .child(heading("From Flatpak", 18.))
                 .child(list(rows))
+                .children(cared)
                 .when(!software.is_flatpak(), |c| {
                     c.child(text(
                         "Zoi's and Flatpak's do not share their settings: \

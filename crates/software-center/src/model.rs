@@ -27,7 +27,11 @@ pub struct Shot {
     /// The picture.
     pub picture: Picture,
     /// What it shows, or nothing.
-    pub caption: String
+    pub caption: String,
+    /// Its width and height, or those of a smaller copy, where that is known
+    /// before it is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>
 }
 
 /// Which of them software is from. Where several have it, or it fits a search
@@ -308,6 +312,21 @@ impl Software {
     #[must_use]
     pub fn is_snap(&self) -> bool {
         self.origin() == Origin::Snap
+    }
+
+    /// The IDs Flatpak knows it by: each source can spell it with other
+    /// capitals. The best offer's comes first.
+    pub fn flatpak_ids(&self) -> impl Iterator<Item = &str> {
+        self.flatpaks
+            .iter()
+            .map(|offer| &offer.reference)
+            .chain(self.copies.iter().map(|copy| &copy.installed.reference))
+            .map(|reference| reference.id.as_str())
+    }
+
+    /// The IDs it has, wherever it is from.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.app_id.as_deref().into_iter().chain(self.flatpak_ids())
     }
 
     /// The snap of it that is installed.

@@ -1,6 +1,7 @@
 //! The page of one piece of software.
 
 mod installed;
+pub mod shots;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::text::markdown;
@@ -8,7 +9,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
-    Window, div, img, px
+    Window, div, px
 };
 use napled::Size;
 use zoi_core::types::Scope;
@@ -26,9 +27,6 @@ use crate::widgets::{
 };
 use crate::{snap, theme};
 
-/// How tall the screenshots are.
-const SHOTS: f32 = 290.;
-
 /// A licence, short enough for a line.
 fn license(expression: &str) -> String {
     let mut names: Vec<&str> = expression
@@ -40,6 +38,15 @@ fn license(expression: &str) -> String {
         [] => "Not stated".to_string(),
         [one] => (*one).to_string(),
         [one, rest @ ..] => format!("{one} and {} more", rest.len())
+    }
+}
+
+/// `names` in a sentence.
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", "))
     }
 }
 
@@ -209,6 +216,15 @@ impl SoftwareCenter {
                 format!("From {}", self.source_name(&software.registry))
             )
         };
+        // Its other sources; the menu beside the button has them, too.
+        let mut others = self.sources_of(software);
+        if software.is_from_zoi() {
+            others.retain(|name| name != "Zoi");
+        } else if !others.is_empty() {
+            others.remove(0);
+        }
+        let others = (!others.is_empty())
+            .then(|| format!("Also from {}", and_list(&others)));
         row()
             .gap(px(22.))
             .mt(px(8.))
@@ -232,7 +248,9 @@ impl SoftwareCenter {
                     )
                     .child(
                         row()
-                            .gap(px(14.))
+                            .flex_wrap()
+                            .gap_x(px(14.))
+                            .gap_y(px(4.))
                             .children(software.author.clone().map(|author| {
                                 text(author, 14., theme::muted_foreground())
                                     .min_w_0()
@@ -245,6 +263,18 @@ impl SoftwareCenter {
                                     .child(icon(mark, 15., color))
                                     .child(text(from, 14., color))
                             )
+                            .children(others.map(|others| {
+                                div()
+                                    .id("other-sources")
+                                    .max_w_full()
+                                    .truncate()
+                                    .child(text(
+                                        others,
+                                        14.,
+                                        theme::muted_foreground()
+                                    ))
+                                    .test_support()
+                            }))
                     )
             )
             .child(self.render_actions(software, cx))
@@ -257,89 +287,6 @@ impl SoftwareCenter {
             .iter()
             .find(|s| s.handle == handle)
             .map_or_else(|| handle.to_string(), |s| s.name.clone())
-    }
-
-    /// The screenshots, side by side.
-    fn render_shots(
-        &self,
-        software: &Software,
-        cx: &mut Context<Self>
-    ) -> Option<AnyElement> {
-        if software.screenshots.is_empty() {
-            return None;
-        }
-        let mut shots = Vec::new();
-        for (index, shot) in software.screenshots.iter().enumerate() {
-            // The page is tinted with the first one's colours.
-            self.pictures.update(cx, |pictures, cx| {
-                pictures.want(&shot.picture, index == 0, cx);
-            });
-            let state = self.pictures.read(cx).state(&shot.picture).clone();
-            let name = if shot.caption.is_empty() {
-                format!("Screenshot {}", index + 1)
-            } else {
-                shot.caption.clone()
-            };
-            let source = software.source.clone();
-            shots.push(
-                div()
-                    .id(SharedString::from(format!("shot-{index}")))
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(format!("Enlarge: {name}")))
-                    .h(px(SHOTS))
-                    .flex_shrink_0()
-                    .rounded(px(10.))
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .focus_visible(|s| s.border_2().border_color(theme::link()))
-                    .map(|frame| match state {
-                        crate::pictures::State::Ready { path, .. } => {
-                            frame.child(img(path).h(px(SHOTS)).rounded(px(10.)))
-                        }
-                        crate::pictures::State::Loading => {
-                            frame.w(px(SHOTS * 1.6)).bg(theme::card())
-                        }
-                        crate::pictures::State::Failed => frame
-                            .w(px(SHOTS * 1.6))
-                            .bg(theme::card())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(text(
-                                "This picture is not available",
-                                14.,
-                                theme::muted_foreground()
-                            ))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_dialog(
-                            Dialog::Shot {
-                                source: source.clone(),
-                                index
-                            },
-                            window,
-                            cx
-                        );
-                    }))
-                    .test_support()
-                    .into_any_element()
-            );
-        }
-        Some(
-            div()
-                .id("shots")
-                .flex()
-                .flex_row()
-                .gap(px(14.))
-                .mb(px(26.))
-                // To the window's edge, so there is more to scroll to.
-                .mr(px(-crate::pages::MARGIN))
-                .pr(px(crate::pages::MARGIN))
-                .overflow_x_scroll()
-                .children(shots)
-                .into_any_element()
-        )
     }
 
     /// A line of the facts beside the description.
@@ -587,7 +534,7 @@ impl SoftwareCenter {
         let facts = self.render_facts(&software, cx);
         column()
             .child(self.render_top(&software, cx))
-            .children(self.render_shots(&software, cx))
+            .children(self.render_shots(&software, window, cx))
             .child(
                 div()
                     .flex()
@@ -623,6 +570,15 @@ mod tests {
             "GPL-3.0-or-later and 2 more"
         );
         assert_eq!(license(""), "Not stated");
+    }
+
+    #[test]
+    fn sources_are_listed_as_people_do() {
+        let names = ["Zoi", "Flathub", "Fedora"].map(String::from);
+        assert_eq!(and_list(&names), "Zoi, Flathub and Fedora");
+        assert_eq!(and_list(names.get(..2).unwrap_or(&[])), "Zoi and Flathub");
+        assert_eq!(and_list(names.get(..1).unwrap_or(&[])), "Zoi");
+        assert_eq!(and_list(&[]), "");
     }
 
     #[test]

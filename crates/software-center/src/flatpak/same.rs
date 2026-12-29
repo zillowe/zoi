@@ -20,7 +20,7 @@ fn entry(app: App<'_>) -> Software {
         .or_else(|| app.offers.first().and_then(|o| o.version.clone()));
     Software {
         source: format!("{PREFIX}{}", app.id),
-        name: app.id.to_string(),
+        name: app.id.clone(),
         title: about.title,
         description: if about.description.trim().is_empty() {
             about.summary.clone()
@@ -50,7 +50,7 @@ fn entry(app: App<'_>) -> Software {
         installed_size: None,
         tags: about.keywords,
         translated: about.translated,
-        app_id: Some(app.id.to_string()),
+        app_id: Some(app.id.clone()),
         provides: about.provides,
         launch: None,
         installed: Vec::new(),
@@ -69,7 +69,7 @@ pub fn merge(mut software: Vec<Software>, known: &Known) -> Vec<Software> {
     let names: Vec<Names<'_>> = apps
         .iter()
         .map(|app| Names {
-            id: Some(app.id),
+            id: Some(&app.id),
             provides: &app.about.provides
         })
         .collect();
@@ -83,20 +83,36 @@ pub fn merge(mut software: Vec<Software>, known: &Known) -> Vec<Software> {
             continue;
         };
         let about = app.about.into_owned();
-        // Zoi's words stay; what it has none for is filled in.
-        if one.icon.is_none() {
-            one.icon = about.icon;
-        }
-        if one.screenshots.is_empty() {
-            one.screenshots = about.screenshots;
+        // Zoi's words stay; what it has none for is filled in. The package's
+        // name is all there is of a title where its registry's catalogue does
+        // not have the application.
+        if (one.title.trim().is_empty() || one.title == one.name)
+            && !about.title.trim().is_empty()
+        {
+            one.title = about.title;
         }
         if one.description == one.summary
             && !about.description.trim().is_empty()
         {
             one.description = about.description;
         }
+        if one.summary.trim().is_empty() {
+            one.summary = about.summary;
+        }
+        if one.icon.is_none() {
+            one.icon = about.icon;
+        }
+        if one.screenshots.is_empty() {
+            one.screenshots = about.screenshots;
+        }
         if one.categories.is_empty() {
             one.categories = about.categories;
+        }
+        one.author = one.author.take().or(about.author);
+        one.website = one.website.take().or(about.website);
+        one.code = one.code.take().or(about.code);
+        if one.license.trim().is_empty() {
+            one.license = about.license.unwrap_or_default();
         }
         for (words, more) in [
             (&mut one.tags, about.keywords),
@@ -284,6 +300,30 @@ mod tests {
         assert_eq!(gimp.icon, Some(icon));
         assert_eq!(gimp.translated, ["Bildbearbeitung"]);
         assert_eq!(all.len(), 1);
+    }
+
+    /// A registry whose catalogue does not have the application knows only
+    /// the package's name.
+    #[test]
+    fn a_package_without_a_catalogue_gets_the_best_there_is() {
+        let known = testing::flatpaks_in_capitals(None);
+        let mut krita = package("krita", "org.example.KRITA", &[]);
+        krita.title = "krita".to_string();
+        krita.summary = "A painting program".to_string();
+        krita.description = krita.summary.clone();
+        krita.icon = None;
+        krita.screenshots.clear();
+        krita.author = None;
+        let all = merge(vec![krita], &known);
+        let krita = all.first().expect("krita");
+        assert_eq!(krita.source, "#zoidberg@main/krita");
+        assert_eq!(krita.title, "Krita");
+        assert_eq!(krita.summary, "A painting program");
+        assert_eq!(krita.description, "Krita, as this source has it.");
+        assert!(krita.icon.is_some());
+        assert_eq!(krita.screenshots.len(), 1);
+        assert_eq!((krita.flatpaks.len(), krita.copies.len()), (3, 2));
+        assert_eq!(all.iter().filter(|s| s.title == "Krita").count(), 1);
     }
 
     #[test]

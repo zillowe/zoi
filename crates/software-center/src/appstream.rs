@@ -463,24 +463,32 @@ fn screenshots(node: Node<'_, '_>, media: Option<&str>) -> Vec<Shot> {
         .filter_map(|n| {
             let mut images: Vec<_> = untranslated(n, "image")
                 .filter_map(|i| {
-                    let width = i
-                        .attribute("width")
-                        .and_then(|w| w.parse::<u32>().ok())
-                        .unwrap_or(0);
+                    let pixels = |name| {
+                        i.attribute(name)
+                            .and_then(|side| side.parse::<u32>().ok())
+                            .unwrap_or(0)
+                    };
+                    let size = (pixels("width"), pixels("height"));
                     let source = i.attribute("type") == Some("source");
-                    Some((width, source, address(&all_text(i), media)?))
+                    Some((size, source, address(&all_text(i), media)?))
                 })
                 .collect();
             // Wide enough for the large view, and no larger than needed.
-            images.sort_by_key(|(width, source, _)| {
+            images.sort_by_key(|((width, _), source, _)| {
                 (!(1200..=2600).contains(width), !source, u32::MAX - width)
             });
+            // They are all of the same shape.
+            let size = images
+                .iter()
+                .map(|(size, ..)| *size)
+                .find(|(width, height)| *width > 0 && *height > 0);
             let (_, _, url) = images.into_iter().next()?;
             Some((
                 n.attribute("type") == Some("default"),
                 Shot {
                     picture: Picture::Url(url),
-                    caption: text_of(n, "caption").unwrap_or_default()
+                    caption: text_of(n, "caption").unwrap_or_default(),
+                    size
                 }
             ))
         })
@@ -653,11 +661,13 @@ mod tests {
             [
                 Shot {
                     picture: Picture::Url("https://example.org/a.png".into()),
-                    caption: "The canvas".into()
+                    caption: "The canvas".into(),
+                    size: Some((1600, 900))
                 },
                 Shot {
                     picture: Picture::Url("https://example.org/b.png".into()),
-                    caption: String::new()
+                    caption: String::new(),
+                    size: Some((1600, 900))
                 }
             ]
         );

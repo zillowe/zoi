@@ -22,7 +22,7 @@ use crate::appstream::{self, Component};
 
 /// The version of what is kept. It goes up whenever [`Component`] or how it
 /// is read changes, so that what was kept is made again.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// How old a catalogue may be before Flatpak is asked for a newer one.
 const FRESH: Duration = Duration::from_hours(24);

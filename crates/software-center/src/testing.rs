@@ -174,7 +174,8 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
                             "img",
                             &format!("{file}.webp")
                         ),
-                        caption: (*caption).to_string()
+                        caption: (*caption).to_string(),
+                        size: None
                     })
                     .collect(),
                 categories: vec![sample.category],

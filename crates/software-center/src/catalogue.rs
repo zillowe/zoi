@@ -10,11 +10,20 @@ use crate::flatpak::same;
 pub use crate::model::Origin;
 use crate::model::{Category, Kind, Software};
 use crate::same::plain;
-use crate::snap;
+use crate::snap::{self, Standing};
 
 /// How many lists a catalogue remembers: the front page has two, and one is
 /// what the user looks at next.
 const LISTS: usize = 4;
+
+/// How many applications of others are suggested a day.
+const SUGGESTED: usize = 24;
+
+/// Fewer applications than this are not enough to feature only them.
+const FEW: usize = 8;
+
+/// From this many on, what is featured is drawn and not in turns.
+const MANY: usize = 64;
 
 /// What a search looks at of one piece of software, in lower case: made once,
 /// as thousands are searched with every key that is pressed.
@@ -33,7 +42,9 @@ struct Words {
     /// Those and its names in other languages.
     translated: Vec<String>,
     /// All about it.
-    description: String
+    description: String,
+    /// The IDs it has, wherever it is from.
+    ids: Vec<String>
 }
 
 impl Words {
@@ -49,7 +60,8 @@ impl Words {
             apps: all(&software.apps),
             tags: all(&software.tags),
             translated: all(&software.translated),
-            description: software.description.to_lowercase()
+            description: software.description.to_lowercase(),
+            ids: software.ids().map(str::to_lowercase).collect()
         }
     }
 }
@@ -74,7 +86,9 @@ pub struct Catalogue {
     categories: Vec<Category>,
     /// The software featured last, by its source, and for which day and
     /// choice.
-    today: RefCell<Option<(u64, Vec<String>, Option<String>)>>
+    today: RefCell<Option<(u64, Vec<String>, Option<String>)>>,
+    /// What was suggested last, as places in `software`, and for which day.
+    suggested: RefCell<Option<(u64, Vec<usize>)>>
 }
 
 /// The order of a list.
@@ -198,11 +212,7 @@ impl Catalogue {
         }
         // What is a Flatpak or a snap too is found by that as well.
         for (i, one) in software.iter().enumerate() {
-            let ids =
-                one.flatpaks.iter().map(|offer| &offer.reference.id).chain(
-                    one.copies.iter().map(|c| &c.installed.reference.id)
-                );
-            for id in ids {
+            for id in one.flatpak_ids() {
                 by_source
                     .entry(format!("{}{id}", same::PREFIX))
                     .or_insert(i);
@@ -227,7 +237,8 @@ impl Catalogue {
             by_source,
             lists: RefCell::default(),
             categories,
-            today: RefCell::default()
+            today: RefCell::default(),
+            suggested: RefCell::default()
         }
     }
 
@@ -260,7 +271,8 @@ impl Catalogue {
     /// The software with the package name `name` (`btop`, `main/btop` or
     /// `#zoidberg@main/btop`, with a version or without), also by its main
     /// part (`zoi:main`), as application catalogues name it. A snap is not
-    /// found by its name alone: it need not be the same software.
+    /// found by its name alone: it need not be the same software. What
+    /// Flatpak has is also found by each ID that it has there.
     #[must_use]
     pub fn named(&self, name: &str) -> Option<&Software> {
         self.get(name)
@@ -270,6 +282,7 @@ impl Catalogue {
                     .filter(|s| !s.is_snap())
                     .find(|s| s.name == name || s.short_source() == name)
             })
+            .or_else(|| self.get(&format!("{}{name}", same::PREFIX)))
             .or_else(|| {
                 self.software
                     .iter()
@@ -288,17 +301,15 @@ impl Catalogue {
     /// that.
     #[must_use]
     pub fn with_id(&self, id: &str) -> Option<&Software> {
+        let wanted = id;
         let id = plain(id);
         let is_it = |other: &String| plain(other) == id;
         let all = &self.software;
         all.iter()
-            .filter(|s| {
-                s.app_id.as_ref().is_some_and(is_it)
-                    || s.flatpaks.iter().any(|o| is_it(&o.reference.id))
-                    || s.copies.iter().any(|c| is_it(&c.installed.reference.id))
-            })
-            // Anybody can give a snap an ID.
-            .min_by_key(|s| s.is_snap())
+            .filter(|s| s.ids().any(|one| plain(one) == id))
+            // Anybody can give a snap an ID. Where the same one in other
+            // capitals is something else, it is the one that is spelt so.
+            .min_by_key(|s| (s.is_snap(), !s.ids().any(|one| one == wanted)))
             .or_else(|| all.iter().find(|s| s.provides.iter().any(is_it)))
     }
 
@@ -400,13 +411,15 @@ impl Catalogue {
         found
     }
 
-    /// The software featured on `day` (days since 1970-01-01): each one with
-    /// a screenshot gets its day before any gets a second, in an order that
-    /// changes every round. The same day gives everyone the same one.
+    /// The software featured on `day` (days since 1970-01-01). Every second
+    /// day it is one that Zoi has, where others have any that is fit for it
+    /// (see [`Self::suggested`]). Of Zoi's, each one with a screenshot gets
+    /// its day before any gets a second, in an order that changes every
+    /// round. The same day gives everyone with the same sources the same one.
     ///
     /// `only` limits it to the packages it names, when it names any that are
-    /// on offer with a screenshot. What Zoi does not have is featured when it
-    /// is named (`flatpak:org.gimp.GIMP`).
+    /// on offer with a screenshot, wherever they are from
+    /// (`flatpak:org.gimp.GIMP`).
     #[must_use]
     pub fn featured(&self, day: u64, only: &[String]) -> Option<&Software> {
         let is_named = |s: &Software| {
@@ -414,33 +427,176 @@ impl Catalogue {
                 *n == s.source
                     || (!s.is_snap()
                         && (*n == s.name || *n == s.short_source()))
+                    // By an ID it has besides, or that Zoi has it too.
+                    || self.get(n).is_some_and(|one| one.source == s.source)
             })
         };
         let shown: Vec<_> = self
             .software
             .iter()
             .filter(|s| !s.screenshots.is_empty())
-            .filter(|s| s.is_from_zoi() || is_named(s))
             .collect();
         let named: Vec<_> =
             shown.iter().copied().filter(|s| is_named(s)).collect();
-        let mut candidates = if named.is_empty() { shown } else { named };
-        let count = u64::try_from(candidates.len()).ok().filter(|n| *n > 0)?;
-        // Two simply take turns.
-        let round = if count > 2 { day / count } else { 0 };
-        candidates.sort_by_cached_key(|s| mix(&s.source, round));
-        // The last of a round must not be the first of the next.
-        if round > 0 {
-            let previous = candidates
-                .iter()
-                .max_by_key(|s| mix(&s.source, round - 1))
-                .map(|s| s.source.clone());
-            if candidates.first().map(|s| &s.source) == previous.as_ref() {
-                candidates.swap(0, 1);
-            }
+        if !named.is_empty() {
+            return take_turns(named, day);
         }
-        candidates.get(usize::try_from(day % count).ok()?).copied()
+        let own: Vec<_> =
+            shown.into_iter().filter(|s| s.is_from_zoi()).collect();
+        let others = self.fit_for_front();
+        if others.is_empty() {
+            return take_turns(own, day);
+        }
+        if own.is_empty() {
+            return pick(&others, day);
+        }
+        if is_for_others(day) {
+            pick(&others, day / 2)
+        } else {
+            take_turns(own, day / 2)
+        }
     }
+
+    /// What of others can be featured: what comes from who makes it as
+    /// surely as it gets, or all that is presentable where that is little.
+    fn fit_for_front(&self) -> Vec<&Software> {
+        let all: Vec<_> =
+            self.software.iter().filter(|s| is_presentable(s)).collect();
+        let best = all.iter().map(|s| standing(s)).min();
+        let surest: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|s| Some(standing(s)) == best)
+            .collect();
+        if surest.len() < FEW { all } else { surest }
+    }
+
+    /// Applications that Zoi does not have, to show on `day` without anyone
+    /// asking for them, the best first: those with an icon, a summary and
+    /// screenshots that still get updates, and of those the ones that are
+    /// known to come from who makes them. The others follow only where there
+    /// are too few. Everyone with the same sources gets the same ones, and a
+    /// source that has some more changes little of it.
+    #[must_use]
+    pub fn suggested(&self, day: u64) -> Vec<&Software> {
+        let known = match &*self.suggested.borrow() {
+            Some((of, places)) if *of == day => Some(places.clone()),
+            _ => None
+        };
+        let places = known.unwrap_or_else(|| {
+            let places = self.places_suggested(day);
+            *self.suggested.borrow_mut() = Some((day, places.clone()));
+            places
+        });
+        places
+            .iter()
+            .filter_map(|i| self.software.get(*i))
+            .collect()
+    }
+
+    /// [`Self::suggested`], as places in `software`.
+    fn places_suggested(&self, day: u64) -> Vec<usize> {
+        let mut found: Vec<_> = self
+            .software
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| is_presentable(s))
+            .map(|(i, s)| {
+                // By an ID that does not change with the order of sources.
+                let id = s.name.to_lowercase();
+                ((standing(s), std::cmp::Reverse(mix(&id, day))), i)
+            })
+            .collect();
+        found.sort_unstable();
+        found.into_iter().take(SUGGESTED).map(|(_, i)| i).collect()
+    }
+}
+
+/// Whether an application that Zoi does not have is featured on `day`, where
+/// there are some of both.
+#[must_use]
+pub fn is_for_others(day: u64) -> bool {
+    day % 2 == 1
+}
+
+/// Whether `software`, which Zoi does not have, is complete enough to be
+/// shown to who did not look for it.
+fn is_presentable(software: &Software) -> bool {
+    let has_ended = software
+        .flatpaks
+        .first()
+        .and_then(|offer| offer.details.as_ref())
+        .is_some_and(|details| details.end_of_life.is_some());
+    // What nobody offers any more is only listed because it is installed.
+    let is_offered = match software.origin() {
+        Origin::Zoi => false,
+        Origin::Flatpak => !software.flatpaks.is_empty(),
+        Origin::Snap => software
+            .snap
+            .as_ref()
+            .is_some_and(|s| s.publisher.is_some())
+    };
+    is_offered
+        && !has_ended
+        && software.kind == Kind::App
+        && software.icon.is_some()
+        && !software.summary.trim().is_empty()
+        && !software.screenshots.is_empty()
+}
+
+/// How sure it is that `software` comes from who makes it, the surest first.
+fn standing(software: &Software) -> u8 {
+    let publisher = software.snap.as_ref().and_then(|s| s.publisher.as_ref());
+    match (software.flatpaks.first(), publisher) {
+        (Some(offer), _) => match offer.verified {
+            Some(true) => 0,
+            None => 1,
+            Some(false) => 2
+        },
+        (None, Some(publisher)) => match publisher.standing {
+            Standing::Verified => 0,
+            Standing::Starred => 1,
+            Standing::Unproven => 2
+        },
+        (None, None) => 2
+    }
+}
+
+/// The one of `candidates` that is featured on `day`. Of many it is one that
+/// a few more or less of them hardly change: the lists of others change every
+/// day.
+fn pick<'a>(candidates: &[&'a Software], day: u64) -> Option<&'a Software> {
+    if candidates.len() < MANY {
+        return take_turns(candidates.to_vec(), day);
+    }
+    let on = |day, not: Option<&Software>| {
+        candidates
+            .iter()
+            .copied()
+            .filter(|s| not.is_none_or(|not| not.source != s.source))
+            .min_by_key(|s| mix(&s.name.to_lowercase(), day))
+    };
+    on(day, day.checked_sub(1).and_then(|before| on(before, None)))
+}
+
+/// The one of `candidates` whose turn it is on `day`: each gets one before
+/// any gets a second.
+fn take_turns(mut candidates: Vec<&Software>, day: u64) -> Option<&Software> {
+    let count = u64::try_from(candidates.len()).ok().filter(|n| *n > 0)?;
+    // Two simply take turns.
+    let round = if count > 2 { day / count } else { 0 };
+    candidates.sort_by_cached_key(|s| mix(&s.source, round));
+    // The last of a round must not be the first of the next.
+    if round > 0 {
+        let previous = candidates
+            .iter()
+            .max_by_key(|s| mix(&s.source, round - 1))
+            .map(|s| s.source.clone());
+        if candidates.first().map(|s| &s.source) == previous.as_ref() {
+            candidates.swap(0, 1);
+        }
+    }
+    candidates.get(usize::try_from(day % count).ok()?).copied()
 }
 
 /// A number for `text` that looks random, but is the same everywhere
@@ -469,7 +625,8 @@ fn score(
         apps,
         tags,
         translated,
-        description
+        description,
+        ids
     } = words;
     let mut total = 0;
     for word in wanted {
@@ -480,6 +637,7 @@ fn score(
             || apps
                 .iter()
                 .any(|a| a.split_whitespace().any(|w| w == *word))
+            || ids.iter().any(|id| id == word)
         {
             40
         } else if translated.iter().any(|t| t == word) {
@@ -495,7 +653,10 @@ fn score(
             14
         } else if tags.iter().chain(translated).any(|t| t.contains(word)) {
             10
-        } else if description.contains(word) {
+        } else if description.contains(word)
+            // The beginning of an ID, which has a dot sooner or later.
+            || (word.contains('.') && ids.iter().any(|id| id.contains(word)))
+        {
             4
         } else {
             return None;
@@ -782,17 +943,99 @@ mod tests {
         assert_eq!(catalogue.search("inkscape", Filter::default()).len(), 1);
     }
 
+    /// What Zoi and the made-up remotes have, with IDs in other capitals.
+    #[cfg(target_os = "linux")]
+    fn in_capitals() -> Catalogue {
+        let known = testing::flatpaks_in_capitals(None);
+        Catalogue::new(same::merge(testing::software(None), &known))
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_flatpak_is_only_featured_when_it_is_named() {
-        let catalogue = testing::merged();
+    fn an_app_is_found_by_every_spelling_of_its_id() {
+        let catalogue = in_capitals();
+        let radio = "flatpak:org.example.radio";
+        for id in ["org.example.radio", "org.example.Radio"] {
+            let source = |s: &Software| s.source.clone();
+            let named = catalogue.named(id).map(source);
+            assert_eq!(named.as_deref(), Some(radio), "{id}");
+            let stored = catalogue.get(&format!("flatpak:{id}")).map(source);
+            assert_eq!(stored.as_deref(), Some(radio), "{id}");
+            let linked = catalogue.with_id(id).map(source);
+            assert_eq!(linked.as_deref(), Some(radio), "{id}");
+            let found = catalogue.search(id, Filter::default());
+            assert_eq!(titles(&found), ["Radio"], "{id}");
+        }
+        let krita = catalogue.with_id("org.example.KRITA.desktop");
+        assert_eq!(krita.map(|s| s.name.as_str()), Some("krita"));
+        // Two that share only the letters are told apart by the capitals.
+        for (id, title) in [
+            ("org.example.Note", "Note"),
+            ("org.example.note", "Notes for music")
+        ] {
+            let found = catalogue.with_id(id).map(|s| s.title.as_str());
+            assert_eq!(found, Some(title));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zoi_s_and_others_take_turns_at_the_front() {
+        let catalogue = in_capitals();
+        let mut others = std::collections::BTreeSet::new();
+        let mut last = None;
         for day in 0..60 {
             let featured = catalogue.featured(day, &[]).expect("one");
-            assert!(!featured.is_flatpak(), "{}", featured.title);
+            assert_eq!(featured.is_from_zoi(), !is_for_others(day), "{day}");
+            assert_eq!(
+                in_capitals().featured(day, &[]).map(|s| &s.source),
+                Some(&featured.source),
+                "the same for everyone"
+            );
+            if is_for_others(day) {
+                others.insert(featured.title.clone());
+            }
+            assert_ne!(last.as_ref(), Some(&featured.source), "{day}");
+            last = Some(featured.source.clone());
         }
+        // What is verified comes first, but not the same one every time.
+        assert!(others.contains("Blanket"), "{others:?}");
+        assert!(others.len() > 1, "{others:?}");
+        // What the distribution names is all there is, wherever it is from.
         let only = ["flatpak:org.example.Blanket".to_string()];
-        let featured = catalogue.featured(3, &only).expect("one");
-        assert_eq!(featured.title, "Blanket");
+        for day in 0..4 {
+            let featured = catalogue.featured(day, &only).expect("one");
+            assert_eq!(featured.title, "Blanket");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_what_is_fit_to_be_shown_is_suggested() {
+        let suggested = |known: &crate::flatpak::Known| {
+            let all = same::merge(testing::software(None), known);
+            let catalogue = Catalogue::new(all);
+            let mut found = titles(&catalogue.suggested(1));
+            found.sort();
+            found
+        };
+        let mut known = testing::flatpaks_in_capitals(None);
+        // Mail has ended, Tunes has no pictures, and Zoi has Krita.
+        let all = ["Blanket", "Note", "Notes for music", "Radio"];
+        assert_eq!(suggested(&known), all);
+        for all in known.details.values_mut() {
+            for (reference, details) in all.iter_mut() {
+                if reference.id == "org.example.Blanket" {
+                    details.end_of_life = Some(crate::flatpak::EndOfLife {
+                        reason: String::new(),
+                        successor: None
+                    });
+                }
+            }
+        }
+        assert_eq!(suggested(&known), ["Note", "Notes for music", "Radio"]);
+        known.offerings.clear();
+        assert_eq!(suggested(&known), [] as [&str; 0]);
     }
 
     /// The limit is generous: what it is there for is a search that does

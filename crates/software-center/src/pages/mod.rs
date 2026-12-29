@@ -39,6 +39,7 @@ use crate::app::{Closing, Load, SoftwareCenter, View};
 use crate::form::Target;
 use crate::model::{Kind, Origin, Software};
 use crate::pages::flatpak::remote_of;
+use crate::settings::Prefers;
 use crate::theme;
 use crate::widgets::{
     self, Look, button, column, heading, icon, icon_button, row, short_link,
@@ -655,6 +656,18 @@ impl SoftwareCenter {
         cx: &mut Context<Self>
     ) -> AnyElement {
         let source = software.source.clone();
+        let sources = self.sources_of(software);
+        // There is only room for one name.
+        let from = match sources.as_slice() {
+            [] => None,
+            [one] => (!software.is_from_zoi()).then(|| one.clone()),
+            [one, rest @ ..] => Some(format!("{one} +{}", rest.len()))
+        };
+        let about = if from.is_some() {
+            format!("{}. From {}", software.summary, sources.join(", "))
+        } else {
+            software.summary.clone()
+        };
         widgets::panel()
             .id(SharedString::from(format!(
                 "card-{}",
@@ -662,7 +675,7 @@ impl SoftwareCenter {
             )))
             .role(Role::Link)
             .aria_label(SharedString::from(software.title.clone()))
-            .aria_description(SharedString::from(software.summary.clone()))
+            .aria_description(SharedString::from(about))
             .flex()
             .flex_row()
             .items_center()
@@ -689,12 +702,15 @@ impl SoftwareCenter {
                                     theme::strong()
                                 )
                                 .font_weight(theme::medium())
-                                .min_w_0()
+                                // The name matters more than the source.
+                                .flex_shrink_0()
+                                .max_w_full()
                                 .truncate()
                             )
-                            .children(from_of(software).map(|(_, from)| {
+                            .children(from.map(|from| {
                                 text(from, 12.5, theme::muted_foreground())
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .truncate()
                             }))
                     )
                     .child(
@@ -717,20 +733,84 @@ impl SoftwareCenter {
     }
 }
 
-/// Where `software` is from, with an icon, when it is not from Zoi.
-fn from_of(software: &Software) -> Option<(IconName, String)> {
-    match software.origin() {
-        Origin::Zoi => None,
-        Origin::Flatpak => Some((IconName::Blocks, remote_of(software))),
-        Origin::Snap => {
-            let snap = software.snap.as_ref();
-            // Only one from a file has no publisher.
-            let from = match snap.and_then(|s| s.publisher.as_ref()) {
-                Some(_) => "Snap Store",
-                None => "Snap file"
-            };
-            Some((IconName::Package, from.to_string()))
+/// The name of the store or file that `software`, a snap, is from.
+fn snap_source(software: &Software) -> String {
+    let snap = software.snap.as_ref();
+    // Only one from a file has no publisher.
+    match snap.and_then(|s| s.publisher.as_ref()) {
+        Some(_) => "Snap Store",
+        None => "Snap file"
+    }
+    .to_string()
+}
+
+impl SoftwareCenter {
+    /// Where `software` can come from, for people, the source that is
+    /// preferred first.
+    #[must_use]
+    pub fn sources_of(&self, software: &Software) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut flatpak: Vec<String> = Vec::new();
+        for offer in &software.flatpaks {
+            if !flatpak.contains(&offer.title) {
+                flatpak.push(offer.title.clone());
+            }
         }
+        if flatpak.is_empty() && !software.copies.is_empty() {
+            flatpak.push(remote_of(software));
+        }
+        if software.is_from_zoi() {
+            found.push("Zoi".to_string());
+        }
+        if self.settings.prefers == Prefers::Flatpak {
+            found.splice(0..0, flatpak);
+        } else {
+            found.extend(flatpak);
+        }
+        if software.snap.is_some() {
+            found.push(snap_source(software));
+        }
+        found
+    }
+
+    /// Where the copies of `software` that are installed are from.
+    fn installed_from(software: &Software) -> Vec<String> {
+        let mut found = Vec::new();
+        if software.is_installed() {
+            found.push("Zoi".to_string());
+        }
+        for copy in &software.copies {
+            let from = copy.from.as_deref().unwrap_or("Flatpak");
+            if !found.iter().any(|other| other == from) {
+                found.push(from.to_string());
+            }
+        }
+        if software.snap_here().is_some() {
+            found.push(snap_source(software));
+        }
+        found
+    }
+
+    /// What a row says of where `software` is from, with an icon; nothing
+    /// when that is only Zoi. A list of what is installed tells where that
+    /// is from.
+    fn source_tag(&self, software: &Software) -> Option<(IconName, String)> {
+        let sources = if self.view == View::Installed {
+            Self::installed_from(software)
+        } else {
+            self.sources_of(software)
+        };
+        let icon = match software.origin() {
+            Origin::Zoi if sources.len() < 2 => {
+                if sources.first().is_none_or(|one| one == "Zoi") {
+                    return None;
+                }
+                IconName::Blocks
+            }
+            Origin::Zoi | Origin::Flatpak => IconName::Blocks,
+            Origin::Snap => IconName::Package
+        };
+        (!sources.is_empty()).then(|| (icon, sources.join(", ")))
     }
 }
 
@@ -834,6 +914,8 @@ fn body(page: AnyElement, this: &SoftwareCenter) -> Stateful<Div> {
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        // Turning a row of the page sideways does not move the page.
+        .restrict_scroll_to_axis()
         .track_scroll(&this.scroll)
         .px(px(MARGIN))
         .pt(px(4.))

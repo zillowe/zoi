@@ -29,6 +29,21 @@ and whether it still gets updates. Flatpak's lists of applications are updated
 once a day, and since Zoi 1.41.0 whenever Check again is pressed. Without
 Flatpak, nothing of this is shown.
 
+The titles, icons and screenshots of Zoi's applications are in the catalog that
+their registry publishes, which *zoi sync* installs for the whole system. Since Zoi 1.44.0 the Software Center
+fetches it for itself also where the system has an older one, once for each new
+one that the synced registry names.
+
+Applications are the same when they have the same ID; names are not compared.
+Since Zoi 1.44.0 capitals make no difference: _org.mozilla.Firefox_ and
+_org.mozilla.firefox_ are one entry, which either finds. Where one remote has
+both, they are only taken for one application when they also have the same name;
+the older one is then marked and comes last. Each offer and each installed copy
+keeps its own ID, so that every copy can be updated, removed and looked after
+by itself. A row, a card and the page name all sources of an application, and
+what one source does not tell, such as the icon or the screenshots, comes from
+the others.
+
 Where an application can come from several sources, a menu beside Install has
 them, with the version and size of each; Zoi comes first. It says that an
 application runs in a sandbox once its remote has said what it may do, and only
@@ -244,9 +259,23 @@ every day, on Saturdays, or on the first Saturday of a month (*refresh.timer* of
 one of these is chosen. *Pause all updates* has it update nothing by itself
 (*snap refresh --hold*); updates can still be installed in Updates.
 
-Discover features one application a day. Installed and Updates list what is
-on the computer, History can undo a change, and the settings hold every
-setting of Zoi's *config.yaml*.
+Discover features one application a day. Since Zoi 1.44.0 that is every second
+day one that only Flatpak has, where its remotes offer any, and a row below the
+others has more of those. Only applications with an icon, a summary and
+screenshots that still get updates are shown there, and those that Flathub has
+verified come first. Everyone with the same sources sees the same ones on the
+same day. A list of the distribution's of what to feature is kept to. For this
+nothing is asked that is not fetched for the lists of software anyway; snaps are
+not suggested, as the Snap Store has no such list.
+
+Installed and Updates list what is on the computer, History can undo a change,
+and the settings hold every setting of Zoi's *config.yaml*.
+
+Since Zoi 1.44.0 the screenshots on the page of an application turn by one
+picture with the buttons at both ends of their row, with Left and Right while
+one of them has the keyboard, with Shift and the wheel, or with a sideways
+gesture. A wheel without Shift scrolls the page. A press on one enlarges it, and
+Left and Right turn the large ones too.
 
 Updates installs everything, the ones that are chosen, or only the security
 fixes, and can download them to be installed later. It lists the updates that

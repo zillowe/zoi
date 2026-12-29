@@ -50,9 +50,11 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         },
         Component {
             translated: vec!["Hintergrundgeräusche".to_string()],
+            icon: Some(picture(pictures, "ico", "mpv.png")),
             screenshots: vec![Shot {
                 picture: picture(pictures, "img", "light-1.webp"),
-                caption: "Sounds to pick".to_string()
+                caption: "Sounds to pick".to_string(),
+                size: None
             }],
             ..app(
                 "Blanket",
@@ -181,6 +183,91 @@ pub fn flatpaks(pictures: Option<&Path>) -> Known {
         on_disk,
         ..Known::default()
     }
+}
+
+/// [`flatpaks`] and Fedora's remote, with IDs that differ only in capitals:
+/// Krita is on Flathub as `org.example.krita` and in Fedora as
+/// `org.example.Krita`, both are installed, and Zoi has it too. Fedora has an
+/// old Radio beside the new one, and two applications that only share the
+/// letters of their ID. Their pictures are in `pictures`.
+///
+/// # Panics
+///
+/// Panics if the made-up names are none.
+#[must_use]
+pub fn flatpaks_in_capitals(pictures: Option<&Path>) -> Known {
+    let mut known = flatpaks(pictures);
+    let app = |id: &str, title: &str, version: &str, icon: &str| Component {
+        id: format!("org.example.{id}"),
+        title: title.to_string(),
+        summary: format!("{title}, as this source has it"),
+        description: format!("{title}, as this source has it."),
+        icon: Some(picture(pictures, "ico", icon)),
+        screenshots: vec![Shot {
+            picture: picture(pictures, "img", "krita1.webp"),
+            caption: String::new(),
+            size: Some((1600, 1000))
+        }],
+        categories: vec![Category::Media],
+        version: Some(version.to_string()),
+        license: Some("GPL-3.0-or-later".to_string()),
+        flatpak: Some(format!("app/org.example.{id}/x86_64/stable")),
+        verified: true,
+        graphical: true,
+        ..Component::default()
+    };
+    let fedora: std::sync::Arc<Vec<Component>> = vec![
+        app("Krita", "Krita", "5.3.0", "krita.png"),
+        app("Radio", "Radio", "124.0", "obs.png"),
+        app("radio", "Radio", "162.0", "obs.png"),
+        app("Note", "Note", "1.0", "kate.png"),
+        app("note", "Notes for music", "1.0", "kdenlive.png"),
+    ]
+    .into();
+    for offering in &mut known.offerings {
+        let more = app("krita", "Krita", "5.2.14", "krita.png");
+        let all = offering.apps.iter().cloned().chain([more]).collect();
+        offering.apps = std::sync::Arc::new(all);
+    }
+    known.offerings.push(Offering {
+        from_file: false,
+        remote: "fedora".to_string(),
+        installation: Installation::System,
+        apps: fedora
+    });
+    let mut remote = known.state.remotes.last().expect("flathub").clone();
+    remote.name = "fedora".to_string();
+    remote.title = "Fedora Flatpaks".to_string();
+    remote.url = "oci+https://registry.fedoraproject.org".to_string();
+    remote.more.about = None;
+    known.state.remotes.push(remote);
+    let gimp = known.on_disk.first().expect("gimp").clone();
+    for (id, from, title, installation, version) in [
+        ("krita", "flathub", "Flathub", Installation::User, "5.2.14"),
+        (
+            "Krita",
+            "fedora",
+            "Fedora Flatpaks",
+            Installation::System,
+            "5.3.0"
+        )
+    ] {
+        let mut copy = gimp.clone();
+        copy.about = app(id, "Krita", version, "krita.png");
+        copy.installed.reference.id = format!("org.example.{id}");
+        copy.installed.installation = installation.clone();
+        copy.installed.origin = from.to_string();
+        copy.from = Some(title.to_string());
+        copy.version = Some(version.to_string());
+        copy.launch = Some(Launch::Flatpak {
+            program: PathBuf::from("/usr/bin/flatpak"),
+            installation,
+            reference: copy.installed.reference.clone()
+        });
+        known.state.installed.push(copy.installed.clone());
+        known.on_disk.push(copy);
+    }
+    known
 }
 
 /// What Flathub says of an application that asks for much, or for nothing

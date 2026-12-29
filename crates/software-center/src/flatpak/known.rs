@@ -1,11 +1,13 @@
 //! Everything the window knows of Flatpak, by application.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use zoi_core::version::vercmp;
 // Where the real Flathub is. What it says of who makes an application
 // counts only from there: anyone can call a remote `flathub`.
 pub(super) use zoi_system::home::flatpak::FLATHUB;
@@ -40,6 +42,9 @@ pub struct Offer {
     /// Whether Flathub checked that it comes from who makes it; `None` for
     /// other remotes.
     pub verified: Option<bool>,
+    /// Whether the remote has a newer one whose ID is spelt with other
+    /// capitals, so that nobody looks after this one any more.
+    pub outdated: bool,
     /// Its size, runtime and whether it has ended, once that is known.
     pub details: Option<Details>
 }
@@ -53,6 +58,31 @@ impl Offer {
             remote: self.remote.clone(),
             to: self.installation.clone()
         }
+    }
+
+    /// Whether the same remote has it in place of `other`, whose ID has other
+    /// capitals: it is newer, or needs a newer runtime where nobody tells the
+    /// version.
+    fn replaces(&self, other: &Self) -> bool {
+        let runtime = |offer: &Self| {
+            let runtime = offer.details.as_ref()?.runtime.as_ref()?;
+            Some(runtime.branch.clone())
+        };
+        self.remote == other.remote
+            && self.installation == other.installation
+            && self.reference.branch == other.reference.branch
+            && self.reference.id != other.reference.id
+            && self
+                .version
+                .as_ref()
+                .zip(other.version.as_ref())
+                .map(|(new, old)| vercmp(new, old))
+                .filter(|order| order.is_ne())
+                .or_else(|| {
+                    let (new, old) = runtime(self).zip(runtime(other))?;
+                    Some(vercmp(&new, &old))
+                })
+                .is_some_and(Ordering::is_gt)
     }
 }
 
@@ -82,9 +112,9 @@ pub struct OnDisk {
 /// An application, wherever it is from.
 #[derive(Debug, Clone)]
 pub struct App<'a> {
-    /// Its ID.
-    pub id: &'a str,
-    /// What it says of itself.
+    /// Its ID, as the best offer spells it.
+    pub id: String,
+    /// What it says of itself, with what others say where it says nothing.
     pub about: Cow<'a, Component>,
     /// Who offers it, the best first.
     pub offers: Vec<Offer>,
@@ -363,11 +393,29 @@ impl Known {
         self
     }
 
-    /// The applications on offer and those installed, by ID.
+    /// The applications on offer and those installed, by ID. IDs that differ
+    /// only in capitals are of one application: Fedora has Firefox as
+    /// `org.mozilla.Firefox`, too. Each offer and copy keeps its own, which is
+    /// the only one that Flatpak knows it by.
     #[must_use]
     pub fn apps(&self) -> Vec<App<'_>> {
-        let mut apps: Vec<App<'_>> = Vec::new();
-        let mut by_id: HashMap<&str, usize> = HashMap::new();
+        let apart = self.apart();
+        let key = |id: &str| {
+            let plain = id.to_lowercase();
+            if apart.contains(&plain) {
+                id.to_string()
+            } else {
+                plain
+            }
+        };
+        let mut found: Vec<Members<'_>> = Vec::new();
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        let mut place = |id: &str, found: &mut Vec<Members<'_>>| {
+            *by_key.entry(key(id)).or_insert_with(|| {
+                found.push(Members::default());
+                found.len() - 1
+            })
+        };
         let mut offerings: Vec<(&Offering, Option<&Remote>)> = self
             .offerings
             .iter()
@@ -395,6 +443,7 @@ impl Known {
                 else {
                     continue;
                 };
+                let index = place(&reference.id, &mut found);
                 let offer = Offer {
                     details: details
                         .and_then(|all| all.get(&reference))
@@ -412,48 +461,128 @@ impl Known {
                             remote.is_flathub() && !offering.from_file
                         })
                         .then_some(about.verified),
+                    outdated: false,
                     reference
                 };
-                let id = about
-                    .flatpak
-                    .as_deref()
-                    .and_then(|r| r.split('/').nth(1))
-                    .unwrap_or_default();
-                if let Some(app) =
-                    by_id.get(id).and_then(|index| apps.get_mut(*index))
-                {
-                    app.offers.push(offer);
-                    continue;
+                if let Some(app) = found.get_mut(index) {
+                    app.offers.push((offer, about));
                 }
-                by_id.insert(id, apps.len());
-                apps.push(App {
-                    id,
-                    about: Cow::Borrowed(about),
-                    offers: vec![offer],
-                    copies: Vec::new()
-                });
             }
         }
         for copy in &self.on_disk {
-            let id = copy.installed.reference.id.as_str();
-            let index = *by_id.entry(id).or_insert_with(|| {
-                apps.push(App {
-                    id,
-                    about: Cow::Borrowed(&copy.about),
-                    offers: Vec::new(),
-                    copies: Vec::new()
-                });
-                apps.len() - 1
-            });
-            if let Some(app) = apps.get_mut(index) {
-                app.copies.push(copy.clone());
+            let index = place(&copy.installed.reference.id, &mut found);
+            if let Some(app) = found.get_mut(index) {
+                app.copies.push(copy);
             }
         }
-        for app in &mut apps {
-            // Previews after what is meant for everyone.
-            app.offers.sort_by_key(|o| o.reference.branch != "stable");
+        found.into_iter().filter_map(Members::app).collect()
+    }
+
+    /// The IDs, in lower case, that one remote has in several spellings for
+    /// what does not even have the same name: nobody knows whether that is
+    /// one application.
+    fn apart(&self) -> HashSet<String> {
+        let mut apart = HashSet::new();
+        for offering in &self.offerings {
+            let mut seen: HashMap<String, (&str, &str)> = HashMap::new();
+            for about in offering.apps.iter() {
+                let id = about
+                    .flatpak
+                    .as_deref()
+                    .and_then(|name| name.strip_prefix("app/"))
+                    .and_then(|name| name.split('/').next());
+                let Some(id) = id else {
+                    continue;
+                };
+                let title = about.title.trim();
+                let key = id.to_lowercase();
+                let (first, called) = *seen.entry(key).or_insert((id, title));
+                if first != id && !called.eq_ignore_ascii_case(title) {
+                    apart.insert(id.to_lowercase());
+                }
+            }
         }
-        apps
+        apart
+    }
+}
+
+/// What belongs to one application, while they are gathered.
+#[derive(Default)]
+struct Members<'a> {
+    /// Who offers it, with what they say of it.
+    offers: Vec<(Offer, &'a Component)>,
+    /// Where it is installed.
+    copies: Vec<&'a OnDisk>
+}
+
+impl<'a> Members<'a> {
+    /// The application.
+    fn app(mut self) -> Option<App<'a>> {
+        let outdated: Vec<bool> = self
+            .offers
+            .iter()
+            .map(|(one, _)| {
+                self.offers.iter().any(|(other, _)| other.replaces(one))
+            })
+            .collect();
+        for ((offer, _), is) in self.offers.iter_mut().zip(outdated) {
+            offer.outdated = is;
+        }
+        // Previews after what is meant for everyone, and what the remote
+        // itself has a newer one of under another spelling last.
+        self.offers.sort_by_key(|(offer, _)| {
+            (offer.outdated, offer.reference.branch != "stable")
+        });
+        let mut all = self
+            .offers
+            .iter()
+            .map(|(_, about)| *about)
+            .chain(self.copies.iter().map(|copy| &copy.about));
+        let mut about = Cow::Borrowed(all.next()?);
+        for other in all {
+            complete(&mut about, other);
+        }
+        let id = self.offers.first().map_or_else(
+            || self.copies.first().map(|copy| &copy.installed.reference.id),
+            |(offer, _)| Some(&offer.reference.id)
+        )?;
+        Some(App {
+            id: id.clone(),
+            about,
+            offers: self.offers.into_iter().map(|(offer, _)| offer).collect(),
+            copies: self.copies.into_iter().cloned().collect()
+        })
+    }
+}
+
+/// Fills in what `about` does not say with what `other` says of the same
+/// application.
+fn complete(about: &mut Cow<'_, Component>, other: &Component) {
+    // Most have nothing to add, and are not copied for it.
+    macro_rules! fill {
+        ($($field:ident: $lacks:ident),*) => {
+            $(if about.$field.$lacks() && !other.$field.$lacks() {
+                about.to_mut().$field = other.$field.clone();
+            })*
+        };
+    }
+    fill!(
+        title: is_empty,
+        summary: is_empty,
+        description: is_empty,
+        icon: is_none,
+        screenshots: is_empty,
+        categories: is_empty,
+        author: is_none,
+        website: is_none,
+        code: is_none,
+        keywords: is_empty,
+        translated: is_empty
+    );
+    for id in &other.provides {
+        if !about.provides.contains(id) {
+            about.to_mut().provides.push(id.clone());
+        }
     }
 }
 
@@ -491,7 +620,7 @@ mod tests {
         .expect("metadata");
         let known = fake.flatpak().known(&fake.path().join("cache"));
         let apps = known.apps();
-        let ids: Vec<&str> = apps.iter().map(|app| app.id).collect();
+        let ids: Vec<&str> = apps.iter().map(|app| app.id.as_str()).collect();
         assert_eq!(
             ids,
             ["org.example.Local", "org.gimp.GIMP", "org.gnome.Builder"]
@@ -551,6 +680,71 @@ mod tests {
             [("Flathub", Some(true)), ("Fedora Flatpaks", None)]
         );
         assert_eq!(gimp.copies.len(), 1);
+    }
+
+    /// The offers of `name` in the made-up data: ID, source and whether the
+    /// source has a newer one.
+    fn offers(name: &str) -> Vec<(String, String, bool)> {
+        crate::testing::flatpaks_in_capitals(None)
+            .apps()
+            .into_iter()
+            .filter(|app| app.about.title == name)
+            .flat_map(|app| app.offers)
+            .map(|one| (one.reference.id, one.remote, one.outdated))
+            .collect()
+    }
+
+    #[test]
+    fn capitals_make_no_other_app() {
+        let known = crate::testing::flatpaks_in_capitals(None);
+        let apps = known.apps();
+        let titled = |title: &str| {
+            apps.iter()
+                .filter(|app| app.about.title == title)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titled("Krita").len(), 1);
+        let krita = *titled("Krita").first().expect("one");
+        assert_eq!(krita.id, "org.example.krita");
+        // Each keeps the ID that Flatpak knows it by.
+        let here: Vec<_> = krita
+            .copies
+            .iter()
+            .map(|copy| copy.installed.reference.id.as_str())
+            .collect();
+        assert_eq!(here, ["org.example.krita", "org.example.Krita"]);
+        let ids: Vec<_> = krita
+            .offers
+            .iter()
+            .map(|o| o.reference.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "org.example.krita",
+                "org.example.krita",
+                "org.example.Krita"
+            ]
+        );
+        // One remote has these two, and they have different names.
+        assert_eq!(titled("Note").len(), 1);
+        assert_eq!(titled("Notes for music").len(), 1);
+    }
+
+    #[test]
+    fn what_a_remote_has_newer_comes_first() {
+        let fedora = |id: &str, outdated| {
+            (id.to_string(), "fedora".to_string(), outdated)
+        };
+        assert_eq!(
+            offers("Radio"),
+            [
+                fedora("org.example.radio", false),
+                fedora("org.example.Radio", true)
+            ]
+        );
+        // Another remote with a newer one says nothing of this one.
+        assert!(offers("Krita").iter().all(|(.., outdated)| !outdated));
     }
 
     #[test]

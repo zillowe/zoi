@@ -11,9 +11,9 @@ use gpui_kit::{
 use napled::ThemeMode;
 
 use crate::app::{SoftwareCenter, View};
-use crate::catalogue::{Filter, List, Order};
+use crate::catalogue::{Filter, List, Order, is_for_others};
 use crate::flatpak::{Found, Known};
-use crate::model::{Category, Kind, Software};
+use crate::model::{Category, Kind, Origin, Software};
 use crate::pages::{empty, loading, sources};
 use crate::palette::Palette;
 use crate::theme;
@@ -79,6 +79,12 @@ impl SoftwareCenter {
         let source = software.source.clone();
         let width = Self::page_width(window);
         let words = (width * 0.43).min(470.);
+        let label = if software.is_from_zoi() {
+            "Today's app".to_string()
+        } else {
+            let from = self.sources_of(software).into_iter().next();
+            format!("Today's app, from {}", from.unwrap_or_default())
+        };
         Some(
             div()
                 .id("featured")
@@ -103,7 +109,7 @@ impl SoftwareCenter {
                         .pl(px(32.))
                         .justify_center()
                         .child(
-                            text("Today's app", 14., palette.accent(mode))
+                            text(label, 14., palette.accent(mode))
                                 .font_weight(theme::medium())
                                 .mb(px(10.))
                         )
@@ -221,12 +227,13 @@ impl SoftwareCenter {
         grid(present.len().max(1), 10., items).into_any_element()
     }
 
-    /// A heading over cards, with a link to more of the same.
+    /// A heading over cards, with a link to `more`: everything of a kind,
+    /// from one source if that is given.
     fn render_row(
         &self,
         title: &str,
         software: &[&Software],
-        more: Option<Kind>,
+        more: Option<(Kind, Option<Origin>)>,
         window: &Window,
         cx: &mut Context<Self>
     ) -> Option<AnyElement> {
@@ -244,7 +251,7 @@ impl SoftwareCenter {
                                 .flex_1()
                                 .child(heading(title.to_string(), 18.))
                         )
-                        .when_some(more, |r, kind| {
+                        .when_some(more, |r, (kind, from)| {
                             r.child(
                                 link(
                                     SharedString::from(format!("all-{title}")),
@@ -253,6 +260,7 @@ impl SoftwareCenter {
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.go(View::Browse(kind), cx);
+                                        this.filter.from = from;
                                     })
                                 )
                             )
@@ -292,8 +300,10 @@ impl SoftwareCenter {
                 .iter()
                 .filter_map(|(title, packages)| {
                     let kind = packages.first()?.kind;
-                    let more =
-                        packages.iter().all(|s| s.kind == kind).then_some(kind);
+                    let more = packages
+                        .iter()
+                        .all(|s| s.kind == kind)
+                        .then_some((kind, None));
                     self.render_row(title, packages, more, window, cx)
                 })
                 .collect();
@@ -310,9 +320,45 @@ impl SoftwareCenter {
                     order: Order::Popular
                 });
                 found.truncate(columns * lines);
-                self.render_row(title, &found, Some(kind), window, cx)
+                self.render_row(title, &found, Some((kind, None)), window, cx)
             })
             .collect()
+    }
+
+    /// Some of what only Flatpak has, which is another selection every day.
+    fn render_more_flatpaks(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        let featured = self.featured().map(|s| &s.source);
+        let found: Vec<&Software> = self
+            .catalogue
+            .ready()?
+            .suggested(self.options.day)
+            .into_iter()
+            .filter(|s| {
+                s.is_flatpak() && !s.is_here() && Some(&s.source) != featured
+            })
+            .take(Self::card_columns(window) * 2)
+            .collect();
+        self.render_row(
+            "More from Flatpak",
+            &found,
+            Some((Kind::App, Some(Origin::Flatpak))),
+            window,
+            cx
+        )
+    }
+
+    /// Whether it is not known yet what is featured today: it can be one of
+    /// Flatpak's, which is looked at after what Zoi has. Showing another one
+    /// until then would be wrong.
+    fn awaits_featured(&self) -> bool {
+        self.options.live
+            && !self.knows_flatpak()
+            && self.options.config.featured.is_empty()
+            && is_for_others(self.options.day)
     }
 
     /// What the front page says when no source offers anything.
@@ -353,12 +399,23 @@ impl SoftwareCenter {
         if self.catalogue.ready().is_none() {
             return loading("Reading what is on offer…");
         }
-        let featured = self
-            .featured()
-            .cloned()
-            .and_then(|s| self.render_featured(&s, window, cx));
-        let rows = self.render_rows(window, cx);
-        if featured.is_none() && rows.is_empty() {
+        let featured = if self.awaits_featured() {
+            Some(
+                div()
+                    .w_full()
+                    .h(px(HERO))
+                    .rounded(px(14.))
+                    .bg(theme::card())
+                    .into_any_element()
+            )
+        } else {
+            self.featured()
+                .cloned()
+                .and_then(|s| self.render_featured(&s, window, cx))
+        };
+        let mut rows = self.render_rows(window, cx);
+        rows.extend(self.render_more_flatpaks(window, cx));
+        if rows.is_empty() && (featured.is_none() || self.awaits_featured()) {
             return self.render_nothing(cx);
         }
         column()

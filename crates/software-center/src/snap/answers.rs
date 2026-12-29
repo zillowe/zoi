@@ -234,7 +234,13 @@ struct ToldPicture {
     kind: String,
     /// Where it is.
     #[serde(default)]
-    url: String
+    url: String,
+    /// How wide it is.
+    #[serde(default)]
+    width: Option<u32>,
+    /// How tall it is.
+    #[serde(default)]
+    height: Option<u32>
 }
 
 /// A category as snapd describes it.
@@ -397,12 +403,17 @@ fn screenshots(media: &[ToldPicture]) -> Vec<Shot> {
             let file = one.url.rsplit('/').next().unwrap_or_default();
             !file.starts_with("banner")
         })
-        .filter_map(|one| picture(&one.url))
-        .take(SHOTS)
-        .map(|picture| Shot {
-            picture,
-            caption: String::new()
+        .filter_map(|one| {
+            Some(Shot {
+                picture: picture(&one.url)?,
+                caption: String::new(),
+                size: one
+                    .width
+                    .zip(one.height)
+                    .filter(|(width, height)| *width > 0 && *height > 0)
+            })
         })
+        .take(SHOTS)
         .collect()
 }
 

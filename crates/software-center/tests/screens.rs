@@ -116,8 +116,9 @@ impl Shots {
         self.shot_after(name, width, drive, &[], false);
     }
 
-    /// [`Self::shot`] of the page after pressing `presses` (a list, and which
-    /// of its items) on it, one after the other, and at its `end` if so.
+    /// [`Self::shot`] of the page after pressing `presses` (a list, if it is
+    /// in one, and which of its items) on it, one after the other, and at its
+    /// `end` if so.
     fn shot_after(
         &mut self,
         name: &str,
@@ -199,8 +200,13 @@ impl Shots {
                         }
                         window.render_frame(cx);
                         window.render_frame(cx);
-                        let list = ElementId::from(*list);
-                        window.click((list, SharedString::from(*item)), cx);
+                        let item = SharedString::from(*item);
+                        if list.is_empty() {
+                            window.click(item, cx);
+                        } else {
+                            let list = ElementId::from(*list);
+                            window.click((list, item), cx);
+                        }
                     })
                     .expect("the window is pressed");
                 self.cx.run_until_parked();
@@ -967,6 +973,59 @@ fn run_flatpak(shots: &mut Shots) {
             c.go(View::Details(source.to_string()), cx);
         });
     }
+    for (name, width, end, source) in [
+        ("02u-capitals", wide, false, "#zoidberg@main/krita"),
+        ("02u-capitals-narrow", 880., false, "#zoidberg@main/krita"),
+        ("02u-capitals-end", wide, true, "#zoidberg@main/krita"),
+        (
+            "02v-capitals-outdated",
+            wide,
+            true,
+            "flatpak:org.example.radio"
+        )
+    ] {
+        let pictures = shots.pictures.clone();
+        let page = move |c: &mut SoftwareCenter,
+                         _: &mut Window,
+                         cx: &mut Context<SoftwareCenter>| {
+            let known = testing::flatpaks_in_capitals(pictures.as_deref());
+            c.learn_flatpak(known.into());
+            c.go(View::Details(source.to_string()), cx);
+        };
+        shots.shot_after(name, width, page, &[], end);
+    }
+    for (name, view) in [
+        ("01d-discover-flatpak", View::Discover),
+        ("03d-apps-capitals", View::Browse(Kind::App)),
+        ("04b-installed-capitals", View::Installed)
+    ] {
+        let pictures = shots.pictures.clone();
+        shots.shot(name, wide, move |c, window, cx| {
+            let known = testing::flatpaks_in_capitals(pictures.as_deref());
+            c.learn_flatpak(known.into());
+            c.options.day = 1;
+            c.options.config.featured.clear();
+            c.go_top(view.clone(), window, cx);
+        });
+    }
+    let pictures = shots.pictures.clone();
+    let page = move |c: &mut SoftwareCenter,
+                     _: &mut Window,
+                     cx: &mut Context<SoftwareCenter>| {
+        let known = testing::flatpaks_in_capitals(pictures.as_deref());
+        c.learn_flatpak(known.into());
+        cx.notify();
+    };
+    shots.shot_after("01e-discover-end", wide, page, &[], true);
+    // In the middle of the row.
+    let page = |c: &mut SoftwareCenter,
+                _: &mut Window,
+                cx: &mut Context<SoftwareCenter>| {
+        c.go(View::Details("#zoidberg@main/inkscape".to_string()), cx);
+    };
+    let next = [("", "shots-next")];
+    shots.shot_after("02w-shots", wide, page, &next, false);
+    shots.shot_after("02w-shots-narrow", 880., page, &next, false);
     for (name, asks) in
         [("02l-details-add-ons", false), ("02m-add-on-install", true)]
     {
@@ -1223,7 +1282,7 @@ fn run_flatpak(shots: &mut Shots) {
         testing::add_flatpak(c, None);
         let mail = "org.example.Mail";
         c.go(View::Details(format!("flatpak:{mail}")), cx);
-        c.data = Some((mail.to_string(), Load::Ready(Some(52_000_000))));
+        c.data = [(mail.to_string(), Load::Ready(Some(52_000_000)))].into();
     };
     shots.shot_after("02r-details-data", wide, page, &[], true);
     shots.shot_after("02r-details-data-narrow", 880., page, &[], true);

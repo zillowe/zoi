@@ -1438,7 +1438,7 @@ fn the_data_of_a_flatpak_is_deleted_and_brought_back(cx: &mut TestAppContext) {
     assert!(!shows(&opened, cx, "flatpak-data-delete".into()));
     let set = |cx: &mut TestAppContext, bytes| {
         opened.update(cx, |c, _, cx| {
-            c.data = Some((id.to_string(), Load::Ready(bytes)));
+            c.data = [(id.to_string(), Load::Ready(bytes))].into();
             c.scroll.scroll_to_bottom();
             cx.notify();
         });

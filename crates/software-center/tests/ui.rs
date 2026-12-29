@@ -2,8 +2,13 @@
 //! `testing`: where it goes, and what it would have Zoi do.
 
 #[cfg(target_os = "linux")]
+#[path = "ui/capitals.rs"]
+mod capitals;
+#[cfg(target_os = "linux")]
 #[path = "ui/flatpaks.rs"]
 mod flatpaks;
+#[path = "ui/shots.rs"]
+mod shots;
 #[cfg(target_os = "linux")]
 #[path = "ui/snaps.rs"]
 mod snaps;
@@ -116,13 +121,18 @@ impl Opened {
 
 /// Opens a window on the made-up software.
 fn open(cx: &mut TestAppContext) -> Opened {
+    open_tall(cx, 1400.)
+}
+
+/// [`open`] with a window that is `height` tall.
+fn open_tall(cx: &mut TestAppContext, height: f32) -> Opened {
     cx.update(|cx| {
         theme::install(ThemeMode::Dark, cx);
         // What opens is there at once.
         cx.set_reduce_motion(true);
     });
     let mut built = None;
-    let window = cx.open_window(size(px(1180.), px(1400.)), |window, cx| {
+    let window = cx.open_window(size(px(1180.), px(height)), |window, cx| {
         let center = cx.new(|cx| {
             let options = testing::options(Config::default());
             let mut center = SoftwareCenter::new(options, window, cx);
