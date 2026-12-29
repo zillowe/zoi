@@ -236,8 +236,7 @@ fn the_registry_file_lists_say_which_package_ships_a_build_id() {
 }
 
 /// A debugger asks for every library a program loads, most of which no
-/// package has debug info for: a lookup must not read all file lists, also
-/// in a database made before there was an index for it.
+/// package has debug info for: a lookup must not read all file lists.
 #[test]
 fn build_ids_are_looked_up_by_index() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -257,15 +256,6 @@ fn build_ids_are_looked_up_by_index() {
     };
 
     let conn = db::open_connection("zoidberg").expect("open db");
-    let steps = plan(&conn);
-    assert!(steps.contains("idx_package_files_build_id"), "{steps}");
-
-    conn.execute_batch(
-        "DROP INDEX idx_package_files_build_id; PRAGMA user_version = 3;"
-    )
-    .expect("back to version 3");
-    drop(conn);
-    let conn = db::open_connection("zoidberg").expect("migrate");
     let steps = plan(&conn);
     assert!(steps.contains("idx_package_files_build_id"), "{steps}");
 }

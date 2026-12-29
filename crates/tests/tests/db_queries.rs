@@ -318,8 +318,7 @@ fn query_plan(conn: &db::Connection, sql: &str) -> String {
         .expect("query plan")
 }
 
-/// Replacing one package's files must not read every package's, also in a
-/// database made before there was an index for it.
+/// Replacing one package's files must not read every package's.
 #[test]
 fn a_packages_files_are_found_by_index() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -330,15 +329,40 @@ fn a_packages_files_are_found_by_index() {
     let conn = db::open_connection("local").expect("open db");
     let plan = query_plan(&conn, sql);
     assert!(plan.contains("idx_package_files_package"), "{plan}");
+}
 
-    conn.execute_batch(
-        "DROP INDEX idx_package_files_package; PRAGMA user_version = 2;"
-    )
-    .expect("back to version 2");
+/// A database of Zoi before the names of archives were in it gets them. One
+/// that is older is refused, with what to do, and made anew by a rebuild.
+#[test]
+fn an_older_database_is_updated_or_refused() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    drop(db::open_connection("local").expect("open db"));
+    let back_to = |version: &str| {
+        db::close_cached_connections();
+        let path = db::get_db_path("local").expect("path");
+        rusqlite::Connection::open(path)
+            .expect("database")
+            .execute_batch(&format!(
+                "ALTER TABLE packages DROP COLUMN archive_name;
+                 ALTER TABLE index_cache DROP COLUMN archive_name;
+                 PRAGMA user_version = {version};"
+            ))
+            .expect("the older schema");
+    };
+
+    back_to("4");
+    let conn = db::open_connection("local").expect("it is updated");
+    conn.execute("UPDATE packages SET archive_name = ''", [])
+        .expect("it has the column");
     drop(conn);
-    let conn = db::open_connection("local").expect("migrate");
-    let plan = query_plan(&conn, sql);
-    assert!(plan.contains("idx_package_files_package"), "{plan}");
+
+    back_to("3");
+    let error = db::open_connection("local").expect_err("it is too old");
+    assert!(error.to_string().contains("--rebuild-db"), "{error}");
+    let (_, kept) = db::open_or_replace("local").expect("a new one");
+    assert!(kept.expect("the old one is kept").is_file());
 }
 
 /// The files recorded for package row `id`.
@@ -477,9 +501,9 @@ fn an_old_index_of_somebody_else_says_what_to_do() {
     ctx.set_env_var("HOME", tmp.path());
     let path = zoi_db::get_db_path("old").expect("path");
     std::fs::create_dir_all(path.parent().expect("parent")).expect("db dir");
-    // As from before there was a schema version, and not in WAL mode.
+    // As from an older Zoi, and not in WAL mode.
     let conn = rusqlite::Connection::open(&path).expect("database");
-    conn.execute_batch("CREATE TABLE old (id INTEGER)")
+    conn.execute_batch("PRAGMA user_version = 4")
         .expect("table");
     drop(conn);
     std::fs::set_permissions(&path, PermissionsExt::from_mode(0o444))

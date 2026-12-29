@@ -57,13 +57,8 @@ pub fn match_installed(
     let mut unchecked = Vec::new();
     for manifest in installed {
         for (adv, repo, reg) in advisories {
-            // An index written by an older Zoi recorded the advisory's
-            // repository with the package's directory (`core/curl`).
-            let repo_match = *repo == manifest.repo
-                || repo.strip_suffix(&format!("/{}", adv.package))
-                    == Some(manifest.repo.as_str());
             let package_match = adv.package == manifest.name
-                && repo_match
+                && *repo == manifest.repo
                 && *reg == manifest.registry_handle;
             let sub_package_match = adv.sub_package.is_none()
                 || adv.sub_package == manifest.sub_package;

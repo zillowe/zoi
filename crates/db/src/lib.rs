@@ -450,7 +450,7 @@ fn setup_schema(conn: &Connection) -> Result<()> {
 const SCHEMA_VERSION: i64 = 5;
 
 /// The schema version recorded in the database (`PRAGMA user_version`; 0
-/// for a new database or one only older Zoi versions have used).
+/// for a new database).
 ///
 /// # Errors
 ///
@@ -474,25 +474,61 @@ fn migrate_locked(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Adds the column with the names archives are published under to `table`,
-/// if it has none. The next sync that indexes a recipe fills it.
-fn add_archive_name(conn: &Connection, table: &str) {
-    // It fails when the column is there.
-    let _ = conn.execute(
-        &format!("ALTER TABLE {table} ADD COLUMN archive_name TEXT"),
-        []
-    );
+/// The error for a database of a version of Zoi whose schema is not brought up
+/// to date any more.
+#[derive(Debug)]
+struct TooOld(PathBuf);
+
+impl std::error::Error for TooOld {}
+
+impl std::fmt::Display for TooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.0.display();
+        write!(f, "{path} was made by a version of Zoi that is too old. ")?;
+        if self.0.file_stem().is_some_and(|name| name == "local") {
+            write!(f, "Run 'zoi doctor --rebuild-db' to make it anew")
+        } else {
+            write!(f, "Delete it, then run 'zoi sync'")
+        }
+    }
 }
 
-/// Creates the schema, or brings one an older Zoi left up to date. Every
-/// step is idempotent.
+/// Creates the schema, or brings that of an earlier version up to date.
 ///
 /// # Errors
 ///
-/// Returns an error if a migration step fails.
+/// Returns an error if a step fails, or if the schema is too old.
 fn migrate(conn: &Connection) -> Result<()> {
+    if schema_version(conn)? == 4 {
+        // The names archives are published under. The next sync that indexes
+        // a recipe fills them in.
+        for table in ["packages", "index_cache"] {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN archive_name TEXT"),
+                []
+            )?;
+        }
+        return Ok(());
+    }
+    let is_new =
+        conn.query_row("SELECT count(*) = 0 FROM sqlite_master", [], |row| {
+            row.get(0)
+        })?;
+    if is_new {
+        create_schema(conn)
+    } else {
+        Err(TooOld(PathBuf::from(conn.path().unwrap_or_default())).into())
+    }
+}
+
+/// Creates the schema in a new database.
+///
+/// # Errors
+///
+/// Returns an error if a step fails.
+fn create_schema(conn: &Connection) -> Result<()> {
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS packages (
+        "CREATE TABLE packages (
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL,
             sub_package TEXT,
@@ -511,140 +547,26 @@ fn migrate(conn: &Connection) -> Result<()> {
             revision TEXT,
             archive_size INTEGER,
             installed_size INTEGER,
+            archive_hash TEXT,
+            detected_deps TEXT,
+            archive_name TEXT,
             UNIQUE(name, sub_package, repo, scope, registry)
         )",
         []
     )?;
 
-    let has_epoch: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
-             name='epoch'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !has_epoch {
-        let _ = conn.execute(
-            "ALTER TABLE packages ADD COLUMN epoch INTEGER DEFAULT 0",
-            []
-        );
-    }
-
-    let has_revision: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
-             name='revision'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !has_revision {
-        let _ =
-            conn.execute("ALTER TABLE packages ADD COLUMN revision TEXT", []);
-    }
-
-    let has_deps: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
-             name='dependencies'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !has_deps {
-        let _ = conn
-            .execute("ALTER TABLE packages ADD COLUMN dependencies TEXT", []);
-    }
-
-    let column_exists: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
-             name='bins'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !column_exists {
-        let _ = conn.execute("ALTER TABLE packages ADD COLUMN bins TEXT", []);
-    }
-
-    let has_archive_size: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
-             name='archive_size'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !has_archive_size {
-        let _ = conn.execute(
-            "ALTER TABLE packages ADD COLUMN archive_size INTEGER",
-            []
-        );
-        let _ = conn.execute(
-            "ALTER TABLE packages ADD COLUMN installed_size INTEGER",
-            []
-        );
-    }
-
-    let has_archive_hash: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
-             name='archive_hash'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !has_archive_hash {
-        let _ = conn
-            .execute("ALTER TABLE packages ADD COLUMN archive_hash TEXT", []);
-    }
-    add_archive_name(conn, "packages");
-
-    // Heal legacy duplicate rows. The previous INSERT ... ON CONFLICT upsert
-    // could never match rows with NULL sub_package/scope/registry (SQLite
-    // treats NULLs as distinct in UNIQUE constraints), so repeated installs
-    // and upgrades piled up identical rows. GROUP BY treats NULLs as equal,
-    // which is the intended identity semantics; keep the newest row.
-    conn.execute(
-        "DELETE FROM packages WHERE id NOT IN (
-            SELECT MAX(id) FROM packages
-            GROUP BY name, sub_package, repo, scope, registry
-        )",
-        []
-    )?;
-
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_packages_name ON packages(name)",
-        []
-    )?;
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_packages_repo ON packages(repo)",
-        []
-    )?;
+    conn.execute("CREATE INDEX idx_packages_name ON packages(name)", [])?;
+    conn.execute("CREATE INDEX idx_packages_repo ON packages(repo)", [])?;
     // The resolver's lookups (`get_all_versions`, `get_package_dependencies`,
     // `get_package_id`) filter on these columns.
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_packages_lookup ON packages(name, \
-         repo, sub_package, version)",
+        "CREATE INDEX idx_packages_lookup ON packages(name, repo, \
+         sub_package, version)",
         []
     )?;
 
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS package_files (
+        "CREATE TABLE package_files (
             id INTEGER PRIMARY KEY,
             package_id INTEGER,
             path TEXT NOT NULL,
@@ -654,7 +576,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     )?;
 
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS package_advisories (
+        "CREATE TABLE package_advisories (
             id TEXT PRIMARY KEY,
             package TEXT NOT NULL,
             sub_package TEXT,
@@ -671,46 +593,27 @@ fn migrate(conn: &Connection) -> Result<()> {
         []
     )?;
 
-    let has_sub_pkg_adv: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('package_advisories') \
-             WHERE name='sub_package'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !has_sub_pkg_adv {
-        let _ = conn.execute(
-            "ALTER TABLE package_advisories ADD COLUMN sub_package TEXT",
-            []
-        );
-    }
-
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_package_advisories_package ON \
+        "CREATE INDEX idx_package_advisories_package ON \
          package_advisories(package, sub_package)",
         []
     )?;
 
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_package_files_path ON \
-         package_files(path)",
+        "CREATE INDEX idx_package_files_path ON package_files(path)",
         []
     )?;
     // Replacing or deleting a package's file list goes by its ID. SQLite
     // does not index foreign keys itself, so without this each one (and the
     // cascade from `packages`) reads the whole table.
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_package_files_package ON \
-         package_files(package_id)",
+        "CREATE INDEX idx_package_files_package ON package_files(package_id)",
         []
     )?;
     // The debug files, by their path from the build-id directory on, for
     // [`BUILD_ID_FILES_QUERY`]. No other file takes room in it.
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_package_files_build_id ON \
+        "CREATE INDEX idx_package_files_build_id ON \
          package_files(substr(path, instr(path, '/.build-id/'))) WHERE \
          instr(path, '/.build-id/') > 0",
         []
@@ -719,21 +622,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     // Per-recipe results of the last index (parsed package, archive file
     // list and sizes), keyed by recipe path and reused while the recipe's
     // fingerprint is unchanged. `clear_registry` leaves it alone.
-    // A cache from an older layout is dropped: it only holds data a sync
-    // fetches again.
-    let has_current_layout: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('index_cache') WHERE name \
-             IN ('sub_info', 'archive_hash')",
-            [],
-            |row| row.get::<_, i64>(0)
-        )
-        .is_ok_and(|n| n == 2);
-    if !has_current_layout {
-        conn.execute("DROP TABLE IF EXISTS index_cache", [])?;
-    }
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS index_cache (
+        "CREATE TABLE index_cache (
             path TEXT PRIMARY KEY,
             fingerprint TEXT NOT NULL,
             package_json TEXT NOT NULL,
@@ -743,33 +633,17 @@ fn migrate(conn: &Connection) -> Result<()> {
             sub_info TEXT,
             archive_hash TEXT,
             complete INTEGER NOT NULL,
-            fetched_at INTEGER NOT NULL
+            fetched_at INTEGER NOT NULL,
+            archive_name TEXT
         )",
         []
     )?;
-    add_archive_name(conn, "index_cache");
 
     // What each package provides as detected from its archive (`so:` and
     // `pkgconfig:` capabilities) and its recipe's `provides`, for the
     // solver's "what provides" lookups and `zoi provides so:...`.
-    let has_detected_deps: bool = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
-             name='detected_deps'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-    if !has_detected_deps {
-        let _ = conn
-            .execute("ALTER TABLE packages ADD COLUMN detected_deps TEXT", []);
-        // Rows written before need their capabilities: the next sync
-        // indexes every recipe again.
-        conn.execute("DELETE FROM index_cache", [])?;
-    }
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS package_capabilities (
+        "CREATE TABLE package_capabilities (
             package_id INTEGER NOT NULL,
             capability TEXT NOT NULL,
             version TEXT,
@@ -778,12 +652,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         []
     )?;
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_package_capabilities ON \
+        "CREATE INDEX idx_package_capabilities ON \
          package_capabilities(capability)",
         []
     )?;
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_package_capabilities_package ON \
+        "CREATE INDEX idx_package_capabilities_package ON \
          package_capabilities(package_id)",
         []
     )?;
@@ -793,136 +667,71 @@ fn migrate(conn: &Connection) -> Result<()> {
     // registry was indexed from, so an unchanged snapshot does not trigger a
     // full re-parse of every `.pkg.lua` file.
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS registry_meta (
+        "CREATE TABLE registry_meta (
             key TEXT PRIMARY KEY,
             value TEXT
         )",
         []
     )?;
 
-    let mut fts_needs_rebuild = false;
-    let fts_exists: bool = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND \
-             name='packages_fts'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if fts_exists {
-        let has_bins_fts: bool = conn
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('packages_fts') WHERE \
-                 name='bins'",
-                [],
-                |row| row.get(0)
-            )
-            .unwrap_or(0)
-            > 0;
-        if !has_bins_fts {
-            fts_needs_rebuild = true;
-        }
-    } else {
-        fts_needs_rebuild = true;
-    }
-
-    if fts_needs_rebuild {
-        let _ = conn.execute("DROP TABLE IF EXISTS packages_fts", []);
-        let _ = conn.execute("DROP TRIGGER IF EXISTS packages_ai", []);
-        let _ = conn.execute("DROP TRIGGER IF EXISTS packages_ad", []);
-        let _ = conn.execute("DROP TRIGGER IF EXISTS packages_au", []);
-
-        let _ = conn.execute(
-            "CREATE VIRTUAL TABLE packages_fts USING fts5(name, description, \
-             tags, bins, content='packages', content_rowid='id')",
-            []
-        );
-
-        let _ = conn.execute(
-            "INSERT INTO packages_fts(rowid, name, description, tags, bins) 
-             SELECT id, name, description, tags, bins FROM packages",
-            []
-        );
-
-        let _ = conn.execute(
-            "CREATE TRIGGER packages_ai AFTER INSERT ON packages BEGIN
-                INSERT INTO packages_fts(rowid, name, description, tags, bins) \
-             VALUES (new.id, new.name, new.description, new.tags, new.bins);
-            END",
-            []
-        );
-        let _ = conn.execute(
-            "CREATE TRIGGER packages_ad AFTER DELETE ON packages BEGIN
-                INSERT INTO packages_fts(packages_fts, rowid, name, \
-             description, tags, bins) VALUES('delete', old.id, old.name, \
-             old.description, old.tags, old.bins);
-            END",
-            []
-        );
-        let _ = conn.execute(
-            "CREATE TRIGGER packages_au AFTER UPDATE ON packages BEGIN
-                INSERT INTO packages_fts(packages_fts, rowid, name, \
-             description, tags, bins) VALUES('delete', old.id, old.name, \
-             old.description, old.tags, old.bins);
-                INSERT INTO packages_fts(rowid, name, description, tags, bins) \
-             VALUES (new.id, new.name, new.description, new.tags, new.bins);
-            END",
-            []
-        );
-    }
-
-    let files_fts_exists: bool = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND \
-             name='package_files_fts'",
-            [],
-            |row| row.get(0)
-        )
-        .unwrap_or(0)
-        > 0;
-
-    if !files_fts_exists {
-        let _ = conn.execute(
-            "CREATE VIRTUAL TABLE package_files_fts USING fts5(path, \
-             content='package_files', content_rowid='id')",
-            []
-        );
-
-        let _ = conn.execute(
-            "INSERT INTO package_files_fts(rowid, path) SELECT id, path FROM \
-             package_files",
-            []
-        );
-
-        let _ = conn.execute(
-            "CREATE TRIGGER package_files_ai AFTER INSERT ON package_files \
-             BEGIN
-                INSERT INTO package_files_fts(rowid, path) VALUES (new.id, \
-             new.path);
-            END",
-            []
-        );
-        let _ = conn.execute(
-            "CREATE TRIGGER package_files_ad AFTER DELETE ON package_files \
-             BEGIN
-                INSERT INTO package_files_fts(package_files_fts, rowid, path) \
-             VALUES('delete', old.id, old.path);
-            END",
-            []
-        );
-        let _ = conn.execute(
-            "CREATE TRIGGER package_files_au AFTER UPDATE ON package_files \
-             BEGIN
-                INSERT INTO package_files_fts(package_files_fts, rowid, path) \
-             VALUES('delete', old.id, old.path);
-                INSERT INTO package_files_fts(rowid, path) VALUES (new.id, \
-             new.path);
-            END",
-            []
-        );
-    }
+    conn.execute(
+        "CREATE VIRTUAL TABLE packages_fts USING fts5(name, description, \
+         tags, bins, content='packages', content_rowid='id')",
+        []
+    )?;
+    conn.execute(
+        "CREATE TRIGGER packages_ai AFTER INSERT ON packages BEGIN
+            INSERT INTO packages_fts(rowid, name, description, tags, bins) \
+         VALUES (new.id, new.name, new.description, new.tags, new.bins);
+        END",
+        []
+    )?;
+    conn.execute(
+        "CREATE TRIGGER packages_ad AFTER DELETE ON packages BEGIN
+            INSERT INTO packages_fts(packages_fts, rowid, name, description, \
+         tags, bins) VALUES('delete', old.id, old.name, old.description, \
+         old.tags, old.bins);
+        END",
+        []
+    )?;
+    conn.execute(
+        "CREATE TRIGGER packages_au AFTER UPDATE ON packages BEGIN
+            INSERT INTO packages_fts(packages_fts, rowid, name, description, \
+         tags, bins) VALUES('delete', old.id, old.name, old.description, \
+         old.tags, old.bins);
+            INSERT INTO packages_fts(rowid, name, description, tags, bins) \
+         VALUES (new.id, new.name, new.description, new.tags, new.bins);
+        END",
+        []
+    )?;
+    conn.execute(
+        "CREATE VIRTUAL TABLE package_files_fts USING fts5(path, \
+         content='package_files', content_rowid='id')",
+        []
+    )?;
+    conn.execute(
+        "CREATE TRIGGER package_files_ai AFTER INSERT ON package_files BEGIN
+            INSERT INTO package_files_fts(rowid, path) VALUES (new.id, \
+         new.path);
+        END",
+        []
+    )?;
+    conn.execute(
+        "CREATE TRIGGER package_files_ad AFTER DELETE ON package_files BEGIN
+            INSERT INTO package_files_fts(package_files_fts, rowid, path) \
+         VALUES('delete', old.id, old.path);
+        END",
+        []
+    )?;
+    conn.execute(
+        "CREATE TRIGGER package_files_au AFTER UPDATE ON package_files BEGIN
+            INSERT INTO package_files_fts(package_files_fts, rowid, path) \
+         VALUES('delete', old.id, old.path);
+            INSERT INTO package_files_fts(rowid, path) VALUES (new.id, \
+         new.path);
+        END",
+        []
+    )?;
 
     Ok(())
 }
@@ -1898,9 +1707,6 @@ pub fn get_advisories_for_package(
 /// repository `repo` (every repository when `None`): an advisory for a
 /// package of the same name in another repository is not about it.
 ///
-/// An index written by an older Zoi recorded an advisory's repository with
-/// the package's directory (`core/curl`); that spelling matches too.
-///
 /// # Errors
 ///
 /// Returns an error if the database connection cannot be opened or the query
@@ -1922,7 +1728,7 @@ pub fn get_advisories_for_package_in_repo(
         "SELECT id, package, sub_package, summary, severity, cvss, \
          affected_range, fixed_in, description, references_json FROM \
          package_advisories WHERE package = ?1 AND {sub_filter} AND (?3 IS \
-         NULL OR repo = ?3 OR repo = ?3 || '/' || package)"
+         NULL OR repo = ?3)"
     );
     let params_vec: Vec<rusqlite::types::Value> = vec![
         package_name.to_string().into(),
@@ -2184,16 +1990,18 @@ pub fn clear_registry(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Whether `error` says that a database file is damaged, or is none.
+/// Whether `error` says that a database file is damaged, is none, or is too
+/// old to be used.
 fn is_damaged(error: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode;
 
-    matches!(
-        error
-            .downcast_ref::<rusqlite::Error>()
-            .and_then(rusqlite::Error::sqlite_error_code),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-    )
+    error.is::<TooOld>()
+        || matches!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        )
 }
 
 /// [`open_connection`], for a caller that writes the content anew: a damaged
