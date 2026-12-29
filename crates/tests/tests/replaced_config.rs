@@ -2275,8 +2275,9 @@ fn a_renamed_package_can_be_updated_by_either_name() {
             assert_eq!(build_of("app").version, "1.0.0");
             assert_eq!(read(SOUND).as_deref(), Some("2"));
             assert!(owners(SOUND).contains(&"lib:libs".to_string()));
-            // The old `app` needs all of what was `alsa-lib`.
-            assert!(ids(false).contains(&"@core/alsa/lib:main".to_string()));
+            // The old `app` needs all of `alsa-lib`, whatever its name is.
+            let whole = ["@core/alsa-lib", "@core/alsa/lib:main"];
+            assert!(ids(false).iter().any(|id| whole.contains(&&**id)));
         }
         update_all();
         // The new one needs its library only, and nobody asked for the rest.
