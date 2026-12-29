@@ -196,7 +196,7 @@ every other file:
 
 | File | What it is |
 | --- | --- |
-| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its helper for Flatpak under `libexec/` (since 1.42.0), its desktop entry, metadata and icon under `share/`, and its systemd units under `lib/` |
+| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its helper for Flatpak under `libexec/` (since 1.42.0), its desktop entry, metadata, file type and icon under `share/`, and its systemd units under `lib/` |
 | `zoi-software-center-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
 | `zoi-software-center_VERSION_{amd64,arm64}.deb`, `zoi-software-center-VERSION.{x86_64,aarch64}.rpm` | packages that depend on `zoi`, and recommend `flatpak` and its library |
 | `zoi-software-center-macos-{amd64,arm64}.zip` | `Software Center.app`, not notarized by Apple |
@@ -224,6 +224,7 @@ setuid: Flatpak asks polkit itself.
 | `target/release/zoi-software-center-flatpak` | `/usr/libexec/zoi-software-center-flatpak` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.desktop` | `/usr/share/applications/org.zillowe.SoftwareCenter.desktop` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.metainfo.xml` | `/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml` |
+| `crates/software-center/data/org.zillowe.SoftwareCenter.mime.xml` (since 1.43.0) | `/usr/share/mime/packages/org.zillowe.SoftwareCenter.xml` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.service` | `/usr/lib/systemd/user/zoi-software-center-notify.service` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.timer` | `/usr/lib/systemd/user/zoi-software-center-notify.timer` |
@@ -242,9 +243,21 @@ The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
 entry must keep that name. Since Zoi 1.41.0 the entry also opens `.flatpakref`
 and `.flatpakrepo` files, and `flatpak+https:` and `appstream:` links, and since
 Zoi 1.43.0 `.snap` files and `snap:` links. Looking into a `.snap` file takes
-`unsquashfs` (squashfs-tools), which snapd needs too. Where
-another program opens them too, such as Discover or GNOME Software, a
-distribution chooses the default in `mimeapps.list`. The window's name, its
+`unsquashfs` (squashfs-tools), which snapd needs too. Since Zoi 1.43.0 it opens
+Zoi's own `.zpa` files as well. The file under `mime/packages` gives those their
+type, `application/x-zpa`, once `update-mime-database /usr/share/mime` has run;
+without it they are plain zstd files, and an archiver opens them. Where
+another program opens any of these too, such as Discover or GNOME Software
+(which take `application/x-zpa` where `zoid` runs, since it tells PackageKit's
+frontends of that type), a distribution chooses the default in
+`mimeapps.list`:
+
+```ini
+[Default Applications]
+application/x-zpa=org.zillowe.SoftwareCenter.desktop
+```
+
+The window's name, its
 logo, the featured applications and the front page's rows are the
 distribution's: ship them as `/usr/share/zoi-software-center/config.yaml`
 (`crates/software-center/data/config.example.yaml` explains every setting).

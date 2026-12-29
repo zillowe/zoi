@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod appstream;
+pub mod archive;
 pub mod asks;
 pub mod catalogue;
 pub mod config;
@@ -118,8 +119,10 @@ pub struct Args {
     #[cfg_attr(
         target_os = "linux",
         doc = "or a .flatpakref or .flatpakrepo file, or the address of one; \
-               since Zoi 1.42.0 also a .flatpak file"
+               since Zoi 1.42.0 also a .flatpak file, and since Zoi 1.43.0 a \
+               .snap file"
     )]
+    /// or, since Zoi 1.43.0, a package file (.zpa)
     #[arg(value_name = "PACKAGE")]
     pub package: Option<String>,
 
@@ -266,7 +269,8 @@ mod tests {
                 "x-scheme-handler/flatpak+https",
                 "x-scheme-handler/appstream",
                 "application/vnd.snap",
-                "x-scheme-handler/snap"
+                "x-scheme-handler/snap",
+                "application/x-zpa"
             ]
         );
     }

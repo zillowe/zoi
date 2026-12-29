@@ -631,6 +631,7 @@ impl SoftwareCenter {
             .gap(px(10.))
             .children(unread)
             .children(sources)
+            .child(list(vec![Self::archive_row(cx)]))
             .children(
                 self.render_unused(cx)
                     .map(|unused| column().mt(px(14.)).child(unused))

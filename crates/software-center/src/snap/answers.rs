@@ -295,10 +295,17 @@ pub(super) fn is_channel(name: &str) -> bool {
         })
 }
 
-/// `text` on one line that can be shown.
-pub(super) fn line(text: &str) -> String {
+/// `text` on one line that can be shown: without characters that are not seen
+/// but turn what is around them the other way.
+pub(crate) fn line(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
-    plain(&words.join(" ")).chars().take(LINE).collect()
+    let turns = |c: &char| {
+        matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}')
+            || ('\u{202a}'..='\u{202e}').contains(c)
+            || ('\u{2066}'..='\u{2069}').contains(c)
+    };
+    let words = plain(&words.join(" "));
+    words.chars().filter(|c| !turns(c)).take(LINE).collect()
 }
 
 /// `text`, of several lines, as Markdown that says the same: what its

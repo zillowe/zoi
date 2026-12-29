@@ -103,7 +103,7 @@ fn extra(id: String, offer: &Offer) -> (Checkbox, Option<Div>) {
 
 impl SoftwareCenter {
     /// Where to install to: one of `offered`, of which `chosen` is.
-    fn scope_choices(
+    pub(super) fn scope_choices(
         &self,
         offered: Vec<Scope>,
         chosen: Scope,
@@ -135,7 +135,10 @@ impl SoftwareCenter {
             .cards()
             .selected(offered.iter().position(|scope| *scope == chosen))
             .on_change(cx.listener(move |this, at: &usize, _, cx| {
-                if let Some(Dialog::Install { scope, .. }) = &mut this.dialog
+                if let Some(
+                    Dialog::Install { scope, .. }
+                    | Dialog::Archive { scope, .. }
+                ) = &mut this.dialog
                     && let Some(picked) = offered.get(*at)
                 {
                     *scope = *picked;
@@ -262,7 +265,7 @@ impl SoftwareCenter {
     }
 
     /// Why what was picked last cannot be had.
-    fn render_refused(reason: String) -> Div {
+    pub(super) fn render_refused(reason: String) -> Div {
         let reason = text(reason, 13.5, theme::foreground());
         column()
             .flex_shrink_0()
@@ -272,7 +275,7 @@ impl SoftwareCenter {
     }
 
     /// What there is to read first: what `plan` warns of.
-    fn render_warnings(plan: &Planned) -> Vec<AnyElement> {
+    pub(super) fn render_warnings(plan: &Planned) -> Vec<AnyElement> {
         let mut parts = Vec::new();
         if let Some((needed, free)) = plan.short {
             parts.push(
@@ -302,7 +305,7 @@ impl SoftwareCenter {
     }
 
     /// What is asked and offered in `plan`.
-    fn render_plan(
+    pub(super) fn render_plan(
         plan: &Planned,
         open: bool,
         cx: &mut Context<Self>
@@ -368,7 +371,9 @@ impl SoftwareCenter {
     }
 
     /// That the plan is being made, or why there is none.
-    fn render_no_plan(plan: &Load<Option<Planned>>) -> Option<AnyElement> {
+    pub(super) fn render_no_plan(
+        plan: &Load<Option<Planned>>
+    ) -> Option<AnyElement> {
         match plan {
             Load::Loading => Some(
                 row()

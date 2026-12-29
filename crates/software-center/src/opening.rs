@@ -2,7 +2,7 @@
 //! remote an application is from, the one its runtime is from, and then the
 //! application. Each is asked about by itself.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{AppContext as _, Context};
 
@@ -20,7 +20,7 @@ use crate::handover::{self, Request};
 use crate::model::Action;
 use crate::pages::snap::Sought;
 use crate::pages::sources;
-use crate::snap;
+use crate::{archive, snap};
 
 /// What the ID in an `appstream:` link starts with, among what is looked for.
 pub(crate) const APPSTREAM: &str = "appstream:";
@@ -118,6 +118,31 @@ impl SoftwareCenter {
 
     /// Gets the file that `link` leads to, and asks about what it names.
     pub fn open_file(&mut self, link: Link, cx: &mut Context<Self>) {
+        match &link {
+            Link::File(path) if archive::is_one(path) => {
+                self.look_into_archive(path.clone(), cx);
+                return;
+            }
+            Link::File(path) if archive::is_source(path) => {
+                self.fail(
+                    "This is not a package yet",
+                    &"The file has the source of a package, which has to be \
+                      built first. In a terminal, zoi install builds and \
+                      installs it. What can be opened here ends in .zpa.",
+                    cx
+                );
+                return;
+            }
+            Link::Address(at) if archive::is_one(Path::new(at)) => {
+                self.fail(
+                    "This cannot be opened",
+                    &"Download the file first, then open it here.",
+                    cx
+                );
+                return;
+            }
+            _ => {}
+        }
         if let Link::File(path) = &link
             && snap::file::is_one(path)
         {

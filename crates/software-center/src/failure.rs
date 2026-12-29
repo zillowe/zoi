@@ -50,9 +50,16 @@ impl Tried {
             | Action::Remove { .. }
             | Action::Several { .. }
             | Action::Update { .. } => true,
-            Action::Run(task) => task.replaces().is_some(),
+            Action::Run(task) => {
+                task.replaces().is_some() || task.archive().is_some()
+            }
             _ => false
         }
+    }
+
+    /// Whether it installs a package from a file.
+    fn is_a_file(&self) -> bool {
+        matches!(&self.action, Action::Run(task) if task.archive().is_some())
     }
 
     /// Whether it looks for problems of Zoi already.
@@ -112,6 +119,9 @@ const REFUSALS: [(&str, &str); 6] = [
          leaves it out."
     )
 ];
+
+/// What Zoi says when a file is not the one that was looked at.
+const OTHER_FILE: &str = "is not the one that was looked at";
 
 /// What there is to say of a source that not everybody can use.
 const LOGIN: &str = "Its source only gives this to who is logged in, which \
@@ -217,6 +227,9 @@ impl Failure {
         let (code, outdated) = error
             .downcast_ref::<Trouble>()
             .map_or_else(|| (Code::of(error), error.is::<Changed>()), kind_of);
+        let error_text = format!("{error:#}");
+        let outdated =
+            outdated || (tried.is_a_file() && error_text.contains(OTHER_FILE));
         Self {
             log,
             code,
@@ -227,7 +240,7 @@ impl Failure {
                 .collect(),
             outdated,
             tried: Some(tried),
-            ..Self::new(title, format!("{error:#}"))
+            ..Self::new(title, error_text)
         }
     }
 
@@ -409,6 +422,11 @@ impl Failure {
                 }
                 _ => vec![Step::Again]
             };
+        }
+        if self.outdated
+            || (self.code == Some(Code::Verification) && tried.is_a_file())
+        {
+            return vec![Step::Review];
         }
         let choices = tried.heeds_choices();
         match self.code {

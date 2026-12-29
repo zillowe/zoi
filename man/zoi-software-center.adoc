@@ -417,6 +417,28 @@ with another one for a classic or devmode snap. It takes the place of an
 installed snap of the same name, whose settings and files stay, and gets no
 updates. A file that changed after it was shown is not installed. *Choose a file*
 under Snap in Sources opens one, too.
++
+Since Zoi 1.43.0 it can also be a _.zpa_ file on this computer: a package of Zoi's
+own. *Choose a file* under Registries in Sources opens one, too. The window has
+*zoi package info* look into it, which runs nothing of it, and shows what it is,
+what it needs besides, for whom it is installed, and whether it takes the place
+of another version. It also says who signed the file:
++
+--
+* *Signed by* one of the registries in use, or with a key that the signature
+  policy names (see *zoi*(1)): it can be installed.
+* Nothing proves who made it: it is not signed, or with a key that is unknown or
+  of no registry in use. It is installed only after a tick that you trust where it
+  is from.
+* It cannot be installed: its signature does not fit, it is damaged, for another
+  platform, or the signature policy does not allow it.
+--
++
+Only the file that was looked at is installed (*zoi install --sha256*); one that
+was changed since is looked at again. It cannot take the place of a package from
+a registry: remove that first. It gets no updates, as a newer version needs a
+newer file. The source of a package (_.zsa_, _.pkg.lua_) has to be built first, in
+a terminal with *zoi install*.
 
 _LINK_::
   Since Zoi 1.41.0: show the application with this ID, given as

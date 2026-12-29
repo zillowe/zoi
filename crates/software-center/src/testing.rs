@@ -28,6 +28,7 @@ use zoi_system::secure_boot::SecureBootState;
 #[cfg(target_os = "linux")]
 pub use self::flatpaks::*;
 use crate::app::{Load, Options, SoftwareCenter, View};
+use crate::archive::Archive;
 use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
@@ -271,6 +272,43 @@ pub fn planned(risky: bool) -> Planned {
         }),
         ..Planned::default()
     }
+}
+
+/// What Zoi says of a made-up file that nobody signed.
+#[must_use]
+pub fn archive_json() -> Value {
+    json!({
+        "name": "hello",
+        "repo": "main",
+        "sub_package": null,
+        "version": "1.2.0-1",
+        "description": "Says hello in many languages",
+        "scopes": [],
+        "platform": "linux-amd64",
+        "size": 3_400_000,
+        "installed_size": 9_800_000,
+        "sha256": "5d".repeat(32),
+        "runs_commands": true,
+        "signature": {"state": "unproven", "reason": "unsigned"},
+        "installed": []
+    })
+}
+
+/// The package in that file, with what `changes` has instead.
+///
+/// # Panics
+///
+/// Panics if that is not what Zoi would say.
+#[must_use]
+pub fn archive(changes: &Value) -> Archive {
+    let mut said = archive_json();
+    if let (Some(said), Some(changes)) =
+        (said.as_object_mut(), changes.as_object())
+    {
+        said.extend(changes.clone());
+    }
+    let path = PathBuf::from("/tmp/it's a \"file\".zpa");
+    Archive::parse(&said.to_string(), path).expect("a file")
 }
 
 /// Has `center` show `plan` in the dialog that is open.

@@ -171,7 +171,11 @@ impl Planned {
                 .iter()
                 .any(|asked| asked == package || asked == name)
         };
+        let from_file = matches!(action, Action::Run(task)
+            if task.archive().is_some());
         let mut others: Vec<Part> = list(&plan, "packages")
+            // What the file has is what was asked for.
+            .filter(|one| !(from_file && text(one, "action") == "archive"))
             .map(|package| {
                 let mut name = text(package, "name");
                 let sub = text(package, "sub_package");
@@ -304,6 +308,26 @@ mod tests {
             scope: Scope::User,
             declare: true
         }
+    }
+
+    #[test]
+    fn a_file_is_not_among_what_comes_with_it() {
+        let plan = json!({"packages": [
+            {"name": "hello", "version": "1.2.0", "action": "archive"},
+            {"name": "gettext", "version": "0.26", "action": "download"}
+        ]});
+        let file = crate::testing::archive(&json!({}));
+        let action = file.action(Scope::User);
+        let read = Planned::read(&action, &printed(&plan)).expect("a plan");
+        let names: Vec<_> =
+            read.others.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["gettext"]);
+        let args = arguments(&action, &Choices::default()).expect("it has one");
+        let end = args.get(args.len() - 3..).expect("the end");
+        assert_eq!(
+            end,
+            ["/tmp/it's a \"file\".zpa", "--dry-run", "--plan-json"]
+        );
     }
 
     #[test]

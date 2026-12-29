@@ -17,6 +17,7 @@ use serde_json::Value;
 use zoi_core::progress::{self, Cancel, Event, Phase};
 use zoi_core::types::Scope;
 
+use crate::archive::Archive;
 use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
@@ -187,6 +188,15 @@ pub enum Dialog {
         bundle: Box<flatpak::bundle::Bundle>,
         /// Where to.
         to: flatpak::Installation
+    },
+    /// Installing the package that a file has in it.
+    Archive {
+        /// What Zoi says of it.
+        file: Box<Archive>,
+        /// The scope chosen.
+        scope: Scope,
+        /// Whether the person said they trust where it is from.
+        trusted: bool
     },
     /// Asking before something is taken away or back.
     Confirm {
@@ -1458,6 +1468,7 @@ impl SoftwareCenter {
                 scope: *scope,
                 declare: self.declares(source, *scope, false)
             },
+            Some(Dialog::Archive { file, scope, .. }) => file.action(*scope),
             Some(Dialog::Confirm {
                 action:
                     action @ (Action::Remove { .. } | Action::Several { .. }),
@@ -1737,6 +1748,15 @@ impl SoftwareCenter {
         let Some(review) = self.review.clone().filter(|r| !r.is_open()) else {
             return;
         };
+        if let Some(Dialog::Archive {
+            file,
+            scope,
+            trusted
+        }) = &self.dialog
+            && !Self::may_install_archive(file, *scope, *trusted, &review)
+        {
+            return;
+        }
         let choices = match &review.plan {
             Load::Ready(Some(plan)) => plan.decided(),
             _ => Choices::default()
@@ -2702,6 +2722,13 @@ impl SoftwareCenter {
             }
             Step::Refresh => self.check_again(cx),
             Step::Review => {
+                if let Action::Run(task) = &action
+                    && let Some(path) = task.archive()
+                {
+                    // It is looked at again, as it may be another by now.
+                    self.open_file(Link::File(path.to_path_buf()), cx);
+                    return;
+                }
                 if let Action::Snap(snap::Order::File { file, .. }) = action {
                     // It is read again, as it may be another by now.
                     self.open_file(Link::File(file.path), cx);

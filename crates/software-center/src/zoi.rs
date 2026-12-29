@@ -1454,7 +1454,9 @@ fn way(action: &Action, platform: Platform) -> Way {
                 Way::Signal
             }
         }
-        Action::Run(task) if task.replaces().is_some() => {
+        Action::Run(task)
+            if task.replaces().is_some() || task.archive().is_some() =>
+        {
             if system {
                 Way::Line
             } else {
@@ -1505,6 +1507,10 @@ pub fn commands(
         _ if choices.offline => false,
         Action::Update { sources, .. } => system || sources.is_empty(),
         Action::Install { .. } | Action::Several { removes: false, .. } => {
+            system && !system_synced
+        }
+        // For what it needs.
+        Action::Run(task) if task.archive().is_some() => {
             system && !system_synced
         }
         _ => false

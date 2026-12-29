@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <!-- A .zpa file is a tar archive packed with zstd, and nothing at its start
+       tells it from others. So it has no magic of its own: as a sub-class of
+       application/zstd, which its content is, its name decides. -->
+  <mime-type type="application/x-zpa">
+    <comment>Zoi package</comment>
+    <sub-class-of type="application/zstd"/>
+    <generic-icon name="package-x-generic"/>
+    <glob pattern="*.zpa"/>
+  </mime-type>
+</mime-info>

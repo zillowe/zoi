@@ -677,6 +677,14 @@ impl SoftwareCenter {
                     cx
                 )
             }
+            Dialog::Archive {
+                file,
+                scope,
+                trusted
+            } => {
+                let review = self.review.clone()?;
+                self.render_archive(&file, scope, trusted, &review, cx)
+            }
             Dialog::Bundle { bundle, to } => {
                 self.render_bundle(&bundle, &to, cx)
             }

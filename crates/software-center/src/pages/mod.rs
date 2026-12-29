@@ -1,5 +1,6 @@
 //! What the window shows: the sidebar, the search field, and a page.
 
+pub mod archive;
 pub mod browse;
 pub mod chores;
 pub mod details;

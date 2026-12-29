@@ -601,6 +601,69 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             review.plan = Load::Loading;
         }
     });
+    let had = |registry: &str, file_is: &str| {
+        serde_json::json!([{
+            "scope": "user", "registry": registry, "repo": "main",
+            "version": "1.1.0-1", "file_is": file_is
+        }])
+    };
+    for (name, tick, changes) in [
+        ("11f-file-unsigned", false, serde_json::json!({})),
+        (
+            "11g-file-unsigned-ticked",
+            true,
+            serde_json::json!({
+                "signature": {"state": "unproven", "reason": "unknown-key"},
+                "installed": had("local", "newer")
+            })
+        ),
+        (
+            "11h-file-signed",
+            false,
+            serde_json::json!({
+                "name": "okular", "version": "26.04.2-1",
+                "description": "Read and annotate PDF files, comics and \
+                                e-books",
+                "signature": {"state": "signed", "registry": "zoidberg"}
+            })
+        ),
+        (
+            "11i-file-taken",
+            false,
+            serde_json::json!({
+                "scopes": ["user"],
+                "signature": {"state": "signed", "registry": "zoidberg"},
+                "installed": had("zoidberg", "newer")
+            })
+        )
+    ] {
+        shots.shot(name, wide, move |c, _, cx| {
+            c.show_archive(testing::archive(&changes), cx);
+            let plan = testing::planned(false);
+            testing::plan(
+                c,
+                Planned {
+                    others: plan.others.into_iter().take(2).collect(),
+                    download: 1_200_000,
+                    disk: 11_500_000,
+                    ..Planned::default()
+                }
+            );
+            if let Some(Dialog::Archive { trusted, .. }) = &mut c.dialog {
+                *trusted = tick;
+            }
+        });
+    }
+    shots.shot("11j-file-refused", wide, |c, _, cx| {
+        c.show_over(
+            Dialog::Failure(Failure::new(
+                "This file cannot be installed",
+                "The signature of the file is wrong, so the file was changed \
+                 after it was signed, or the key is no longer valid"
+            )),
+            cx
+        );
+    });
     shots.shot("12-installing", wide, move |c, _, cx| {
         c.go(View::Details(inkscape()), cx);
         for action in [

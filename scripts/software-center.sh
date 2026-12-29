@@ -171,6 +171,7 @@ linux-*)
   fi
   install -Dm644 "$DATA/$ID.desktop" "$STAGE/share/applications/$ID.desktop"
   install -Dm644 "$DATA/$ID.metainfo.xml" "$STAGE/share/metainfo/$ID.metainfo.xml"
+  install -Dm644 "$DATA/$ID.mime.xml" "$STAGE/share/mime/packages/$ID.xml"
   install -Dm644 "$DATA/$ID.svg" "$STAGE/share/icons/hicolor/scalable/apps/$ID.svg"
   # Its update notifications. Not in the AppImage, which is not installed.
   UNITS="$STAGE/lib/systemd/user"

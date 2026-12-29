@@ -1,7 +1,7 @@
 //! What the window can be asked to open from outside: links to
 //! applications, and the files that name one (`.flatpakref`), have one in
 //! them (`.flatpak`), or name a remote (`.flatpakrepo`). Snaps have links and
-//! files (`.snap`) too.
+//! files (`.snap`) too, and Zoi's packages files (`.zpa`).
 //!
 //! Such a file can come from anywhere. It is read here and shown, and
 //! nothing in it is done before somebody agreed to it: given the file itself,
@@ -17,7 +17,7 @@ use super::index::ARCH;
 use super::repo::{self, Repo};
 use super::{Known, Offering, Ref};
 use crate::appstream::Component;
-use crate::snap;
+use crate::{archive, snap};
 
 /// What the program is given to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +75,26 @@ fn decoded(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The file that `text` is the path or the `file:` address of. An address on
+/// the web is none.
+fn file_in(text: &str) -> PathBuf {
+    if after(text, "https:")
+        .or_else(|| after(text, "http:"))
+        .is_some()
+    {
+        return PathBuf::new();
+    }
+    let Some(rest) = after(text, "file:") else {
+        return PathBuf::from(text);
+    };
+    // Between the slashes is the name of this computer, or nothing.
+    let path = rest
+        .strip_prefix("//")
+        .and_then(|rest| rest.find('/').and_then(|at| rest.get(at..)))
+        .unwrap_or(rest);
+    PathBuf::from(decoded(path))
+}
+
 /// Whether `path` ends in one of `endings`.
 fn ends_in(path: &Path, endings: &[&str]) -> bool {
     path.extension()
@@ -90,7 +110,11 @@ impl Link {
             let id = id.split(['/', '?', '#']).next().unwrap_or_default();
             return Self::App(decoded(id));
         }
-        // The others are to files that only Flatpak can use.
+        let file = file_in(text);
+        if archive::is_one(&file) || archive::is_source(&file) {
+            return Self::File(file);
+        }
+        // The others are to what only Linux has.
         if !super::SUPPORTED {
             return Self::Package(text.to_string());
         }
@@ -106,19 +130,11 @@ impl Link {
         {
             return Self::Address(text.to_string());
         }
-        if let Some(rest) = after(text, "file:") {
-            // Between the slashes is the name of this computer, or nothing.
-            let path = rest
-                .strip_prefix("//")
-                .and_then(|rest| rest.find('/').and_then(|at| rest.get(at..)))
-                .unwrap_or(rest);
-            return Self::File(PathBuf::from(decoded(path)));
-        }
-        let path = Path::new(text);
-        if ends_in(path, &["flatpakref", "flatpakrepo", "flatpak"])
-            || snap::file::is_one(path)
+        if after(text, "file:").is_some()
+            || ends_in(&file, &["flatpakref", "flatpakrepo", "flatpak"])
+            || snap::file::is_one(&file)
         {
-            return Self::File(path.to_path_buf());
+            return Self::File(file);
         }
         Self::Package(text.to_string())
     }
@@ -336,6 +352,15 @@ mod tests {
             ("https://a.example/b", address("https://a.example/b")),
             ("/tmp/a b.flatpakref", file("/tmp/a b.flatpakref")),
             ("a.FlatpakRepo", file("a.FlatpakRepo")),
+            ("/tmp/it's a \"b\" #1.zpa", file("/tmp/it's a \"b\" #1.zpa")),
+            ("-b.zpa", file("-b.zpa")),
+            ("/tmp/100%25.zpa", file("/tmp/100%25.zpa")),
+            ("file:///tmp/%2Da%20%C3%A4%23.zpa", file("/tmp/-a ä#.zpa")),
+            ("hello.pkg.lua", file("hello.pkg.lua")),
+            (
+                "https://a.example/b.zpa",
+                address("https://a.example/b.zpa")
+            ),
             (
                 "file:///tmp/a%20b%C3%A4.flatpakref",
                 file("/tmp/a bä.flatpakref")

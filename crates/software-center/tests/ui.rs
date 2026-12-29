@@ -2417,3 +2417,98 @@ fn a_page_names_the_apps_of_a_package(cx: &mut TestAppContext) {
         }
     });
 }
+
+/// Whether `id` is drawn.
+fn is_drawn(
+    opened: &Opened,
+    cx: &mut TestAppContext,
+    id: &'static str
+) -> bool {
+    opened.window(cx, |window, _| window.try_find(id).is_some())
+}
+
+/// Asks about the made-up file with `changes`.
+fn ask_about_file(
+    opened: &Opened,
+    cx: &mut TestAppContext,
+    changes: &serde_json::Value
+) {
+    let file = testing::archive(changes);
+    opened.update(cx, |c, _, cx| c.show_archive(file, cx));
+}
+
+#[gpui_kit::test]
+fn a_file_nobody_signed_takes_a_tick(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    ask_about_file(&opened, cx, &json!({}));
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+
+    opened.click(cx, "archive-trust");
+    opened.click(cx, tab("scope", "1"));
+    opened.click(cx, "confirm");
+    let file = testing::archive(&json!({}));
+    assert_eq!(opened.actions(cx), [file.action(Scope::System)]);
+
+    // Another file is there by now: it is looked at again.
+    let changed = "the file /tmp/a.zpa is not the one that was looked at";
+    opened.update(cx, |c, _, cx| c.finish(Err(anyhow!(changed)), cx));
+    assert!(is_drawn(&opened, cx, "step-review"));
+    assert!(!is_drawn(&opened, cx, "step-check"));
+}
+
+#[gpui_kit::test]
+fn a_signed_file_takes_no_tick(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let signed = json!({
+        "signature": {"state": "signed", "registry": "zoidberg"}
+    });
+    ask_about_file(&opened, cx, &signed);
+    assert!(!is_drawn(&opened, cx, "archive-trust"));
+    // Without a plan there is nothing to agree to.
+    opened.update(cx, |c, _, _| {
+        if let Some(review) = &mut c.review {
+            review.plan = Load::Failed("It needs what nobody has".to_string());
+        }
+    });
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.update(cx, |c, _, _| {
+        testing::plan(c, testing::planned(false));
+    });
+    opened.click(cx, "confirm");
+    let file = testing::archive(&signed);
+    assert_eq!(opened.actions(cx), [file.action(Scope::User)]);
+}
+
+#[gpui_kit::test]
+fn a_file_does_not_take_the_place_of_a_source(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let taken = json!({
+        "scopes": ["user"],
+        "installed": [{
+            "scope": "user", "registry": "zoidberg", "repo": "main",
+            "version": "1.1.0-1", "file_is": "newer"
+        }]
+    });
+    ask_about_file(&opened, cx, &taken);
+    opened.click(cx, "archive-trust");
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+}
+
+#[gpui_kit::test]
+fn the_source_of_a_package_is_not_opened(cx: &mut TestAppContext) {
+    use zoi_software_center::flatpak::links::Link;
+
+    let opened = open(cx);
+    for name in ["/tmp/hello.zsa", "/tmp/hello.pkg.lua"] {
+        opened.update(cx, |c, _, cx| c.open_link(Link::read(name), cx));
+        assert!(
+            opened.read(cx, |c| matches!(&c.dialog,
+                Some(Dialog::Failure(f)) if f.title.contains("not a package"))),
+            "{name}"
+        );
+        opened.click(cx, "close");
+    }
+}

@@ -1,7 +1,7 @@
 //! What the Software Center shows: software, updates and past changes, and
 //! what can be done with them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
@@ -721,6 +721,14 @@ impl Task {
 }
 
 impl Task {
+    /// The file it installs a package from, if that is what it does.
+    #[must_use]
+    pub fn archive(&self) -> Option<&Path> {
+        let is_one = self.args.first().is_some_and(|arg| arg == "install")
+            && self.args.iter().any(|arg| arg == "--sha256");
+        self.args.last().filter(|_| is_one).map(Path::new)
+    }
+
     /// The package it puts another build of in place, if that is what it
     /// does: it changes nothing but packages, as an update does.
     #[must_use]
