@@ -4445,11 +4445,12 @@ mod tests {
         assert_eq!(
             found,
             [
+                ("6.13.0".to_string(), boot.join("vmlinuz-linux")),
+                // Its own is what it starts with.
                 (
                     "6.12.1".to_string(),
                     boot.join("zoi-retained/6.12.1/vmlinuz")
-                ),
-                ("6.13.0".to_string(), boot.join("vmlinuz-linux"))
+                )
             ]
         );
     }
