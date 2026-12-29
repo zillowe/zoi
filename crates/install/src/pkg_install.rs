@@ -1269,12 +1269,9 @@ fn run_unpacked(
             } else {
                 Some(sub.as_str())
             };
-            if let Ok(Some(manifest)) = local::is_package_installed(
-                &metadata.name,
-                Some(&metadata.repo),
-                sub_opt,
-                scope
-            ) {
+            for manifest in
+                own_builds(&metadata, sub_opt, registry_handle, scope)
+            {
                 owned_files.extend(manifest.installed_files);
             }
             for old in other_layout(&metadata, sub_opt, registry_handle) {
@@ -2317,12 +2314,7 @@ fn extract_pooled_zpa(
         } else {
             Some(sub.as_str())
         };
-        if let Ok(Some(manifest)) = local::is_package_installed(
-            &metadata.name,
-            Some(&metadata.repo),
-            sub_opt,
-            scope
-        ) {
+        for manifest in own_builds(metadata, sub_opt, registry_handle, scope) {
             owned_files.extend(manifest.installed_files.iter().cloned());
             before.push(manifest);
         }
@@ -3125,6 +3117,24 @@ pub(crate) fn replaced_among<'a>(
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// The installed builds of `metadata`'s own package (its sub-package `sub`) in
+/// `scope`, which this one replaces, also those from another registry.
+fn own_builds(
+    metadata: &types::Package,
+    sub: Option<&str>,
+    registry_handle: &str,
+    scope: types::Scope
+) -> Vec<types::InstallManifest> {
+    local::installed_from_any_registry(
+        &metadata.name,
+        &metadata.repo,
+        sub,
+        scope,
+        registry_handle
+    )
+    .unwrap_or_default()
 }
 
 /// The builds of `metadata`'s own package that sub-package `sub` takes files

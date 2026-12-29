@@ -758,7 +758,8 @@ pub fn record_host_provided(
     })
 }
 
-/// Removes a package from the lockfile record.
+/// Removes a package from the lockfile record, unless that is of a build from
+/// another registry, which took its place.
 ///
 /// # Errors
 ///
@@ -771,8 +772,14 @@ pub fn remove_package_from_record(
         &manifest.name,
         manifest.sub_package.as_deref()
     );
+    let handle = manifest.registry_handle.clone();
     change_lockfile(manifest.scope, move |lockfile| {
-        Ok(lockfile.installed_packages.remove(&key).is_some())
+        let is_other =
+            lockfile.installed_packages.get(&key).is_some_and(|detail| {
+                !detail.registry.is_empty()
+                    && !detail.registry.eq_ignore_ascii_case(&handle)
+            });
+        Ok(!is_other && lockfile.installed_packages.remove(&key).is_some())
     })
 }
 

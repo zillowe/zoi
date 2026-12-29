@@ -835,6 +835,49 @@ pub fn find_installed_manifests_matching(
         .collect())
 }
 
+/// Whether `a` and `b` are the same (sub-)package from two registries, in one
+/// scope. Both have the same files, so only one of them can be installed.
+#[must_use]
+pub fn is_from_another_registry(
+    a: &InstallManifest,
+    b: &InstallManifest
+) -> bool {
+    a.scope == b.scope
+        && a.sub_package == b.sub_package
+        && a.name.eq_ignore_ascii_case(&b.name)
+        && a.repo.eq_ignore_ascii_case(&b.repo)
+        && !a.registry_handle.eq_ignore_ascii_case(&b.registry_handle)
+}
+
+/// The installed builds of the package `name` of `repo` (or its sub-package)
+/// in `scope`, whatever registry they are from: more than one only where a
+/// Zoi before 1.44 installed one from another registry over it. The one from
+/// `registry_handle` comes first.
+///
+/// # Errors
+///
+/// Returns an error if installed manifests cannot be retrieved.
+pub fn installed_from_any_registry(
+    name: &str,
+    repo: &str,
+    sub_package: Option<&str>,
+    scope: Scope,
+    registry_handle: &str
+) -> Result<Vec<InstallManifest>> {
+    let request = PackageRequest {
+        handle: None,
+        repo: Some(repo.to_string()),
+        name: name.to_string(),
+        sub_package: sub_package.map(ToString::to_string),
+        version_spec: None
+    };
+    let mut found = find_installed_manifests_matching(&request, scope)?;
+    found.sort_by_key(|m| {
+        !m.registry_handle.eq_ignore_ascii_case(registry_handle)
+    });
+    Ok(found)
+}
+
 /// The installed packages that meet a dependency on `request`: those it names
 /// (see [`find_installed_manifests_matching`]) or, when it names a sub-package
 /// that is not installed, the package installed in one piece, from before it

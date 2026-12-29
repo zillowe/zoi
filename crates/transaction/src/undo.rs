@@ -183,10 +183,25 @@ pub(crate) fn plan<'a>(
             .find(|build| uninstall::plan::same_package(build, old))
             .map(|build| (*build).clone())
             .or_else(|| uninstall::installed_build(old));
-        // A removal that was interrupted can have left some of the package.
+        // The build that took its place, when that is from another registry:
+        // it has a record of its own, which goes after `old` is back.
+        let other = match operation {
+            types::TransactionOperation::Upgrade { new_manifest, .. }
+                if local::is_from_another_registry(new_manifest, old) =>
+            {
+                Some(new_manifest)
+            }
+            _ => None
+        };
+        // A removal that was interrupted can have left some of the package,
+        // and so has the other build.
         let removed =
             matches!(operation, types::TransactionOperation::Uninstall { .. });
-        let damaged = removed && !is_intact(old);
+        let damaged = (removed || other.is_some())
+            && !put_back
+                .iter()
+                .any(|b| uninstall::plan::same_package(b, old))
+            && !is_intact(old);
         match restore(old, current, damaged, &restored, &mut found) {
             Ok(mut step) => {
                 if matches!(step, Step::Keep { .. }) {
@@ -195,6 +210,7 @@ pub(crate) fn plan<'a>(
                 step.set_pieces(pieces);
                 put_back.push(old);
                 steps.push(step);
+                steps.extend(other.map(|other| Step::Remove(other)));
             }
             Err(e) => {
                 // Once for a package that was split into several.
@@ -826,9 +842,9 @@ impl Step<'_> {
     }
 }
 
-/// Gives the packages that `manifest` replaced, and that are back, the changed
-/// configuration files it has of them in the store. Files outside it are the
-/// same ones for both.
+/// Gives the packages that `manifest` replaced, or the same one from another
+/// registry, and that are back, the changed configuration files it has of them
+/// in the store. Files outside it are the same ones for both.
 ///
 /// Without the right to write a system package's store, the removal saves
 /// them as `.zoisave`.
@@ -838,15 +854,17 @@ impl Step<'_> {
 /// Returns an error if the installed packages cannot be read, or a file
 /// cannot be written.
 fn hand_back_configs(manifest: &types::InstallManifest) -> Result<()> {
-    let nothing = manifest.replaces.as_ref().is_none_or(Vec::is_empty)
-        || !uninstall::installed_build(manifest)
-            .is_some_and(|build| uninstall::same_build(&build, manifest));
-    if nothing || zoi_core::utils::system_scope_needs_escalation(manifest.scope)
+    let is_there = uninstall::installed_build(manifest)
+        .is_some_and(|build| uninstall::same_build(&build, manifest));
+    if !is_there
+        || zoi_core::utils::system_scope_needs_escalation(manifest.scope)
     {
         return Ok(());
     }
     for old in local::get_installed_manifests_in_scope(manifest.scope)? {
-        if zoi_resolver::moved::is_replaced_by(&old, manifest) {
+        if local::is_from_another_registry(&old, manifest)
+            || zoi_resolver::moved::is_replaced_by(&old, manifest)
+        {
             zoi_install::pkg_install::hand_back_store_configs(manifest, &old)?;
         }
     }

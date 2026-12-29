@@ -533,6 +533,16 @@ fn dependents() -> Vec<String> {
     zoi_resolver::local::get_dependents(&dir).expect("dependents")
 }
 
+/// A copy of the archive of `abc` at `version`, as somebody downloaded it.
+fn downloaded(registry: &Registry, version: &str) -> String {
+    let archive = registry.archive("abc", version);
+    let file = registry
+        .path()
+        .with_file_name(archive.file_name().expect("name"));
+    std::fs::copy(archive, &file).expect("copy");
+    file.to_string_lossy().into_owned()
+}
+
 #[test]
 fn asking_for_an_older_version_replaces_the_installed_one() {
     let registry = with_files_and_a_dependent();
@@ -555,4 +565,52 @@ fn asking_for_an_older_version_replaces_the_installed_one() {
     assert_eq!(records(), only("idx", "1.20"));
     assert_eq!(text_of(TOOL).as_deref(), Some("1.20"));
     assert_eq!(text_of(EXTRA), None);
+}
+
+/// The kernel of a file installed over that of the registry left two records.
+#[test]
+fn a_build_from_a_file_takes_the_place_of_the_registry_s() {
+    let registry = with_files_and_a_dependent();
+    install(&["dep"]).expect("install");
+    let needing = dependents();
+    assert_eq!(needing.len(), 1);
+
+    let file = downloaded(&registry, "1.19");
+    install(&[&file]).expect("downgrade");
+    assert_eq!(records(), only("local", "1.19"));
+    assert_eq!(text_of(TOOL).as_deref(), Some("1.19"));
+    assert_eq!(text_of(EXTRA).as_deref(), Some("1.19"));
+    assert_eq!(dependents(), needing);
+
+    zoi::cmd::transaction::undo(None, false, true).expect("undo");
+    assert_eq!(records(), only("idx", "1.20"));
+    assert_eq!(text_of(TOOL).as_deref(), Some("1.20"));
+    assert_eq!(text_of(EXTRA), None);
+    assert_eq!(dependents(), needing);
+
+    // And back to the registry's without an undo.
+    install(&[&file]).expect("downgrade");
+    install(&["abc@1.20"]).expect("upgrade");
+    assert_eq!(records(), only("idx", "1.20"));
+    assert_eq!(text_of(TOOL).as_deref(), Some("1.20"));
+    assert_eq!(text_of(EXTRA), None);
+    assert_eq!(dependents(), needing);
+}
+
+#[test]
+fn two_records_an_earlier_zoi_left_become_one() {
+    let _registry = with_files_and_a_dependent();
+    install(&["dep"]).expect("install");
+    let leave_two = || {
+        let mut other = installed("abc").expect("abc");
+        other.registry_handle = "local".into();
+        other.version = "1.18".into();
+        zoi_resolver::local::write_manifest(&other).expect("a second record");
+        assert_eq!(records().len(), 2);
+    };
+    leave_two();
+    install(&["abc"]).expect("install");
+    assert_eq!(records(), only("idx", "1.20"));
+    assert_eq!(text_of(TOOL).as_deref(), Some("1.20"));
+    assert_eq!(dependents().len(), 1);
 }

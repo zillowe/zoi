@@ -692,8 +692,9 @@ pub fn hand_over_as_root(work: &HandOver) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error, changing nothing, if one of them is not in the store at
-/// that build, or the new ones are of another scope or registry or not
-/// installed; or if the store cannot be read or written.
+/// that build, or the new ones are of another scope, another package of
+/// another registry or not installed; or if the store cannot be read or
+/// written.
 pub fn hand_over_in_store(work: &HandOver) -> Result<()> {
     let from = stored_build(&work.from)?;
     let mut to = Vec::new();
@@ -701,9 +702,10 @@ pub fn hand_over_in_store(work: &HandOver) -> Result<()> {
         let installed = crate::pkg::uninstall::installed_build(new)
             .filter(|build| {
                 build.scope == from.scope
-                    && build
+                    && (build
                         .registry_handle
                         .eq_ignore_ascii_case(&from.registry_handle)
+                        || local::is_from_another_registry(build, &from))
                     && crate::pkg::uninstall::same_build(build, new)
             })
             .ok_or_else(|| {
@@ -731,6 +733,76 @@ pub fn hand_over_in_store(work: &HandOver) -> Result<()> {
         }
         if takes_reason {
             local::update_manifest_reason(&new, from.reason.clone())?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the builds from other registries of the packages that
+/// `transaction` installed, whose files those have now: their dependents and
+/// configuration go to the new ones first. Else both would count as installed.
+///
+/// # Errors
+///
+/// Returns an error if one cannot be removed or the log cannot be written:
+/// the transaction is for the caller to undo.
+pub(crate) fn remove_from_other_registries(
+    transaction: &Mutex<types::Transaction>,
+    yes: bool
+) -> Result<()> {
+    let lock = || {
+        transaction
+            .lock()
+            .map_err(|e| anyhow!("mutex poisoned: {e}"))
+    };
+    let changed: Vec<_> = lock()?
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            types::TransactionOperation::Install { manifest } => {
+                Some((manifest.clone(), None))
+            }
+            types::TransactionOperation::Upgrade {
+                old_manifest,
+                new_manifest
+            } => Some((new_manifest.clone(), Some(old_manifest.clone()))),
+            types::TransactionOperation::Uninstall { .. } => None
+        })
+        .collect();
+    for (new, replaced) in changed {
+        let builds = local::installed_from_any_registry(
+            &new.name,
+            &new.repo,
+            new.sub_package.as_deref(),
+            new.scope,
+            &new.registry_handle
+        )?;
+        for old in builds
+            .iter()
+            .filter(|old| local::is_from_another_registry(old, &new))
+        {
+            let pending = transaction::removal_pending(old)?;
+            transaction::record_pending(&mut *lock()?, pending.clone())?;
+            hand_over(
+                old,
+                vec![((*new).clone(), false)],
+                &types::Package::default()
+            )?;
+            hand_over_configuration(old, vec![(*new).clone()])?;
+            crate::pkg::uninstall::remove_replaced(old, yes, true)?;
+            // The removal took what a kernel had of its modules.
+            crate::cmd::post_transaction::restore_replaced_kernel(old);
+            if replaced.as_ref().is_some_and(|r| same_package(r, old)) {
+                // Undoing the upgrade brings it back.
+                transaction::clear_pending(&mut *lock()?, &pending)?;
+            } else {
+                transaction::record_operation(
+                    &mut *lock()?,
+                    types::TransactionOperation::Uninstall {
+                        manifest: Box::new(old.clone())
+                    }
+                )?;
+            }
         }
     }
     Ok(())
@@ -3118,6 +3190,7 @@ fn perform_transaction(
         verbose
     )
     .and_then(|upgrades| {
+        remove_from_other_registries(&transaction, yes)?;
         remove_unneeded(unneeded, &transaction, yes).map(|()| upgrades)
     });
     drop(records);
@@ -5311,6 +5384,7 @@ fn apply_upgrades(
         })
         .collect::<Result<Vec<_>>>()
         .and_then(|upgraded| {
+            remove_from_other_registries(&transaction, yes)?;
             remove_unneeded(&unneeded, &transaction, yes).map(|()| upgraded)
         });
     drop(records);

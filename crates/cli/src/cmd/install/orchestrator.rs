@@ -291,12 +291,14 @@ fn install_with_upgrade_hooks(
 ) -> Result<types::InstallManifest> {
     let pkg = &node.pkg;
     let installed = || {
-        local::is_package_installed(
+        local::installed_from_any_registry(
             &pkg.name,
-            Some(&pkg.repo),
+            &pkg.repo,
             node.sub_package.as_deref(),
-            pkg.scope
+            pkg.scope,
+            &node.registry_handle
         )
+        .map(|builds| builds.into_iter().next())
     };
     // Not knowing whether it was installed must stop the install: rolling
     // it back would remove a package that was there before.
@@ -346,7 +348,10 @@ fn install_with_upgrade_hooks(
             return Err(e);
         }
     };
-    if let Some(old) = &previous {
+    // One from another registry is removed first, once every package is there.
+    if let Some(old) = &previous
+        && !local::is_from_another_registry(old, &manifest)
+    {
         crate::cmd::post_transaction::restore_replaced_kernel(old);
     }
     record(finished_operation(previous, manifest.clone()))?;
@@ -2153,14 +2158,27 @@ impl<'a> Orchestrator<'a> {
                 // upgraded (or downgraded).
                 let is_local = node.registry_handle == "local";
                 // So does asking for another version than the installed one.
+                // An earlier Zoi can have left builds from two registries:
+                // the one asked for now stays.
                 let is_asked_for = is_direct
                     && !is_project_install
                     && !options.deps_only
-                    && asks_for_another(&installed, node, &sources_to_process);
+                    && ((!already_at_target
+                        && asks_for_another(
+                            &installed,
+                            node,
+                            &sources_to_process
+                        ))
+                        || installed.first().is_some_and(|first| {
+                            installed.iter().any(|m| {
+                                local::is_from_another_registry(m, first)
+                            })
+                        }));
                 // A frozen install brings the project to the locked builds,
                 // so another build does not count as installed.
-                if (options.frozen || (is_direct && is_local) || is_asked_for)
-                    && !already_at_target
+                if ((options.frozen || (is_direct && is_local))
+                    && !already_at_target)
+                    || is_asked_for
                 {
                     if !options.plan_json {
                         let current = installed
@@ -2283,10 +2301,23 @@ impl<'a> Orchestrator<'a> {
                             "zoi install --force <file>".italic()
                         );
                     } else if !(options.deps_only && is_direct) {
+                        // No registry updates a build from a file.
+                        let from_file = installed
+                            .first()
+                            .is_some_and(|m| m.registry_handle == "local");
+                        let command = if from_file {
+                            format!(
+                                "zoi install {}@{}",
+                                node.pkg.name, node.version
+                            )
+                        } else {
+                            update_command(node, target_scope)
+                        };
                         println!(
-                            "   {} To update it, run: {}",
+                            "   {} To {} it, run: {}",
                             "Hint:".bold().blue(),
-                            update_command(node, target_scope).italic()
+                            if from_file { "replace" } else { "update" },
+                            command.italic()
                         );
                     }
                 }
@@ -3255,6 +3286,15 @@ impl<'a> Orchestrator<'a> {
                 Some(e) => e.context(message),
                 None => anyhow!(message)
             });
+        }
+
+        // A build from another registry has given its files to the new one.
+        if let Err(e) =
+            crate::cmd::update::remove_from_other_registries(&transaction, yes)
+        {
+            println!("\n{} Rolling back changes...", "::".bold().yellow());
+            crate::cmd::post_transaction::rollback(&transaction_id)?;
+            return Err(e.context("Installation failed"));
         }
 
         first.keep();

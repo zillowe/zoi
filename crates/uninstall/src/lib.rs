@@ -204,7 +204,7 @@ pub fn rollback_install(
 }
 
 /// Whether a package that `manifest` replaces, or one that replaces it, is
-/// installed in its scope.
+/// installed in its scope: another one, or the same from another registry.
 ///
 /// # Errors
 ///
@@ -215,9 +215,10 @@ fn has_counterpart(manifest: &types::InstallManifest) -> anyhow::Result<bool> {
     Ok(local::get_installed_manifests_in_scope(manifest.scope)?
         .iter()
         .any(|other| {
-            !plan::same_package(other, manifest)
-                && (is_replaced_by(other, manifest)
-                    || is_replaced_by(manifest, other))
+            local::is_from_another_registry(other, manifest)
+                || (!plan::same_package(other, manifest)
+                    && (is_replaced_by(other, manifest)
+                        || is_replaced_by(manifest, other)))
         }))
 }
 

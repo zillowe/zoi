@@ -173,6 +173,9 @@ versions of others that it needs (since Zoi 1.44.0). *zoi show --versions*
 lists them. If not everything fits, nothing is installed. It replaces an
 installed version that is not the one asked for.
 +
+A package from another registry, or from a file, takes the place of the one
+installed in that scope (since Zoi 1.44.0).
++
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with
   `owner/repo:name`; URL sources use a `#name` fragment.
