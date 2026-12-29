@@ -10773,11 +10773,12 @@ dependencies = [
 
 [[package]]
 name = "zbsdiff"
-version = "1.6.7"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13293e539855bd18265333cad7d12b55a85c81ec0f872e2f7d735ac6679a037f"
+checksum = "23aee2618f7ecab329b2fd9fbb835547f8d448f230395893df8846f2e515a37a"
 dependencies = [
  "bzip2",
+ "liblzma",
  "rayon",
  "serde_json",
  "suffix_array",
