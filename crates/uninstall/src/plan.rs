@@ -117,6 +117,35 @@ impl Installed {
     ///
     /// Returns an error if a package's store directory cannot be read.
     pub fn new(manifests: Vec<InstallManifest>) -> anyhow::Result<Self> {
+        Self::with_new_builds(manifests, 0)
+    }
+
+    /// As [`Installed::new`] for the state after an update: `rest` stays as
+    /// it is installed, and `new` are the packages the update puts in place,
+    /// with the dependencies their new builds have. An updated one keeps the
+    /// version of its old build, whose recipe is in the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a package's store directory cannot be read.
+    pub fn after_update(
+        rest: Vec<InstallManifest>,
+        new: Vec<InstallManifest>
+    ) -> anyhow::Result<Self> {
+        let count = new.len();
+        Self::with_new_builds(new.into_iter().chain(rest).collect(), count)
+    }
+
+    /// Reads who needs whom among `manifests`. The links in the store of the
+    /// first `new` of them are from their old builds and do not count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a package's store directory cannot be read.
+    fn with_new_builds(
+        manifests: Vec<InstallManifest>,
+        new: usize
+    ) -> anyhow::Result<Self> {
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, manifest) in manifests.iter().enumerate() {
             by_name
@@ -193,6 +222,7 @@ impl Installed {
                 };
                 for dependent in named(&request, manifest) {
                     if dependent != package
+                        && dependent >= new
                         && (request.sub_package.is_none()
                             || sub_of(dependent)
                                 == request.sub_package.as_ref())
@@ -294,6 +324,47 @@ impl Installed {
         removing: &[InstallManifest]
     ) -> Vec<InstallManifest> {
         let removing = self.positions(removing);
+        let reached = self.brought_by(&removing);
+        self.unneeded_among(reached, &removing)
+    }
+
+    /// The packages that were installed as dependencies and that nothing
+    /// needs any more once `updated` are replaced by their new builds, which
+    /// makes `after` of these packages (see [`Installed::after_update`]):
+    /// what [`Installed::unneeded_without`] is for a removal. An updated
+    /// package that nothing needs any more can be among them.
+    #[must_use]
+    pub fn unneeded_after(
+        &self,
+        updated: &[InstallManifest],
+        after: &Self
+    ) -> Vec<InstallManifest> {
+        let updated = self.positions(updated);
+        let mut reached = self.brought_by(&updated);
+        // Those of the updated packages that another one of them brought.
+        let brought: Vec<usize> = updated
+            .iter()
+            .copied()
+            .filter(|&package| {
+                let needed_by = self.dependents.get(package);
+                self.is_dependency(package)
+                    && needed_by.is_some_and(|needed_by| {
+                        needed_by.iter().any(|dependent| {
+                            updated.contains(dependent)
+                                || reached.contains(dependent)
+                        })
+                    })
+            })
+            .collect();
+        reached.extend(brought);
+        let reached = after.positions(&self.at(&reached));
+        let unneeded = after.unneeded_among(reached, &BTreeSet::new());
+        self.at(&self.positions(&unneeded))
+    }
+
+    /// The packages that were installed as dependencies of `removing`, as
+    /// their dependencies, and so on.
+    fn brought_by(&self, removing: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut reached = BTreeSet::new();
         let mut queue: Vec<usize> = removing.iter().copied().collect();
         while let Some(dependent) = queue.pop() {
@@ -307,7 +378,7 @@ impl Installed {
                 }
             }
         }
-        self.unneeded_among(reached, &removing)
+        reached
     }
 
     /// Every package that was installed as a dependency and that no package

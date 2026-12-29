@@ -2372,10 +2372,10 @@ pub struct Config {
     /// `zoi_core::autodeps`). `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_auto_deps: bool,
-    /// Whether `zoi uninstall` also removes the packages installed as
-    /// dependencies that nothing installed needs any more (dnf's
+    /// Whether `zoi uninstall` and `zoi update` also remove the packages
+    /// installed as dependencies that nothing installed needs any more (dnf's
     /// `clean_requirements_on_remove`). On by default; `--keep-deps` keeps
-    /// them for one uninstall, and `zoi autoremove` removes them later.
+    /// them this time, and `zoi autoremove` removes them later.
     #[serde(default = "default_clean_requirements_on_remove")]
     pub clean_requirements_on_remove: bool,
     /// The list of directories where packages are stored.

@@ -226,6 +226,44 @@ impl Fixture {
         local::persist_package_source(&manifest, &source).expect("persist");
         manifest
     }
+
+    /// Records `name` as installed at 1.0.0 for the user, who asked for it if
+    /// `is_direct`, and links it to `deps`, which it needs. The registry has
+    /// that version, with its archive.
+    fn installed_needing(
+        &self,
+        name: &str,
+        is_direct: bool,
+        deps: &[&str]
+    ) -> types::InstallManifest {
+        let sources: Vec<String> =
+            deps.iter().map(|dep| format!("zoi:@core/{dep}")).collect();
+        let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+        self.publish(name, "1.0.0", "", &sources);
+        let archive = Self::cache_archive(name, "1.0.0");
+        Self::publish_hash(name, &checksum(&archive));
+        let mut manifest = self.installed(name, "1.0.0", Scope::User);
+        if !is_direct {
+            manifest.reason = types::InstallReason::Dependency {
+                parent: format!("#{REGISTRY}@core/some-parent@1.0.0")
+            };
+        }
+        for dep in deps {
+            manifest
+                .installed_dependencies
+                .push(format!("zoi:#{REGISTRY}@core/{dep}@1.0.0"));
+            let dir =
+                local::get_package_dir(Scope::User, REGISTRY, "core", dep)
+                    .expect("package directory");
+            local::add_dependent(
+                &dir,
+                &local::installed_manifest_source(&manifest)
+            )
+            .expect("link");
+        }
+        local::write_manifest(&manifest).expect("write manifest");
+        manifest
+    }
 }
 
 /// The recipe of `name` at `version`, with the metadata fields `fields` and
@@ -2221,4 +2259,239 @@ fn an_install_on_a_terminal_leaves_whole_lines() {
     assert!(!all.contains("Removing"), "{all}");
     assert!(!all.contains("Uninstalling"), "{all}");
     assert!(rows.iter().any(|row| row == "the last line"), "{all}");
+}
+
+/// Which of `names` are installed for the user.
+fn still_there<'a>(names: &[&'a str]) -> Vec<&'a str> {
+    names
+        .iter()
+        .copied()
+        .filter(|name| version_of(name).is_some())
+        .collect()
+}
+
+/// `app`, whose update no longer needs `lib`, which needs `base`.
+fn app_that_drops_lib() -> Fixture {
+    let fixture = Fixture::new(true);
+    fixture.installed_needing("base", false, &[]);
+    fixture.installed_needing("lib", false, &["base"]);
+    fixture.installed_needing("app", true, &["lib"]);
+    fixture.publish_update("app");
+    fixture
+}
+
+/// What an update no longer needs goes with what only that needed. What
+/// another package needs, the user asked for, or nothing needed before the
+/// update stays, as with `zoi uninstall`.
+#[test]
+fn an_update_removes_the_dependencies_it_leaves() {
+    let fixture = Fixture::new(true);
+    let names = ["base", "lib", "shared", "mine", "orphan", "other", "app"];
+    fixture.installed_needing("base", false, &[]);
+    fixture.installed_needing("lib", false, &["base"]);
+    fixture.installed_needing("shared", false, &[]);
+    fixture.installed_needing("mine", true, &[]);
+    fixture.installed_needing("orphan", false, &[]);
+    fixture.installed_needing("other", true, &["shared"]);
+    fixture.installed_needing("app", true, &["lib", "shared", "mine"]);
+    fixture.publish_update("app");
+
+    let plan = cmd::update::plan_all(None, true, false).expect("a plan");
+    let removed: Vec<&str> = plan
+        .get("removed")
+        .and_then(serde_json::Value::as_array)
+        .expect("a list")
+        .iter()
+        .filter_map(|package| package.get("name")?.as_str())
+        .collect();
+    assert_eq!(removed, ["lib", "base"], "{plan}");
+    assert_eq!(still_there(&names), names, "a plan changes nothing");
+
+    update_all().expect("update");
+
+    assert_eq!(version_of("app").as_deref(), Some("2.0.0"));
+    assert_eq!(
+        still_there(&names),
+        ["shared", "mine", "orphan", "other", "app"]
+    );
+}
+
+#[test]
+fn a_named_update_removes_the_dependencies_it_leaves() {
+    let _fixture = app_that_drops_lib();
+
+    update_one("app").expect("update");
+
+    assert_eq!(version_of("app").as_deref(), Some("2.0.0"));
+    assert_eq!(still_there(&["base", "lib", "app"]), ["app"]);
+}
+
+/// A dependency moves from one updated package to another one, or to a new
+/// package that comes with the update.
+#[test]
+fn a_dependency_another_update_needs_now_stays() {
+    let fixture = Fixture::new(true);
+    fixture.installed_needing("lib", false, &[]);
+    fixture.installed_needing("base", false, &[]);
+    fixture.installed_needing("app", true, &["lib", "base"]);
+    fixture.installed_needing("other", true, &[]);
+    fixture.publish_update("app");
+    fixture.publish_with_deps("new", &["zoi:@core/base"]);
+    fixture.publish_with_deps("other", &["zoi:@core/lib", "zoi:@core/new"]);
+
+    update_all().expect("update");
+
+    let names = ["lib", "base", "app", "other", "new"];
+    assert_eq!(still_there(&names), names);
+    assert_eq!(version_of("other").as_deref(), Some("2.0.0"));
+}
+
+/// There is no point in updating what is removed: its new build is not even
+/// needed.
+#[test]
+fn a_dependency_that_goes_is_not_updated_first() {
+    let fixture = app_that_drops_lib();
+    fixture.publish("lib", "2.0.0", "", &["zoi:@core/base"]);
+
+    update_all().expect("the archive of lib 2.0.0 is not there");
+
+    assert_eq!(still_there(&["base", "lib", "app"]), ["app"]);
+}
+
+/// `--keep-deps` and the `clean_requirements_on_remove` setting keep them,
+/// as for `zoi uninstall`.
+#[test]
+fn an_update_can_keep_the_dependencies_it_leaves() {
+    let names = ["base", "lib", "app"];
+    {
+        let _fixture = app_that_drops_lib();
+        cmd::update::set_keep_deps(true);
+        let result = update_all();
+        cmd::update::set_keep_deps(false);
+        result.expect("update");
+        assert_eq!(version_of("app").as_deref(), Some("2.0.0"));
+        assert_eq!(still_there(&names), names);
+    }
+    let _fixture = app_that_drops_lib();
+    let mut config = config::read_user_config().expect("config");
+    config.clean_requirements_on_remove = false;
+    config::write_user_config(&config).expect("config");
+    update_all().expect("update");
+    assert_eq!(version_of("app").as_deref(), Some("2.0.0"));
+    assert_eq!(still_there(&names), names);
+}
+
+/// The removals belong to the update: one undo brings everything back.
+#[test]
+fn undoing_an_update_brings_back_what_it_removed() {
+    let _fixture = app_that_drops_lib();
+    update_all().expect("update");
+    assert_eq!(still_there(&["base", "lib"]).len(), 0);
+
+    let id = transaction::get_last_transaction_id().expect("the logs");
+    transaction::rollback(&id.expect("the update")).expect("undone");
+
+    for name in ["base", "lib", "app"] {
+        assert_eq!(version_of(name).as_deref(), Some("1.0.0"), "{name}");
+    }
+    for name in ["base", "lib"] {
+        let build = build_of(name, Scope::User).expect("installed");
+        assert!(
+            matches!(build.reason, types::InstallReason::Dependency { .. }),
+            "{name}: {:?}",
+            build.reason
+        );
+    }
+}
+
+/// Nothing is removed when the updates cannot be installed, or are only
+/// downloaded.
+#[test]
+fn an_update_that_does_not_happen_removes_nothing() {
+    let names = ["base", "lib", "app"];
+    let fixture = app_that_drops_lib();
+    cmd::update::set_download_only(true);
+    let result = update_all();
+    cmd::update::set_download_only(false);
+    result.expect("the archive is there");
+    assert_eq!(still_there(&names), names);
+
+    fixture.publish("app", "3.0.0", "", &[]);
+    update_all().expect_err("there is no archive");
+    assert_eq!(version_of("app").as_deref(), Some("1.0.0"));
+    assert_eq!(still_there(&names), names);
+}
+
+/// A removal that fails halfway undoes the update with it.
+#[test]
+fn a_dependency_removed_in_part_undoes_the_update() {
+    let fixture = Fixture::new(true);
+    let fields = "backup = { \"etc/a.conf\", \"etc/b.conf\" },";
+    let names = ["a.conf", "b.conf"];
+    let dests = names.map(|name| format!("${{pkgstore}}/etc/{name}"));
+    let files: Vec<(&str, &str)> = dests
+        .iter()
+        .map(|dest| (dest.as_str(), "packaged"))
+        .collect();
+    let mut lib = fixture.installed_needing("lib", false, &[]);
+    fixture.publish("lib", "1.0.0", fields, &[]);
+    let archive = Fixture::cache_archive("lib", "1.0.0");
+    write_archive_of(&archive, "lib", "1.0.0", fields, &files);
+    Fixture::publish_hash("lib", &checksum(&archive));
+    lib.installed_files = dests.to_vec();
+    lib.backup = Some(names.map(|name| format!("etc/{name}")).to_vec());
+    local::write_manifest(&lib).expect("write manifest");
+    let dir = local::get_package_dir(Scope::User, REGISTRY, "core", "lib")
+        .expect("package directory");
+    let etc = dir.join("1.0.0-1/etc");
+    fs::create_dir_all(&etc).expect("mkdir");
+    for name in names {
+        fs::write(etc.join(name), format!("my {name}")).expect("write");
+    }
+    // The second file cannot be saved, when the first one is gone already.
+    fs::create_dir(dir.join("b.conf.zoisave")).expect("mkdir");
+    fixture.installed_needing("app", true, &["lib"]);
+    fixture.publish_update("app");
+
+    update_all().expect_err("a file cannot be saved");
+
+    assert_eq!(version_of("app").as_deref(), Some("1.0.0"));
+    assert_eq!(version_of("lib").as_deref(), Some("1.0.0"));
+    for name in names {
+        let content = fs::read_to_string(etc.join(name)).expect(name);
+        assert_eq!(content, format!("my {name}"));
+    }
+    assert_eq!(transaction::interrupted().expect("logs").len(), 0);
+}
+
+/// An optional dependency that was chosen stays chosen, also when nobody is
+/// there to be asked, and so it is still needed.
+#[test]
+fn an_update_keeps_the_optional_dependencies_that_were_chosen() {
+    let fixture = Fixture::new(true);
+    fixture.installed_needing("extra", false, &[]);
+    fixture.installed_needing("app", true, &["extra"]);
+    let mut app = build_of("app", Scope::User).expect("installed");
+    app.chosen_optionals = vec!["zoi:@core/extra:more tools".to_string()];
+    local::write_manifest(&app).expect("write manifest");
+    fixture.publish_update("app");
+    let recipe = fixture
+        .tmp
+        .path()
+        .join("db")
+        .join(REGISTRY)
+        .join("core/app/app.pkg.lua");
+    let mut content = fs::read_to_string(&recipe).expect("recipe");
+    content.push_str(
+        "dependencies({ runtime = { optional = { \"zoi:@core/extra:even more \
+         tools\" } } })\n"
+    );
+    fs::write(&recipe, content).expect("recipe");
+
+    update_all().expect("update");
+
+    let app = build_of("app", Scope::User).expect("installed");
+    assert_eq!(app.version, "2.0.0");
+    assert_eq!(app.chosen_optionals, ["zoi:@core/extra:even more tools"]);
+    assert_eq!(version_of("extra").as_deref(), Some("1.0.0"));
 }

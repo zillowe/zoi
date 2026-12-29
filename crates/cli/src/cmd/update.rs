@@ -2251,6 +2251,231 @@ pub(crate) fn update_together(
     Ok(true)
 }
 
+/// Set by `zoi update --keep-deps` (see [`set_keep_deps`]).
+static KEEP_DEPS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether the updates of this process keep the dependencies nothing
+/// needs any more, whatever `clean_requirements_on_remove` says
+/// (`--keep-deps`).
+pub fn set_keep_deps(keep: bool) {
+    KEEP_DEPS.store(keep, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether an update removes the dependencies nothing needs any more, as `zoi
+/// uninstall` does.
+fn removes_unneeded_deps() -> bool {
+    !KEEP_DEPS.load(std::sync::atomic::Ordering::SeqCst)
+        && crate::cmd::uninstall::args::cleans_requirements()
+}
+
+/// The installed dependencies of `targets` in `scope`, and theirs, that
+/// nothing needs any more once `graph` is installed, in the order they are
+/// removed in: what `zoi uninstall` takes along (see
+/// [`Installed::unneeded_after`]). None when the configuration keeps them.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn unneeded_after(
+    graph: &install::resolver::DependencyGraph,
+    targets: &[types::InstallManifest],
+    scope: types::Scope
+) -> Result<Vec<types::InstallManifest>> {
+    let Some(some_target) = targets.first() else {
+        return Ok(Vec::new());
+    };
+    if !removes_unneeded_deps() {
+        return Ok(Vec::new());
+    }
+    // A package whose manifest cannot be read still needs its dependencies,
+    // which would look unneeded.
+    if let Err(e) = local::check_manifests() {
+        eprintln!(
+            "{}: dependencies nothing needs any more are kept, as it is not \
+             known which these are: {e:#}",
+            "Warning".yellow().bold()
+        );
+        return Ok(Vec::new());
+    }
+    let mut installed = local::get_installed_packages()?;
+    split::take_over_reasons(&mut installed);
+    let same = crate::pkg::uninstall::plan::same_package;
+    // An updated package as it is installed, but for what its new build needs.
+    // Of what comes anew only that matters.
+    let new = graph
+        .nodes
+        .values()
+        .map(|node| {
+            let new = types::InstallManifest {
+                name: node.pkg.name.clone(),
+                repo: node.pkg.repo.clone(),
+                registry_handle: node.registry_handle.clone(),
+                sub_package: node.sub_package.clone(),
+                scope,
+                ..some_target.clone()
+            };
+            types::InstallManifest {
+                installed_dependencies: node.dependencies.clone(),
+                ..installed
+                    .iter()
+                    .find(|m| same(m, &new))
+                    .cloned()
+                    .unwrap_or(new)
+            }
+        })
+        .collect::<Vec<_>>();
+    let rest = installed
+        .iter()
+        .filter(|m| !new.iter().chain(targets).any(|other| same(m, other)))
+        .cloned()
+        .collect();
+    let after = Installed::after_update(rest, new)?;
+    let installed = Installed::new(installed)?;
+    let unneeded = installed.unneeded_after(targets, &after);
+    Ok(installed.removal_order(unneeded))
+}
+
+/// `installed` without the packages in `unneeded`.
+fn without(
+    mut installed: Vec<types::InstallManifest>,
+    unneeded: &[types::InstallManifest]
+) -> Vec<types::InstallManifest> {
+    installed.retain(|manifest| {
+        !unneeded
+            .iter()
+            .any(|m| crate::pkg::uninstall::plan::same_package(m, manifest))
+    });
+    installed
+}
+
+/// Takes the packages in `unneeded` out of the update of `graph`: they are
+/// removed, so their new builds are not installed, nor what only these bring.
+fn leave_out(
+    unneeded: &[types::InstallManifest],
+    graph: &mut install::resolver::DependencyGraph,
+    plan: &mut HashMap<String, install::plan::InstallAction>,
+    targets: &mut Vec<types::InstallManifest>
+) {
+    let is_unneeded = |manifest: &types::InstallManifest| {
+        unneeded
+            .iter()
+            .any(|m| crate::pkg::uninstall::plan::same_package(m, manifest))
+    };
+    let (dropped, kept): (Vec<_>, Vec<_>) =
+        std::mem::take(targets).into_iter().partition(is_unneeded);
+    *targets = kept;
+    if dropped.is_empty() {
+        return;
+    }
+    let gone: HashSet<String> = graph
+        .nodes
+        .iter()
+        .filter(|(_, node)| own_target(node, &dropped).is_some())
+        .map(|(id, _)| id.clone())
+        .collect();
+    // What is still brought by the request or by a package that stays.
+    let mut stays: HashSet<String> = HashSet::new();
+    let mut queue = vec!["$root".to_string()];
+    while let Some(id) = queue.pop() {
+        for child in graph.adj.get(&id).into_iter().flatten() {
+            if !gone.contains(child) && stays.insert(child.clone()) {
+                queue.push(child.clone());
+            }
+        }
+    }
+    let targets = &*targets;
+    graph.nodes.retain(|id, node| {
+        stays.contains(id) || own_target(node, targets).is_some()
+    });
+    graph
+        .adj
+        .retain(|id, _| id == "$root" || stays.contains(id));
+    for children in graph.adj.values_mut() {
+        children.retain(|child| !gone.contains(child));
+    }
+    plan.retain(|id, _| graph.nodes.contains_key(id));
+}
+
+/// Runs the hooks that must see `unneeded` before an update in `scope` removes
+/// them.
+fn before_removal(unneeded: &[types::InstallManifest], scope: types::Scope) {
+    if !unneeded.is_empty() {
+        crate::cmd::post_transaction::run_pre_transaction_hooks(
+            &unneeded.iter().collect::<Vec<_>>(),
+            "remove",
+            scope
+        );
+    }
+}
+
+/// Removes `unneeded` as the last part of `transaction`, whose updates are
+/// installed. One that cannot be removed stays, and so do the rest once the
+/// user interrupts: they do no harm.
+///
+/// # Errors
+///
+/// Returns an error if one is removed in part: the transaction has to be
+/// rolled back.
+fn remove_unneeded(
+    unneeded: &[types::InstallManifest],
+    transaction: &Mutex<types::Transaction>,
+    yes: bool
+) -> Result<()> {
+    if unneeded.is_empty() {
+        return Ok(());
+    }
+    // The update is done: an interrupt does not undo it any more.
+    progress::change_for_good();
+    let mut transaction = transaction
+        .lock()
+        .map_err(|e| anyhow!("mutex poisoned: {e}"))?;
+    let live = Live::new("Removing", unneeded.len());
+    let mut removed: Vec<String> = Vec::new();
+    for manifest in unneeded {
+        if zoi_core::process::stop_requested() {
+            eprintln!(
+                "\nInterrupted: the other packages nothing needs any more \
+                 stay. 'zoi autoremove' removes them."
+            );
+            break;
+        }
+        let source = unversioned_manifest_source(manifest);
+        let _step = live.step(&source);
+        match crate::cmd::uninstall::remove_in(
+            &mut transaction,
+            manifest,
+            false,
+            yes
+        ) {
+            Ok(()) => {
+                removed.push(source);
+                live.advance();
+            }
+            Err(failure) if failure.is_untouched => eprintln!(
+                "{}: {source}, which nothing needs any more, stays: {:#}",
+                "Warning".yellow().bold(),
+                failure.error
+            ),
+            Err(failure) => {
+                return Err(failure
+                    .error
+                    .context(format!("could not remove {source}")));
+            }
+        }
+    }
+    live.summarize("Removed", removed.len());
+    // Also for the log of an update that nobody watches.
+    if !removed.is_empty() {
+        println!(
+            "{} Removed, as nothing needs them any more: {}",
+            "::".bold().blue(),
+            removed.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// What is asked before packages are updated.
 const UPDATE_QUESTION: &str = "\n:: Update these packages?";
 
@@ -2278,24 +2503,63 @@ fn affected_by(
         .collect())
 }
 
+/// How many bytes each of the installed `packages` takes.
+fn sizes_of(packages: &[types::InstallManifest]) -> Vec<u64> {
+    packages
+        .iter()
+        .map(crate::cmd::uninstall::installed_size)
+        .collect()
+}
+
+/// How many bytes removing `packages` frees.
+fn freed(packages: &[types::InstallManifest]) -> i64 {
+    sizes_of(packages)
+        .iter()
+        .sum::<u64>()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+/// A package an update removes, in a `--plan-json` plan.
+fn removed_json(manifest: &types::InstallManifest) -> serde_json::Value {
+    json!({
+        "source": unversioned_manifest_source(manifest),
+        "name": manifest.name,
+        "sub_package": manifest.sub_package,
+        "version": manifest.version,
+        "revision": manifest.revision,
+        "scope": manifest.scope.to_string(),
+        "net_size_bytes": -freed(std::slice::from_ref(manifest)),
+    })
+}
+
 /// The list of what an update does, for the user to agree to: `updates`, the
-/// `dependencies` that are new, and what it takes. By `net_size` bytes the
-/// installed packages grow.
+/// `dependencies` that are new, those it removes (`unneeded`), and what it
+/// takes. By `net_size` bytes the installed packages grow, not counting
+/// `unneeded`.
 fn update_listing(
     updates: &[listing::Package],
     dependencies: &[listing::Package],
+    unneeded: &[types::InstallManifest],
     download: install::plan::DownloadSize,
     net_size: i64,
-    space: &[install::space::FileSystemNeed]
+    space: &[install::space::FileSystemNeed],
+    config: &types::Config
 ) -> listing::Listing {
+    let sizes = sizes_of(unneeded);
+    let removed = crate::cmd::uninstall::listed(unneeded, &sizes, config);
+    let net_size = net_size - freed(unneeded);
     let mut list = listing::Listing::default();
     list.table("Updates", listing::Kind::Coming, updates);
     list.columns("New dependencies", dependencies, &[]);
+    list.table("Removed, no longer needed", listing::Kind::Going, &removed);
     list.total(
         "Download",
         format!("{}{}", listing::size(download.download), download.note())
     );
-    let unknown = listing::unknown_note(updates.iter().chain(dependencies));
+    let unknown = listing::unknown_note(
+        updates.iter().chain(dependencies).chain(&removed)
+    );
     list.total(
         "Disk space",
         format!("{}{unknown}", listing::size_change(net_size))
@@ -2434,9 +2698,9 @@ fn run_update_single_logic(
         package_name.to_string()
     };
     let NamedUpgrade {
-        graph,
+        mut graph,
         non_zoi_deps,
-        targets,
+        mut targets,
         outdated
     } = resolve_upgrade(
         first_source,
@@ -2473,7 +2737,7 @@ fn run_update_single_logic(
         keep(plans);
         return Ok(UpdateOutcome::Skipped);
     };
-    let install_plan =
+    let mut install_plan =
         install::plan::create_install_plan(&graph.nodes, None, false)?;
     let unpublished =
         install::published::unpublished_downloads(&graph.nodes, &install_plan);
@@ -2509,9 +2773,15 @@ fn run_update_single_logic(
         )));
     }
 
+    let unneeded = unneeded_after(&graph, &targets, old_manifest.scope)?;
+    leave_out(&unneeded, &mut graph, &mut install_plan, &mut targets);
+
     // A new build that drops a library installed packages need breaks
     // them; name them before anything changes.
-    let breaks = install::abi_check::planned_breaks(&graph, &installed);
+    let breaks = install::abi_check::planned_breaks(
+        &graph,
+        &without(installed.clone(), &unneeded)
+    );
     if dry_run && !breaks.is_empty() {
         eprintln!("{}", broken_warning(&breaks));
     } else {
@@ -2630,9 +2900,11 @@ fn run_update_single_logic(
         update_listing(
             &updates,
             &dependencies,
+            &unneeded,
             size,
             total_installed_size_diff,
-            &space
+            &space,
+            &config
         )
         .print();
     }
@@ -2703,8 +2975,9 @@ fn run_update_single_logic(
                 "to_version": new_version,
                 "to_revision": new_pkg.revision,
                 "download_bytes": total_download_size,
-                "net_size_bytes": total_installed_size_diff,
+                "net_size_bytes": total_installed_size_diff - freed(&unneeded),
             },
+            "removed": unneeded.iter().map(removed_json).collect::<Vec<_>>(),
             "new_dependencies": new_dependencies(&graph, &targets)
                 .into_iter()
                 .map(new_dependency_json)
@@ -2734,6 +3007,7 @@ fn run_update_single_logic(
         yes,
         verbose,
         &targets,
+        &unneeded,
         &new_pkg,
         plan_json
     )?;
@@ -2743,9 +3017,9 @@ fn run_update_single_logic(
 /// Executes the transactional part of the update process.
 ///
 /// This involves creating a transaction, installing the new versions of
-/// `targets` (and the dependencies they newly need), recording the
-/// operations, and committing the transaction. A failure rolls everything
-/// back.
+/// `targets` (and the dependencies they newly need), removing `unneeded`,
+/// recording the operations, and committing the transaction. A failure rolls
+/// everything back.
 fn perform_transaction(
     graph: &install::resolver::DependencyGraph,
     install_plan: &HashMap<String, install::plan::InstallAction>,
@@ -2754,6 +3028,7 @@ fn perform_transaction(
     yes: bool,
     verbose: bool,
     targets: &[types::InstallManifest],
+    unneeded: &[types::InstallManifest],
     new_pkg_ref: &types::Package,
     plan_json: bool
 ) -> Result<()> {
@@ -2765,7 +3040,7 @@ fn perform_transaction(
     // Everything is there and checked before the first change.
     let work = [(graph, install_plan)];
     let before = BeforeBuilds::note(install_plan.values())?;
-    let prepared = prepare_upgrades(&work, verbose, &live)
+    let prepared = prepare_upgrades(&work, unneeded, verbose, &live)
         .map_err(|e| {
             Code::keep(&e, anyhow!("Update failed, nothing was changed: {e:#}"))
         })
@@ -2793,6 +3068,7 @@ fn perform_transaction(
     });
     // Ctrl+C from here on undoes what was upgraded.
     let _interrupts = crate::interrupt::start();
+    let wholes = split::lost(unneeded);
     let transaction = Mutex::new(transaction::begin()?);
     let transaction_id = transaction
         .lock()
@@ -2815,6 +3091,7 @@ fn perform_transaction(
         "upgrade",
         scope
     );
+    before_removal(unneeded, scope);
     if let Some(hooks) = &new_pkg_ref.hooks {
         run_pre_upgrade_hooks(hooks, scope)?;
     }
@@ -2838,7 +3115,10 @@ fn perform_transaction(
         &live,
         yes,
         verbose
-    );
+    )
+    .and_then(|upgrades| {
+        remove_unneeded(unneeded, &transaction, yes).map(|()| upgrades)
+    });
     drop(records);
     let upgrades = match result {
         Ok(upgrades) => {
@@ -2856,8 +3136,10 @@ fn perform_transaction(
     // Global hooks, alternatives and, for a kernel, its initramfs and boot
     // entries. Steps after the upgrade that failed: the command fails with
     // them.
-    let problems = crate::cmd::post_transaction::run(&transaction_id, scope);
+    let mut problems =
+        crate::cmd::post_transaction::run(&transaction_id, scope);
     crate::cmd::post_transaction::commit(&transaction_id)?;
+    problems.extend(crate::cmd::uninstall::remove_rests(&wholes, yes));
     finish_upgraded(&upgrades, new_pkg_ref, plan_json, problems)
 }
 
@@ -3387,7 +3669,8 @@ pub fn plan_all(
     let mut resolved = Resolved::default();
     let mut unresolved = None;
     match resolve_upgrades(candidates.clone(), true) {
-        Ok(found) => {
+        Ok(mut found) => {
+            found.find_unneeded()?;
             candidates = found.updates();
             resolved = found;
         }
@@ -3490,6 +3773,8 @@ fn run_update_all_logic(
     // Not when Zoi itself is updated first: the new Zoi resolves the rest,
     // whose recipes can need it.
     let mut own = self_update_first(scope, &candidates);
+    // What the update of Zoi itself leaves that nothing needs any more.
+    let mut unneeded = Vec::new();
     if let Some(itself) = &own
         && !dry_run
     {
@@ -3500,10 +3785,12 @@ fn run_update_all_logic(
             .filter(|c| itself.owns(&c.old_manifest))
             .cloned()
             .collect();
-        if let Ok(found) = resolve_upgrades(of_zoi, true) {
+        if let Ok(mut found) = resolve_upgrades(of_zoi, true) {
             if found.groups.is_empty() {
                 own = None;
             } else {
+                found.find_unneeded()?;
+                unneeded = found.unneeded();
                 candidates.retain(|c| !itself.owns(&c.old_manifest));
                 candidates.splice(0..0, found.updates());
             }
@@ -3515,8 +3802,10 @@ fn run_update_all_logic(
         println!("{} Resolving dependencies...", "::".bold().blue());
         // A dry run asks nothing.
         match resolve_upgrades(candidates.clone(), yes || dry_run) {
-            Ok(found) => {
+            Ok(mut found) => {
+                found.find_unneeded()?;
                 candidates = found.updates();
+                unneeded = found.unneeded();
                 resolved = found;
             }
             Err(e) => unresolved = Some(e)
@@ -3570,11 +3859,20 @@ fn run_update_all_logic(
     update_listing(
         &updates,
         &listed_dependencies,
+        &unneeded,
         size,
         net_size,
-        &space_needs(resolved.groups.iter().map(|group| &group.update))?
+        &space_needs(resolved.groups.iter().map(|group| &group.update))?,
+        &config
     )
     .print();
+    if own.is_some() && !dry_run && removes_unneeded_deps() {
+        println!(
+            "\nZoi itself is updated first. The new Zoi then lists the \
+             dependencies nothing needs any more, and asks before it removes \
+             them."
+        );
+    }
 
     if verbose {
         let preflight = ux::PreflightSummary::new("Update preflight")
@@ -3639,7 +3937,8 @@ fn run_update_all_logic(
             "::".bold().blue()
         );
         let interrupts = crate::interrupt::start();
-        let itself = resolve_upgrades(itself, yes)?;
+        let mut itself = resolve_upgrades(itself, yes)?;
+        itself.find_unneeded()?;
         itself.print_held_back();
         apply_upgrades(
             &itself.groups,
@@ -3668,7 +3967,9 @@ fn run_update_all_logic(
              the rest.",
             "Warning".yellow().bold()
         );
-        let rest = resolve_upgrades(rest, yes)?;
+        let mut rest = resolve_upgrades(rest, yes)?;
+        rest.find_unneeded()?;
+        rest.keep_unless_agreed(unasked)?;
         rest.print_held_back();
         apply_upgrades(&rest.groups, yes, skipped, None, verbose)?;
         crate::cmd::update_notice::clear();
@@ -3676,6 +3977,9 @@ fn run_update_all_logic(
     }
     // The run before the update of Zoi itself took the snapshot of `/`.
     let snapshot = approved.is_none().then_some(UPDATE_ALL);
+    if approved.is_some() {
+        resolved.keep_unless_agreed(unasked)?;
+    }
     apply_upgrades(&resolved.groups, unasked, skipped, snapshot, verbose)?;
     crate::cmd::update_notice::clear();
     left_out.finish_replaced();
@@ -3960,18 +4264,20 @@ fn update_all_plan(
         .collect();
     let dependencies = resolved.new_dependencies();
     let (download_size, net_size) = total_sizes(candidates, &dependencies);
+    let unneeded = resolved.unneeded();
     json!({
         "dry_run": dry_run,
         "interactive": interactive,
         "totals": {
             "candidates": candidates.len(),
             "new_dependencies": dependencies.len(),
+            "removed": unneeded.len(),
             "held_back": held_back.len(),
             "pinned_skipped": left_out.pinned.len(),
             "other_skipped": left_out.skipped.len(),
             "up_to_date": left_out.up_to_date,
             "download_bytes": download_size,
-            "net_size_bytes": net_size,
+            "net_size_bytes": net_size - freed(&unneeded),
         },
         "pinned": left_out.pinned,
         "skipped": left_out.skipped,
@@ -3981,6 +4287,7 @@ fn update_all_plan(
             .into_iter()
             .map(new_dependency_json)
             .collect::<Vec<_>>(),
+        "removed": unneeded.iter().map(removed_json).collect::<Vec<_>>(),
         "error": unresolved.map(|e| format!("{e:#}")),
     })
 }
@@ -4122,7 +4429,10 @@ fn download_upgrades(groups: &[UpgradeGroup], yes: bool) -> Result<()> {
         let all = all_nodes(groups);
         let installed = local::get_installed_packages()?;
         install::preflight::check_for_vulnerabilities(&all, &installed, yes)?;
-        let breaks = install::abi_check::planned_breaks(&all, &installed);
+        let breaks = install::abi_check::planned_breaks(
+            &all,
+            &without(installed, &unneeded_of(groups))
+        );
         accept_broken(&breaks, yes)?;
     }
     let updates: Vec<&ResolvedUpdate> =
@@ -4170,7 +4480,10 @@ struct UpgradeGroup {
     /// The scope they are installed in.
     scope: types::Scope,
     /// What is installed for them.
-    update: ResolvedUpdate
+    update: ResolvedUpdate,
+    /// The dependencies that are removed after that (see
+    /// [`Resolved::find_unneeded`]).
+    unneeded: Vec<types::InstallManifest>
 }
 
 impl UpgradeGroup {
@@ -4265,7 +4578,8 @@ impl UpgradeGroup {
                     plan,
                     external,
                     outdated
-                }
+                },
+                unneeded: Vec::new()
             };
             return Ok((Some(group), held_back));
         }
@@ -4458,6 +4772,72 @@ impl Resolved {
             .collect()
     }
 
+    /// Works out which dependencies the updates leave that nothing needs any
+    /// more, and takes them out of the updates: they are removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the installed packages cannot be read.
+    fn find_unneeded(&mut self) -> Result<()> {
+        for group in &mut self.groups {
+            group.unneeded = unneeded_after(
+                &group.update.graph,
+                &group.targets,
+                group.scope
+            )?;
+            leave_out(
+                &group.unneeded,
+                &mut group.update.graph,
+                &mut group.update.plan,
+                &mut group.targets
+            );
+            let unneeded = &group.unneeded;
+            group.candidates.retain(|candidate| {
+                !unneeded.iter().any(|m| {
+                    crate::pkg::uninstall::plan::same_package(
+                        m,
+                        &candidate.old_manifest
+                    )
+                })
+            });
+        }
+        Ok(())
+    }
+
+    /// Asks about the packages that are removed, for updates that were agreed
+    /// to before these were known. They stay if the user wants that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is nobody to ask and `yes` is not set.
+    fn keep_unless_agreed(&mut self, yes: bool) -> Result<()> {
+        let unneeded = self.unneeded();
+        if unneeded.is_empty() {
+            return Ok(());
+        }
+        let config = config::read_config().unwrap_or_default();
+        let sizes = sizes_of(&unneeded);
+        crate::cmd::uninstall::removal_listing(
+            &crate::cmd::uninstall::listed(&unneeded, &sizes, &config),
+            sizes.iter().sum()
+        )
+        .print();
+        if !crate::utils::confirm_command(
+            "\n:: Remove these packages, which nothing needs any more?",
+            yes
+        )? {
+            for group in &mut self.groups {
+                group.unneeded.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// The packages that are removed after the updates.
+    fn unneeded(&self) -> Vec<types::InstallManifest> {
+        unneeded_of(&self.groups)
+    }
+
     /// The packages that are installed anew for the updates.
     fn new_dependencies(&self) -> Vec<&install::resolver::InstallNode> {
         self.groups
@@ -4524,6 +4904,14 @@ fn resolve_upgrades(
     Ok(resolved)
 }
 
+/// The packages that are removed after the updates of `groups`.
+fn unneeded_of(groups: &[UpgradeGroup]) -> Vec<types::InstallManifest> {
+    groups
+        .iter()
+        .flat_map(|group| group.unneeded.iter().cloned())
+        .collect()
+}
+
 /// Everything `groups` install, only to look at and never to install from: a
 /// package two updates need is in it twice, once for each.
 fn all_nodes(groups: &[UpgradeGroup]) -> install::resolver::DependencyGraph {
@@ -4574,7 +4962,10 @@ fn check_upgrades(groups: &[UpgradeGroup], yes: bool) -> Result<()> {
     let all = all_nodes(groups);
     install::preflight::check_refusals(&all, &installed)?;
     install::preflight::check_for_vulnerabilities(&all, &installed, yes)?;
-    let breaks = install::abi_check::planned_breaks(&all, &installed);
+    let breaks = install::abi_check::planned_breaks(
+        &all,
+        &without(installed, &unneeded_of(groups))
+    );
     accept_broken(&breaks, yes)?;
     println!("{} Checking available disk space...", "::".bold().blue());
     check_space(groups.iter().map(|group| &group.update))
@@ -4660,7 +5051,8 @@ impl BeforeBuilds {
 
 /// Downloads and verifies (or builds) every package of `groups` (a graph and
 /// its plan each), before any of them is installed. Returns them for each
-/// group, by graph node ID.
+/// group, by graph node ID. `unneeded` are removed later, which counts for the
+/// progress.
 ///
 /// Nothing is built before everything else is there: a build installs what
 /// it needs (see [`BeforeBuilds`]).
@@ -4673,6 +5065,7 @@ pub(crate) fn prepare_upgrades(
         &install::resolver::DependencyGraph,
         &HashMap<String, install::plan::InstallAction>
     )],
+    unneeded: &[types::InstallManifest],
     verbose: bool,
     live: &Live
 ) -> Result<Vec<HashMap<String, install::installer::PreparedNode>>> {
@@ -4702,9 +5095,16 @@ pub(crate) fn prepare_upgrades(
         }
     }
     tasks.sort_by(|a, b| a.id.cmp(&b.id));
-    progress::plan(install::plan::progress_sizes(
-        items.values().map(|(_, _, node, action)| (*node, *action))
-    ));
+    let removed = unneeded
+        .iter()
+        .map(|manifest| (crate::cmd::uninstall::progress_name(manifest), 0));
+    progress::plan(
+        install::plan::progress_sizes(
+            items.values().map(|(_, _, node, action)| (*node, *action))
+        )
+        .into_iter()
+        .chain(removed)
+    );
     let item = |task: &str| {
         items
             .get(task)
@@ -4832,7 +5232,8 @@ fn apply_upgrades(
         .collect();
     let before =
         BeforeBuilds::note(work.iter().flat_map(|(_, plan)| plan.values()))?;
-    let prepared = prepare_upgrades(&work, verbose, &live)
+    let unneeded = unneeded_of(groups);
+    let prepared = prepare_upgrades(&work, &unneeded, verbose, &live)
         .map_err(|e| {
             e.context(
                 "Not every package could be prepared; nothing was changed"
@@ -4876,6 +5277,9 @@ fn apply_upgrades(
         "upgrade",
         groups.first().map_or(types::Scope::User, |g| g.scope)
     );
+    for group in groups {
+        before_removal(&group.unneeded, group.scope);
+    }
     install_external_dependencies(
         groups.iter().flat_map(|g| {
             g.update
@@ -4888,6 +5292,8 @@ fn apply_upgrades(
     )?;
     // Ctrl+C from here on undoes what was upgraded.
     let _interrupts = crate::interrupt::start();
+    // Looked up while their sub-packages are there, which they are found by.
+    let wholes = split::lost(&unneeded);
     let transaction = Mutex::new(transaction::begin()?);
     let transaction_id = transaction.lock().expect("mutex poisoned").id.clone();
 
@@ -4901,7 +5307,10 @@ fn apply_upgrades(
                 install_group(group, ready, &transaction, &live, yes)?;
             Ok(group.by_package(upgrades))
         })
-        .collect::<Result<Vec<_>>>();
+        .collect::<Result<Vec<_>>>()
+        .and_then(|upgraded| {
+            remove_unneeded(&unneeded, &transaction, yes).map(|()| upgraded)
+        });
     drop(records);
     let upgraded: Vec<(Vec<Replaced>, types::Package)> = match upgraded {
         Ok(upgraded) => {
@@ -4932,6 +5341,7 @@ fn apply_upgrades(
     let mut problems =
         crate::cmd::post_transaction::run(&transaction_id, first_scope);
     crate::cmd::post_transaction::commit(&transaction_id)?;
+    problems.extend(crate::cmd::uninstall::remove_rests(&wholes, yes));
 
     println!("\n{} The upgrade was committed.", "Success:".green());
     let live = Live::new("Finishing", upgraded.len());

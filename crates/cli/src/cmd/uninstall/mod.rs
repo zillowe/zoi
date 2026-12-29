@@ -471,100 +471,26 @@ pub(crate) fn remove_all(
             );
         }
 
-        // An older version kept in the store is not the installed package:
-        // undoing its removal would install it over that one.
-        let is_kept_version = pkg::uninstall::installed_build(manifest)
-            .is_some_and(|active| {
-                !pkg::uninstall::same_build(&active, manifest)
-            });
-        // Written before anything is removed, so an interrupted removal is
-        // undone on the next run.
-        let missing = transaction::undo::missing_files(manifest);
-        let pending =
-            match transaction::removal_pending(manifest).and_then(|pending| {
-                if !is_kept_version {
-                    transaction::record_pending(
-                        &mut transaction,
-                        pending.clone()
-                    )?;
-                }
-                Ok(pending)
-            }) {
-                Ok(pending) => pending,
-                Err(e) => {
-                    eprintln!(
-                        "\nError: could not write the transaction log: {e:#}"
-                    );
-                    failed_packages.push(source_str);
-                    break;
-                }
-            };
-
-        let package = progress_name(manifest);
-        let version = manifest.store_version();
-        progress::package(&package, &version, State::Remove);
-        let removed = if version_pinned.contains(&unversioned_key(manifest)) {
-            pkg::uninstall::run(
-                &source_str,
-                Some(manifest.scope),
-                yes,
-                false,
-                false
-            )
-        } else {
-            pkg::uninstall::remove_planned(manifest, yes, false)
-        };
-        match removed {
-            Ok(uninstalled_manifest) => {
-                progress::package(&package, &version, State::Done);
-                let recorded = if is_kept_version {
-                    Ok(())
-                } else {
-                    transaction::record_operation(
-                        &mut transaction,
-                        types::TransactionOperation::Uninstall {
-                            manifest: Box::new(uninstalled_manifest)
-                        }
-                    )
-                };
-                if let Err(e) = recorded {
-                    eprintln!(
-                        "Failed to record transaction operation for \
-                         {source_str}: {e}"
-                    );
-                    failed_packages.push(source_str.clone());
-                } else {
-                    successfully_uninstalled.push(source_str.clone());
-                    if let (Some(pm), Some(value)) =
-                        (plugin_manager, plugin_values.get(index))
-                    {
-                        pm.trigger_hook_nonfatal(
-                            "on_post_uninstall",
-                            Some(value)
-                        );
-                    }
-                    if !zoi_core::screen::is_condensed() {
-                        println!(
-                            "\n{} Uninstallation complete.",
-                            "Success:".green()
-                        );
-                    }
-                    live.advance();
-                }
-            }
-            Err(e) => {
-                eprintln!("\nError: {e}");
-                progress::package_failed(&package, &version, &e);
-                failed_packages.push(source_str.clone());
-                // Only when it was refused before anything was removed. What
-                // is half removed stays noted, for the rollback to put back.
-                if !is_kept_version
-                    && transaction::undo::missing_files(manifest) == missing
-                    && let Err(e) =
-                        transaction::clear_pending(&mut transaction, &pending)
+        let pinned = version_pinned.contains(&unversioned_key(manifest));
+        match remove_in(&mut transaction, manifest, pinned, yes) {
+            Ok(()) => {
+                successfully_uninstalled.push(source_str.clone());
+                if let (Some(pm), Some(value)) =
+                    (plugin_manager, plugin_values.get(index))
                 {
-                    eprintln!("Failed to update the transaction log: {e}");
+                    pm.trigger_hook_nonfatal("on_post_uninstall", Some(value));
                 }
+                if !zoi_core::screen::is_condensed() {
+                    println!(
+                        "\n{} Uninstallation complete.",
+                        "Success:".green()
+                    );
+                }
+                live.advance();
+            }
+            Err(failure) => {
+                eprintln!("\nError: {:#}", failure.error);
+                failed_packages.push(source_str.clone());
                 // Everything is put back, so there is no point in going on.
                 break;
             }
@@ -627,15 +553,7 @@ pub(crate) fn remove_all(
         wholes.clear();
     }
     // Only now: a rollback brings back the sub-packages, not this.
-    for whole in &wholes {
-        if let Err(e) = remove_rest_of(whole, yes) {
-            problems.push(format!(
-                "what is left of the earlier '{}' {} was not removed: {e:#}",
-                whole.name,
-                whole.store_version()
-            ));
-        }
-    }
+    problems.extend(remove_rests(&wholes, yes));
 
     if save
         && let Err(e) = zoi_project::config::remove_packages_from_config(
@@ -661,6 +579,111 @@ pub(crate) fn remove_all(
         ));
     }
     Ok(())
+}
+
+/// A package that was not removed.
+pub(crate) struct Failure {
+    /// Why.
+    pub(crate) error: anyhow::Error,
+    /// Whether nothing of it was removed.
+    pub(crate) is_untouched: bool
+}
+
+/// Removes the package of `manifest` as a part of `transaction`, which can
+/// undo it then. With `pinned` its previous stored version takes its place,
+/// if there is one.
+///
+/// # Errors
+///
+/// Returns why it was not removed, or not recorded.
+pub(crate) fn remove_in(
+    transaction: &mut types::Transaction,
+    manifest: &types::InstallManifest,
+    pinned: bool,
+    yes: bool
+) -> Result<(), Failure> {
+    // An older version kept in the store is not the installed package:
+    // undoing its removal would install it over that one.
+    let is_kept_version = pkg::uninstall::installed_build(manifest)
+        .is_some_and(|active| !pkg::uninstall::same_build(&active, manifest));
+    // Written before anything is removed, so an interrupted removal is
+    // undone on the next run.
+    let missing = transaction::undo::missing_files(manifest);
+    let pending = transaction::removal_pending(manifest)
+        .and_then(|pending| {
+            if !is_kept_version {
+                transaction::record_pending(transaction, pending.clone())?;
+            }
+            Ok(pending)
+        })
+        .map_err(|e| Failure {
+            error: e.context("could not write the transaction log"),
+            is_untouched: true
+        })?;
+
+    let package = progress_name(manifest);
+    let version = manifest.store_version();
+    progress::package(&package, &version, State::Remove);
+    let removed = if pinned {
+        let source =
+            format!("{}@{version}", unversioned_manifest_source(manifest));
+        pkg::uninstall::run(&source, Some(manifest.scope), yes, false, false)
+    } else {
+        pkg::uninstall::remove_planned(manifest, yes, false)
+    };
+    let removed = match removed {
+        Ok(removed) => removed,
+        Err(error) => {
+            progress::package_failed(&package, &version, &error);
+            // Only when it was refused before anything was removed. What
+            // is half removed stays noted, for the rollback to put back.
+            let is_untouched = !is_kept_version
+                && transaction::undo::missing_files(manifest) == missing;
+            if is_untouched
+                && let Err(e) =
+                    transaction::clear_pending(transaction, &pending)
+            {
+                eprintln!("Failed to update the transaction log: {e}");
+            }
+            return Err(Failure {
+                error,
+                is_untouched
+            });
+        }
+    };
+    progress::package(&package, &version, State::Done);
+    if is_kept_version {
+        return Ok(());
+    }
+    transaction::record_operation(
+        transaction,
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(removed)
+        }
+    )
+    .map_err(|e| Failure {
+        error: e.context("could not write the transaction log"),
+        is_untouched: false
+    })
+}
+
+/// Removes what is left of `wholes`, whose last sub-packages were removed (see
+/// [`remove_rest_of`]). Returns what could not be.
+pub(crate) fn remove_rests(
+    wholes: &[types::InstallManifest],
+    yes: bool
+) -> Vec<String> {
+    wholes
+        .iter()
+        .filter_map(|whole| {
+            let e = remove_rest_of(whole, yes).err()?;
+            Some(format!(
+                "what is left of the earlier '{}' {} was not removed: {e:#}",
+                whole.name,
+                whole.store_version()
+            ))
+        })
+        .collect()
 }
 
 /// Removes what is left of the package `whole`, which was installed in one
@@ -690,7 +713,7 @@ fn remove_rest_of(whole: &types::InstallManifest, yes: bool) -> Result<()> {
 }
 
 /// How [`progress`] names the package of `manifest`.
-fn progress_name(manifest: &types::InstallManifest) -> String {
+pub(crate) fn progress_name(manifest: &types::InstallManifest) -> String {
     progress::package_name(
         &manifest.registry_handle,
         &manifest.repo,

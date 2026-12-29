@@ -235,7 +235,7 @@ Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-depend
 
 ### `clean_requirements_on_remove`
 
-Whether `zoi uninstall` also removes the packages that were installed as dependencies and that nothing installed needs any more, as dnf's setting of the same name does. Packages you installed yourself are never removed this way, and a dependency another installed package still needs stays. When off, `zoi uninstall --recursive` removes them for one uninstall and `zoi autoremove` removes them all later; when on, `--keep-deps` keeps them for one uninstall.
+Whether `zoi uninstall`, and `zoi update` since Zoi 1.44.0, also remove the packages that were installed as dependencies and that nothing installed needs any more, as dnf's setting of the same name does. An update removes those the updated packages no longer need. Packages you installed yourself are never removed this way, and a dependency another installed package still needs stays. When off, `zoi uninstall --recursive` removes them for one uninstall and `zoi autoremove` removes them all later; when on, `--keep-deps` keeps them for one uninstall or update.
 
 - **Type:** `boolean`
 - **Default:** `true`

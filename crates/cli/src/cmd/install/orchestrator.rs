@@ -643,8 +643,12 @@ fn check_archives_ahead(
         .collect();
     let count = groups.iter().map(|(_, actions)| actions.len()).sum();
     let live = Live::packages(count, options.verbose);
-    let prepared =
-        crate::cmd::update::prepare_upgrades(&groups, options.verbose, &live)?;
+    let prepared = crate::cmd::update::prepare_upgrades(
+        &groups,
+        &[],
+        options.verbose,
+        &live
+    )?;
     live.enter(Stage::Check);
     zoi_install::file_conflicts::check_ahead(
         groups

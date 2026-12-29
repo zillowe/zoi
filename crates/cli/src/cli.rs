@@ -772,7 +772,11 @@ enum Commands {
         /// Also update when installed packages need something the new
         /// versions no longer have, without asking (--yes does not)
         #[arg(long)]
-        allow_broken: bool
+        allow_broken: bool,
+        /// Keep the dependencies nothing needs any more after the update
+        /// (`zoi autoremove` removes them later)
+        #[arg(long, alias = "noautoremove")]
+        keep_deps: bool
     },
 
     /// Installs one or more packages from a name, local file, URL, or git
@@ -2123,10 +2127,12 @@ fn run_command_line() -> anyhow::Result<()> {
                 interactive,
                 scope,
                 download_only,
-                allow_broken
+                allow_broken,
+                keep_deps
             } => {
                 cmd::update::set_download_only(download_only);
                 cmd::update::set_allow_broken(allow_broken);
+                cmd::update::set_keep_deps(keep_deps);
                 let mentions_firmware = all
                     && !plan_json
                     && !download_only

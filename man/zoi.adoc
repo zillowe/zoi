@@ -270,6 +270,16 @@ whichever way they are named; one held to a range only when the new version
 is outside it. While the newest build of a package is not published yet, its
 last published one is taken if that is newer than the installed one, and the
 package is kept as it is otherwise (since Zoi 1.44.0).
++
+Dependencies the updated packages no longer need, and that nothing else
+needs, are removed once all updates are installed, by the rules of
+*uninstall* and in the same transaction (since Zoi 1.44.0). They are listed
+before the question. A failed update removes nothing. Packages installed
+directly stay, as do those nothing needed before the update already
+(*autoremove* removes them). *--keep-deps* or
+_clean_requirements_on_remove: false_ keeps them all. Optional dependencies
+that were chosen for a package stay chosen.
++
 Afterwards the old versions are removed from the store, except the newest
 three when *rollback_enabled* is set and the recipe does not say *rollback =
 false*, and any version a sub-package that was not upgraded still uses.
@@ -287,6 +297,8 @@ update that cannot be resolved is its *error*, not a failure.
 updates (requires *--all*).
 *--allow-broken*:: Update although that breaks installed packages, without
 asking. *--yes* does not accept that.
+*--keep-deps*, *--noautoremove*:: Keep the dependencies nothing needs any
+more after the update.
 *--download-only*:: Only download and verify the updates' archives into the
 archive cache, changing nothing (requires *--all*); *zoi --offline update*
 installs them later. This is how *zoid*(8) prepares offline updates.

@@ -599,6 +599,51 @@ pub(crate) fn installed_keys() -> FxHashSet<String> {
     keys
 }
 
+/// The dependencies that were chosen for an installed package, which its next
+/// build keeps.
+struct KeptChoices {
+    /// The package.
+    package: types::InstallManifest,
+    /// Of its `options` groups.
+    options: Vec<String>,
+    /// Its optional dependencies.
+    optionals: Vec<String>
+}
+
+/// What was chosen for the packages installed in `scope` (in any without
+/// one).
+fn kept_choices(scope: Option<types::Scope>) -> Vec<KeptChoices> {
+    zoi_resolver::local::get_installed_packages()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|package| scope.is_none_or(|scope| scope == package.scope))
+        .filter(|package| {
+            !package.chosen_options.is_empty()
+                || !package.chosen_optionals.is_empty()
+        })
+        .map(|mut package| KeptChoices {
+            options: std::mem::take(&mut package.chosen_options),
+            optionals: std::mem::take(&mut package.chosen_optionals),
+            package
+        })
+        .collect()
+}
+
+/// Whether two entries of dependency lists name the same package: the
+/// description behind it can change from one build to the next.
+fn is_same_entry(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        zoi_deps::parse_dependency_string(a),
+        zoi_deps::parse_dependency_string(b)
+    ) {
+        (Ok(a), Ok(b)) => a.manager == b.manager && a.package == b.package,
+        _ => false
+    }
+}
+
 /// The keys a dependency term matches (see [`PkgName::presence_keys`]):
 /// `name:sub` when it names a sub-package, else `name`. `None` for another
 /// manager's package or a term that cannot be read.
@@ -781,6 +826,8 @@ pub struct ZoiDependencyProvider {
     pub extra_present: FxHashSet<String>,
     /// Each condition evaluated during the solve, with its result.
     pub conditions: RefCell<Vec<(DepExpr, bool)>>,
+    /// What was chosen for the installed packages (read once).
+    kept_choices: std::cell::OnceCell<Vec<KeptChoices>>,
     /// The installed packages' keys, read when first needed.
     installed: std::cell::OnceCell<FxHashSet<String>>,
     /// The packages added because they supplement a package in the
@@ -1318,6 +1365,7 @@ impl ZoiDependencyProvider {
             dropped_weak: FxHashSet::default(),
             extra_present: FxHashSet::default(),
             conditions: RefCell::new(Vec::new()),
+            kept_choices: std::cell::OnceCell::new(),
             installed: std::cell::OnceCell::new(),
             supplement_parents: FxHashMap::default(),
             option_groups: RefCell::new(FxHashMap::default()),
@@ -1937,15 +1985,60 @@ impl ZoiDependencyProvider {
                 self.option_choices.borrow_mut().insert(key, picked);
                 continue;
             }
-            let picked = self.ask_option_group(package, group)?;
+            // The installed build's choice, if the new one still has it.
+            let kept: Vec<String> = self
+                .kept_choices(package)
+                .into_iter()
+                .flat_map(|kept| &kept.options)
+                .filter_map(|old| {
+                    group.depends.iter().find(|dep| is_same_entry(old, dep))
+                })
+                .cloned()
+                .collect();
+            let picked = if kept.is_empty() {
+                self.ask_option_group(package, group)?
+            } else {
+                kept
+            };
             chosen.extend(picked.iter().cloned());
             self.option_choices.borrow_mut().insert(key, picked);
         }
         Ok(())
     }
 
+    /// What was chosen for `package` when its installed build was, if it is
+    /// installed and there was something to choose.
+    fn kept_choices(&self, package: &PkgName) -> Option<&KeptChoices> {
+        self.kept_choices
+            .get_or_init(|| kept_choices(self.scope))
+            .iter()
+            .find(|kept| {
+                let installed = &kept.package;
+                installed.sub_package == package.sub_package
+                    && installed.name.eq_ignore_ascii_case(&package.name)
+                    && installed.repo.eq_ignore_ascii_case(&package.repo)
+                    && installed
+                        .registry_handle
+                        .eq_ignore_ascii_case(&package.registry)
+            })
+    }
+
+    /// Whether the dependency `entry` of `package` can be resolved.
+    fn can_have(&self, entry: &str, package: &PkgName) -> bool {
+        self.quietly(|| {
+            entry_expr(entry)
+                .and_then(|expr| self.lower(&expr, package))
+                .is_ok_and(|lowered| {
+                    lowered
+                        .deps
+                        .iter()
+                        .all(|(name, range)| self.available(name, range))
+                })
+        })
+    }
+
     /// Adds the optional dependencies of `deps` that `--with` names to
-    /// `optionals`.
+    /// `optionals`, and those the installed build of `package` has.
     fn add_wanted_optionals(
         &self,
         deps: &types::Dependencies,
@@ -1953,7 +2046,11 @@ impl ZoiDependencyProvider {
         version: &str,
         optionals: &mut Vec<String>
     ) {
-        if self.options.with.is_empty() {
+        let kept = self
+            .kept_choices(package)
+            .map(|kept| kept.optionals.as_slice())
+            .unwrap_or_default();
+        if self.options.with.is_empty() && kept.is_empty() {
             return;
         }
         let subs = match &package.sub_package {
@@ -1961,13 +2058,17 @@ impl ZoiDependencyProvider {
             None => self.default_subs(package, version)
         };
         for extra in offers(deps, &subs, &[], &[]).1 {
-            if !optionals.contains(&extra.entry)
-                && self
-                    .options
-                    .with
-                    .iter()
-                    .any(|wanted| choice_names(wanted, &extra.entry))
-            {
+            let is_wanted = self
+                .options
+                .with
+                .iter()
+                .any(|wanted| choice_names(wanted, &extra.entry));
+            // One that is gone from the registry does not stop an update.
+            let is_kept = || {
+                kept.iter().any(|entry| is_same_entry(entry, &extra.entry))
+                    && self.can_have(&extra.entry, package)
+            };
+            if !optionals.contains(&extra.entry) && (is_wanted || is_kept()) {
                 optionals.push(extra.entry);
             }
         }
