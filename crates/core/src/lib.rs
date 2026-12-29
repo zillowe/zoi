@@ -32,7 +32,7 @@ pub mod capabilities;
 /// Configuration management and policy enforcement.
 pub mod config;
 pub mod config_settings;
-/// The `.zdelta` descriptor schema Zoi publishes and consumes.
+/// Where the delta of a package archive is, and who can apply it.
 pub mod delta;
 /// Dependency resolution and management.
 pub mod dependency;
@@ -48,6 +48,8 @@ pub mod git;
 pub mod hash;
 /// Lock file management.
 pub mod lock;
+/// How much memory the machine has free.
+pub mod memory;
 /// Offline mode support and utilities.
 pub mod offline;
 /// Files an install may overwrite although they are not its own.

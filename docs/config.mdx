@@ -304,7 +304,7 @@ Defines how many previously installed kernels Zoi keeps bootable. Zoi removes a 
 
 ### `max_delta_steps`
 
-The most `.zdelta` patches Zoi applies one after the other to make a new archive from a cached older one (for example `149 -> 150`, then `150 -> 151`). When more would be needed, when the deltas together are not clearly smaller than the archive, or when one of them fails, the full archive is downloaded. Chains need a registry with an index made by Zoi 1.44.0 or later, which lists at most three deltas for an archive; otherwise only one delta is applied. See [Delta Patches](/docs/zds/zoi/repositories#delta-patches).
+The most deltas Zoi applies one after the other to make a new archive from a cached older one (for example `149 -> 150`, then `150 -> 151`); `0` turns deltas off. When more would be needed, when the deltas together are not clearly smaller than the archive, or when one of them fails, the full archive is downloaded. An index lists at most three such steps for an archive. See [Delta Patches](/docs/zds/zoi/repositories#delta-patches).
 
 - **Type:** `integer`
 - **Default:** `3`

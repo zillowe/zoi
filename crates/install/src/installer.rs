@@ -312,18 +312,18 @@ fn fetch_archive(
             )));
         }
 
-        // Delta fast-path: try to fetch and apply `.zdelta` patches
-        // sequentially from the cached version up to the target version.
-        // Any failure here (including a missing or invalid delta signature,
-        // or a rebuilt archive whose embedded signature does not verify)
-        // falls back to the full download below. The rebuilt archive is
-        // written to `cached_archive_path` and goes through the embedded
-        // signature check below like any download. Note: the whole-archive
-        // checksum is skipped for delta-rebuilt archives because the
-        // tar+zstd byte stream differs from the original while per-pool-entry
-        // integrity is already verified during delta application. Skipped
-        // entirely on forced re-downloads, which must fetch fresh bytes, and
-        // for source bundles, since deltas only exist for pooled `.zpa`s.
+        // Delta fast-path: try to fetch and apply deltas sequentially from the
+        // cached version up to the target version. Any failure here (including
+        // a missing or invalid delta signature, or a rebuilt archive whose
+        // embedded signature does not verify) falls back to the full download
+        // below. The rebuilt archive is written to `cached_archive_path` and
+        // goes through the embedded signature check below like any download.
+        // Note: the whole-archive checksum is skipped for delta-rebuilt
+        // archives because the tar+zstd byte stream differs from the original
+        // while per-pool-entry integrity is already verified during delta
+        // application. Skipped entirely on forced re-downloads, which must
+        // fetch fresh bytes, and for source bundles, since deltas only exist
+        // for pooled `.zpa`s.
         delta_applied = if force_redownload || is_source_bundle {
             false
         } else {
@@ -756,13 +756,41 @@ fn fetch_archive(
     Ok((archive_path, signature_checked))
 }
 
-/// Downloads and applies a single `.zdelta` patch upgrading `base_path`
+/// Shows how much of a delta is applied, as a large one takes minutes. The
+/// row is gone when it is dropped.
+struct ApplyRow<'a> {
+    /// What it is a step of.
+    step: &'a Step
+}
+
+impl<'a> ApplyRow<'a> {
+    /// Gives `step` a row that says it applies a delta.
+    fn new(step: &'a Step) -> Self {
+        step.set_message("applying the delta");
+        step.count_bytes(true);
+        step.set_length(0);
+        step.set_position(0);
+        step.set_row(true);
+        Self { step }
+    }
+}
+
+impl Drop for ApplyRow<'_> {
+    fn drop(&mut self) {
+        self.step.set_row(false);
+        self.step.count_bytes(false);
+        self.step.unset_length();
+        self.step.set_position(0);
+        self.step.set_message("");
+    }
+}
+
+/// Downloads and applies a single delta upgrading `base_path`
 /// (`base_version`) to `to_version` (full versions), writing the rebuilt
 /// archive into `work_dir`.
 ///
-/// Uses explicit delta URLs from repo.yaml (delta section). The `{version}`
-/// placeholder in delta URLs refers to the version being upgraded to.
-/// Verifies the delta patch file's hash and signature before applying it.
+/// The delta is beside the archive of the version being upgraded to.
+/// Verifies the delta file's hash and signature before applying it.
 ///
 /// # Errors
 ///
@@ -780,14 +808,11 @@ fn fetch_and_apply_delta(
     verbose: bool,
     pgp_identifiers: Option<&[String]>
 ) -> Result<PathBuf> {
-    // Look up explicit delta info from repo.yaml
-    // The delta URL is keyed by the version this step upgrades to, which for
-    // a multi-step chain is an intermediate version, not the node's target.
-    let Some(delta_info) =
-        crate::util::find_delta_info_for_node(node, to_version)?
-    else {
+    // For a multi-step chain, `to_version` is an intermediate version, not
+    // the node's target.
+    let Some(delta_info) = util::find_delta_info(node, to_version)? else {
         return Err(anyhow!(
-            "No delta configuration found for '{}' v{to_version}",
+            "No place known for the delta of '{}' v{to_version}",
             node.pkg.name
         ));
     };
@@ -798,7 +823,7 @@ fn fetch_and_apply_delta(
         );
     }
 
-    let delta_path = work_dir.join(format!("upgrade-{to_version}.zdelta"));
+    let delta_path = work_dir.join(format!("upgrade-{to_version}.zbundle"));
     let mut downloaded = false;
     for candidate_url in cache::mirror_candidate_urls(&delta_info.final_url) {
         if util::download_file_with_progress(
@@ -824,8 +849,7 @@ fn fetch_and_apply_delta(
     let expected_delta_hash =
         delta_info.hash_url.as_ref().ok_or_else(|| {
             anyhow!(
-                "Delta configuration missing required hash URL for package \
-                 '{}'",
+                "No place known for the hash of the delta of '{}'",
                 node.pkg.name
             )
         })?;
@@ -892,7 +916,23 @@ fn fetch_and_apply_delta(
     }
 
     let rebuilt_path = work_dir.join(format!("rebuilt-{to_version}.zpa"));
-    zoi_package::delta::apply_zpa_delta(base_path, &delta_path, &rebuilt_path)?;
+    let row = step.map(ApplyRow::new);
+    let shown = std::sync::Mutex::new(());
+    zoi_package::delta::apply_zpa_delta_with(
+        base_path,
+        &delta_path,
+        &rebuilt_path,
+        &|done, total| {
+            // One at a time: it is told by several threads.
+            if let Some(step) = step
+                && let Ok(_guard) = shown.try_lock()
+            {
+                step.set_length(total);
+                step.set_position(done);
+            }
+        }
+    )?;
+    drop(row);
 
     let size = fs::metadata(&delta_path).map_or(0, |m| m.len());
     let checks = if signature_checked {
@@ -914,16 +954,6 @@ fn fetch_and_apply_delta(
         println!("{msg}");
     }
     Ok(rebuilt_path)
-}
-
-/// The largest part of an archive's size, in percent, that the deltas to it
-/// may have together: applying them takes time, and each can fail.
-const MAX_DELTA_PERCENT: u64 = 80;
-
-/// Whether deltas of `size` bytes together are clearly smaller than the
-/// archive of `whole` bytes they make.
-fn is_worth_it(size: u64, whole: u64) -> bool {
-    size.saturating_mul(100) <= whole.saturating_mul(MAX_DELTA_PERCENT)
 }
 
 /// The cached archives of builds of `node`'s package older than the one it
@@ -970,67 +1000,57 @@ fn cached_older_builds(
     builds
 }
 
-/// The deltas to apply for the build `target`, and the cached archive to
-/// begin with: each delta is named by the full versions it leads from and to.
-/// `None` when there are none, or a full download is better.
+/// The deltas to apply for the build `target`, in order, and the cached
+/// archive to begin with. `None` when there are none, or a full download is
+/// better.
 ///
-/// `cached` are the archives there are, the newest first, and `chain` the
-/// deltas the registry's index knows (see [`zoi_db::ArchiveInfo::deltas`]);
-/// those of a format this Zoi does not know do not count. The chain is
-/// followed back to the first build that is cached, for at most `max_steps`,
-/// as long as its deltas together are clearly smaller than the archive
-/// (`archive_size` bytes, when that is known). Without a chain only the delta
-/// of the target itself is known to be there, if at all: it is tried on the
-/// newest cached build, as it is made from the build before.
-fn plan_deltas(
+/// `cached` are the archives there are, and `chain` the deltas the registry's
+/// index knows (see [`zoi_db::ArchiveInfo::deltas`]). The chain is followed
+/// back to the first build that is cached, for at most `max_steps`, as long as
+/// this Zoi can apply each delta with `memory` bytes, and together they are
+/// clearly smaller than the archive (`archive_size` bytes, when that is
+/// known).
+fn plan_deltas<'a>(
     target: &str,
     cached: &[(String, PathBuf)],
-    chain: Option<&[zoi_db::DeltaStep]>,
+    chain: &'a [zoi_db::DeltaStep],
     archive_size: Option<u64>,
-    max_steps: usize
-) -> Option<(PathBuf, Vec<(String, String)>)> {
-    if max_steps == 0 {
-        return None;
-    }
-    let Some(chain) = chain else {
-        let (version, path) = cached.first()?;
-        return Some((
-            path.clone(),
-            vec![(version.clone(), target.to_string())]
-        ));
-    };
+    max_steps: usize,
+    memory: Option<u64>
+) -> Option<(PathBuf, Vec<&'a zoi_db::DeltaStep>)> {
     let mut steps = Vec::new();
-    let mut to = target.to_string();
+    let mut to = target;
     let mut size = 0u64;
     for _ in 0..max_steps.min(chain.len()) {
-        let delta = chain
-            .iter()
-            .find(|delta| delta.is_known() && delta.to == to)?;
+        let delta = chain.iter().find(|delta| delta.to == to)?;
         size = size.saturating_add(delta.size);
-        if archive_size.is_some_and(|whole| !is_worth_it(size, whole)) {
+        if !zoi_core::delta::can_apply(delta.zstd)
+            || memory.is_some_and(|memory| delta.memory > memory)
+            || archive_size.is_some_and(|whole| {
+                !zoi_package::delta::is_worth_it(size, whole)
+            })
+        {
             return None;
         }
-        steps.push((delta.from.clone(), to.clone()));
+        steps.push(delta);
         if let Some((_, path)) =
             cached.iter().find(|(version, _)| *version == delta.from)
         {
             steps.reverse();
             return Some((path.clone(), steps));
         }
-        to.clone_from(&delta.from);
+        to = &delta.from;
     }
     None
 }
 
 /// Attempts to make a package archive from a cached archive of an earlier
-/// build with `.zdelta` patches.
+/// build with deltas.
 ///
-/// A registry publishes a delta from one build to the next. When its index
-/// tells which there are, those from the newest cached build of that chain
-/// are applied one after the other (see [`plan_deltas`]); otherwise only one,
-/// from the newest cached build. When a step is unavailable or fails, the
-/// caller downloads the full archive. `max_delta_steps = 0` in the user
-/// config turns deltas off.
+/// A registry publishes a delta from one build to the next, and its index
+/// tells which there are. Those from a cached build are applied one after the
+/// other (see [`plan_deltas`]). `max_delta_steps = 0` in the user config turns
+/// deltas off.
 ///
 /// Returns `Ok(false)` whenever a delta is unavailable or cannot be applied
 /// so the caller can fall back to a full download.
@@ -1051,24 +1071,16 @@ fn try_delta_upgrade_sequence(
     if cached.is_empty() {
         return Ok(false);
     }
-    let chain = crate::older::deltas(node);
-    // The index does not tell how large the delta is: its registry does.
-    if chain.is_none()
-        && let Some(whole) = archive_size
-        && let Some(url) =
-            crate::util::find_delta_info_for_node(node, &node.store_version())?
-                .and_then(|delta| delta.size_url)
-        && util::get_expected_size(&url)
-            .is_ok_and(|(size, _)| !is_worth_it(size, whole))
-    {
+    let Some(chain) = crate::older::deltas(node) else {
         return Ok(false);
-    }
+    };
     let Some((base_path, steps)) = plan_deltas(
         &node.store_version(),
         &cached,
-        chain.as_deref(),
+        &chain,
         archive_size,
-        usize::try_from(max_delta_steps).unwrap_or(usize::MAX)
+        usize::try_from(max_delta_steps).unwrap_or(usize::MAX),
+        zoi_core::memory::budget()
     ) else {
         return Ok(false);
     };
@@ -1077,29 +1089,28 @@ fn try_delta_upgrade_sequence(
         .prefix("zoi-delta-")
         .tempdir_in(archive_cache_root)?;
     let mut current_base = base_path;
-    for (from, to) in &steps {
-        let rebuilt = fetch_and_apply_delta(
+    for delta in steps {
+        match fetch_and_apply_delta(
             node,
             &current_base,
-            from,
-            to,
+            &delta.from,
+            &delta.to,
             work_dir.path(),
             step,
             verbose,
             pgp_identifiers
-        );
-        current_base = match rebuilt {
-            Ok(rebuilt) => rebuilt,
+        ) {
+            Ok(rebuilt) => current_base = rebuilt,
             Err(e) => {
                 if verbose {
                     println!(
-                        "{} {e}; falling back to full download.",
+                        "{} {e:#}; falling back to full download.",
                         "Warning:".yellow()
                     );
                 }
                 return Ok(false);
             }
-        };
+        }
     }
 
     // Every delta verified and applied successfully:
@@ -2527,8 +2538,6 @@ mod tests {
         sidecar_signature, validate_signature_requirements
     };
 
-    /// A rebuilt archive is known by its note until either it or the
-    /// published archive changes.
     /// The deltas of `chain`, as an index has them.
     fn deltas(chain: &[(&str, &str, u64)]) -> Vec<zoi_db::DeltaStep> {
         chain
@@ -2537,38 +2546,29 @@ mod tests {
                 from: (*from).to_string(),
                 to: (*to).to_string(),
                 size: *size,
-                format: None
+                memory: 1000,
+                zstd: None
             })
             .collect()
     }
 
     #[test]
     fn deltas_are_chained_from_the_newest_cached_build() {
-        let mut chain = deltas(&[
+        let chain = deltas(&[
             ("1.19-1", "1.20-1", 10),
             ("1.18-1", "1.19-1", 20),
             ("1.17-1", "1.18-1", 60)
         ]);
-        // One of a later format, from an earlier build, is passed over.
-        chain.insert(
-            0,
-            zoi_db::DeltaStep {
-                from: "1.16-1".to_string(),
-                to: "1.20-1".to_string(),
-                size: 1,
-                format: Some("later".to_string())
-            }
-        );
         let plan = |cached: &[&str], size, max| {
             let cached: Vec<(String, PathBuf)> = cached
                 .iter()
                 .map(|build| ((*build).to_string(), PathBuf::from(build)))
                 .collect();
-            plan_deltas("1.20-1", &cached, Some(&chain), size, max).map(
+            plan_deltas("1.20-1", &cached, &chain, size, max, None).map(
                 |(base, steps)| {
                     let steps: Vec<String> = steps
                         .iter()
-                        .map(|(from, to)| format!("{from} {to}"))
+                        .map(|delta| format!("{} {}", delta.from, delta.to))
                         .collect();
                     (base.display().to_string(), steps.join(", "))
                 }
@@ -2593,24 +2593,27 @@ mod tests {
     }
 
     #[test]
-    fn without_a_chain_one_delta_is_tried_on_the_newest_cached_build() {
-        let cached = [
-            ("1.18-1".to_string(), PathBuf::from("new")),
-            ("1.17-1".to_string(), PathBuf::from("old"))
-        ];
-        assert_eq!(
-            plan_deltas("1.20-1", &cached, None, Some(100), 3),
-            Some((
-                PathBuf::from("new"),
-                vec![("1.18-1".to_string(), "1.20-1".to_string())]
-            ))
-        );
-        assert_eq!(
-            plan_deltas("1.20-1", &cached, Some(&[]), Some(100), 3),
-            None
-        );
+    fn a_delta_that_cannot_be_applied_is_not_downloaded() {
+        let cached = [("1.18-1".to_string(), PathBuf::from("base"))];
+        let plan = |chain: &[zoi_db::DeltaStep], memory| {
+            plan_deltas("1.20-1", &cached, chain, None, 3, memory).is_some()
+        };
+        let mut chain =
+            deltas(&[("1.19-1", "1.20-1", 10), ("1.18-1", "1.19-1", 20)]);
+        assert!(plan(&chain, None));
+        assert!(plan(&chain, Some(1000)));
+        assert!(!plan(&chain, Some(999)));
+        assert!(!plan(&[], None));
+        for zstd in [1, u32::MAX] {
+            if let Some(delta) = chain.last_mut() {
+                delta.zstd = Some(zstd);
+            }
+            assert!(!plan(&chain, None));
+        }
     }
 
+    /// A rebuilt archive is known by its note until either it or the
+    /// published archive changes.
     #[test]
     fn a_rebuilt_archive_is_accepted_for_the_published_one() {
         let dir = tempfile::tempdir().expect("tempdir");

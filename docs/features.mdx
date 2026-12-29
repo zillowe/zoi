@@ -60,7 +60,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Transaction Inspection:** Inspect recorded package operations and touched files with `zoi transaction list`, `zoi transaction show`, and `zoi transaction files`.
 
-- **Delta Upgrades:** When a previous version of an archive is cached, upgrades automatically try to fetch and apply a `.zdelta` (bsdiff-based) instead of re-downloading the full archive. When the cached version is several releases behind, Zoi applies up to `max_delta_steps` (default `3`) deltas one after the other, if the registry's index says which there are and they are together clearly smaller than the archive (since Zoi 1.44.0). Delta patches are explicitly configured in the registry's `repo.yaml` (delta section) with their own URLs, hash files, and PGP signatures. Each delta patch is verified for integrity and authenticity before application, falling back silently to a full download whenever a delta is unavailable or fails verification.
+- **Delta Upgrades:** When a previous version of an archive is cached, upgrades download a delta (`.zbundle`) with only what changed instead of the full archive. When the cached version is several releases behind, Zoi applies up to `max_delta_steps` (default `3`) deltas one after the other. Each is verified like an archive, and the full archive is downloaded whenever deltas are not clearly smaller, are not available, or fail (see [Delta Patches](/docs/zds/zoi/repositories#delta-patches)).
 
 - **Embedded Signatures:** Packages can be signed so the signature travels inside the archive itself (`manifest.sig`), in addition to the legacy detached `.sig` sidecar which remains fully supported. Delta patches can also be signed and verified.
 
@@ -149,7 +149,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Package Testing:** An integrated testing framework (`zoi package test`) allows authors to define and run tests for their packages directly from the `.pkg.lua` file, ensuring package quality and correctness before publishing.
 
-- **Split Packages:** Define a package that produces multiple, independently installable sub-packages (`<pkgname>-<full_version>-<platform>.<subpkg>.zpa`, where the full version is `[epoch_]version-revision`). This is perfect for large projects like the Linux kernel or compilers, where you can separate the main binary, headers, and docs. Each sub-package only packages its own files and downloads its own small `.zpa` archive (or incremental `.<subpkg>.zdelta` patch) while sharing a single `.zsa` source archive. Users can install specific sub-packages with `zoi install <pkg>:<subpkg>`, and sub-packages can declare dependencies on each other.
+- **Split Packages:** Define a package that produces multiple, independently installable sub-packages (`<pkgname>-<full_version>-<platform>.<subpkg>.zpa`, where the full version is `[epoch_]version-revision`). This is perfect for large projects like the Linux kernel or compilers, where you can separate the main binary, headers, and docs. Each sub-package only packages its own files and downloads its own small `.zpa` archive (or its delta, `.<subpkg>.zbundle`) while sharing a single `.zsa` source archive. Users can install specific sub-packages with `zoi install <pkg>:<subpkg>`, and sub-packages can declare dependencies on each other.
 
 - **Local Package Development:** A dedicated `zoi package` command set streamlines the creation and testing of packages locally:
   - `zoi package build`: Build a distributable package archive (`.zpa`). Automatically bundles the package into a source archive (`.zsa`) first and builds from it; use `--no-zsa` to build directly from the `.pkg.lua` file. Supports `--pure` for isolated builds using a clean sysroot.
@@ -161,7 +161,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi package info`: Say what a `.zpa` file is and who signed it before it is installed (supports JSON).
   - `zoi package inspect`: Parse a package definition and output resolved metadata (supports JSON).
   - `zoi package verify`: Verify integrity. With no arguments it checks every installed package's files against the digests recorded at install time; with `verify archive --file <PATH>` it checks a `.zpa` against its internal pooled manifest.
-  - `zoi package delta`: Generate a `.zdelta` patch between an older and a newer `.zpa`, transferring only changed content as bsdiff patches.
+  - `zoi package delta`: Write the delta (`.zbundle`) that makes a newer `.zpa` from an older one.
   - `zoi package init-lsp`: Initialize LSP support with EmmyLua type definitions and `.luarc.json`.
   - `zoi package migrate scoop`: Convert a Scoop manifest into a `.pkg.lua` package file.
 
@@ -824,7 +824,7 @@ Build, create, and manage Zoi packages.
   - `--offline-build`: Fetch the sources and run `prepare()` first, then build, package and test in a sandbox without a network. Needs `--pure` or `--method bwrap`. Recipes with `build_network = true` keep the network.
   - `--secret <NAME=FILE>`: Give a `--pure` build a secret such as a signing key, readable at `/run/zoi-secrets/NAME` during the build only.
   - `--root-package <PACKAGE>`: The base package to install into the sysroot when using `--pure` (default: `@core/base:dev`).
-- `bundle <package_file>`: Bundle a package into a source archive (`.zsa`): the `.pkg.lua`, the files next to it, what it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, and what its `prepare()` fetches. Hidden files, `.zoiignore`d paths, and archives and sidecars of earlier builds (`.zpa`, `.zsa`, `.zdelta`, `.files`, `.hash`, `.size`, `.sig`) are left out.
+- `bundle <package_file>`: Bundle a package into a source archive (`.zsa`): the `.pkg.lua`, the files next to it, what it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, and what its `prepare()` fetches. Hidden files, `.zoiignore`d paths, and archives and sidecars of earlier builds (`.zpa`, `.zsa`, `.zbundle`, `.files`, `.hash`, `.size`, `.sig`) are left out.
   - `-o`, `--output-dir <DIR>`: Directory to write the bundle to.
   - `-t`, `--build-type <TYPE>`: The build type `prepare()` runs for (default: as for `build`).
   - `-p`, `--platform <PLATFORM>`: The platform to fetch the sources for (default: `current`).
@@ -861,10 +861,9 @@ Build, create, and manage Zoi packages.
   - `--scope <user|system>`: Scope to verify (installed mode).
   - `--file <PATH>`: Path to the `.zpa` archive to verify (required in archive mode).
   - `--json`: Output results as JSON. The exit status is `1` when a file fails verification, with and without `--json`.
-- `delta <old_archive> <new_archive>`: Generate a `.zdelta` patch between an older and a newer `.zpa` archive. The delta contains only the changed content as bsdiff patches, transferred through a zstd-compressed tar container. Also generates `.zdelta.hash`, `.zdelta.size`, and optionally `.zdelta.sig` sidecar files. Since Zoi 1.44.0 the second line of `.zdelta.size` names the build the delta is made from (`from: 1.19-1`).
-  - `-o, --output <PATH>`: Output path for the `.zdelta` file. Defaults to the new archive's name with `.zpa` replaced by `.zdelta` (`<name>-<full_version>-<platform>[.<sub>].zdelta`), the name a registry's delta URL template (`{name}-{full_version}-{platform}.zdelta`) uses.
-  - Publish the delta next to the new archive, where the registry's `delta` URL template points: `zoi install` and `zoi update` fetch and apply it automatically when the build it is made from is in the archive cache.
-  - `--sign <KEYS>`: Sign the delta patch with one or more secret key files (comma-separated, or `env:VAR`). Generates a `.zdelta.sig` file.
+- `delta <old_archive> <new_archive>`: Write the delta (`.zbundle`) that makes the newer `.zpa` archive from the older one, with its `.hash` and `.size`. Publish them next to the new archive: `zoi install` and `zoi update` use the delta when the build it is made from is in the archive cache. See [Delta Patches](/docs/zds/zoi/repositories#delta-patches). Before Zoi 1.44.0 this wrote a `.zdelta`, which is no longer used.
+  - `-o, --output <PATH>`: Where to write the delta. Defaults to the new archive's name with `.zpa` replaced by `.zbundle`, next to it, which is where Zoi looks for it.
+  - `--sign <KEYS>`: Also write its `.sig`, signed with one or more secret key files (comma-separated, or `env:VAR`).
 - `migrate scoop <input>`: Convert an external package manifest (such as Scoop `.json`/JSON5) into a Zoi `.pkg.lua` package file with broad field coverage.
   - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua` (default: `<name>.pkg.lua`). An existing file is not overwritten.
   - `--repo <REPO>`: Value for `metadata.repo` in generated package (default: `community`).

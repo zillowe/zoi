@@ -719,7 +719,7 @@ Split packages build an independent `.zpa` archive for each sub-package:
 
 - **Naming Convention:** `<pkgname>-<full_version>-<platform>.<subpkg>.zpa` (for example, `linux-7.2.14.parlex.1-1-linux-amd64.main.zpa` and `linux-7.2.14.parlex.1-1-linux-amd64.headers.zpa`). Single packages without split sub-packages retain `<pkgname>-<full_version>-<platform>.zpa`. The full version is `[epoch_]version-revision` (the revision defaults to `1`).
 - **Shared Source Bundle:** All sub-packages of a package share a single source bundle archive (`<pkgname>-<full_version>.zsa`).
-- **Independent Pool & Deltas:** Each sub-package archive bundles only the files needed for its specific scopes, keeping download sizes minimal. Each sub-package also gets its own `.zdelta` patch (e.g. `<pkgname>-<full_version>-<platform>.<subpkg>.zdelta`) generated against its corresponding older sub-package release.
+- **Independent Pool & Deltas:** Each sub-package archive bundles only the files needed for its specific scopes, keeping download sizes minimal. Each sub-package also gets its own delta (`<pkgname>-<full_version>-<platform>.<subpkg>.zbundle`) made from its corresponding older sub-package release.
 
 ### Lifecycle Functions in Split Packages
 
@@ -1127,7 +1127,7 @@ To create a source bundle (`.zsa`), use the `bundle` command:
 zoi package bundle /path/to/your-package.pkg.lua
 ```
 
-A bundle holds the `.pkg.lua`, the files next to it (and in its subdirectories), the files it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, the shared modules it loads with `REQUIRE` (in its `lua-utils`), and whatever `prepare()` fetched. Hidden files (starting with `.`) and what earlier builds left there are left out: `.zpa`, `.zsa` and `.zdelta` archives with their `.files`, `.hash`, `.size` and `.sig` sidecars, and the build's output directory when it sits inside the package directory. Exclude anything else with `.zoiignore` (below).
+A bundle holds the `.pkg.lua`, the files next to it (and in its subdirectories), the files it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, the shared modules it loads with `REQUIRE` (in its `lua-utils`), and whatever `prepare()` fetched. Hidden files (starting with `.`) and what earlier builds left there are left out: `.zpa`, `.zsa` and `.zbundle` files with their `.files`, `.hash`, `.size` and `.sig` sidecars, and the build's output directory when it sits inside the package directory. Exclude anything else with `.zoiignore` (below).
 
 `prepare()` runs while the bundle is made, once for the whole package: without a sub-package (`args.sub` is nil), with `ZOI.VERSION` and the build type set. Without `--type`, the type is picked as `zoi package build` picks it (`pre-compiled`, then `source`, then the first listed).
 

@@ -250,7 +250,6 @@ Here are the fields available in `repo.yaml`:
 | `advisory_prefix`          | `string`              | (Optional) Prefix used for advisory identifiers imported from this registry.                                                                                                                                                                                                                                                                                                      |
 | `git`                      | `list` of `GitLink`   | A list of git repository URLs. The `type` can be `main` for the primary repository or `mirror` for fallbacks.                                                                                                                                                                                                                                                                     |
 | `pkg`                      | `list` of `PkgLink`   | (Optional) A list of URLs for pre-built package registries. Zoi will try to download pre-built packages from here before building from source.                                                                                                                                                                                                                                    |
-| `delta`                    | `list` of `DeltaLink` | (Optional) A list of URLs for delta patch registries. Zoi will use these for bandwidth-efficient upgrades when a previous version is cached.                                                                                                                                                                                                                                      |
 | `zrepo`                    | `list` of `ZrepoLink` | (Optional) A list of registry snapshots (`.zrepo`) and their zsync control files. When present, Zoi syncs the registry from a snapshot instead of cloning the `git` repository. The `type` can be `main` for the primary snapshot or `mirror` for fallbacks.                                                                                                                      |
 | `db`                       | `string`              | (Optional) URL for a pre-indexed registry database. Registries with signing `authorities` only use it when `db_hash` is set; otherwise Zoi builds the index locally from the verified content.                                                                                                                                                                                    |
 | `db_hash`                  | `string`              | (Optional) Digest of the `db` file as `sha512-<hex>`, `sha256-<hex>`, or bare SHA-512 hex. A downloaded database that does not match is discarded and the index is built locally.                                                                                                                                                                                                 |
@@ -353,7 +352,7 @@ zoi registry zrepo . -o main.zrepo
 zoi registry zrepo . -o main.zrepo --sign ./zoi-signing.secret.asc
 ```
 
-The snapshot is **reproducible**: entries are sorted by name, timestamps are fixed to the epoch, and ownership is zeroed. Git plumbing, previous snapshots, and package build outputs (`.zpa`, `.zsa`, `.zdelta` and their `.files`/`.hash`/`.size`/`.sig` sidecars) are excluded automatically. Reproducibility is load-bearing rather than cosmetic - because every unchanged file keeps a byte-identical compressed frame across publishes, that is precisely what lets a client skip fetching it.
+The snapshot is **reproducible**: entries are sorted by name, timestamps are fixed to the epoch, and ownership is zeroed. Git plumbing, previous snapshots, and package build outputs (`.zpa`, `.zsa`, `.zbundle` and their `.files`/`.hash`/`.size`/`.sig` sidecars) are excluded automatically. Reproducibility is load-bearing rather than cosmetic - because every unchanged file keeps a byte-identical compressed frame across publishes, that is precisely what lets a client skip fetching it.
 
 The command writes three files: `main.zrepo`, the `main.zrepo.zsync` control file, and a `.hash`/`.size` sidecar pair (plus `.sig` when signing), matching the convention already used for `.zpa` artifacts.
 
@@ -414,22 +413,9 @@ The `url`, `pgp`, `hash`, `size`, and `files` fields within a `PkgLink` object c
 - `{platform}`: The full platform string (e.g. `linux-amd64`).
 - `{repo}`: The name of the sub-repository (e.g. `core`, `main`).
 
-### `DeltaLink` Placeholders
-
-The `url`, `pgp`, `hash`, and `size` fields within a `DeltaLink` object can contain the following placeholders, which Zoi will replace at runtime:
-
-- `{name}`: The name of the package.
-- `{version}`: The target version of the package (the version being upgraded to).
-- `{revision}`, `{full_version}`: The target build's revision and `[epoch_]version-revision`; `zoi package delta` names a delta after the new archive, so its file name carries the full version.
-- `{id}`: A flattened unique identifier (repo path + name with slashes replaced by dots, e.g. `core.editors.vim`).
-- `{os}`: The operating system (e.g. `linux`, `macos`, `windows`).
-- `{arch}`: The CPU architecture (e.g. `amd64`, `arm64`).
-- `{platform}`: The full platform string (e.g. `linux-amd64`).
-- `{repo}`: The name of the sub-repository (e.g. `core`, `main`).
-
 Zoi uses a smart URL construction strategy:
 
-- If your `url` template ends with `.zpa`, Zoi uses it as the archive path template. For split packages or sub-package requests (e.g. `zoi install linux:headers`), the `.zpa` suffix is automatically adjusted to `.{subpkg}.zpa` (and `.{subpkg}.zdelta` for delta patches).
+- If your `url` template ends with `.zpa`, Zoi uses it as the archive path template. For split packages or sub-package requests (e.g. `zoi install linux:headers`), the `.zpa` suffix is automatically adjusted to `.{subpkg}.zpa`.
 - If it does not end with `.zpa`, Zoi assumes the URL points to a directory and automatically appends the standard filename format: `{name}-{full_version}-{platform}.zpa` (or `{name}-{full_version}-{platform}.{subpkg}.zpa` for sub-packages).
 - Source bundles (`.zsa`) are shared across all sub-packages of a package and follow the standard `{name}-{full_version}.zsa` naming.
 
@@ -461,13 +447,6 @@ pkg:
     pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa.sig
     size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa.size
     files: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa.files
-delta:
-  # Delta patches for bandwidth-efficient upgrades
-  - type: main
-    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta
-    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.sig
-    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
-    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.size
 pgp:
   - name: zillowe-main
     key: https://zillowe.pages.dev/keys/zillowe-main.asc
@@ -494,48 +473,38 @@ repos:
 
 ### Delta Patches
 
-Zoi supports bandwidth-efficient upgrades using `.zdelta` patches (bsdiff-based deltas applied to the content-addressed pool). When a previous version of a package is cached and a delta is available from the registry, Zoi will download the delta patch, verify its hash and signature, apply it to the cached archive, and install the rebuilt package.
+A delta makes the new archive of a package from an older one that is still in the archive cache, so only what changed is downloaded. Since Zoi 1.44.0 a delta is a `.zbundle`: the patches of all files are compressed together, and zstd files such as kernel modules are compared by their contents and compressed again.
 
-Delta patches are configured explicitly in the `delta` section of `repo.yaml`. Each `DeltaLink` supports the same mirror types as `PkgLink` (`main`, `mirror`).
+A delta is published beside the archive it makes and needs nothing in `repo.yaml`: Zoi takes the addresses of the `main` [`pkg` link](#pkglink-placeholders) for the archive, with `.zbundle` instead of `.zpa` in them.
 
-**Required fields for secure delta upgrades:**
+| File            | Needed   | Description                                                                                    |
+| :-------------- | :------- | :--------------------------------------------------------------------------------------------- |
+| `.zbundle`      | Yes      | The delta.                                                                                     |
+| `.zbundle.hash` | Yes      | Its SHA-512 hash.                                                                              |
+| `.zbundle.size` | Yes      | Its size and [what it needs](/docs/zds/zoi/specs#delta-patches), from which the index is made. |
+| `.zbundle.sig`  | See text | Its detached PGP signature. Required when trusted keys apply, as for an archive.               |
 
-- `url`: The delta patch URL template (must contain `{version}` placeholder for the target version).
-- `hash`: URL to the delta patch's SHA-512 hash file (mandatory for integrity).
-- `pgp`: URL to the delta patch's detached PGP signature (recommended for authenticity).
-- `size`: URL to the delta patch's size file (for progress reporting, and needed for the index to know the delta).
+The registry's [index](#publishing-a-registry-index) lists the deltas there are, from which build each is made, its size, and what applying it needs. Without an index no deltas are used. Everything is thereby planned before anything is downloaded, and the full archive is downloaded instead when:
 
-**Example delta configuration:**
+- no delta leads to the new build from a cached one,
+- more than [`max_delta_steps`](/docs/zds/zoi/config#max_delta_steps) deltas (default `3`, and an index lists at most three) would be needed one after the other (cached `149`, target `151`: `149 -> 150`, then `150 -> 151`),
+- the deltas are together above 80 % of the archive's size,
+- one of them needs more memory than is free (about a gigabyte for a kernel), or another version of zstd than Zoi has: files that are compressed again come out the same only with the version they were made with,
+- a delta cannot be downloaded or verified, or does not make exactly the files the new archive has.
 
-```yaml
-delta:
-  - type: main
-    url: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta
-    pgp: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.sig
-    hash: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
-    size: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.size
-  - type: mirror
-    url: https://mirror.example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta
-    hash: https://mirror.example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
-```
+The archive a delta makes must pass the same checks as a downloaded one. Applying the delta of a kernel can take minutes; Zoi shows how far it is.
 
-When upgrading, Zoi looks up the delta URL using the **target version** (the version being upgraded to). The delta patch is verified against its hash and signature before application. If no delta is configured, unavailable, or fails verification, Zoi silently falls back to downloading the full archive.
-
-When several builds lie between the cached one and the target, Zoi applies one delta after the other, each verified and applied to the archive rebuilt before (cached `149`, target `151`: `149 -> 150`, then `150 -> 151`). Since Zoi 1.44.0, the registry's [index](#publishing-a-registry-index) says which deltas there are, from which build each is made and how large it is, so the whole chain is planned before anything is downloaded. It is used when it begins at a cached build, has at most [`max_delta_steps`](/docs/zds/zoi/config#max_delta_steps) deltas (default `3`; an index lists at most three), and all of them together are at most 80 % of the archive's size. Otherwise, or when a step fails, the full archive is downloaded. Without this in the index, only the target's own delta is tried, on the newest cached build, unless its `.size` says that it is above 80 % too.
-
-**Creating delta patches:**
-
-Use `zoi package delta` to generate a `.zdelta` between two `.zpa` archives:
+**Creating deltas:**
 
 ```sh
-# Generate delta with automatic naming
-zoi package delta old-package-1.0.0-linux-amd64.zpa new-package-1.1.0-linux-amd64.zpa
+# Writes new-package-1.1.0-1-linux-amd64.zbundle with its .hash and .size
+zoi package delta old-package-1.0.0-1-linux-amd64.zpa new-package-1.1.0-1-linux-amd64.zpa
 
-# Generate signed delta for distribution
-zoi package delta --sign <KEY> old-package-1.0.0-linux-amd64.zpa new-package-1.1.0-linux-amd64.zpa
+# Also writes the .sig
+zoi package delta --sign <KEY> old-package-1.0.0-1-linux-amd64.zpa new-package-1.1.0-1-linux-amd64.zpa
 ```
 
-This creates the `.zdelta` file plus sidecar files: `.zdelta.hash`, `.zdelta.size`, and `.zdelta.sig` (if `--sign` is used). Distribute these alongside your package archives in the registry. Make each delta from the build published before; since Zoi 1.44.0, `.zdelta.size` says which one that was (`from: 1.0.0-1`), and the index takes it from there. For a delta that does not say it, the index assumes the newest older build with a version of the same form. A delta that is hardly smaller than the archive is not worth publishing: Zoi does not use one above 80 %.
+Make each delta from the build published before, and publish it with these files next to the archive before the index is made. One that is hardly smaller than the archive is not worth publishing, as Zoi does not use it above 80 %.
 
 ## Registry Metadata Files
 

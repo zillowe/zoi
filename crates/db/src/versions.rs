@@ -35,19 +35,12 @@ pub struct DeltaStep {
     pub to: String,
     /// Its size in bytes.
     pub size: u64,
-    /// The name of its format, when that is not `.zdelta` as Zoi 1.44.0
-    /// reads it. One of a format a Zoi does not know is as if it was not
-    /// there (see [`DeltaStep::is_known`]).
+    /// How many bytes of memory applying it takes at least.
+    pub memory: u64,
+    /// The version of zstd that applying it takes, when files are compressed
+    /// again (see [`zoi_core::delta::can_apply`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>
-}
-
-impl DeltaStep {
-    /// Whether this Zoi can apply it.
-    #[must_use]
-    pub fn is_known(&self) -> bool {
-        self.format.is_none()
-    }
+    pub zstd: Option<u32>
 }
 
 /// Reads a list of deltas, without those that are not described as
@@ -174,23 +167,24 @@ pub fn deltas_to(
 mod tests {
     use crate::ArchiveInfo;
 
-    /// A later Zoi can publish deltas of another format next to those of
-    /// today: this one reads the index and does without them.
+    /// A later Zoi can describe deltas in another way.
     #[test]
-    fn deltas_of_later_formats_do_no_harm() {
+    fn deltas_that_are_not_understood_do_no_harm() {
         let archive: ArchiveInfo = serde_json::from_value(serde_json::json!({
-            "name": "abc-1.20-1-linux-amd64.zpa",
+            "name": "a",
             "deltas": [
-                { "from": "1.19-1", "to": "1.20-1", "size": 9, "format": "x" },
-                { "from": ["1.18-1"], "format": { "name": "y" } },
-                { "from": "1.19-1", "to": "1.20-1", "size": 10 }
+                { "from": "1.19-1", "to": "1.20-1", "size": 9 },
+                { "from": ["1.18-1"], "memory": { "least": 1 } },
+                {
+                    "from": "1.19-1", "to": "1.20-1", "size": 8,
+                    "memory": 1000, "more": [1]
+                }
             ]
         }))
         .expect("an archive");
         let deltas = archive.deltas.expect("deltas");
-        let known: Vec<(bool, u64)> =
-            deltas.iter().map(|d| (d.is_known(), d.size)).collect();
-        assert_eq!(known, [(false, 9), (true, 10)]);
+        let sizes: Vec<u64> = deltas.iter().map(|delta| delta.size).collect();
+        assert_eq!(sizes, [8]);
         let unknown: ArchiveInfo =
             serde_json::from_value(serde_json::json!({ "name": "a" }))
                 .expect("an archive");

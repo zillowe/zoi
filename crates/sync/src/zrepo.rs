@@ -145,9 +145,10 @@ pub struct ZrepoStats {
 /// different extension, so an extension check would republish the previous
 /// snapshot's sidecars inside the next one.
 ///
-/// Package archives built next to a recipe (`.zpa`, `.zsa`, `.zdelta`) and
-/// their `.files`/`.hash`/`.size`/`.sig` sidecars are build outputs, not
-/// registry content: archives are published at the `pkgs` URLs.
+/// Package archives and deltas built next to a recipe (`.zpa`, `.zsa`,
+/// `.zbundle`) and their `.files`/`.hash`/`.size`/`.sig` sidecars
+/// are build outputs, not registry content: archives are published at the
+/// `pkgs` URLs.
 fn is_excluded_from_snapshot(relative: &Path) -> bool {
     relative.components().any(|component| {
         matches!(
@@ -161,15 +162,15 @@ fn is_excluded_from_snapshot(relative: &Path) -> bool {
     })
 }
 
-/// Whether `file_name` is a package archive (`.zpa`, `.zsa`, `.zdelta`) or
-/// one of its sidecars.
+/// Whether `file_name` is a package archive (`.zpa`, `.zsa`), a delta
+/// (`.zbundle`) or a sidecar of one.
 fn is_package_build_output(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     let base = [".files", ".deps", ".hash", ".size", ".sig"]
         .iter()
         .find_map(|suffix| lower.strip_suffix(suffix))
         .unwrap_or(&lower);
-    [".zpa", ".zsa", ".zdelta"]
+    [".zpa", ".zsa", ".zbundle"]
         .iter()
         .any(|ext| base.ends_with(ext))
 }
@@ -385,8 +386,8 @@ fn write_sidecars(
     let hash = hash_bytes(bytes);
 
     // Sidecars are named after the full artifact name, so a `.zrepo` gets
-    // `.zrepo.hash`. This is the same convention `.zpa` and `.zdelta` use, so
-    // the `hash` URL in `repo.yaml` is spelled the same way for all three.
+    // `.zrepo.hash`. This is the same convention `.zpa` uses, so the
+    // `hash` URL in `repo.yaml` is spelled the same way for both.
     let hash_path = PathBuf::from(format!("{}.hash", artifact.display()));
     fs::write(&hash_path, format!("{hash}\n"))?;
 
@@ -751,14 +752,8 @@ fn full_download(
 /// Updates the registry from its `.zrepo` links.
 ///
 /// Each link is tried in turn (`main` first, then mirrors). When a cached
-/// snapshot exists and an update patch is available, the patch is tried first
-/// and any failure falls back to a full download.
-///
-/// The patch is entirely optional. A link that declares no `delta` is probed
-/// once at the conventional `<url>.zdelta`, and a link that declares one but
-/// does not serve it is retried on every sync. Either way a full download is a
-/// normal outcome rather than a failure, so a registry that never ships patches
-/// syncs exactly as well as one that does - just without the bandwidth saving.
+/// snapshot exists, only what changed is fetched if that is possible, and any
+/// failure falls back to a full download.
 ///
 /// Returns the SHA-512 of the snapshot that is now installed.
 ///
@@ -1506,7 +1501,8 @@ mod tests {
             "community/foo/foo-1.0.0-1-linux-amd64.zpa.hash",
             "community/foo/foo-1.0.0-1-linux-amd64.cli.zpa.size",
             "community/foo/foo-1.0.0-1.zsa.sig",
-            "community/foo/a-b.zdelta"
+            "community/foo/a-b.zbundle",
+            "community/foo/a-b.zbundle.sig"
         ] {
             assert!(is_excluded_from_snapshot(Path::new(name)), "{name}");
         }

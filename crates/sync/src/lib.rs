@@ -5,7 +5,7 @@
 //!
 //! Registry content can arrive either as a Git clone or as a zstd-compressed
 //! `.zrepo` snapshot. See the [`zrepo`] module for the snapshot transport and
-//! its incremental `.zdelta` updates.
+//! its incremental updates.
 
 #[macro_use]
 extern crate zoi_core;
@@ -930,7 +930,7 @@ fn resolve_archive_url(
     match sub {
         Some(sub) => url
             .replace(".zpa", &format!(".{sub}.zpa"))
-            .replace(".zdelta", &format!(".{sub}.zdelta")),
+            .replace(".zbundle", &format!(".{sub}.zbundle")),
         None => url
     }
 }
@@ -2321,9 +2321,9 @@ fn sync_git_candidates(
 /// - Handle Resolution: If the handle is missing, it resolves it from the
 ///   remote `repo.yaml`.
 /// - Transport Selection: A registry publishing `zrepo:` links is synced from
-///   its `.zrepo` snapshot (using a `.zdelta` patch when one is available);
-///   otherwise its Git repository is cloned or pulled, trying mirrors defined
-///   in the `repo.yaml` if the primary fails.
+///   its `.zrepo` snapshot (of which only what changed is fetched); otherwise
+///   its Git repository is cloned or pulled, trying mirrors defined in the
+///   `repo.yaml` if the primary fails.
 /// - Signature Verification: Git registries verify the signature of the latest
 ///   commit; `.zrepo` registries verify the signature of the snapshot.
 /// - Key Sync: Automatically imports PGP keys defined in the registry's

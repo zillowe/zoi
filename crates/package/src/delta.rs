@@ -1,52 +1,101 @@
-//! Delta generation and application for pooled `.zpa` archives.
+//! Reading pooled `.zpa` archives, and the deltas between them.
 //!
-//! Deltas are `.zdelta` containers whose payload transforms the *pool* of
-//! an installed/cached archive into the pool of a newer one:
-//!
-//! - Unchanged content is reused by hash (no transfer).
-//! - Changed files are transferred as bsdiff patches against their previous
-//!   version.
-//! - Brand-new files travel in full.
-//! - The new `manifest.json` and any non-pool entries (e.g. the bundled
-//!   `.pkg.lua`) always travel in full since they identify the target.
-//!
-//! The rebuilt archive is verified structurally (every pool entry hashes
-//! correctly) before it is used.
+//! A delta makes a newer build of an archive from an older one. What is in it
+//! and how it is applied is in [`crate::delta_bundle`]; the archive that it
+//! makes is written and checked here.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use serde_json::json;
 use tar::Archive;
-use zbsdiff::zdelta::{self as delta, ZDelta};
-use zoi_core::delta::{ZOIDELTA_FORMAT_ID, ZPA_DELTA_TYPE};
 use zoi_core::types::PooledZpaManifest;
 use zstd::stream::read::Decoder as ZstdDecoder;
+
+use crate::predecessor::BuiltFile;
+
+/// The size from which an object counts as large (see [`new_objects`]).
+const LARGE_OBJECT: u64 = 4 << 20;
+
+/// The largest part of an archive's size, in percent, that a delta to it is
+/// worth publishing and downloading at: applying one takes time, and it can
+/// fail.
+pub const MAX_PERCENT: u64 = 80;
+
+/// Whether deltas of `size` bytes together are clearly smaller than the
+/// archive of `whole` bytes they make.
+#[must_use]
+pub fn is_worth_it(size: u64, whole: u64) -> bool {
+    size.saturating_mul(100) <= whole.saturating_mul(MAX_PERCENT)
+}
+
+/// Told how much of a delta is applied: what is done, and what there is to do
+/// in all. It comes from several threads.
+pub type Report<'a> = &'a (dyn Fn(u64, u64) + Sync);
+
+/// Counts how much of a delta is applied.
+pub(crate) struct Progress<'a> {
+    /// What is done.
+    done: AtomicU64,
+    /// What there is to do.
+    total: u64,
+    /// Who is told.
+    report: Report<'a>
+}
+
+impl<'a> Progress<'a> {
+    /// Nothing done of `total`.
+    pub(crate) fn new(total: u64, report: Report<'a>) -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total,
+            report
+        }
+    }
+
+    /// `more` is done.
+    pub(crate) fn add(&self, more: u64) {
+        let done = self.done.fetch_add(more, Ordering::Relaxed) + more;
+        (self.report)(done.min(self.total), self.total);
+    }
+}
 
 /// Everything needed from a `.zpa` to diff or rebuild it.
 pub(crate) struct ZpaContents {
     /// The pooled manifest describing content hashes and file mappings.
-    manifest: PooledZpaManifest,
+    pub(crate) manifest: PooledZpaManifest,
     /// The exact `manifest.json` bytes from the archive. These are what an
     /// embedded `manifest.sig` signs (and they may carry keys the struct does
     /// not model, such as the `.pkg.lua` digest), so they must travel
     /// verbatim rather than be re-serialized.
-    manifest_raw: Vec<u8>,
+    pub(crate) manifest_raw: Vec<u8>,
     /// Pool hash (without prefix) to raw bytes.
     pub(crate) pool: BTreeMap<String, Vec<u8>>,
     /// Non-pool, non-manifest entries (e.g. `.pkg.lua`), by entry name.
-    extras: BTreeMap<String, Vec<u8>>,
+    pub(crate) extras: BTreeMap<String, Vec<u8>>,
     /// Embedded `manifest.sig` signature, if present.
-    embedded_sig: Option<Vec<u8>>
+    pub(crate) embedded_sig: Option<Vec<u8>>
 }
 
 /// Streams a `.zpa` archive and collects its manifest, pool contents and
 /// extra entries.
 pub(crate) fn read_zpa(path: &Path) -> Result<ZpaContents> {
+    read_parts(path, true)
+}
+
+/// Does the work of [`read_zpa`]; the contents of the pool are only kept
+/// `with_pool`.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read, has an entry escaping its
+/// root, or not exactly one manifest at its root.
+pub(crate) fn read_parts(path: &Path, with_pool: bool) -> Result<ZpaContents> {
     let file = File::open(path)?;
     let decoder = ZstdDecoder::new(file)?;
     let mut archive = Archive::new(decoder);
@@ -106,6 +155,9 @@ pub(crate) fn read_zpa(path: &Path) -> Result<ZpaContents> {
             continue;
         }
 
+        if !with_pool && name.starts_with("pool/") {
+            continue;
+        }
         let mut data = Vec::new();
         entry.read_to_end(&mut data)?;
 
@@ -197,19 +249,56 @@ fn normalized_entry_name(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Collects every distinct destination path mapped to each pool hash.
-fn dest_map(manifest: &PooledZpaManifest) -> BTreeMap<String, HashSet<String>> {
-    let mut map: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-    for mapping in manifest.mappings.values() {
-        for scope_mapping in mapping.scopes.values() {
-            for file in &scope_mapping.files {
-                map.entry(file.hash.clone())
-                    .or_default()
-                    .insert(file.dest.clone());
-            }
-        }
+/// The files of the build with `manifest`, for [`Predecessors`]. Those whose
+/// contents are not in its pool are left out.
+pub(crate) fn built_files(
+    manifest: &PooledZpaManifest
+) -> impl Iterator<Item = BuiltFile<'_>> {
+    manifest
+        .mappings
+        .values()
+        .flat_map(|mapping| mapping.scopes.values())
+        .flat_map(|scope| &scope.files)
+        .filter_map(|file| {
+            Some(BuiltFile {
+                dest: &file.dest,
+                digest: &file.hash,
+                size: manifest.pool.get(&file.hash)?.size
+            })
+        })
+}
+
+/// The objects of the build `new` that the build `old` does not have, each
+/// with the first destination it has (`""` for none), in the order of those,
+/// but the large ones first: compressing one again takes long, and there is
+/// other work to do beside it then.
+///
+/// A `.zbundle` has them in this order without saying so: never change it.
+pub(crate) fn new_objects<'a>(
+    old: &PooledZpaManifest,
+    new: &'a PooledZpaManifest
+) -> Vec<BuiltFile<'a>> {
+    let mut first: BTreeMap<&str, &str> = BTreeMap::new();
+    for file in built_files(new) {
+        first
+            .entry(file.digest)
+            .and_modify(|dest| *dest = file.dest.min(*dest))
+            .or_insert(file.dest);
     }
-    map
+    let mut objects: Vec<BuiltFile<'_>> = new
+        .pool
+        .iter()
+        .filter(|(digest, _)| !old.pool.contains_key(*digest))
+        .map(|(digest, object)| BuiltFile {
+            dest: first.get(digest.as_str()).copied().unwrap_or_default(),
+            digest,
+            size: object.size
+        })
+        .collect();
+    objects.sort_by_key(|object| {
+        (object.size < LARGE_OBJECT, object.dest, object.digest)
+    });
+    objects
 }
 
 /// The full version of the build that the pooled `manifest.json` in
@@ -229,13 +318,98 @@ fn built_version(manifest: &[u8]) -> Option<String> {
     ))
 }
 
-/// Generates a `.zdelta` transforming `old_zpa` into `new_zpa`, with its
-/// `.hash`, its `.size` (whose second line names the build it is made from,
-/// `from: <full version>`) and, with `sign_key`, its `.sig`.
+/// Checks that all objects in the manifest of the archive at `path` are named
+/// by digests and that it has them.
 ///
 /// # Errors
 ///
-/// Returns an error if either archive cannot be read or writing fails.
+/// Returns an error if one is not.
+fn check_pool(path: &Path, contents: &ZpaContents) -> Result<()> {
+    for key in contents.manifest.pool.keys() {
+        if zoi_core::hash::parse_digest(key).is_none() {
+            return Err(anyhow!("Unsupported pool hash format: {key}"));
+        }
+        if !contents.pool.contains_key(key) {
+            return Err(anyhow!(
+                "Pool content missing for {key} in {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes the files that go with the delta at `output`: its `.hash`, its
+/// `.size` with the further lines `more`, and with `sign_key` its `.sig`.
+/// Returns its size.
+///
+/// # Errors
+///
+/// Returns an error if one cannot be written.
+fn write_sidecars(
+    output: &Path,
+    more: &str,
+    sign_key: Option<&str>
+) -> Result<u64> {
+    let size = std::fs::metadata(output)?.len();
+    let hash = zoi_core::hash::calculate_file_hash(
+        output,
+        zoi_core::hash::DEFAULT_ALGORITHM
+    )?;
+    std::fs::write(sidecar(output, "hash"), format!("{hash}\n"))?;
+    std::fs::write(sidecar(output, "size"), format!("{size}\n{more}"))?;
+    let signature = sidecar(output, "sig");
+    if let Some(key_id) = sign_key {
+        zoi_core::pgp::sign_detached(output, &signature, key_id)?;
+    } else {
+        // One of an earlier, signed delta would not match this one.
+        crate::archive::remove_stale(&signature)?;
+    }
+    Ok(size)
+}
+
+/// The file `<path>.<extension>`.
+fn sidecar(path: &Path, extension: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".");
+    name.push(extension);
+    PathBuf::from(name)
+}
+
+/// The full version of the build that `archive` with `contents` is. The
+/// manifest of an old one may not say it, but its recipe does.
+///
+/// # Errors
+///
+/// Returns an error if neither does.
+fn version_of(archive: &Path, contents: &ZpaContents) -> Result<String> {
+    if let Some(version) = built_version(&contents.manifest_raw) {
+        return Ok(version);
+    }
+    let pkg = zoi_lua::parser::parse_lua_package_from_archive(
+        archive, None, None, true
+    )?;
+    let version = pkg.version.as_deref().ok_or_else(|| {
+        anyhow!("'{}' does not say its version", archive.display())
+    })?;
+    Ok(zoi_core::version::file_version(
+        pkg.epoch,
+        version,
+        &pkg.revision
+    ))
+}
+
+/// Writes the delta that makes `new_zpa` from `old_zpa` to `output`, with
+/// its `.hash`, its `.size` and, with `sign_key`, its `.sig`.
+///
+/// After the size, `.size` has the lines `from: <full version>` with the
+/// build the delta is made from, `memory: <bytes>` with what applying it
+/// takes, and `zstd: <version>` when that takes this version of zstd.
+///
+/// # Errors
+///
+/// Returns an error if either archive cannot be read, the old one does not
+/// say which build it is, or writing fails.
 pub fn create_zpa_delta(
     old_zpa: &Path,
     new_zpa: &Path,
@@ -244,126 +418,17 @@ pub fn create_zpa_delta(
 ) -> Result<()> {
     let old = read_zpa(old_zpa)?;
     let new = read_zpa(new_zpa)?;
+    check_pool(old_zpa, &old)?;
+    check_pool(new_zpa, &new)?;
+    let from = version_of(old_zpa, &old)?;
 
-    let old_dests = dest_map(&old.manifest);
-    let new_dests = dest_map(&new.manifest);
-
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut ops: Vec<serde_json::Value> = Vec::new();
-    let old_hashes: HashSet<_> = old.pool.keys().cloned().collect();
-
-    // Track root entry hashes for integrity verification.
-    // These are not covered by the manifest signature, so we store
-    // their hashes in the delta metadata.
-    let mut root_hashes: BTreeMap<String, String> = BTreeMap::new();
-
-    // Destination maps and pools are both keyed by the manifest's full pool
-    // keys (`sha512-<hex>` or `sha256-<hex>`).
-    for (key, dests) in &new_dests {
-        if zoi_core::hash::parse_digest(key).is_none() {
-            return Err(anyhow!("Unsupported pool hash format: {key}"));
-        }
-        if old_hashes.contains(key) {
-            // Content unchanged: reuse the old pool object directly.
-            continue;
-        }
-
-        let Some(content) = new.pool.get(key) else {
-            return Err(anyhow!(
-                "Pool content missing for {key} in {}",
-                new_zpa.display()
-            ));
-        };
-
-        // Find a predecessor: any old object sharing a destination path.
-        let mut from: Option<&String> = None;
-        for dest in dests {
-            for (old_hash, old_paths) in &old_dests {
-                if old_paths.contains(dest) {
-                    from = Some(old_hash);
-                    break;
-                }
-            }
-            if from.is_some() {
-                break;
-            }
-        }
-
-        if let (Some(from_key), Some(old_content)) =
-            (from, from.and_then(|h| old.pool.get(h)))
-        {
-            let patch = delta::diff_bytes(old_content, content)?;
-            let patch_name = format!("patches/{key}.bsdiff");
-            files.push((patch_name.clone(), patch));
-            ops.push(json!({
-                "op": "patch",
-                "key": key,
-                "from": from_key,
-                "patch": patch_name
-            }));
-        } else {
-            let full_name = format!("full/{key}");
-            files.push((full_name.clone(), content.clone()));
-            ops.push(json!({
-                "op": "full",
-                "key": key,
-                "data": full_name
-            }));
-        }
+    let written = crate::delta_bundle::write(&old, &new)?;
+    std::fs::write(output, &written.data)?;
+    let mut needs = format!("from: {from}\nmemory: {}\n", written.memory);
+    if let Some(version) = written.zstd {
+        let _ = writeln!(needs, "zstd: {version}");
     }
-
-    // The new manifest travels verbatim - it defines the target state. The
-    // original bytes are used rather than a re-serialization, which would
-    // change formatting (invalidating an embedded signature) and drop keys
-    // the struct does not model (such as the `.pkg.lua` digest).
-    files.push(("manifest.json".into(), new.manifest_raw.clone()));
-    // Carry the new archive's embedded signature forward. Because the delta
-    // container stores the new manifest verbatim, the signature remains
-    // valid against it.
-    if let Some(sig) = &new.embedded_sig {
-        files.push(("manifest.sig".into(), sig.clone()));
-    }
-    for (name, data) in &new.extras {
-        // Compute hash of root entry for integrity verification.
-        root_hashes.insert(name.clone(), zoi_core::hash::bytes_digest(data));
-        files.push((format!("root/{name}"), data.clone()));
-    }
-
-    let meta = json!({
-        "format": ZOIDELTA_FORMAT_ID,
-        "type": ZPA_DELTA_TYPE,
-        "ops": ops,
-        "root_hashes": root_hashes
-    });
-
-    delta::write_container(&meta, &files, output)?;
-
-    // Generate sidecar files: .sig, .hash, .size
-    let delta_bytes = std::fs::read(output)?;
-    let delta_size = delta_bytes.len() as u64;
-    let hash = zoi_core::hash::calculate_file_hash(
-        output,
-        zoi_core::hash::DEFAULT_ALGORITHM
-    )?;
-
-    // Write .hash file
-    let hash_path = output.with_extension("zdelta.hash");
-    std::fs::write(&hash_path, format!("{hash}\n"))?;
-
-    // Write .size file
-    let size_path = output.with_extension("zdelta.size");
-    let from = built_version(&old.manifest_raw)
-        .map_or_else(String::new, |version| format!("from: {version}\n"));
-    std::fs::write(&size_path, format!("{delta_size}\n{from}"))?;
-
-    // Write .sig file if signing key provided
-    if let Some(key_id) = sign_key {
-        let sig_path = output.with_extension("zdelta.sig");
-        zoi_core::pgp::sign_detached(output, &sig_path, key_id)?;
-    } else {
-        // One of an earlier, signed delta would not match this one.
-        crate::archive::remove_stale(&output.with_extension("zdelta.sig"))?;
-    }
+    let size = write_sidecars(output, &needs, sign_key)?;
 
     let old_size = std::fs::metadata(old_zpa)?.len();
     let new_size = std::fs::metadata(new_zpa)?.len();
@@ -374,11 +439,19 @@ pub fn create_zpa_delta(
     );
     println!(
         "  Delta size: {} (full archive: {}, previous: {})",
-        zoi_core::utils::format_bytes(delta_size),
+        zoi_core::utils::format_bytes(size),
         zoi_core::utils::format_bytes(new_size),
         zoi_core::utils::format_bytes(old_size)
     );
     Ok(())
+}
+
+/// The error for a delta that takes more memory than is free.
+pub(crate) fn not_enough_memory(needed: u64) -> anyhow::Error {
+    anyhow!(
+        "Not enough free memory to apply the delta ({} needed)",
+        zoi_core::utils::format_bytes(needed)
+    )
 }
 
 /// Unpacks the pool objects of the `.zpa` at `path` named in `wanted` into
@@ -388,7 +461,11 @@ pub fn create_zpa_delta(
 ///
 /// Returns an error if the archive cannot be read, has an entry escaping its
 /// root, or a file cannot be written.
-fn unpack_pool(path: &Path, wanted: &HashSet<&str>, dir: &Path) -> Result<()> {
+pub(crate) fn unpack_pool(
+    path: &Path,
+    wanted: &HashSet<&str>,
+    dir: &Path
+) -> Result<()> {
     let mut archive = Archive::new(ZstdDecoder::new(File::open(path)?)?);
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -415,118 +492,59 @@ fn unpack_pool(path: &Path, wanted: &HashSet<&str>, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Applies a `.zdelta` to a cached base archive, writing the rebuilt target
-/// archive to `output`.
+/// Applies the delta at `delta_path` to the archive `base_zpa`, writing the
+/// archive it makes to `output`.
+///
+/// # Errors
+///
+/// As [`apply_zpa_delta_with`].
+pub fn apply_zpa_delta(
+    base_zpa: &Path,
+    delta_path: &Path,
+    output: &Path
+) -> Result<()> {
+    apply_zpa_delta_with(base_zpa, delta_path, output, &|_, _| {})
+}
+
+/// Like [`apply_zpa_delta`]; `report` is told how much is done.
 ///
 /// The pool objects are kept in a temporary directory beside `output`, not
 /// in memory, where a large package would not fit several times.
 ///
 /// # Errors
 ///
-/// Returns an error if the delta or base cannot be read, a patch fails, or
-/// the rebuilt archive does not pass structural verification.
-pub fn apply_zpa_delta(
+/// Returns an error if the delta or base cannot be read, they do not belong
+/// together, there is not enough memory free, a file made is not the one it
+/// should be, or the archive cannot be written.
+pub fn apply_zpa_delta_with(
     base_zpa: &Path,
     delta_path: &Path,
-    output: &Path
+    output: &Path,
+    report: Report<'_>
 ) -> Result<()> {
-    let (meta, files) = match delta::load(delta_path)? {
-        ZDelta::Container(meta, files) => (meta, files),
-        ZDelta::Single(_) => {
-            return Err(anyhow!(
-                "{} is a single-target delta, expected a zpa container",
-                delta_path.display()
-            ));
-        }
-    };
+    crate::delta_bundle::apply(base_zpa, delta_path, output, report)
+}
 
-    if meta.get("format").and_then(|v| v.as_str()) != Some(ZOIDELTA_FORMAT_ID) {
-        return Err(anyhow!(
-            "Unsupported delta format: {}",
-            meta.get("format")
-                .and_then(|v| v.as_str())
-                .unwrap_or("none")
-        ));
-    }
-
-    let Some(ops) = meta.get("ops").and_then(|v| v.as_array()) else {
-        return Err(anyhow!("Delta meta has no ops array"));
-    };
-    // The target manifest travels verbatim inside the delta container.
-    let manifest_bytes = files
-        .get("manifest.json")
-        .ok_or_else(|| anyhow!("Delta container lacks manifest.json"))?;
-    let manifest: PooledZpaManifest = serde_json::from_slice(manifest_bytes)?;
-
-    // Only what the target keeps, or a patch starts from, is needed of the
-    // base. Every name is checked to be a digest before it becomes a path.
-    let mut wanted: HashSet<&str> = HashSet::new();
-    for key in manifest.pool.keys() {
-        if zoi_core::hash::parse_digest(key).is_none() {
-            return Err(anyhow!("Unsupported pool hash format: {key}"));
-        }
-        wanted.insert(key);
-    }
-    for op in ops {
-        if op["op"].as_str() == Some("patch") {
-            let from_key = op["from"].as_str().unwrap_or_default();
-            if zoi_core::hash::parse_digest(from_key).is_none() {
-                return Err(anyhow!("Bad source key in delta: {from_key}"));
-            }
-            wanted.insert(from_key);
-        }
-    }
-    let work = tempfile::Builder::new()
-        .prefix(".zoi-delta-")
-        .tempdir_in(crate::archive::parent_dir(output))?;
-    let pool_dir = work.path();
-    unpack_pool(base_zpa, &wanted, pool_dir)?;
-
-    for op in ops {
-        let kind = op["op"].as_str().unwrap_or_default();
-        let key = op["key"].as_str().unwrap_or_default();
-        if zoi_core::hash::parse_digest(key).is_none() {
-            return Err(anyhow!("Bad pool key in delta: {key}"));
-        }
-
-        let content = match kind {
-            "patch" => {
-                let from_key = op["from"].as_str().unwrap_or_default();
-                let patch_name = op["patch"].as_str().unwrap_or_default();
-                let base_file = pool_dir.join(from_key);
-                if !base_file.is_file() {
-                    return Err(anyhow!(
-                        "Base archive lacks required object {from_key}"
-                    ));
-                }
-                let Some(patch) = files.get(patch_name) else {
-                    return Err(anyhow!("Delta lacks patch file {patch_name}"));
-                };
-                delta::apply_bytes(&std::fs::read(base_file)?, patch)?
-            }
-            "full" => {
-                let data_name = op["data"].as_str().unwrap_or_default();
-                files.get(data_name).cloned().ok_or_else(|| {
-                    anyhow!("Delta lacks data file {data_name}")
-                })?
-            }
-            other => {
-                return Err(anyhow!("Unknown delta op: {other}"));
-            }
-        };
-
-        // Never trust a patch blindly: verify the produced content hashes to
-        // exactly the key it claims.
-        if !zoi_core::hash::bytes_match_digest(&content, key) {
-            return Err(anyhow!(
-                "Delta produced content that does not match {key}"
-            ));
-        }
-        std::fs::write(pool_dir.join(key), content)?;
-    }
-
+/// Writes the archive that a delta made to `output`, and checks it: the
+/// manifest (whose exact bytes are `manifest_bytes`), its `signature`, the
+/// other entries at the root, and the objects in `pool_dir`, named by their
+/// digests.
+///
+/// # Errors
+///
+/// Returns an error if an object is missing or wrong, a root entry has a name
+/// it must not have, or the archive cannot be written.
+pub(crate) fn write_rebuilt<'a>(
+    output: &Path,
+    manifest: &PooledZpaManifest,
+    manifest_bytes: &[u8],
+    signature: Option<&[u8]>,
+    roots: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    pool_dir: &Path,
+    progress: &Progress<'_>
+) -> Result<()> {
     // Sanity-check the rebuilt pool satisfies the target manifest before
-    // anything touches disk.
+    // anything is written.
     for key in manifest.pool.keys() {
         if !pool_dir.join(key).is_file() {
             return Err(anyhow!(
@@ -535,85 +553,59 @@ pub fn apply_zpa_delta(
             ));
         }
     }
-
-    // Verify root entry hashes from delta metadata.
-    if let Some(root_hashes_value) = meta.get("root_hashes")
-        && let Some(root_hashes_obj) = root_hashes_value.as_object()
-    {
-        for (name, expected_hash_value) in root_hashes_obj {
-            let Some(expected_hash) = expected_hash_value.as_str() else {
-                return Err(anyhow!("Invalid root_hashes entry for {name}"));
-            };
-            let Some(data) = files.get(&format!("root/{name}")) else {
-                return Err(anyhow!("Delta missing root entry {name}"));
-            };
-            // `sha512-<hex>`; older deltas recorded `sha256-<hex>` (or a
-            // bare SHA-256 hex digest).
-            let expected_hash =
-                if zoi_core::hash::parse_digest(expected_hash).is_some() {
-                    expected_hash.to_string()
-                } else {
-                    format!("sha256-{expected_hash}")
-                };
-            if !zoi_core::hash::bytes_match_digest(data, &expected_hash) {
-                return Err(anyhow!(
-                    "Root entry {name} hash mismatch: expected {expected_hash}"
-                ));
-            }
-        }
-    }
-
     let partial = crate::archive::PartialArchive::create(output)?;
     let mut builder = partial.builder()?;
-    // Use the original manifest bytes from the delta container to preserve
-    // the exact byte sequence that was signed. Reserializing would change
-    // formatting and invalidate the embedded signature.
+    // The original manifest bytes from the delta preserve the exact byte
+    // sequence that was signed. Reserializing would change formatting and
+    // invalidate the embedded signature.
     append_entry(&mut builder, "manifest.json", manifest_bytes)?;
     // Restore the embedded signature if the delta carried one.
-    if let Some(sig) = files.get("manifest.sig") {
+    if let Some(sig) = signature {
         append_entry(&mut builder, "manifest.sig", sig)?;
     }
-    for (name, data) in &files {
-        if let Some(entry_name) = name.strip_prefix("root/") {
-            // Skip the pool directory placeholder; pool/ will be recreated
-            // by the explicit pool file writes below.
-            if entry_name == "pool" {
-                continue;
-            }
-            // The manifest, its signature and pool objects are written
-            // explicitly above and below; a root entry shadowing any of them
-            // would produce an archive whose duplicates the installer rejects
-            // (or worse, whose later copy wins on extraction).
-            let file_name = Path::new(entry_name)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string());
-            if matches!(
-                file_name.as_deref(),
-                Some("manifest.json" | "manifest.sig")
-            ) || entry_name.starts_with("pool/")
-            {
-                return Err(anyhow!(
-                    "Delta carries a forbidden root entry: {entry_name}"
-                ));
-            }
-            append_entry(&mut builder, entry_name, data)?;
+    for (name, data) in roots {
+        // Skip the pool directory placeholder; pool/ will be recreated
+        // by the explicit pool file writes below.
+        if name == "pool" {
+            continue;
         }
+        if !is_root_entry(name) {
+            return Err(anyhow!(
+                "Delta carries a forbidden root entry: {name}"
+            ));
+        }
+        append_entry(&mut builder, name, data)?;
     }
     // Only the target's objects: the base's others would pile up in the
     // cached archive with every delta.
     for key in manifest.pool.keys() {
         let mut object = File::open(pool_dir.join(key))?;
+        let size = object.metadata()?.len();
         let mut header = tar::Header::new_gnu();
-        header.set_size(object.metadata()?.len());
+        header.set_size(size);
         header.set_mode(0o644);
         header.set_cksum();
         builder.append_data(&mut header, format!("pool/{key}"), &mut object)?;
+        progress.add(size);
     }
     crate::archive::finish(builder)?;
 
     // Structural verification of what was just written.
-    verify_rebuilt(partial.path(), &manifest)?;
+    verify_rebuilt(partial.path(), manifest)?;
     partial.commit()
+}
+
+/// Whether a delta may bring `name` as an entry at the root of the archive.
+///
+/// The manifest, its signature and pool objects are written explicitly; a
+/// root entry shadowing any of them would produce an archive whose duplicates
+/// the installer rejects (or worse, whose later copy wins on extraction).
+fn is_root_entry(name: &str) -> bool {
+    let file_name = Path::new(name)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string());
+    !matches!(file_name.as_deref(), Some("manifest.json" | "manifest.sig"))
+        && !name.starts_with("pool/")
 }
 
 /// Checks that the archive at `path` holds every pool object of `manifest`,

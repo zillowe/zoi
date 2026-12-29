@@ -54,12 +54,12 @@ authoritative per-command help.
   operations.
 
 *Delta upgrades*::
-  When a previous version of an archive is cached, upgrades try to fetch
-  and apply `.zdelta` patches instead of re-downloading the full archive.
-  If the cached version is several releases behind and the registry's index
-  names the deltas from it, they are applied one after the other, up to the
-  *max_delta_steps* configuration value (default 3), when together they are
-  clearly smaller than the archive. Any failure falls back silently to a full
+  When a previous version of an archive is cached, upgrades download a delta
+  (`.zbundle`) with only what changed instead of the full archive.
+  If the cached version is several releases behind, up to *max_delta_steps*
+  (a configuration value, default 3) deltas are applied one after the other.
+  The registry's index names them. They are used when they are together
+  clearly smaller than the archive; any failure falls back silently to a full
   download.
 
 == Global options
@@ -871,19 +871,17 @@ their package file: *build* skips them without producing anything.
 *--scope*=_user|system_ (default user). *--yes*:: Skip confirmation.
 
 *delta* _OLD_ _NEW_ [_OPTIONS_]::
-  Generate a `.zdelta` patch transforming the _OLD_ archive into the
-  _NEW_ archive (including matching sub-package archive pairs), plus
-  `.hash` and `.size` sidecars.
+  Write the delta (`.zbundle`) that makes the _NEW_ archive from the _OLD_
+  one, with its `.hash` and `.size`.
 +
-*-o*, *--output*=_FILE_:: Output path (default: _NEW_ with `.zpa`
-replaced by `.zdelta`, as in the registry template
-`{name}-{full_version}-{platform}.zdelta`). *--sign*=_KEYS_:: Also write a
-detached `.sig` sidecar, signed with secret key files as for *build*.
+*-o*, *--output*=_FILE_:: Where to write it (default: _NEW_ with `.zpa`
+replaced by `.zbundle`, which is where Zoi looks for it). *--sign*=_KEYS_::
+Also write a detached `.sig` sidecar, signed with secret key files as for
+*build*.
 +
-Publish the delta next to the new archive, where the registry's delta URL
-template points: *install* and *update* fetch and apply it automatically
-when the build it is made from is in the archive cache. The second line of
-`.size` names that build (*from: 1.19-1*).
+Publish the delta next to the new archive, before the registry's index is
+made: *install* and *update* use it when the build it is made from is in the
+archive cache.
 
 *abi-diff* _OLD_ _NEW_::
   Compare the shared libraries of two builds (`.zpa` archives) and report
@@ -1448,9 +1446,9 @@ Build a package for the current platform and sign it:
 
   zoi package build ./mypkg.pkg.lua --sign keys/mykey.secret.asc
 
-Generate a delta patch between two archives:
+Write the delta between two archives:
 
-  zoi package delta old.zpa new.zpa -o new.zdelta
+  zoi package delta old.zpa new.zpa -o new.zbundle
 
 Enter a development shell for the current project:
 

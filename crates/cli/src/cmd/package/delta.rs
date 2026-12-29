@@ -1,7 +1,7 @@
 //! Implementation of the `package delta` command.
 //!
-//! Generates a `.zdelta` file that transforms an older `.zpa` archive into a
-//! newer one using content-addressed pool matching and bsdiff patches.
+//! Writes the delta (`.zbundle`) that makes a newer `.zpa` archive from an
+//! older one.
 
 use std::path::PathBuf;
 
@@ -17,10 +17,8 @@ pub struct DeltaCommand {
     /// The newer `.zpa` archive (the delta's target).
     pub new: PathBuf,
 
-    /// Where to write the `.zdelta`. Defaults to the new archive's name
-    /// with `.zpa` replaced by `.zdelta`
-    /// (`<name>-<full_version>-<platform>[.<sub>].zdelta`), next to it: the
-    /// name registries' delta URL templates use.
+    /// Where to write the delta. Defaults to the new archive's name with
+    /// `.zpa` replaced by `.zbundle`, next to it: Zoi looks for it there
     #[arg(long, short = 'o')]
     pub output: Option<PathBuf>,
 
@@ -54,20 +52,22 @@ pub fn run(cmd: &DeltaCommand) -> Result<()> {
     )?;
     if let (Ok(delta), Ok(full)) =
         (std::fs::metadata(&output), std::fs::metadata(&cmd.new))
-        && delta.len() >= full.len()
     {
-        println!(
-            "{} The delta ({}) is not smaller than the new archive ({}): \
-             clients gain nothing from it over downloading the archive.",
-            "Note:".yellow(),
-            zoi_core::utils::format_bytes(delta.len()),
-            zoi_core::utils::format_bytes(full.len())
-        );
+        let size = delta.len();
+        if !crate::pkg::delta::is_worth_it(size, full.len()) {
+            println!(
+                "{} The delta ({}) is not much smaller than the new archive \
+                 ({}): Zoi downloads the archive instead.",
+                "Note:".yellow(),
+                zoi_core::utils::format_bytes(size),
+                zoi_core::utils::format_bytes(full.len())
+            );
+        }
     }
     println!(
-        "{} Publish it next to the new archive, where the registry's delta \
-         URL template points: 'zoi install' and 'zoi update' fetch and apply \
-         it automatically when the previous build is in the archive cache.",
+        "{} Publish it next to the new archive, before the registry's index \
+         is made: 'zoi install' and 'zoi update' apply it when the older \
+         build is in the archive cache.",
         "::".bold().blue()
     );
     Ok(())
@@ -116,18 +116,15 @@ fn warn_unusual_pair(old: &std::path::Path, new: &std::path::Path) {
     }
 }
 
-/// Derives the default output path of a delta from the new archive's
-/// name: `<name>-<full_version>-<platform>[.<sub>].zpa` becomes
-/// `<name>-<full_version>-<platform>[.<sub>].zdelta`, matching the registry
-/// template `{name}-{full_version}-{platform}.zdelta`. A name without `.zpa`
-/// gets `.zdelta` appended.
+/// The default path of the delta: that of the new archive with `.zbundle`
+/// instead of `.zpa`, which is added to a name that does not end so.
 fn default_output(new_archive: &std::path::Path) -> PathBuf {
     let name = new_archive.file_name().map_or_else(
         || "package.zpa".to_string(),
         |f| f.to_string_lossy().to_string()
     );
     let base = name.strip_suffix(".zpa").unwrap_or(&name);
-    new_archive.with_file_name(format!("{base}.zdelta"))
+    new_archive.with_file_name(format!("{base}.zbundle"))
 }
 
 #[cfg(test)]
@@ -136,20 +133,20 @@ mod tests {
 
     use super::default_output;
 
-    /// The default name follows the registry's delta template.
+    /// The default name is the one Zoi looks for.
     #[test]
     fn default_name_matches_the_registry_template() {
         assert_eq!(
             default_output(Path::new("out/foo-1.2.0-1-linux-amd64.zpa")),
-            PathBuf::from("out/foo-1.2.0-1-linux-amd64.zdelta")
+            PathBuf::from("out/foo-1.2.0-1-linux-amd64.zbundle")
         );
         assert_eq!(
             default_output(Path::new("foo-1.2.0-1-linux-amd64.main.zpa")),
-            PathBuf::from("foo-1.2.0-1-linux-amd64.main.zdelta")
+            PathBuf::from("foo-1.2.0-1-linux-amd64.main.zbundle")
         );
         assert_eq!(
             default_output(Path::new("archive.bin")),
-            PathBuf::from("archive.bin.zdelta")
+            PathBuf::from("archive.bin.zbundle")
         );
     }
 }

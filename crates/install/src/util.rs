@@ -273,7 +273,6 @@ pub fn get_expected_size(size_url: &str) -> Result<(u64, u64)> {
         }
     }
 
-    // That of a delta has a second line since Zoi 1.44.0.
     if !found_fields
         && let Some(Ok(num)) = resp
             .trim()
@@ -580,122 +579,40 @@ pub fn find_source_bundle_info_for_package(
     find_registry_info_for_package(pkg, registry_handle, version, true)
 }
 
-/// Finds the info of the delta that makes the build with the full version
-/// `to_version` of `pkg`.
+/// Finds where the delta is that makes the archive `node` installs at the full
+/// version `to_version`, which can be that of an earlier build: beside that
+/// archive, with the same files next to it.
 ///
 /// # Errors
 ///
 /// Returns an error if the registry information cannot be retrieved.
 pub fn find_delta_info(
-    pkg: &types::Package,
-    registry_handle: &str,
-    to_version: &str
-) -> Result<Option<types::DeltaInfo>> {
-    let platform = zoi_core::utils::get_platform()?;
-    let to_version = zoi_core::version::FullVersion::parse(to_version);
-
-    let repo_config = registry_config(registry_handle)?;
-
-    if let Some(repo_config) = repo_config {
-        let mut delta_links_to_try = Vec::new();
-        // Try "main" type first, then "mirror"
-        if let Some(main_delta) =
-            repo_config.delta.iter().find(|d| d.link_type == "main")
-        {
-            delta_links_to_try.push(main_delta.clone());
-        }
-        delta_links_to_try.extend(
-            repo_config
-                .delta
-                .iter()
-                .filter(|d| d.link_type == "mirror")
-                .cloned()
-        );
-
-        if let Some(delta_link) = delta_links_to_try.into_iter().next() {
-            // Delta URLs are expected to contain {name}, {version} placeholders
-            // The version in the URL refers to the "to" version (target
-            // version)
-            let sub_opt = pkg.sub_package.as_deref().or_else(|| {
-                if pkg
-                    .sub_packages
-                    .as_ref()
-                    .is_some_and(|subs| !subs.is_empty())
-                {
-                    pkg.main_subs
-                        .as_ref()
-                        .and_then(|ms| ms.first().map(String::as_str))
-                        .or(Some("main"))
-                } else {
-                    None
-                }
-            });
-
-            let adjust_sub = |url: String| -> String {
-                if let Some(sub) = sub_opt {
-                    url.replace(".zdelta", &format!(".{sub}.zdelta"))
-                } else {
-                    url
-                }
-            };
-
-            let final_url = adjust_sub(resolve_url_placeholders(
-                &delta_link.url,
-                &pkg.name,
-                &pkg.repo,
-                to_version,
-                &platform
-            ));
-
-            let pgp_url = Some(delta_link.pgp.as_ref().map_or_else(
-                || format!("{final_url}.sig"),
-                |url| {
-                    adjust_sub(resolve_url_placeholders(
-                        url, &pkg.name, &pkg.repo, to_version, &platform
-                    ))
-                }
-            ));
-            let hash_url = delta_link.hash.as_ref().map(|url| {
-                adjust_sub(resolve_url_placeholders(
-                    url, &pkg.name, &pkg.repo, to_version, &platform
-                ))
-            });
-            let size_url = delta_link.size.as_ref().map(|url| {
-                adjust_sub(resolve_url_placeholders(
-                    url, &pkg.name, &pkg.repo, to_version, &platform
-                ))
-            });
-
-            return Ok(Some(types::DeltaInfo {
-                final_url,
-                pgp_url,
-                hash_url,
-                size_url
-            }));
-        }
-    }
-
-    Ok(None)
-}
-
-/// Finds the info of the delta for one upgrade step of an install node.
-///
-/// `to_version` is the full version this particular step produces. In a
-/// chain it is that of an earlier build rather than the node's final target,
-/// and the delta URL is keyed by it.
-///
-/// # Errors
-///
-/// Returns an error if the registry information cannot be retrieved.
-pub fn find_delta_info_for_node(
     node: &InstallNode,
     to_version: &str
-) -> Result<Option<types::DeltaInfo>> {
+) -> Result<Option<types::PrebuiltInfo>> {
     let mut pkg = node.pkg.clone();
     if pkg.sub_package.is_none() && node.sub_package.is_some() {
         pkg.sub_package.clone_from(&node.sub_package);
     }
-    find_delta_info(&pkg, &node.registry_handle, to_version)
+    let platform = zoi_core::utils::get_platform()?;
+    let Some(config) = registry_config(&node.registry_handle)? else {
+        return Ok(None);
+    };
+    let Some(link) = config.pkg.iter().find(|p| p.link_type == "main") else {
+        return Ok(None);
+    };
+    let version = zoi_core::version::FullVersion::parse(to_version);
+    let mut info = info_from_link(link, &pkg, version, &platform, false);
+    let Some(url) = zoi_core::delta::beside(&info.final_url) else {
+        return Ok(None);
+    };
+    info.final_url = url;
+    let beside =
+        |url: Option<String>| url.and_then(|url| zoi_core::delta::beside(&url));
+    info.pgp_url = beside(info.pgp_url);
+    info.hash_url = beside(info.hash_url);
+    info.size_url = beside(info.size_url);
+    Ok(Some(info))
 }
 
 /// Finds prebuilt info for an install node.

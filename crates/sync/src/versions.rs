@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use colored::Colorize;
 use rayon::prelude::*;
+use zoi_core::types;
 use zoi_core::version::{FullVersion, is_newer};
-use zoi_core::{types, version};
 use zoi_db::{
     ArchiveInfo, DeltaStep, PackageVersions, PublishedBuild,
     VERSION_LIST_FORMAT, VersionList
@@ -498,39 +498,36 @@ fn previous<'a>(
     builds.iter().find(|build| has(build) == most)
 }
 
-/// What the registry says about the delta of one archive.
-struct PublishedDelta {
-    /// Its size in bytes.
-    size: u64,
-    /// The full version it is made from, when that is named.
-    from: Option<String>
-}
-
-/// Reads the `.size` of a delta: its size, and since Zoi 1.44.0 a line
-/// `from: <full version>`.
-fn parse_delta_size(text: &str) -> Option<PublishedDelta> {
-    let mut size = None;
-    let mut from = None;
-    for line in text.lines().map(str::trim) {
-        if let Some(version) = line.strip_prefix("from:") {
-            from = Some(version.trim().to_string()).filter(|v| !v.is_empty());
-        } else if size.is_none() {
-            size = line.trim_start_matches("down:").trim().parse().ok();
-        }
-    }
-    Some(PublishedDelta { size: size?, from })
+/// Reads the `.size` of the delta that makes the build `to`: its size, and
+/// lines that name the build it is made from (`from`), how much memory
+/// applying it takes, and the version of zstd it needs, if any.
+fn parse_delta_size(text: &str, to: String) -> Option<DeltaStep> {
+    let mut lines = text.lines().map(str::trim);
+    let size = lines.next()?.parse().ok()?;
+    let named: HashMap<&str, &str> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name, value.trim()))
+        .collect();
+    let zstd = match named.get("zstd") {
+        Some(version) => Some(version.parse().ok()?),
+        None => None
+    };
+    Some(DeltaStep {
+        from: named.get("from").filter(|v| !v.is_empty())?.to_string(),
+        to,
+        size,
+        memory: named.get("memory")?.parse().ok()?,
+        zstd
+    })
 }
 
 /// Records the deltas of the archives of `entry` and of its older `builds`
 /// (newest first) that are not known yet. One that could not be looked up
 /// stays unknown.
 fn set_deltas(ctx: &IndexContext, entry: &mut IndexEntry, builds: &mut [Once]) {
-    let Some(template) = ctx
-        .repo_config
-        .and_then(|config| {
-            config.delta.iter().find(|link| link.link_type == "main")
-        })
-        .and_then(|link| link.size.as_ref())
+    let Some(template) =
+        crate::archive_template(ctx, |link| link.size.as_ref())
+            .and_then(|size| zoi_core::delta::beside(size))
     else {
         return;
     };
@@ -544,7 +541,7 @@ fn set_deltas(ctx: &IndexContext, entry: &mut IndexEntry, builds: &mut [Once]) {
             let pkg = at_version(entry, &build.version);
             for (key, info) in &mut build.archives {
                 if info.deltas.is_none() && !build.gone.contains(key) {
-                    info.deltas = deltas(ctx, template, &pkg, key, &earlier);
+                    info.deltas = deltas(ctx, &template, &pkg, key, &earlier);
                 }
             }
         }
@@ -555,7 +552,7 @@ fn set_deltas(ctx: &IndexContext, entry: &mut IndexEntry, builds: &mut [Once]) {
         if let Some(info) = info
             && info.deltas.is_none()
         {
-            info.deltas = deltas(ctx, template, &pkg, key, &earlier);
+            info.deltas = deltas(ctx, &template, &pkg, key, &earlier);
         }
     }
 }
@@ -570,60 +567,25 @@ fn deltas(
     key: &str,
     earlier: &[(String, BTreeMap<String, ArchiveInfo>)]
 ) -> Option<Vec<DeltaStep>> {
-    let Some(published) =
+    let Some(delta) =
         crate::fetch_from_template(ctx, pkg, sub_of(key), template)
             .ok()?
-            .and_then(|text| parse_delta_size(&text))
+            .and_then(|text| parse_delta_size(&text, full_version(pkg)))
     else {
         return Some(Vec::new());
     };
-    let build = |from: &str| {
-        earlier
-            .iter()
-            .rev()
-            .find(|(version, _)| version == from)
-            .and_then(|(_, archives)| archives.get(key))
-    };
-    let from = published.from.or_else(|| {
-        // Before Zoi 1.44.0 a delta did not say what it is made from. That
-        // is the build before it, of the same channel: versions of the same
-        // shape.
-        let own = shape(&full_version(pkg));
-        earlier
-            .iter()
-            .rev()
-            .find(|(version, archives)| {
-                archives.contains_key(key) && shape(version) == own
-            })
-            .map(|(version, _)| version.clone())
-    });
-    let Some(from) = from else {
-        return Some(Vec::new());
-    };
-    let before = match build(&from) {
+    let base = earlier
+        .iter()
+        .rev()
+        .find(|(version, _)| *version == delta.from)
+        .and_then(|(_, archives)| archives.get(key));
+    let mut chain = vec![delta];
+    if let Some(info) = base {
         // Looked up again next time, as the whole chain is wanted.
-        Some(info) => Some(info.deltas.clone()?),
-        None => None
-    };
-    let mut chain = vec![DeltaStep {
-        from,
-        to: full_version(pkg),
-        size: published.size,
-        format: None
-    }];
-    chain.extend(before.into_iter().flatten());
+        chain.extend(info.deltas.clone()?);
+    }
     chain.truncate(MAX_DELTAS);
     Some(chain)
-}
-
-/// The shape of the full version `full`: without its revision and digits.
-fn shape(full: &str) -> String {
-    let (_, rest) = version::split_epoch(full);
-    version::split_revision(rest)
-        .0
-        .chars()
-        .filter(|c| !c.is_ascii_digit())
-        .collect()
 }
 
 /// The list of the older builds `packages` for `platform`, as it is
@@ -648,21 +610,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_size_of_a_delta_may_name_its_base() {
-        let read =
-            |text| parse_delta_size(text).map(|delta| (delta.size, delta.from));
-        assert_eq!(read("7270\n"), Some((7270, None)));
+    fn the_size_of_a_delta_says_what_it_needs() {
+        let read = |text| parse_delta_size(text, "2-1".to_string());
+        let step = |zstd| DeltaStep {
+            from: "1_1.19-2".to_string(),
+            to: "2-1".to_string(),
+            size: 12,
+            memory: 99,
+            zstd
+        };
         assert_eq!(
-            read("7270\nfrom: 1_1.19-2\n"),
-            Some((7270, Some("1_1.19-2".to_string())))
+            read("12\nfrom: 1_1.19-2\nmemory: 99\nlater: x\n"),
+            Some(step(None))
         );
-        assert_eq!(read("not a size"), None);
-    }
-
-    #[test]
-    fn channels_differ_in_the_shape_of_their_versions() {
-        assert_eq!(shape("1.19-1"), shape("1_2.30-4"));
-        assert_ne!(shape("1.19-1"), shape("1.19.1-1"));
-        assert_ne!(shape("1.19-1"), shape("1.20-rc1-1"));
+        assert_eq!(
+            read("12\nfrom: 1_1.19-2\nmemory: 99\nzstd: 10600\n"),
+            Some(step(Some(10600)))
+        );
+        for text in [
+            "",
+            "not a size",
+            "12\n",
+            "12\nfrom:\nmemory: 99\n",
+            "12\nfrom: 1.19-2\n",
+            "12\nfrom: 1.19-2\nmemory: much\n",
+            "12\nfrom: 1.19-2\nmemory: 9\nzstd: new\n"
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
     }
 }

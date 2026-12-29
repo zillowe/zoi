@@ -1,28 +1,45 @@
-//! The `.zdelta` descriptor schema Zoi publishes and consumes.
+//! Where the delta of a package archive is, and who can apply it.
 //!
-//! A `.zdelta` file is a container that [`zbsdiff`] defines: a zstd frame
-//! holding a tar with a `meta.json` descriptor plus patch or payload entries.
-//! `zbsdiff` carries `meta.json` without interpreting it, so the descriptor
-//! schema belongs to whoever writes the container, and several projects reuse
-//! the container for unrelated purposes.
-//!
-//! Zoi therefore names its own schema rather than borrowing the container's
-//! identifier. Claiming `zdelta.v1` would make a Zoi package delta
-//! indistinguishable from a `zync` sidecar, which uses the same container and
-//! declares a block-oriented `regions` schema instead. A reader checking only
-//! the container id would then accept a descriptor whose shape it cannot
-//! interpret.
-//!
-//! Registry snapshots are not described here. They carry no `.zdelta` at all:
-//! they are transferred with `zync`, against a `.zsync` control file.
+//! The delta that makes an archive from the build before is a bundle as
+//! [`zbsdiff`] defines it, beside the archive and with the same files next to
+//! it. `zoi_package` has what is in it.
 //!
 //! [`zbsdiff`]: https://crates.io/crates/zbsdiff
 
-/// The format identifier stored in a `.zdelta` container's `meta.json`.
-pub const ZOIDELTA_FORMAT_ID: &str = "zoidelta.v1";
+/// The name or address of the delta that makes the archive at `archive`, also
+/// for the files next to it (`.zpa.sig`). `None` if there is no `.zpa` in it.
+#[must_use]
+pub fn beside(archive: &str) -> Option<String> {
+    let (before, after) = archive.rsplit_once(".zpa")?;
+    Some(format!("{before}.zbundle{after}"))
+}
 
-/// The `type` discriminator of a `.zpa` package delta.
-///
-/// A package delta carries an `ops` array describing pool objects to patch or
-/// ship whole.
-pub const ZPA_DELTA_TYPE: &str = "zpa";
+/// Whether this Zoi makes the same files as a delta was made for, when they
+/// have to be compressed again with the version `zstd` of zstd (`None`: with
+/// none).
+#[must_use]
+pub fn can_apply(zstd: Option<u32>) -> bool {
+    zstd.is_none_or(|version| version == zbsdiff::bundle::zstd_version())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_same_zstd_will_do() {
+        let own = zbsdiff::bundle::zstd_version();
+        assert!(can_apply(None));
+        assert!(can_apply(Some(own)));
+        assert!(!can_apply(Some(own + 1)));
+    }
+
+    #[test]
+    fn a_delta_is_beside_its_archive() {
+        assert_eq!(
+            beside("https://x/a.zpa/b-1-1.main.zpa.sig").as_deref(),
+            Some("https://x/a.zpa/b-1-1.main.zbundle.sig")
+        );
+        assert_eq!(beside("https://x/b-1-1.zsa"), None);
+    }
+}

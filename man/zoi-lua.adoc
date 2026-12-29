@@ -139,8 +139,8 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   *revision*, *epoch*, *license* (SPDX identifier), *website*, *git*,
   *author*, *platforms* (such as `"linux-amd64"`), *scope* or *scopes*,
   *sub_packages* and *main_subs* (split packages produce separate archives
-  named `<name>-<full_version>-<platform>.<subpkg>.zpa` and individual
-  `.<subpkg>.zdelta` patches, sharing a single `<name>-<full_version>.zsa`;
+  named `<name>-<full_version>-<platform>.<subpkg>.zpa` and their own
+  deltas (`.<subpkg>.zbundle`), sharing a single `<name>-<full_version>.zsa`;
   *sub_bins*, *sub_provides*, *sub_conflicts*, *sub_backup* and
   *sub_replaces* map sub-package names to their own *bins*, *provides*,
   *conflicts*, *backup* and *replaces*, which otherwise apply to every sub-package), *type*

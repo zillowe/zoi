@@ -29,7 +29,7 @@ const SIDECAR_SUFFIXES: &[&str] =
 
 /// Extensions of the archives `zoi package build`, `bundle` and `delta`
 /// write.
-const BUILD_OUTPUT_EXTENSIONS: &[&str] = &[".zpa", ".zsa", ".zdelta"];
+const BUILD_OUTPUT_EXTENSIONS: &[&str] = &[".zpa", ".zsa", ".zbundle"];
 
 /// Whether `file_name` is something an earlier `zoi package build`, `bundle`
 /// or `delta` wrote next to the package (an archive, or one of its `.files`,

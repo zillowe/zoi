@@ -21,6 +21,8 @@ pub mod bundle;
 pub mod bwrap;
 /// Delta generation and application for package archives.
 pub mod delta;
+/// What is in a delta.
+mod delta_bundle;
 /// Containerized builds using Docker.
 pub mod docker;
 /// Package health and metadata validation.
@@ -37,6 +39,8 @@ mod isolated;
 pub mod lint;
 /// File pooling and deduplication for package archives.
 pub mod pool;
+/// Which file of an older build a new one comes from.
+mod predecessor;
 /// Registry management and metadata generation.
 pub mod registry;
 /// ELF binary relocation for portability.

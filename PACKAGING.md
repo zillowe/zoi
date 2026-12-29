@@ -50,6 +50,11 @@ Add `OPENSSL_STATIC=1` or `SQLITE3_STATIC=1` to link the system library
 statically instead (it must ship a static `.a`, as Debian's `-dev` packages
 do).
 
+Leave zstd as it is, compiled in. Since Zoi 1.44.0 applying the small delta of
+a kernel compresses its modules again, which gives the same files only with the
+zstd version that the registry's Zoi has. A Zoi linked to another one (with
+`ZSTD_SYS_USE_PKG_CONFIG=1`) still works, but takes the full archives.
+
 #### Runtime Dependencies
 
 - **Required:** the shared libraries the release binaries link: the C library

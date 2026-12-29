@@ -2387,7 +2387,7 @@ pub struct Config {
     /// The maximum number of system generations to keep for rollbacks.
     #[serde(default = "default_system_generations_limit")]
     pub system_generations_limit: u32,
-    /// The maximum number of sequential `.zdelta` patches to apply when
+    /// The maximum number of deltas to apply one after the other when
     /// upgrading a package to a newer version.
     #[serde(default = "default_max_delta_steps")]
     pub max_delta_steps: u32,
@@ -3012,22 +3012,6 @@ pub struct PkgLink {
     pub deps: Option<String>
 }
 
-/// A link to a delta patch in a repository configuration.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct DeltaLink {
-    /// The type of link (e.g. "official").
-    #[serde(rename = "type")]
-    pub link_type: String,
-    /// The URL of the delta patch.
-    pub url: String,
-    /// Optional URL for PGP signature.
-    pub pgp: Option<String>,
-    /// Optional URL for checksum.
-    pub hash: Option<String>,
-    /// Optional URL for size information.
-    pub size: Option<String>
-}
-
 /// A link to a zstd-compressed registry database (`.zrepo`) in a repository
 /// configuration.
 ///
@@ -3111,14 +3095,10 @@ pub struct RepoConfig {
     /// The list of package indices or archives.
     #[serde(default)]
     pub pkg: Vec<PkgLink>,
-    /// The list of delta patches.
-    #[serde(default)]
-    pub delta: Vec<DeltaLink>,
     /// The list of zstd-compressed registry database archives.
     ///
     /// When present, clients fetch the registry content from a `.zrepo`
-    /// snapshot (optionally updated via a `.zdelta` patch) instead of cloning
-    /// the Git repository named in `git`.
+    /// snapshot instead of cloning the Git repository named in `git`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zrepo: Vec<ZrepoLink>,
     /// Optional URL to a pre-compiled database.
@@ -3179,19 +3159,6 @@ pub struct PrebuiltInfo {
     /// `final_url` fails or stalls. The archive's hash and signature are
     /// checked the same whichever one it came from.
     pub mirror_urls: Vec<String>
-}
-
-/// Information about a delta patch.
-#[derive(Debug, Clone)]
-pub struct DeltaInfo {
-    /// The final download URL for the delta patch.
-    pub final_url: String,
-    /// Optional URL for the PGP signature.
-    pub pgp_url: Option<String>,
-    /// Optional URL for the checksum.
-    pub hash_url: Option<String>,
-    /// Optional URL for the size information.
-    pub size_url: Option<String>
 }
 
 /// The type of source from which a package is installed.
