@@ -72,29 +72,16 @@ fn system_dir_of(path: &str) -> &'static str {
 }
 
 /// How many of a package's files go to each system directory, and how many
-/// it has in all, from its published file list: `${usrroot}/...`, or
-/// `data/[sub/]usrroot/...` in the list of an old build.
-fn system_shares(
-    files: &[String],
-    sub: Option<&str>
-) -> (BTreeMap<&'static str, u64>, u64) {
-    let prefix =
-        sub.map_or_else(|| "data/".to_string(), |sub| format!("data/{sub}/"));
+/// it has in all, from its published file list.
+fn system_shares(files: &[String]) -> (BTreeMap<&'static str, u64>, u64) {
     let mut shares = BTreeMap::new();
     let mut total = 0;
     for file in files {
-        let in_root = if file.starts_with("${") {
-            file.strip_prefix("${usrroot}/")
-        } else if let Some(rel) = file.strip_prefix(&prefix) {
-            rel.strip_prefix("usrroot/")
-        } else {
-            continue;
-        };
-        if file.ends_with('/') {
+        if !file.starts_with("${") || file.ends_with('/') {
             continue;
         }
         total += 1;
-        if let Some(rel) = in_root {
+        if let Some(rel) = file.strip_prefix("${usrroot}/") {
             *shares.entry(system_dir_of(&format!("/{rel}"))).or_insert(0) += 1;
         }
     }
@@ -325,7 +312,7 @@ fn collect_needs(
                 .and_then(|m| m.installed_size)
                 .unwrap_or(0);
 
-            let (shares, total) = system_shares(&files, sub);
+            let (shares, total) = system_shares(&files);
             let mut in_system = 0;
             for (dir, count) in shares {
                 let new_bytes = portion(size, count, total);
@@ -499,24 +486,6 @@ mod tests {
     #[test]
     fn files_are_counted_by_directory() {
         let files: Vec<String> = [
-            "data/main/usrroot/usr/bin/a",
-            "data/main/usrroot/usr/lib/b",
-            "data/main/usrroot/boot/c",
-            "data/main/usrroot/usrlocal",
-            "data/main/pkgstore/d",
-            "data/other/usrroot/usr/e"
-        ]
-        .iter()
-        .map(|file| (*file).to_string())
-        .collect();
-        let (shares, total) = system_shares(&files, Some("main"));
-        assert_eq!(total, 5);
-        assert_eq!(shares.get("/usr"), Some(&2));
-        assert_eq!(shares.get("/boot"), Some(&1));
-        assert_eq!(shares.get("/"), Some(&1));
-
-        // As builds publish it now, for each sub-package on its own.
-        let files: Vec<String> = [
             "${pkgstore}/bin/a",
             "${usrhome}/.config/b",
             "${usrroot}/boot/c",
@@ -525,12 +494,9 @@ mod tests {
         .iter()
         .map(|file| (*file).to_string())
         .collect();
-        for sub in [None, Some("main")] {
-            let (shares, total) = system_shares(&files, sub);
-            assert_eq!(total, 4);
-            let expected = BTreeMap::from([("/boot", 1), ("/usr", 1)]);
-            assert_eq!(shares, expected);
-        }
+        let (shares, total) = system_shares(&files);
+        assert_eq!(total, 4);
+        assert_eq!(shares, BTreeMap::from([("/boot", 1), ("/usr", 1)]));
 
         assert_eq!(portion(100, 2, 5), 40);
         assert_eq!(portion(100, 1, 0), 0);

@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, anyhow};
@@ -577,9 +577,7 @@ fn incoming_files(
     archive: &Path
 ) -> Result<Vec<IncomingFile>> {
     let scope = node.pkg.scope;
-    let Ok(manifest) = zoi_package::delta::read_manifest(archive) else {
-        return legacy_incoming_files(node, archive);
-    };
+    let manifest = zoi_package::delta::read_manifest(archive)?;
     let mut pkg = node.pkg.clone();
     narrow_backup_to_subs(&mut pkg, std::slice::from_ref(&node.sub_package));
     let backup: HashSet<String> = pkg
@@ -621,112 +619,6 @@ fn incoming_files(
                 backup: false
             });
         }
-    }
-    Ok(incoming)
-}
-
-/// The path of an archive's entry in its parts, if it stays in the archive.
-fn parts_of(path: &Path) -> Option<Vec<String>> {
-    path.components()
-        .filter(|c| !matches!(c, Component::CurDir | Component::RootDir))
-        .map(|component| match component {
-            Component::Normal(part) => {
-                Some(part.to_string_lossy().into_owned())
-            }
-            _ => None
-        })
-        .collect()
-}
-
-/// [`incoming_files`] for an archive with a `data/` directory instead of a
-/// pool.
-///
-/// # Errors
-///
-/// Returns an error if the archive cannot be read.
-fn legacy_incoming_files(
-    node: &InstallNode,
-    archive: &Path
-) -> Result<Vec<IncomingFile>> {
-    let subs: Vec<String> = match (&node.sub_package, &node.pkg.sub_packages) {
-        (Some(sub), _) => vec![sub.clone()],
-        (None, Some(all)) => node.pkg.main_subs.clone().unwrap_or_else(|| {
-            std::iter::once(String::new())
-                .chain(all.iter().cloned())
-                .collect()
-        }),
-        (None, None) => vec![String::new()]
-    };
-    let root = zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
-    let home = utils::get_target_user_home();
-
-    let file = fs::File::open(archive)?;
-    let decoder = zstd::stream::read::Decoder::new(file)?;
-    let mut incoming = Vec::new();
-    // What the files hold, for the hard links to them that follow.
-    let mut digests: HashMap<Vec<String>, String> = HashMap::new();
-    for entry in tar::Archive::new(decoder).entries()? {
-        let mut entry = entry?;
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_hard_link() || kind.is_symlink()) {
-            continue;
-        }
-        let parts = parts_of(&entry.path()?);
-        let Some((data, rest)) = parts.as_deref().and_then(<[_]>::split_first)
-        else {
-            continue;
-        };
-        if data != "data" {
-            continue;
-        }
-        let place = subs.iter().find_map(|sub| {
-            let rest = if sub.is_empty() {
-                rest
-            } else {
-                let (first, rest) = rest.split_first()?;
-                (first == sub).then_some(rest)?
-            };
-            let (area, inside) = rest.split_first()?;
-            let (placeholder, base) = match area.as_str() {
-                "usrroot" => ("${usrroot}", &root),
-                "usrhome" => ("${usrhome}", home.as_ref()?),
-                _ => return None
-            };
-            (!inside.is_empty()).then(|| {
-                let relative = inside.join("/");
-                (format!("{placeholder}/{relative}"), base.join(relative))
-            })
-        });
-        let Some((tracked, path)) = place else {
-            continue;
-        };
-        let target = entry.link_name()?.map(std::borrow::Cow::into_owned);
-        let digest = if kind.is_file() {
-            let (_, hex) = hash::calculate_reader_hash(
-                &mut entry,
-                hash::DEFAULT_ALGORITHM
-            )?;
-            Some(hash::format_digest(hash::DEFAULT_ALGORITHM, &hex))
-        } else if kind.is_hard_link() {
-            target
-                .as_deref()
-                .and_then(parts_of)
-                .and_then(|parts| digests.get(&parts).cloned())
-        } else {
-            None
-        };
-        if let (Some(parts), Some(digest)) = (&parts, &digest) {
-            digests.insert(parts.clone(), digest.clone());
-        }
-        incoming.push(IncomingFile {
-            tracked,
-            path,
-            link_target: target
-                .filter(|_| kind.is_symlink())
-                .map(|target| target.to_string_lossy().into_owned()),
-            digest,
-            backup: false
-        });
     }
     Ok(incoming)
 }

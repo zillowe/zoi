@@ -14,7 +14,6 @@ use zoi_core::types::{
     MappedDir, MappedFile, PoolFileEntry, PooledZpaManifest, SubPackageMapping
 };
 #[cfg(unix)]
-use zoi_install::archive_trust;
 use zoi_resolver::local;
 
 mod common;
@@ -195,10 +194,7 @@ fn pooled_install_leaves_existing_dirs_alone_and_masks_modes() {
     }
 
     let content = b"#!/bin/sh\necho tool\n";
-    let hash = format!(
-        "sha256-{}",
-        archive_trust::sha256_hex(content).expect("hash")
-    );
+    let hash = zoi_core::hash::bytes_digest(content);
     let mut pool = BTreeMap::new();
     pool.insert(
         hash.clone(),
@@ -535,10 +531,7 @@ fn system_installs_keep_setuid_and_sticky_bits() {
     common::TestContextGuard::set_sysroot(root.clone());
 
     let content = b"#!/bin/sh\necho passwd\n";
-    let hash = format!(
-        "sha256-{}",
-        archive_trust::sha256_hex(content).expect("hash")
-    );
+    let hash = zoi_core::hash::bytes_digest(content);
     let mut pool = BTreeMap::new();
     pool.insert(
         hash.clone(),

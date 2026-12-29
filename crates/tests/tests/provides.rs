@@ -36,7 +36,7 @@ fn test_find_provides_logic() {
     db::index_package_files(
         &conn,
         pkg_id,
-        &["data/pkgstore/bin/git".to_string()]
+        &["${pkgstore}/bin/git".to_string()]
     )
     .expect("unwrap failed");
 

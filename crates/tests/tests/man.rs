@@ -118,7 +118,7 @@ fn test_man_resolution_by_provides() {
     db::index_package_files(
         &conn,
         pkg_id,
-        &[format!("data/pkgstore/bin/{bin_name}")]
+        &[format!("${{pkgstore}}/bin/{bin_name}")]
     )
     .expect("unwrap failed");
 

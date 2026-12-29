@@ -270,8 +270,8 @@ end
 }
 
 /// Writes an archive of the package `tool` 1.0.0 with `entries`, a path and
-/// its content each. `link` is a hard link to the last of them.
-fn write_archive(path: &Path, entries: &[(&str, &[u8])], link: Option<&str>) {
+/// its content each.
+fn write_archive(path: &Path, entries: &[(&str, &[u8])]) {
     let file = fs::File::create(path).expect("create archive");
     let encoder = zstd::stream::write::Encoder::new(file, 0)
         .expect("zstd encoder")
@@ -286,22 +286,13 @@ fn write_archive(path: &Path, entries: &[(&str, &[u8])], link: Option<&str>) {
             .append_data(&mut header, entry, *content)
             .expect("append file");
     }
-    if let (Some(link), Some((target, _))) = (link, entries.last()) {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Link);
-        header.set_size(0);
-        header.set_mode(0o644);
-        builder
-            .append_link(&mut header, link, target)
-            .expect("append link");
-    }
     builder.into_inner().expect("finish archive");
 }
 
 /// Nothing is downloaded any more to look for files in the way before the
-/// archives are here. They are found then, whatever the archive looks like and
-/// whether the transaction is checked as a whole or each package before it is
-/// placed: the user is asked (nobody answers here), and `--yes` refuses.
+/// archives are here. They are found then, whether the transaction is checked
+/// as a whole or each package before it is placed: the user is asked (nobody
+/// answers here), and `--yes` refuses.
 #[test]
 fn files_in_the_way_are_asked_about_before_they_are_overwritten() {
     const RECIPE: &str = r#"
@@ -354,30 +345,16 @@ metadata({
         .into()
     })
     .expect("manifest");
-    let pooled = tmp.path().join("pooled.zpa");
+    let archive = tmp.path().join("tool.zpa");
     let object = format!("pool/{hash}");
     write_archive(
-        &pooled,
+        &archive,
         &[
             recipe,
             ("manifest.json", manifest.as_slice()),
             (object.as_str(), new)
-        ],
-        None
+        ]
     );
-    let old = tmp.path().join("old.zpa");
-    write_archive(
-        &old,
-        &[recipe, ("data/usrhome/.config/tool.conf", new)],
-        None
-    );
-    let linked = tmp.path().join("linked.zpa");
-    write_archive(
-        &linked,
-        &[recipe, ("data/usrhome/.config/other.conf", new)],
-        Some("data/usrhome/.config/tool.conf")
-    );
-
     let node = zoi_install::resolver::InstallNode {
         pkg: Package {
             name: "tool".to_string(),
@@ -405,48 +382,42 @@ metadata({
     let conf = config.join("tool.conf");
     fs::write(&conf, "the user's").expect("write");
 
-    for archive in [pooled, old, linked] {
-        let prepared = zoi_install::installer::PreparedNode {
-            archive_path: archive.clone(),
-            install_method: "pre-compiled".to_string(),
-            is_build: false,
-            signature_verified: false
-        };
-        for (yes, expected) in
-            [(false, "aborted by user"), (true, "--yes does not accept")]
-        {
-            let checked = zoi_install::file_conflicts::check_prepared(
-                [(&node, &prepared)],
-                yes
+    let prepared = zoi_install::installer::PreparedNode {
+        archive_path: archive.clone(),
+        install_method: "pre-compiled".to_string(),
+        is_build: false,
+        signature_verified: false
+    };
+    for (yes, expected) in
+        [(false, "aborted by user"), (true, "--yes does not accept")]
+    {
+        let checked = zoi_install::file_conflicts::check_prepared(
+            [(&node, &prepared)],
+            yes
+        );
+        let placed = zoi_install::pkg_install::run(
+            &archive,
+            Some(Scope::User),
+            "local",
+            Some("1.0.0"),
+            yes,
+            None,
+            false,
+            None
+        )
+        .map(|_| ());
+        for result in [checked, placed] {
+            let error = format!(
+                "{:#}",
+                result.expect_err("the file would be overwritten")
             );
-            let placed = zoi_install::pkg_install::run(
-                &archive,
-                Some(Scope::User),
-                "local",
-                Some("1.0.0"),
-                yes,
-                None,
-                false,
-                None
-            )
-            .map(|_| ());
-            for result in [checked, placed] {
-                let error = format!(
-                    "{:#}",
-                    result.expect_err("the file would be overwritten")
-                );
-                assert!(
-                    error.contains(expected),
-                    "{} {error}",
-                    archive.display()
-                );
-            }
-            assert_eq!(
-                fs::read_to_string(&conf).expect("still there"),
-                "the user's",
-                "{}",
-                archive.display()
-            );
+            assert!(error.contains(expected), "{} {error}", archive.display());
         }
+        assert_eq!(
+            fs::read_to_string(&conf).expect("still there"),
+            "the user's",
+            "{}",
+            archive.display()
+        );
     }
 }

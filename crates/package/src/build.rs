@@ -45,10 +45,6 @@ use super::source_date;
 /// readers, which ignore unknown keys, keep parsing new archives unchanged.
 pub const PKG_LUA_HASH_KEY: &str = "pkg_lua_digest";
 
-/// The key archives built by Zoi 1.29.x used for the same digest, as
-/// `sha256-<hex>`. Still read so those archives keep verifying.
-pub const LEGACY_PKG_LUA_HASH_KEY: &str = "pkg_lua_sha256";
-
 /// The key under which a build made with `--version-override` records the
 /// version it built in the pooled `manifest.json`: the bundled definition
 /// still names its own version, and the archive must install as the one it

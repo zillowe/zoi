@@ -8,8 +8,7 @@
 //!
 //! - `manifest.json` / `manifest.sig` are only accepted once each, as regular
 //!   files at the archive root. When a root copy exists, any nested copy is an
-//!   error. (Legacy `data/` archives without a root manifest may contain nested
-//!   `manifest.json` files as ordinary payload; those are ignored.)
+//!   error.
 //! - `*.pkg.lua` / `*.pkg.lua.sig` are only considered at the archive root.
 
 use std::collections::BTreeMap;
@@ -18,13 +17,10 @@ use std::io::Read;
 use std::path::{Component, Path};
 
 use anyhow::{Result, anyhow};
-use zoi_core::hash::{HashAlgorithm, calculate_reader_hash};
 use zoi_core::{pgp, types};
 /// Key under which builds record the bundled `.pkg.lua` digest inside the
 /// pooled `manifest.json`.
-pub use zoi_package::build::{
-    LEGACY_PKG_LUA_HASH_KEY, PACKAGE_IDENTITY_KEY, PKG_LUA_HASH_KEY
-};
+pub use zoi_package::build::{PACKAGE_IDENTITY_KEY, PKG_LUA_HASH_KEY};
 
 /// The most bytes that are read of one trust-relevant entry: a small archive
 /// can unpack to far more than fits in memory.
@@ -236,19 +232,6 @@ pub fn scan_archive(archive_path: &Path) -> Result<ArchiveTrustEntries> {
     scan.finish()
 }
 
-/// Returns the lowercase hex SHA-256 of `bytes`.
-///
-/// # Errors
-///
-/// Returns an error if hashing fails.
-pub fn sha256_hex(bytes: &[u8]) -> Result<String> {
-    Ok(calculate_reader_hash(
-        &mut std::io::Cursor::new(bytes),
-        HashAlgorithm::Sha256
-    )?
-    .1)
-}
-
 /// Returns the `.pkg.lua` digest recorded in a pooled manifest, if any.
 ///
 /// Manifests that are not JSON objects simply record nothing.
@@ -258,7 +241,6 @@ pub fn recorded_pkg_lua_hash(manifest_bytes: &[u8]) -> Option<String> {
         serde_json::from_slice(manifest_bytes).ok()?;
     value
         .get(PKG_LUA_HASH_KEY)
-        .or_else(|| value.get(LEGACY_PKG_LUA_HASH_KEY))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
 }
@@ -266,8 +248,7 @@ pub fn recorded_pkg_lua_hash(manifest_bytes: &[u8]) -> Option<String> {
 /// Checks a package definition against the digest recorded in the manifest.
 ///
 /// Returns `Ok(true)` when the manifest binds the definition and it matches,
-/// `Ok(false)` when the manifest records no digest (archives built before
-/// the digest existed).
+/// `Ok(false)` when the manifest records no digest.
 ///
 /// # Errors
 ///
@@ -286,13 +267,6 @@ pub fn check_pkg_lua_binding(
              no top-level .pkg.lua"
         )
     })?;
-    // `sha512-<hex>`; 1.29.x archives recorded `sha256-<hex>`, and a bare
-    // hex digest is read as SHA-256 like those.
-    let expected = if zoi_core::hash::parse_digest(&expected).is_some() {
-        expected
-    } else {
-        format!("sha256-{expected}")
-    };
     if !zoi_core::hash::bytes_match_digest(pkg_lua, &expected) {
         return Err(anyhow!(
             "Bundled .pkg.lua does not match the digest recorded in the \

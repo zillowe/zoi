@@ -2779,16 +2779,8 @@ pub fn find_provides(
         })?;
 
     for row in rows {
-        let (pkg, mut path): (types::Package, String) = row?;
-        if let Some(stripped) = path.strip_prefix("data/pkgstore/") {
-            path = format!("/{stripped}");
-        } else if let Some(stripped) = path.strip_prefix("data/home/") {
-            path = format!("~/{stripped}");
-        } else {
-            path = display_file_path(&path);
-        }
-
-        results.push((pkg, path));
+        let (pkg, path): (types::Package, String) = row?;
+        results.push((pkg, display_file_path(&path)));
     }
 
     results.sort_by(|a, b| {

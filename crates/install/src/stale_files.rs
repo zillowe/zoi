@@ -130,7 +130,6 @@ fn in_package_store(
     store: Option<&Path>
 ) -> bool {
     tracked.starts_with("${pkgstore}")
-        || tracked.starts_with("data/")
         || store.is_some_and(|store| expanded.starts_with(store))
 }
 

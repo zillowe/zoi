@@ -794,17 +794,8 @@ fn restore_version_completions(
 ) {
     let package_dir = version_dir.parent().unwrap_or(version_dir);
     for (shell, file) in staged_completions(manifest, Some(version_dir)) {
-        // Current archives stage completions under `<version>/shell/<shell>/`,
-        // older ones under `<version>/data/shell/<shell>/`; try both.
-        let candidates = [
-            version_dir.join("shell").join(&shell).join(&file),
-            version_dir
-                .join("data")
-                .join("shell")
-                .join(&shell)
-                .join(&file)
-        ];
-        let Some(store_path) = candidates.iter().find(|p| p.is_file()) else {
+        let store_path = version_dir.join("shell").join(&shell).join(&file);
+        if !store_path.is_file() {
             if !quiet {
                 eprintln!(
                     "{} completion source for {} not found in store, skipping.",
@@ -839,7 +830,7 @@ fn restore_version_completions(
         let linked = fs::create_dir_all(&root)
             .map_err(|e| anyhow!(e.to_string()))
             .and_then(|()| {
-                core_utils::symlink_file(store_path, &link_path)
+                core_utils::symlink_file(&store_path, &link_path)
                     .map_err(|e| anyhow!(e.to_string()))
             });
         if let Err(e) = linked

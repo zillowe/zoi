@@ -14,7 +14,7 @@ use zoi_core::hash::{
     HashAlgorithm, calculate_file_hash, calculate_reader_hash
 };
 use zoi_core::screen::Step;
-use zoi_core::utils::{self, copy_dir_all, real_location};
+use zoi_core::utils::{self, real_location};
 use zoi_core::{selinux, types};
 use zoi_db as db;
 use zoi_resolver::local;
@@ -334,50 +334,6 @@ fn check_alias_collisions(
         }
     }
     Ok(())
-}
-
-/// Lists the files and links under `source_dir` as they would land under
-/// `dest_dir`,
-/// tracked under `placeholder_root` (`${usrroot}` or `${usrhome}`).
-fn incoming_files_from_dir(
-    source_dir: &Path,
-    dest_dir: &Path,
-    placeholder_root: &str
-) -> Result<Vec<IncomingFile>> {
-    let mut incoming = Vec::new();
-    for entry in WalkDir::new(source_dir)
-        .into_iter()
-        .filter_map(std::result::Result::ok)
-        .skip(1)
-    {
-        let is_link = entry.file_type().is_symlink();
-        if !is_link && !entry.file_type().is_file() {
-            continue;
-        }
-        let relative_path = entry.path().strip_prefix(source_dir)?;
-        let path = dest_dir.join(relative_path);
-        let link_target = is_link
-            .then(|| fs::read_link(entry.path()))
-            .transpose()?
-            .map(|target| target.to_string_lossy().into_owned());
-        // Only needed to compare it with what is there.
-        let digest = (!is_link && path.is_file())
-            .then(|| zoi_core::hash::file_digest(entry.path()).ok())
-            .flatten();
-        incoming.push(IncomingFile {
-            tracked: format!(
-                "{placeholder_root}/{}",
-                zoi_core::utils::with_forward_slashes(
-                    &relative_path.to_string_lossy()
-                )
-            ),
-            path,
-            link_target,
-            digest,
-            backup: false
-        });
-    }
-    Ok(incoming)
 }
 
 /// Fails unless the caller may write `${usrroot}` files for `package`,
@@ -700,7 +656,6 @@ impl Drop for RemoveIfEmpty {
 ///   `.tmp-install-` staging directory within the package's store directory
 ///   (files outside the store are written next to their destination under a
 ///   temporary name and renamed into place, and put back if the install fails).
-///   Legacy `data/` archives are unpacked into the store's `.zoi-tmp/` first.
 /// - Only after ALL files are staged and shims are verified does Zoi move the
 ///   staging folder to its final versioned path (`{version}/`).
 ///
@@ -834,64 +789,55 @@ pub fn place(
 
     drop(file);
 
-    // A pooled archive is read twice. The first pass reads only its trust
+    // The archive is read twice. The first pass reads only its trust
     // entries (manifest, signatures, package definition) and writes
     // nothing, so every check below runs before anything touches the
     // system. The second streams each pool object straight to where it is
     // installed (see `extract_pooled_zpa`): nothing is unpacked to a
     // temporary directory first.
     let trust = scan_trust_entries(package_file)?;
-    let pooled_manifest = trust.manifest.as_deref().and_then(|manifest| {
-        serde_json::from_slice::<types::PooledZpaManifest>(manifest).ok()
-    });
-    if let Some(pooled_manifest) = pooled_manifest
-        && let Some((name, bytes)) = trust.single_pkg_lua()?
-    {
-        // The package definition is parsed (and so executed) before
-        // anything is installed. When the manifest records its digest,
-        // which signed manifests from current builds do, it must match.
-        if let Some(manifest) = &trust.manifest {
-            crate::archive_trust::check_pkg_lua_binding(manifest, Some(bytes))?;
-        }
-        // Parsed from a copy in a private directory: a definition is a few
-        // kilobytes, and the payload never goes there.
-        utils::validate_path_component(name)?;
-        let definition_dir = Builder::new().prefix("zoi-install-").tempdir()?;
-        let definition = definition_dir.path().join(name);
-        fs::write(&definition, bytes)?;
-        let metadata =
-            read_definition(&definition, version_override, scope, &own_subs)?;
-        drop(definition_dir);
-        if let Some(wanted) = wanted {
-            crate::archive_trust::check_package(&metadata, wanted)?;
-        }
-        return extract_pooled_zpa(
-            PoolSource::Archive(package_file),
-            &pooled_manifest,
-            scope,
-            &metadata,
-            sub_packages,
-            &own_subs,
-            link_bins,
-            step,
-            yes,
-            settled,
-            registry_handle
-        );
+    let manifest = trust.manifest.as_deref().ok_or_else(|| {
+        anyhow!(
+            "'{}' has no manifest.json: it is no package archive, or one of a \
+             version of Zoi that is too old",
+            package_file.display()
+        )
+    })?;
+    let pooled_manifest = serde_json::from_slice::<types::PooledZpaManifest>(
+        manifest
+    )
+    .map_err(|e| {
+        anyhow!(
+            "The manifest.json of '{}' is not valid: {e}",
+            package_file.display()
+        )
+    })?;
+    let (name, definition) = trust.single_pkg_lua()?.ok_or_else(|| {
+        anyhow!(
+            "Could not find .pkg.lua file in archive '{}'",
+            package_file.display()
+        )
+    })?;
+    // The package definition is parsed (and so executed) before anything is
+    // installed. It must match the digest the manifest records.
+    crate::archive_trust::check_pkg_lua_binding(manifest, Some(definition))?;
+    let metadata =
+        parse_definition(name, definition, version_override, scope, &own_subs)?;
+    if let Some(wanted) = wanted {
+        crate::archive_trust::check_package(&metadata, wanted)?;
     }
-
-    run_unpacked(
+    extract_pooled_zpa(
         package_file,
-        wanted,
+        &pooled_manifest,
         scope,
-        registry_handle,
-        version_override,
-        yes,
-        settled,
+        &metadata,
         sub_packages,
         &own_subs,
         link_bins,
-        step
+        step,
+        yes,
+        settled,
+        registry_handle
     )
 }
 
@@ -943,15 +889,22 @@ fn scan_trust_entries(
     })
 }
 
-/// Parses the package definition at `path` for this platform, as the
-/// version being installed, narrowed to the sub-packages this install
-/// produces.
-fn read_definition(
-    path: &Path,
+/// Parses the package definition `content`, called `name` in its archive, for
+/// this platform, as the version being installed, narrowed to the
+/// sub-packages this install produces.
+fn parse_definition(
+    name: &str,
+    content: &[u8],
     version_override: Option<&str>,
     scope: types::Scope,
     own_subs: &[Option<String>]
 ) -> Result<types::Package> {
+    // Parsed from a copy in a private directory: a definition is a few
+    // kilobytes, and the payload never goes there.
+    utils::validate_path_component(name)?;
+    let dir = Builder::new().prefix("zoi-install-").tempdir()?;
+    let path = dir.path().join(name);
+    fs::write(&path, content)?;
     let platform = utils::get_platform()?;
     let mut metadata = zoi_lua::parser::parse_lua_package_for_platform(
         path.to_str().ok_or_else(|| {
@@ -989,440 +942,14 @@ pub(crate) fn check_archive(
     let Some((name, bytes)) = trust.single_pkg_lua()? else {
         return Ok(());
     };
-    utils::validate_path_component(name)?;
-    let dir = Builder::new().prefix("zoi-install-").tempdir()?;
-    let definition = dir.path().join(name);
-    fs::write(&definition, bytes)?;
-    let found = read_definition(
-        &definition,
+    let found = parse_definition(
+        name,
+        bytes,
         wanted.version.as_deref(),
         wanted.scope,
         &[]
     )?;
     crate::archive_trust::check_package(&found, wanted)
-}
-
-/// A temporary directory for unpacking a whole archive, on the store's
-/// filesystem rather than in `/tmp` (often a small tmpfs): in
-/// `<store>/.zoi-tmp/`, which store scans skip. Falls back to the system
-/// temporary directory when the store cannot be written.
-fn unpack_dir(scope: types::Scope) -> Result<tempfile::TempDir> {
-    if let Ok(base) = local::get_store_base_dir(scope) {
-        let parent = base.join(".zoi-tmp");
-        if fs::create_dir_all(&parent).is_ok()
-            && let Ok(dir) =
-                Builder::new().prefix(".unpack-").tempdir_in(&parent)
-        {
-            return Ok(dir);
-        }
-    }
-    Ok(Builder::new().prefix("zoi-install-").tempdir()?)
-}
-
-/// Installs an archive by unpacking it completely first: legacy `data/`
-/// archives, and pooled ones without a package definition at their root.
-fn run_unpacked(
-    package_file: &Path,
-    wanted: Option<&types::Package>,
-    scope: types::Scope,
-    registry_handle: &str,
-    version_override: Option<&str>,
-    yes: bool,
-    settled: bool,
-    sub_packages: Option<Vec<String>>,
-    own_subs: &[Option<String>],
-    link_bins: bool,
-    step: Option<&Step>
-) -> Result<Placed> {
-    let file = File::open(package_file)
-        .map_err(|e| anyhow!("Failed to open package archive: {e}"))?;
-    let decoder = ZstdDecoder::new(file)
-        .map_err(|e| anyhow!("Failed to initialize zstd decoder: {e}"))?;
-    let mut archive = Archive::new(decoder);
-
-    #[cfg(target_os = "linux")]
-    archive.set_unpack_xattrs(true);
-
-    let temp_dir = unpack_dir(scope)?;
-    let unpack_path = temp_dir.path().to_path_buf();
-
-    // Later entries must never replace earlier ones. Built archives never
-    // repeat a path, and allowing it would let an archive show one
-    // `manifest.json` or `.pkg.lua` to the signature verifier and install
-    // another (directly, or through a directory symlink).
-    archive.set_overwrite(false);
-    let mut trust_scan = crate::archive_trust::TrustScan::default();
-
-    for entry_res in archive
-        .entries()
-        .map_err(|e| anyhow!("Failed to read archive entries: {e}"))?
-    {
-        let mut entry = entry_res.map_err(|e| {
-            anyhow!(
-                "Failed to process archive entry: {e}. The archive may be \
-                 truncated or corrupted."
-            )
-        })?;
-        let path = entry
-            .path()
-            .map_err(|e| anyhow!("Failed to get entry path: {e}"))?
-            .to_path_buf();
-        let is_regular_file = entry.header().entry_type().is_file();
-        let trust_entry = crate::archive_trust::classify_entry(&path);
-        // Kept as a cause: tar's own message names the file but not why.
-        entry.unpack_in(&unpack_path).map_err(|e| {
-            anyhow::Error::new(e)
-                .context(format!("Failed to unpack file '{}'", path.display()))
-        })?;
-        // Pool entries carry their installed mode, which can leave the owner
-        // unable to read them (dbus-daemon-launch-helper is 4110). Root
-        // reads them anyway; any other user, unpacking for a sysroot it
-        // owns, could not copy them into place. The installed mode is applied
-        // from the manifest, not taken from this copy.
-        #[cfg(unix)]
-        if is_regular_file {
-            use std::os::unix::fs::PermissionsExt;
-            let unpacked = unpack_path.join(&path);
-            if let Ok(meta) = fs::symlink_metadata(&unpacked)
-                && meta.is_file()
-                && meta.permissions().mode() & 0o400 == 0
-            {
-                fs::set_permissions(
-                    &unpacked,
-                    fs::Permissions::from_mode(
-                        (meta.permissions().mode() & 0o777) | 0o600
-                    )
-                )?;
-            }
-        }
-        if let Some((kind, top_level)) = trust_entry {
-            // Root trust entries are read back right after they are written.
-            // With overwriting disabled nothing later in the stream can
-            // replace them, so these are exactly the bytes the signature
-            // verifier (which applies the same rules) saw.
-            let data = match &top_level {
-                Some(name) if is_regular_file => {
-                    Some(fs::read(unpack_path.join(name))?)
-                }
-                _ => None
-            };
-            trust_scan.record(
-                kind,
-                top_level.as_deref(),
-                is_regular_file,
-                data
-            )?;
-        }
-    }
-    let trust = trust_scan.finish().map_err(|e| {
-        anyhow!("Refusing to install '{}': {e}", package_file.display())
-    })?;
-
-    // The package definition is parsed (and so executed) before anything is
-    // installed. When the manifest records its digest, which signed
-    // manifests from current builds do, the definition must match it.
-    let pkg_lua_path = if let Some((name, bytes)) = trust.single_pkg_lua()? {
-        if let Some(manifest) = &trust.manifest {
-            crate::archive_trust::check_pkg_lua_binding(manifest, Some(bytes))?;
-        }
-        unpack_path.join(name)
-    } else {
-        if let Some(manifest) = &trust.manifest {
-            crate::archive_trust::check_pkg_lua_binding(manifest, None)?;
-        }
-        // Legacy archives may keep the definition below the root.
-        let mut pkg_lua_path = None;
-        for entry in WalkDir::new(temp_dir.path())
-            .into_iter()
-            .filter_map(std::result::Result::ok)
-        {
-            if entry.file_type().is_file()
-                && entry.file_name().to_string_lossy().ends_with(".pkg.lua")
-            {
-                pkg_lua_path = Some(entry.path().to_path_buf());
-                break;
-            }
-        }
-        pkg_lua_path.ok_or_else(|| {
-            anyhow!(
-                "Could not find .pkg.lua file in archive '{}'",
-                package_file.display()
-            )
-        })?
-    };
-
-    let metadata =
-        read_definition(&pkg_lua_path, version_override, scope, own_subs)?;
-    if let Some(wanted) = wanted {
-        crate::archive_trust::check_package(&metadata, wanted)?;
-    }
-
-    // Only the root `manifest.json` recorded during extraction counts; a file
-    // that merely ended up at that path some other way is ignored.
-    if let Some(manifest) = &trust.manifest
-        && let Ok(pooled_manifest) =
-            serde_json::from_slice::<types::PooledZpaManifest>(manifest)
-    {
-        return extract_pooled_zpa(
-            PoolSource::Dir(&unpack_path.join("pool")),
-            &pooled_manifest,
-            scope,
-            &metadata,
-            sub_packages,
-            own_subs,
-            link_bins,
-            step,
-            yes,
-            settled,
-            registry_handle
-        );
-    }
-
-    let version = metadata.version.as_ref().ok_or_else(|| {
-        anyhow!(
-            "Package '{}' is missing version field in its metadata.",
-            metadata.name
-        )
-    })?;
-
-    if step.is_none() {
-        println!(
-            "Installing package: {} v{}",
-            metadata.name.cyan(),
-            version.yellow()
-        );
-    }
-
-    let package_dir = local::get_package_dir(
-        scope,
-        registry_handle,
-        &metadata.repo,
-        &metadata.name
-    )?;
-    fs::create_dir_all(&package_dir)?;
-    // Declared before the staging directory, so it is dropped after it.
-    let _package_dir_guard = RemoveIfEmpty(package_dir.clone());
-
-    let staging_dir = tempfile::Builder::new()
-        .prefix(journal::STAGING_PREFIX)
-        .tempdir_in(&package_dir)?;
-
-    let mut installed_files: Vec<String> = Vec::new();
-    // What the install changes, undone if it fails. Declared after the staging
-    // directory, so it is dropped before it.
-    let mut changes = Journal::open(scope)?;
-    // Each build gets its own directory: `[epoch_]version-revision`.
-    let version_dir = package_dir.join(zoi_core::version::file_version(
-        metadata.epoch,
-        version,
-        &metadata.revision
-    ));
-
-    let data_dir = temp_dir.path().join("data");
-    if data_dir.exists() {
-        let label = match own_subs {
-            [Some(sub)] => format!("{}:{sub}", metadata.name),
-            _ => metadata.name.clone()
-        };
-        if step.is_none() {
-            println!("Installing {}...", label.cyan());
-        }
-
-        let subs_to_install = if let Some(subs) = sub_packages {
-            subs
-        } else if let Some(subs) = &metadata.sub_packages {
-            if let Some(main_subs) = &metadata.main_subs {
-                main_subs.clone()
-            } else {
-                let mut all = vec![String::new()];
-                all.extend(subs.clone());
-                all
-            }
-        } else {
-            vec![String::new()]
-        };
-
-        for sub in subs_to_install {
-            let sub_data_dir = if sub.is_empty() {
-                data_dir.clone()
-            } else {
-                utils::validate_path_component(&sub)?;
-                if step.is_none() {
-                    println!("Installing sub-package: {}", sub.bold());
-                }
-                utils::safe_join(&data_dir, Path::new(&sub))?
-            };
-
-            if !sub_data_dir.exists() {
-                if step.is_none() {
-                    eprintln!(
-                        "Warning: sub-package '{sub}' not found in archive, \
-                         skipping."
-                    );
-                }
-                continue;
-            }
-
-            let mut owned_files = HashSet::new();
-            let sub_opt = if sub.is_empty() {
-                None
-            } else {
-                Some(sub.as_str())
-            };
-            for manifest in
-                own_builds(&metadata, sub_opt, registry_handle, scope)
-            {
-                owned_files.extend(manifest.installed_files);
-            }
-            for old in other_layout(&metadata, sub_opt, registry_handle) {
-                owned_files.extend(old.installed_files);
-            }
-            for replaced in replaced_manifests(&metadata, sub_opt, scope) {
-                owned_files.extend(replaced.installed_files);
-            }
-
-            let pkgstore_src = sub_data_dir.join("pkgstore");
-            if pkgstore_src.exists() {
-                copy_dir_all(&pkgstore_src, staging_dir.path())?;
-            }
-
-            // The database row this install updates is keyed by the
-            // requested sub-package, not by each sub-package unpacked here.
-            let installing = InstallingPackage {
-                name: &metadata.name,
-                sub_package: own_subs.first().and_then(Option::as_deref),
-                repo: &metadata.repo,
-                registry: registry_handle,
-                scope
-            };
-
-            let usrroot_src = sub_data_dir.join("usrroot");
-            if usrroot_src.exists() {
-                ensure_can_write_usrroot(&metadata.name, scope)?;
-                let root_dest =
-                    zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
-                let retained = check_and_handle_file_conflicts(
-                    &incoming_files_from_dir(
-                        &usrroot_src,
-                        &root_dest,
-                        "${usrroot}"
-                    )?,
-                    &owned_files,
-                    Some(&installing),
-                    yes,
-                    settled
-                )?;
-                plan_tree(&usrroot_src, &root_dest, &mut changes)?;
-                place_tree(&usrroot_src, &root_dest, &mut changes)?;
-                release_retained_trees(&retained);
-                for entry in WalkDir::new(&usrroot_src)
-                    .into_iter()
-                    .filter_map(std::result::Result::ok)
-                {
-                    // Symlinks are recreated by copy_dir_all and must be
-                    // tracked too, otherwise they survive uninstall.
-                    if entry.file_type().is_file()
-                        || entry.file_type().is_symlink()
-                    {
-                        let rel_to_root =
-                            entry.path().strip_prefix(&usrroot_src)?;
-                        installed_files.push(format!(
-                            "${{usrroot}}/{}",
-                            zoi_core::utils::with_forward_slashes(
-                                &rel_to_root.to_string_lossy()
-                            )
-                        ));
-                    }
-                }
-            }
-
-            let usrhome_src = sub_data_dir.join("usrhome");
-            if usrhome_src.exists() {
-                let home_dest = zoi_core::utils::get_target_user_home()
-                    .ok_or_else(|| anyhow!("Could not find home directory"))?;
-                // A home directory holds no kernel module tree.
-                let _ = check_and_handle_file_conflicts(
-                    &incoming_files_from_dir(
-                        &usrhome_src,
-                        &home_dest,
-                        "${usrhome}"
-                    )?,
-                    &owned_files,
-                    Some(&installing),
-                    yes,
-                    settled
-                )?;
-                plan_tree(&usrhome_src, &home_dest, &mut changes)?;
-                place_tree(&usrhome_src, &home_dest, &mut changes)?;
-                for entry in WalkDir::new(&usrhome_src)
-                    .into_iter()
-                    .filter_map(std::result::Result::ok)
-                {
-                    // Track symlinks here as well so cleanup stays complete.
-                    if entry.file_type().is_file()
-                        || entry.file_type().is_symlink()
-                    {
-                        let rel_to_home =
-                            entry.path().strip_prefix(&usrhome_src)?;
-                        installed_files.push(format!(
-                            "${{usrhome}}/{}",
-                            zoi_core::utils::with_forward_slashes(
-                                &rel_to_home.to_string_lossy()
-                            )
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    for entry in WalkDir::new(staging_dir.path())
-        .into_iter()
-        .filter_map(std::result::Result::ok)
-    {
-        // copy_dir_all preserves symlinks into the store, so they must be
-        // recorded here as well.
-        if entry.file_type().is_file() || entry.file_type().is_symlink() {
-            let rel_path = entry.path().strip_prefix(staging_dir.path())?;
-            installed_files.push(format!(
-                "${{pkgstore}}/{}",
-                zoi_core::utils::with_forward_slashes(
-                    &rel_path.to_string_lossy()
-                )
-            ));
-        }
-    }
-
-    place_version_dir(
-        staging_dir.path(),
-        &version_dir,
-        own_subs,
-        metadata
-            .sub_packages
-            .as_ref()
-            .is_some_and(|s| !s.is_empty()),
-        &store_backup_paths(&metadata),
-        &mut changes
-    )?;
-    finalize_installation(
-        &version_dir,
-        &metadata,
-        scope,
-        link_bins,
-        yes,
-        step,
-        &mut installed_files,
-        &mut changes
-    )?;
-
-    if step.is_none() {
-        println!("{} Installation complete.", "Success:".green());
-    }
-    Ok(Placed {
-        files: installed_files,
-        digests: BTreeMap::new(),
-        journal: changes
-    })
 }
 
 /// Finalizes the installation by creating backups, linking binaries,
@@ -1701,15 +1228,6 @@ pub(crate) fn narrow_backup_to_subs(
     metadata.backup = Some(backup);
 }
 
-/// Where the pool objects of a pooled archive are read from.
-#[derive(Clone, Copy)]
-enum PoolSource<'a> {
-    /// Streamed out of the archive itself, entry by entry.
-    Archive(&'a Path),
-    /// Files in an already unpacked `pool/` directory.
-    Dir(&'a Path)
-}
-
 /// One destination a pool object is installed at.
 struct Placement {
     /// The destination as recorded in `installed_files`.
@@ -1844,55 +1362,6 @@ fn place_symlink(
         changes.before_write(dest)?;
     }
     persist(temp, dest)
-}
-
-/// Records in `changes` every file [`place_tree`] is about to write, at once.
-fn plan_tree(src: &Path, root: &Path, changes: &mut Journal) -> Result<()> {
-    let mut files = Vec::new();
-    for entry in WalkDir::new(src).min_depth(1) {
-        let entry = entry?;
-        if !entry.file_type().is_dir() {
-            files.push(root.join(entry.path().strip_prefix(src)?));
-        }
-    }
-    changes.plan(&files, &[])
-}
-
-/// Installs the tree `src` (an unpacked legacy `usrroot/` or `usrhome/`)
-/// into `root` as `copy_dir_all` would, except that each file is written
-/// under a temporary name and renamed into place, so no path is ever seen
-/// half-written, and that what it changes is recorded in `changes`.
-fn place_tree(src: &Path, root: &Path, changes: &mut Journal) -> Result<()> {
-    if fs::symlink_metadata(root).is_err() {
-        changes.plan(&[], &[root.to_path_buf()])?;
-        fs::create_dir_all(root)?;
-        selinux::label(root);
-    }
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let dest = root.join(entry.file_name());
-        if file_type.is_dir() {
-            place_tree(&entry.path(), &dest, changes)?;
-        } else if file_type.is_symlink() {
-            let target = fs::read_link(entry.path())?;
-            place_symlink(&target, &dest, false, changes)?;
-        } else {
-            let source = entry.path();
-            let temp = temp_builder()
-                .make_in(root, |path| fs::copy(&source, path).map(|_| ()))?
-                .into_temp_path();
-            if let Ok(meta) = entry.metadata()
-                && let Ok(mtime) = meta.modified()
-            {
-                set_mtime(&temp, mtime);
-            }
-            selinux::label_as(&temp, &dest);
-            changes.before_write(&dest)?;
-            persist(temp, &dest)?;
-        }
-    }
-    Ok(())
 }
 
 /// The mode to give `tracked`, meant to have `mode`, after changing its owner
@@ -2173,34 +1642,6 @@ fn stream_pool_objects(
     Ok(())
 }
 
-/// Installs the pool objects in `objects` from an unpacked `pool/`
-/// directory.
-fn copy_pool_objects(
-    pool_dir: &Path,
-    objects: &HashMap<String, PoolObject>,
-    ctx: &mut PlaceContext<'_>
-) -> Result<()> {
-    let mut keys: Vec<&String> = objects.keys().collect();
-    keys.sort();
-    for key in keys {
-        let Some(object) = objects.get(key) else {
-            continue;
-        };
-        let pool_file = utils::safe_join(pool_dir, Path::new(key))?;
-        if !pool_file.is_file() {
-            return Err(anyhow!("Pool file missing: {key}"));
-        }
-        if pool_file.metadata()?.len() != object.size {
-            return Err(anyhow!(
-                "Pool file size does not match manifest: {key}"
-            ));
-        }
-        let mut reader = File::open(&pool_file)?;
-        place_pool_object(&mut reader, key, object, ctx)?;
-    }
-    Ok(())
-}
-
 /// Installs a pooled ZPA package, using its manifest to map the pool's
 /// files to their destinations.
 ///
@@ -2211,7 +1652,7 @@ fn copy_pool_objects(
 /// name next to their destination and renamed over it, and are put back as
 /// they were if the install fails.
 fn extract_pooled_zpa(
-    source: PoolSource<'_>,
+    package_file: &Path,
     pooled_manifest: &types::PooledZpaManifest,
     scope: types::Scope,
     metadata: &types::Package,
@@ -2406,8 +1847,6 @@ fn extract_pooled_zpa(
 
     let configs = PreviousConfigs::of(&before, &backup_dests);
 
-    // Same admission and ownership checks as the legacy `data/` layout, so
-    // both archive formats behave alike.
     if writes_usrroot {
         ensure_can_write_usrroot(&metadata.name, scope)?;
     }
@@ -2619,14 +2058,7 @@ fn extract_pooled_zpa(
             started: SystemTime::now(),
             changes: &mut changes
         };
-        match source {
-            PoolSource::Archive(archive) => {
-                stream_pool_objects(archive, &objects, &mut ctx)?;
-            }
-            PoolSource::Dir(pool_dir) => {
-                copy_pool_objects(pool_dir, &objects, &mut ctx)?;
-            }
-        }
+        stream_pool_objects(package_file, &objects, &mut ctx)?;
     }
 
     // Step 3: Create symlinks

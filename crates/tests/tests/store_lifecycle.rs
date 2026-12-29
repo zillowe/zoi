@@ -15,7 +15,6 @@ use zoi_core::types::{
     ScopeMapping, SubPackageMapping
 };
 use zoi_core::utils;
-use zoi_install::archive_trust;
 use zoi_resolver::local;
 
 mod common;
@@ -78,10 +77,7 @@ fn pooled_archive(
     let mut mapping = ScopeMapping::default();
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for (dest, content) in files {
-        let hash = format!(
-            "sha256-{}",
-            archive_trust::sha256_hex(content.as_bytes()).expect("hash")
-        );
+        let hash = zoi_core::hash::bytes_digest(content.as_bytes());
         pool.insert(
             hash.clone(),
             PoolFileEntry {

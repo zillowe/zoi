@@ -169,19 +169,11 @@ fn extract_app_template(
 
     let manifest_path = temp_extract_dir.path().join("manifest.json");
     if !manifest_path.exists() {
-        // Fallback to legacy format
-        let create_pkg_dir = temp_extract_dir.path().join("data/createpkgdir");
-        if !create_pkg_dir.exists() {
-            return Err(anyhow!(
-                "Archive is not a valid app package: missing 'manifest.json' \
-                 or legacy 'data/createpkgdir'."
-            ));
-        }
-        utils::copy_dir_all(&create_pkg_dir, destination_dir)?;
-        return Ok(());
+        return Err(anyhow!(
+            "Archive is not a valid app package: missing 'manifest.json'."
+        ));
     }
 
-    // Pooled format
     let content = fs::read_to_string(&manifest_path)?;
     let pooled_manifest =
         serde_json::from_str::<types::PooledZpaManifest>(&content)?;

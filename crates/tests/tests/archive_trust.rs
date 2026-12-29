@@ -169,31 +169,6 @@ fn nested_manifest_next_to_root_manifest_is_rejected() {
 }
 
 #[test]
-fn nested_manifest_in_legacy_payload_is_ignored() {
-    // Legacy `data/` archives have no root manifest; a `manifest.json` that
-    // is part of the payload must not make them uninstallable.
-    let tmp = tempdir().expect("tempdir");
-    let archive = tmp.path().join("legacy.zpa");
-    write_archive(
-        &archive,
-        &[
-            ("legacy.pkg.lua", b"-- definition".as_slice()),
-            ("data/pkgstore/manifest.json", b"{\"app\":true}".as_slice())
-        ]
-    );
-    let entries =
-        archive_trust::scan_archive(&archive).expect("legacy scan succeeds");
-    assert!(entries.manifest.is_none());
-    assert_eq!(
-        entries
-            .single_pkg_lua()
-            .expect("single definition")
-            .map(|(name, _)| name),
-        Some("legacy.pkg.lua")
-    );
-}
-
-#[test]
 fn classify_entry_normalizes_like_extraction() {
     use archive_trust::{TrustEntryKind, classify_entry};
     assert_eq!(
@@ -347,37 +322,6 @@ fn delta_rebuild_keeps_manifest_bytes_verbatim() {
     );
 }
 
-#[test]
-fn definitions_bound_by_older_archives_still_verify() {
-    // Zoi 1.29.x recorded the definition as `pkg_lua_sha256: sha256-<hex>`.
-    let pkg_lua = b"metadata({ name = \"old\" })";
-    let mut fields = serde_json::Map::new();
-    fields.insert(
-        archive_trust::LEGACY_PKG_LUA_HASH_KEY.to_string(),
-        serde_json::Value::String(format!(
-            "sha256-{}",
-            archive_trust::sha256_hex(pkg_lua).expect("hash")
-        ))
-    );
-    let manifest = serde_json::Value::Object(fields).to_string();
-
-    assert!(
-        archive_trust::check_pkg_lua_binding(
-            manifest.as_bytes(),
-            Some(pkg_lua.as_slice())
-        )
-        .expect("binding holds")
-    );
-    assert!(
-        archive_trust::check_pkg_lua_binding(
-            manifest.as_bytes(),
-            Some(b"tampered".as_slice())
-        )
-        .is_err(),
-        "a definition that does not match must be refused"
-    );
-}
-
 /// Generates a certificate able to sign.
 fn signing_cert(uid: &str) -> openpgp::Cert {
     openpgp::cert::CertBuilder::general_purpose([uid])
@@ -430,12 +374,8 @@ fn embedded_signature_states_are_told_apart() {
         let mut fields = serde_json::Map::new();
         fields.insert("version".to_string(), version.into());
         fields.insert(
-            archive_trust::LEGACY_PKG_LUA_HASH_KEY.to_string(),
-            format!(
-                "sha256-{}",
-                archive_trust::sha256_hex(definition).expect("hash")
-            )
-            .into()
+            archive_trust::PKG_LUA_HASH_KEY.to_string(),
+            zoi_core::hash::bytes_digest(definition).into()
         );
         serde_json::Value::Object(fields).to_string().into_bytes()
     };
@@ -510,12 +450,8 @@ fn a_signed_archive_has_to_be_the_requested_package() {
     let definition = b"metadata({ name = \"tool\" })".as_slice();
     let mut fields = serde_json::Map::new();
     fields.insert(
-        archive_trust::LEGACY_PKG_LUA_HASH_KEY.to_string(),
-        format!(
-            "sha256-{}",
-            archive_trust::sha256_hex(definition).expect("hash")
-        )
-        .into()
+        archive_trust::PKG_LUA_HASH_KEY.to_string(),
+        zoi_core::hash::bytes_digest(definition).into()
     );
     let unnamed = serde_json::Value::Object(fields.clone()).to_string();
     fields.insert(
