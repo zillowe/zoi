@@ -370,15 +370,7 @@ enum Commands {
 
     /// Dynamic shell completions (internal use)
     #[command(hide = true)]
-    Complete {
-        /// The shell to complete for
-        #[arg(value_enum)]
-        shell: Shell,
-        /// Current word index (1-based)
-        index: usize,
-        /// All words in the command line
-        words: Vec<String>
-    },
+    Complete(CompleteArgs),
 
     /// Prints concise version and build information
     #[command(
@@ -408,75 +400,7 @@ enum Commands {
                       (.zsa) for a package to the local cache or a specified \
                       directory."
     )]
-    Download {
-        /// Package identifiers (e.g. @repo/name, path, or URL)
-        #[arg(
-            value_name = "PACKAGE",
-            required_unless_present = "distro",
-            help = PKG_SOURCE_HELP
-        )]
-        packages: Vec<String>,
-
-        /// Download the binary archive (.zpa) [default]
-        #[arg(long, group = "type")]
-        archive: bool,
-
-        /// Download the source bundle (.zsa)
-        #[arg(long, group = "type", conflicts_with = "deps")]
-        source: bool,
-
-        /// Directory to output the downloaded files to (with --db: the
-        /// set's archives/ directory)
-        #[arg(short, long)]
-        output_dir: Option<PathBuf>,
-
-        /// Download every package the installation needs: the whole
-        /// dependency closure, resolved as `zoi install` would, with the
-        /// archives' signatures
-        #[arg(long)]
-        deps: bool,
-
-        /// Download nothing: only check that every archive could be, and
-        /// fail with those that are not published
-        #[arg(long, requires = "deps", conflicts_with = "output_dir")]
-        check: bool,
-
-        /// Resolve for a fresh system of this distribution (parlex, zoios)
-        /// instead of this machine: this machine's libraries and installed
-        /// packages satisfy nothing
-        #[arg(long = "for", value_name = "DISTRO", requires = "deps")]
-        for_distro: Option<String>,
-
-        /// Also download what an installation of this distribution may need
-        /// (base, kernels, the profile, every installer choice, firmware):
-        /// a distribution definition file, or the id of the installed one
-        /// (parlex, from @core/parlex/installer). Implies --for
-        #[arg(long, value_name = "DISTRO|FILE", requires = "deps")]
-        distro: Option<String>,
-
-        /// The profile of --distro (default: its default one); repeatable
-        #[arg(long = "profile", value_name = "NAME", requires = "distro")]
-        profiles: Vec<String>,
-
-        /// The platform to download for (only this machine's, e.g.
-        /// linux-amd64)
-        #[arg(long, value_name = "PLATFORM", requires = "deps")]
-        platform: Option<String>,
-
-        /// The scope to resolve for (system with --for)
-        #[arg(long, value_enum, requires = "deps")]
-        scope: Option<SetupScope>,
-
-        /// Resolve with the offline package set at DIR (zoi sync --output),
-        /// downloading into its archives/ directory
-        #[arg(
-            long,
-            value_name = "DIR",
-            requires = "deps",
-            value_hint = ValueHint::DirPath
-        )]
-        db: Option<PathBuf>
-    },
+    Download(DownloadArgs),
 
     /// Downloads or updates the package database from the remote repository
     #[command(
@@ -486,130 +410,14 @@ enum Commands {
                       one, otherwise from its Git repository, then indexes \
                       the recipes that changed."
     )]
-    Sync {
-        /// The sync subcommand to execute.
-        #[command(subcommand)]
-        command: Option<SyncCommands>,
-
-        /// Show the full git output
-        #[arg(short, long)]
-        verbose: bool,
-
-        /// Fallback to other mirrors if the default one fails
-        #[arg(long)]
-        fallback: bool,
-
-        /// Do not check for installed package managers (not applicable to
-        /// --local, which never checks them)
-        #[arg(long = "no-pm", conflicts_with = "local")]
-        no_package_managers: bool,
-
-        /// Fetch and index every registry again, and accept one that went
-        /// back to an older state, which a sync refuses otherwise. What is on
-        /// disk stays until the new copy is complete
-        #[arg(long)]
-        force: bool,
-
-        /// Clone registries with their full Git history, and deepen existing
-        /// shallow clones, instead of fetching only the latest commit.
-        /// `--pure` builds use the history to fall back to a package's last
-        /// published version.
-        #[arg(long, conflicts_with = "local")]
-        full_history: bool,
-
-        /// Sync registries to the project's local .zoi/pkgs/db/ using
-        /// revisions from zoi.lua
-        #[arg(long)]
-        local: bool,
-
-        /// When used with --local, sync using revisions from zoi.lock instead
-        /// of zoi.lua
-        #[arg(long, requires = "local")]
-        frozen: bool,
-
-        /// The scope to sync the registries to
-        #[arg(long, value_enum, conflicts_with = "local")]
-        scope: Option<SetupScope>,
-
-        /// Do not list the installed packages that have updates afterwards
-        #[arg(long, conflicts_with = "local")]
-        no_outdated: bool,
-
-        /// Write how many updates there are to FILE, for the login message
-        /// (or remove it when there are none), instead of listing them:
-        /// what zoi-update-notice.timer runs
-        #[arg(
-            long,
-            value_name = "FILE",
-            value_hint = ValueHint::FilePath,
-            conflicts_with_all = ["local", "output"]
-        )]
-        notice: Option<PathBuf>,
-
-        /// Write the synced registries (database, snapshots and their
-        /// signatures, keys) into DIR, an offline package set, instead of
-        /// this machine's database, which is left untouched
-        #[arg(
-            long,
-            value_name = "DIR",
-            value_hint = ValueHint::DirPath,
-            conflicts_with_all = ["local", "scope", "force", "frozen"]
-        )]
-        output: Option<PathBuf>
-    },
+    Sync(SyncArgs),
 
     /// Lists installed or all available packages
     #[command(alias = "ls")]
-    List {
-        /// List all packages from the database, not just installed ones
-        #[arg(short, long)]
-        all: bool,
-        /// List only installed packages that have updates available
-        #[arg(short, long)]
-        outdated: bool,
-        /// Filter by registry handle (e.g. 'zoidberg')
-        #[arg(long)]
-        registry: Option<String>,
-        /// Filter by repository (e.g. 'main', 'extra')
-        #[arg(long)]
-        repo: Option<String>,
-        /// Filter by package type (package, app, collection, extension)
-        #[arg(short = 't', long = "type")]
-        package_type: Option<String>,
-        /// List packages not found in any configured registry
-        #[arg(short = 'm', long)]
-        foreign: bool,
-        /// List only package names (internal use for completions)
-        #[arg(long, hide = true)]
-        names: bool,
-        /// List packages with descriptions for completion
-        #[arg(long, hide = true)]
-        completion: bool,
-        /// With --all, list each sub-package of a split package (shown as
-        /// `name:sub`) instead of one row per package
-        #[arg(short = 's', long)]
-        sub_packages: bool
-    },
+    List(ListArgs),
 
     /// Shows detailed information about a package
-    Show {
-        /// The package identifier.
-        #[arg(value_name = "ALL_PACKAGES", help = PKG_SOURCE_HELP)]
-        package_name: String,
-        /// Display the raw, unformatted package file
-        #[arg(long)]
-        raw: bool,
-        /// Use PURL (Package URL) specification for resolving package
-        #[arg(long)]
-        purl: bool,
-        /// List the versions its registry has: the newest and the older ones
-        /// it still keeps
-        #[arg(long, conflicts_with = "raw")]
-        versions: bool,
-        /// Show the installed copy of this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>
-    },
+    Show(ShowArgs),
 
     /// Lock a package: keep its version, hold it to a range, or forbid it
     #[command(long_about = "Locks a package for every operation that \
@@ -622,53 +430,15 @@ enum Commands {
                             fails and names the lock. `zoi pin list` (or \
                             `zoi pin`) shows the locks; `zoi unpin foo` \
                             removes one.")]
-    Pin {
-        /// The package (`foo`, `foo@<2`), or `list` to show the locks.
-        #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: Option<String>,
-        /// The version to keep (default: the installed one)
-        version: Option<String>,
-        /// Allow no version past this one
-        #[arg(long, value_name = "VERSION", conflicts_with_all = ["version", "forbid"])]
-        max: Option<String>,
-        /// Never install the package
-        #[arg(long, conflicts_with_all = ["version", "max"])]
-        forbid: bool,
-        /// Keep the version installed in this scope, when both have one
-        #[arg(long, value_enum, conflicts_with_all = ["version", "max", "forbid"])]
-        scope: Option<InstallScope>
-    },
+    Pin(PinArgs),
 
     /// Find which package provides a specific command or file
-    Provides {
-        /// The command or file path to search for
-        term: String,
-        /// Also search the registries' full file lists (fetched once, then
-        /// cached), even when the synced packages answer
-        #[arg(long)]
-        refresh: bool,
-        /// Print the packages as JSON
-        #[arg(long)]
-        json: bool
-    },
+    Provides(ProvidesArgs),
 
     /// Name the package that provides a missing command and offer to
     /// install it (the shells' command-not-found hooks run this)
     #[command(hide = true)]
-    CommandNotFound {
-        /// The shell asking (bash, zsh, fish, powershell or elvish), for its
-        /// message
-        #[arg(long, default_value = "sh")]
-        shell: String,
-        /// Install without running the command afterwards
-        #[arg(long)]
-        no_run: bool,
-        /// The command that was not found
-        command: String,
-        /// Its arguments, to run it with once installed
-        #[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>
-    },
+    CommandNotFound(CommandNotFoundArgs),
 
     /// Fetch the split debug info of a program by its build-id, or serve
     /// it to debuggers (debuginfod)
@@ -677,27 +447,7 @@ enum Commands {
 
     /// Visualize the dependency tree of a package
     #[command(visible_alias = "deps")]
-    Tree {
-        /// The package identifier(s).
-        #[arg(value_name = "ALL_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
-        packages: Vec<String>,
-        /// Show the packages in the synced registries that depend on these
-        /// packages, and what depends on those, instead of their
-        /// dependencies
-        #[arg(short, long, visible_alias = "invert")]
-        reverse: bool,
-        /// Also list every declared dependency of the packages: build
-        /// dependencies of each build type, test dependencies, optional,
-        /// recommended and per-sub-package ones, and those detected from
-        /// the build (includes --optional)
-        #[arg(short, long, conflicts_with = "reverse")]
-        all: bool,
-        /// Also resolve optional dependencies into the tree, and list each
-        /// package's option groups (every choice), optional and
-        /// recommended dependencies and the packages it supplements
-        #[arg(short, long, conflicts_with = "reverse")]
-        optional: bool
-    },
+    Tree(TreeArgs),
 
     /// Unpin a package, allowing it to be updated
     Unpin {
@@ -712,23 +462,7 @@ enum Commands {
         long_about = "Changes whether a package is considered explicitly installed or a dependency. Explicit packages are not removed by 'autoremove', while dependencies are if no other package requires them.",
         group(clap::ArgGroup::new("mode").required(true).args(["as_dependency", "as_explicit"]))
     )]
-    Mark {
-        /// The package identifier(s).
-        #[arg(value_name = "INST_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
-        packages: Vec<String>,
-
-        /// Mark packages as dependencies
-        #[arg(long, aliases = ["asdeps"])]
-        as_dependency: bool,
-
-        /// Mark packages as explicitly installed
-        #[arg(long, aliases = ["asexpl"], conflicts_with = "as_dependency")]
-        as_explicit: bool,
-
-        /// Only packages installed in this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>
-    },
+    Mark(MarkArgs),
 
     /// Updates one or more packages to their latest versions
     #[command(
@@ -736,48 +470,7 @@ enum Commands {
         arg_required_else_help = true,
         group(clap::ArgGroup::new("target").required(true).args(["package_names", "all"]))
     )]
-    Update {
-        /// The package names to update.
-        #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package_names: Vec<String>,
-
-        /// Update all installed packages
-        #[arg(long, conflicts_with = "package_names")]
-        all: bool,
-
-        /// Do not actually perform the update, just show what would be done
-        #[arg(long)]
-        dry_run: bool,
-        /// Explain why each selected update is included or skipped
-        #[arg(long)]
-        explain: bool,
-        /// Emit machine-readable update plan JSON
-        #[arg(long, requires = "dry_run")]
-        plan_json: bool,
-        /// Show additional update details
-        #[arg(long, short)]
-        verbose: bool,
-        /// Interactively choose which upgradable packages to update (with
-        /// --all)
-        #[arg(long, requires = "all")]
-        interactive: bool,
-        /// Only update packages installed in this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>,
-        /// Only download and verify the updates' archives into the archive
-        /// cache, installing nothing (for `zoi --offline update --all` later,
-        /// as offline updates do)
-        #[arg(long, requires = "all", conflicts_with = "dry_run")]
-        download_only: bool,
-        /// Also update when installed packages need something the new
-        /// versions no longer have, without asking (--yes does not)
-        #[arg(long)]
-        allow_broken: bool,
-        /// Keep the dependencies nothing needs any more after the update
-        /// (`zoi autoremove` removes them later)
-        #[arg(long, alias = "noautoremove")]
-        keep_deps: bool
-    },
+    Update(UpdateArgs),
 
     /// Installs one or more packages from a name, local file, URL, or git
     /// repository
@@ -852,49 +545,11 @@ enum Commands {
                       size. If the delta upgrade is unavailable or fails, it \
                       automatically falls back to a full download."
     )]
-    Upgrade {
-        /// Only say whether there is a newer version, and how to get it
-        #[arg(long, conflicts_with_all = ["force", "tag", "branch"])]
-        check: bool,
-
-        /// With --check, print the result as JSON
-        #[arg(long, requires = "check")]
-        json: bool,
-
-        /// Upgrade even when already on the latest version or when a package
-        /// manager installed Zoi, and download the full binary instead of a
-        /// delta
-        #[arg(long)]
-        force: bool,
-
-        /// Upgrade to a specific git tag
-        #[arg(long)]
-        tag: Option<String>,
-
-        /// Upgrade to the latest release of a specific branch (e.g. Prod, Pub)
-        #[arg(long)]
-        branch: Option<String>
-    },
+    Upgrade(UpgradeArgs),
 
     /// Removes packages that were installed as dependencies but are no longer
     /// needed
-    Autoremove {
-        /// Do not actually remove packages, just show what would be done
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Only remove packages installed in this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>,
-
-        /// Print what would be removed as JSON
-        #[arg(long, requires = "dry_run")]
-        json: bool,
-
-        /// Print what is done to each package, also on a terminal
-        #[arg(long)]
-        verbose: bool
-    },
+    Autoremove(AutoremoveArgs),
 
     /// Explains why a package is installed
     Why {
@@ -934,22 +589,7 @@ enum Commands {
     Alt(AltCommand),
 
     /// Shows the history of package operations
-    History {
-        /// Verify audit log chain integrity instead of printing history
-        /// entries
-        #[arg(long, conflicts_with = "export")]
-        verify: bool,
-        /// Export audit history to a file (default format: JSON array with
-        /// chain fields)
-        #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "verify")]
-        export: Option<std::path::PathBuf>,
-        /// Export in newline-delimited JSON (ndjson) instead of a JSON array
-        #[arg(long, requires = "export")]
-        ndjson: bool,
-        /// Print the history as JSON
-        #[arg(long, conflicts_with_all = ["verify", "export"])]
-        json: bool
-    },
+    History(HistoryArgs),
 
     /// Searches for packages by name or description
     #[command(
@@ -958,39 +598,7 @@ enum Commands {
                       description, and tags of all available packages in the \
                       database. Filter by repo, type, or tags."
     )]
-    Search {
-        /// The term to search for (e.g. 'editor', 'cli')
-        search_term: String,
-        /// Filter by registry handle (e.g. 'zoidberg')
-        #[arg(long)]
-        registry: Option<String>,
-        /// Filter by repository (e.g. 'main', 'extra')
-        #[arg(long)]
-        repo: Option<String>,
-        /// Filter by package type (package, app, collection, extension)
-        #[arg(long = "type")]
-        package_type: Option<String>,
-        /// Filter by tags (any match). Multiple via comma or repeated -t
-        #[arg(short = 't', long = "tag", value_delimiter = ',', num_args = 1)]
-        tags: Option<Vec<String>>,
-        /// Sort results by field (name, repo, type, version)
-        #[arg(long, default_value = "name")]
-        sort: String,
-        /// Search for files provided by packages instead of package names
-        #[arg(short, long)]
-        files: bool,
-        /// With --files, also search the registries' full file lists
-        /// (fetched once, then cached), even when the local database answers
-        #[arg(long, requires = "files")]
-        refresh: bool,
-        /// Open results in an interactive TUI
-        #[arg(short = 'i', long)]
-        interactive: bool,
-        /// List each sub-package of a split package (shown as `name:sub`)
-        /// instead of one result per package
-        #[arg(short = 's', long)]
-        sub_packages: bool
-    },
+    Search(SearchArgs),
 
     /// Start, stop and show services, of installed packages or the system
     #[command(alias = "svc", long_about = cmd::service::LONG_ABOUT)]
@@ -1003,35 +611,7 @@ enum Commands {
         arg_required_else_help = true,
         group(clap::ArgGroup::new("shell_action").required(true).args(["shell", "hook", "packages"]).multiple(true))
     )]
-    Shell {
-        /// The shell to set up completions for
-        #[arg(value_enum)]
-        shell: Option<Shell>,
-        /// Generate a shell hook for automatic environment activation
-        #[arg(long)]
-        hook: bool,
-        /// Remove what setting up the shell added: the completions and Zoi's
-        /// directory on PATH
-        #[arg(
-            long,
-            requires = "shell",
-            conflicts_with_all = ["hook", "packages", "run"]
-        )]
-        remove: bool,
-        /// The scope to apply the setup to (user or system-wide)
-        #[arg(long, value_enum, default_value = "user")]
-        scope: SetupScope,
-        /// Packages to include in the ephemeral environment
-        #[arg(short, long = "package", value_name = "ALL_PACKAGES")]
-        packages: Vec<String>,
-        /// Command to run in the ephemeral environment instead of an
-        /// interactive shell
-        #[arg(short, long)]
-        run: Option<String>,
-        /// Show additional details (resolution, installation progress, etc.)
-        #[arg(long, short)]
-        verbose: bool
-    },
+    Shell(ShellArgs),
 
     /// Execute a package binary directly with its dependencies resolved
     #[command(
@@ -1046,27 +626,7 @@ enum Commands {
                       go before the package. Uses bwrap for sandboxed \
                       packages."
     )]
-    Exec {
-        /// Specific binary to run (required if package provides multiple
-        /// binaries)
-        #[arg(long)]
-        bin: Option<String>,
-
-        /// Show additional execution details
-        #[arg(long, short)]
-        verbose: bool,
-
-        /// The package to run, followed by the arguments to pass to its
-        /// binary (flags included)
-        #[arg(
-            value_name = "PACKAGE [ARGS]",
-            required = true,
-            num_args = 1..,
-            trailing_var_arg = true,
-            allow_hyphen_values = true
-        )]
-        package_and_args: Vec<String>
-    },
+    Exec(ExecArgs),
 
     /// Clones the git repository of a package
     Clone {
@@ -1147,20 +707,7 @@ enum Commands {
                       cache. This is useful if a recent update has introduced \
                       bugs or compatibility issues."
     )]
-    Downgrade {
-        /// The package identifier.
-        #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: String,
-
-        /// The older version to install (1.2.0, or 1.2.0-2 for that build);
-        /// asked for when left out
-        #[arg(value_name = "VERSION")]
-        version: Option<String>,
-
-        /// Only the copy installed in this scope
-        #[arg(long, value_enum)]
-        scope: Option<InstallScope>
-    },
+    Downgrade(DowngradeArgs),
 
     /// Manage Zoi extensions
     #[command(alias = "ext")]
@@ -1177,28 +724,7 @@ enum Commands {
     },
 
     /// Shows a manual page: a package's, a program's, or one by name
-    Man {
-        /// A package, or a page (`zoi.1`; without the section, the only page
-        /// so named)
-        #[arg(value_name = "ALL_PACKAGES")]
-        package_name: String,
-        /// Show the registry's page even when the package is installed
-        #[arg(long)]
-        upstream: bool,
-        /// Print the page instead of opening a viewer
-        #[arg(long)]
-        raw: bool,
-        /// Print the page laid out as plain text, 80 columns wide
-        #[arg(long, conflicts_with_all = ["raw", "list"])]
-        text: bool,
-        /// Show a specific manual page (e.g. 'zbsdiff.1' or 'zbsdiff.3').
-        /// Defaults to the page matching the package name in section 1.
-        #[arg(long)]
-        page: Option<String>,
-        /// List the package's manual pages instead of showing one
-        #[arg(short, long, conflicts_with = "page")]
-        list: bool
-    },
+    Man(ManArgs),
 
     /// Build, create, and manage Zoi packages
     #[command(alias = "pkg")]
@@ -1211,55 +737,619 @@ enum Commands {
     Helper(cmd::helper::HelperCommand),
 
     /// Checks for common issues and provides actionable suggestions
-    Doctor {
-        /// Rebuild the database of installed packages and their files from
-        /// the package store, instead of running the checks
-        #[arg(long)]
-        rebuild_db: bool,
-        /// Print what the checks find as JSON
-        #[arg(long, conflicts_with = "rebuild_db")]
-        json: bool,
-        /// Do something about a finding, instead of running the checks
-        #[arg(long, value_enum, value_name = "FIX", conflicts_with_all = ["rebuild_db", "json"])]
-        fix: Option<DoctorFix>
-    },
+    Doctor(DoctorArgs),
 
     /// Audit installed or all packages for security vulnerabilities
     #[command(long_about = "Checks the installed packages against the \
                             security advisories of the synced registries. \
                             Exits with 3 when it finds vulnerable packages, \
                             and with 1 when something could not be checked.")]
-    Audit {
-        /// Show all vulnerabilities from the database, not just for installed
-        /// packages
-        #[arg(short, long)]
-        all: bool,
-        /// Filter by registry handle
-        #[arg(long)]
-        registry: Option<String>,
-        /// Filter by repository
-        #[arg(long)]
-        repo: Option<String>,
-        /// Print the result as JSON
-        #[arg(long)]
-        json: bool,
-        /// Audit what a fresh system of this distribution (parlex, zoios)
-        /// would get with these packages, instead of what is installed
-        #[arg(
-            long = "for",
-            value_name = "DISTRO",
-            requires = "packages",
-            conflicts_with_all = ["all", "registry", "repo"]
-        )]
-        for_distro: Option<String>,
-        /// The packages to audit with --for
-        #[arg(value_name = "PACKAGE", requires = "for_distro")]
-        packages: Vec<String>
-    },
+    Audit(AuditArgs),
 
     /// Execute an external subcommand.
     #[command(external_subcommand)]
     External(Vec<String>)
+}
+
+/// What `zoi complete` can be given.
+#[derive(clap::Args)]
+struct CompleteArgs {
+    /// The shell to complete for
+    #[arg(value_enum)]
+    shell: Shell,
+    /// Current word index (1-based)
+    index: usize,
+    /// All words in the command line
+    words: Vec<String>
+}
+
+/// What `zoi download` can be given.
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct DownloadArgs {
+    /// Package identifiers (e.g. @repo/name, path, or URL)
+    #[arg(
+        value_name = "PACKAGE",
+        required_unless_present = "distro",
+        help = PKG_SOURCE_HELP
+    )]
+    packages: Vec<String>,
+
+    /// Download the binary archive (.zpa) [default]
+    #[arg(long, group = "type")]
+    archive: bool,
+
+    /// Download the source bundle (.zsa)
+    #[arg(long, group = "type", conflicts_with = "deps")]
+    source: bool,
+
+    /// Directory to output the downloaded files to (with --db: the
+    /// set's archives/ directory)
+    #[arg(short, long)]
+    output_dir: Option<PathBuf>,
+
+    /// Download every package the installation needs: the whole
+    /// dependency closure, resolved as `zoi install` would, with the
+    /// archives' signatures
+    #[arg(long)]
+    deps: bool,
+
+    /// Download nothing: only check that every archive could be, and
+    /// fail with those that are not published
+    #[arg(long, requires = "deps", conflicts_with = "output_dir")]
+    check: bool,
+
+    /// Resolve for a fresh system of this distribution (parlex, zoios)
+    /// instead of this machine: this machine's libraries and installed
+    /// packages satisfy nothing
+    #[arg(long = "for", value_name = "DISTRO", requires = "deps")]
+    for_distro: Option<String>,
+
+    /// Also download what an installation of this distribution may need
+    /// (base, kernels, the profile, every installer choice, firmware):
+    /// a distribution definition file, or the id of the installed one
+    /// (parlex, from @core/parlex/installer). Implies --for
+    #[arg(long, value_name = "DISTRO|FILE", requires = "deps")]
+    distro: Option<String>,
+
+    /// The profile of --distro (default: its default one); repeatable
+    #[arg(long = "profile", value_name = "NAME", requires = "distro")]
+    profiles: Vec<String>,
+
+    /// The platform to download for (only this machine's, e.g.
+    /// linux-amd64)
+    #[arg(long, value_name = "PLATFORM", requires = "deps")]
+    platform: Option<String>,
+
+    /// The scope to resolve for (system with --for)
+    #[arg(long, value_enum, requires = "deps")]
+    scope: Option<SetupScope>,
+
+    /// Resolve with the offline package set at DIR (zoi sync --output),
+    /// downloading into its archives/ directory
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "deps",
+        value_hint = ValueHint::DirPath
+    )]
+    db: Option<PathBuf>
+}
+
+/// What `zoi sync` can be given.
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct SyncArgs {
+    /// The sync subcommand to execute.
+    #[command(subcommand)]
+    command: Option<SyncCommands>,
+
+    /// Show the full git output
+    #[arg(short, long)]
+    verbose: bool,
+
+    /// Fallback to other mirrors if the default one fails
+    #[arg(long)]
+    fallback: bool,
+
+    /// Do not check for installed package managers (not applicable to
+    /// --local, which never checks them)
+    #[arg(long = "no-pm", conflicts_with = "local")]
+    no_package_managers: bool,
+
+    /// Fetch and index every registry again, and accept one that went
+    /// back to an older state, which a sync refuses otherwise. What is on
+    /// disk stays until the new copy is complete
+    #[arg(long)]
+    force: bool,
+
+    /// Clone registries with their full Git history, and deepen existing
+    /// shallow clones, instead of fetching only the latest commit.
+    /// `--pure` builds use the history to fall back to a package's last
+    /// published version.
+    #[arg(long, conflicts_with = "local")]
+    full_history: bool,
+
+    /// Sync registries to the project's local .zoi/pkgs/db/ using
+    /// revisions from zoi.lua
+    #[arg(long)]
+    local: bool,
+
+    /// When used with --local, sync using revisions from zoi.lock instead
+    /// of zoi.lua
+    #[arg(long, requires = "local")]
+    frozen: bool,
+
+    /// The scope to sync the registries to
+    #[arg(long, value_enum, conflicts_with = "local")]
+    scope: Option<SetupScope>,
+
+    /// Do not list the installed packages that have updates afterwards
+    #[arg(long, conflicts_with = "local")]
+    no_outdated: bool,
+
+    /// Write how many updates there are to FILE, for the login message
+    /// (or remove it when there are none), instead of listing them:
+    /// what zoi-update-notice.timer runs
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        conflicts_with_all = ["local", "output"]
+    )]
+    notice: Option<PathBuf>,
+
+    /// Write the synced registries (database, snapshots and their
+    /// signatures, keys) into DIR, an offline package set, instead of
+    /// this machine's database, which is left untouched
+    #[arg(
+        long,
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath,
+        conflicts_with_all = ["local", "scope", "force", "frozen"]
+    )]
+    output: Option<PathBuf>
+}
+
+/// What `zoi list` can be given.
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct ListArgs {
+    /// List all packages from the database, not just installed ones
+    #[arg(short, long)]
+    all: bool,
+    /// List only installed packages that have updates available
+    #[arg(short, long)]
+    outdated: bool,
+    /// Filter by registry handle (e.g. 'zoidberg')
+    #[arg(long)]
+    registry: Option<String>,
+    /// Filter by repository (e.g. 'main', 'extra')
+    #[arg(long)]
+    repo: Option<String>,
+    /// Filter by package type (package, app, collection, extension)
+    #[arg(short = 't', long = "type")]
+    package_type: Option<String>,
+    /// List packages not found in any configured registry
+    #[arg(short = 'm', long)]
+    foreign: bool,
+    /// List only package names (internal use for completions)
+    #[arg(long, hide = true)]
+    names: bool,
+    /// List packages with descriptions for completion
+    #[arg(long, hide = true)]
+    completion: bool,
+    /// With --all, list each sub-package of a split package (shown as
+    /// `name:sub`) instead of one row per package
+    #[arg(short = 's', long)]
+    sub_packages: bool
+}
+
+/// What `zoi show` can be given.
+#[derive(clap::Args)]
+struct ShowArgs {
+    /// The package identifier.
+    #[arg(value_name = "ALL_PACKAGES", help = PKG_SOURCE_HELP)]
+    package_name: String,
+    /// Display the raw, unformatted package file
+    #[arg(long)]
+    raw: bool,
+    /// Use PURL (Package URL) specification for resolving package
+    #[arg(long)]
+    purl: bool,
+    /// List the versions its registry has: the newest and the older ones
+    /// it still keeps
+    #[arg(long, conflicts_with = "raw")]
+    versions: bool,
+    /// Show the installed copy of this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>
+}
+
+/// What `zoi pin` can be given.
+#[derive(clap::Args)]
+struct PinArgs {
+    /// The package (`foo`, `foo@<2`), or `list` to show the locks.
+    #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
+    package: Option<String>,
+    /// The version to keep (default: the installed one)
+    version: Option<String>,
+    /// Allow no version past this one
+    #[arg(long, value_name = "VERSION", conflicts_with_all = ["version", "forbid"])]
+    max: Option<String>,
+    /// Never install the package
+    #[arg(long, conflicts_with_all = ["version", "max"])]
+    forbid: bool,
+    /// Keep the version installed in this scope, when both have one
+    #[arg(long, value_enum, conflicts_with_all = ["version", "max", "forbid"])]
+    scope: Option<InstallScope>
+}
+
+/// What `zoi provides` can be given.
+#[derive(clap::Args)]
+struct ProvidesArgs {
+    /// The command or file path to search for
+    term: String,
+    /// Also search the registries' full file lists (fetched once, then
+    /// cached), even when the synced packages answer
+    #[arg(long)]
+    refresh: bool,
+    /// Print the packages as JSON
+    #[arg(long)]
+    json: bool
+}
+
+/// What `zoi command-not-found` can be given.
+#[derive(clap::Args)]
+struct CommandNotFoundArgs {
+    /// The shell asking (bash, zsh, fish, powershell or elvish), for its
+    /// message
+    #[arg(long, default_value = "sh")]
+    shell: String,
+    /// Install without running the command afterwards
+    #[arg(long)]
+    no_run: bool,
+    /// The command that was not found
+    command: String,
+    /// Its arguments, to run it with once installed
+    #[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>
+}
+
+/// What `zoi tree` can be given.
+#[derive(clap::Args)]
+struct TreeArgs {
+    /// The package identifier(s).
+    #[arg(value_name = "ALL_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
+    packages: Vec<String>,
+    /// Show the packages in the synced registries that depend on these
+    /// packages, and what depends on those, instead of their
+    /// dependencies
+    #[arg(short, long, visible_alias = "invert")]
+    reverse: bool,
+    /// Also list every declared dependency of the packages: build
+    /// dependencies of each build type, test dependencies, optional,
+    /// recommended and per-sub-package ones, and those detected from
+    /// the build (includes --optional)
+    #[arg(short, long, conflicts_with = "reverse")]
+    all: bool,
+    /// Also resolve optional dependencies into the tree, and list each
+    /// package's option groups (every choice), optional and
+    /// recommended dependencies and the packages it supplements
+    #[arg(short, long, conflicts_with = "reverse")]
+    optional: bool
+}
+
+/// What `zoi mark` can be given.
+#[derive(clap::Args)]
+struct MarkArgs {
+    /// The package identifier(s).
+    #[arg(value_name = "INST_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
+    packages: Vec<String>,
+
+    /// Mark packages as dependencies
+    #[arg(long, aliases = ["asdeps"])]
+    as_dependency: bool,
+
+    /// Mark packages as explicitly installed
+    #[arg(long, aliases = ["asexpl"], conflicts_with = "as_dependency")]
+    as_explicit: bool,
+
+    /// Only packages installed in this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>
+}
+
+/// What `zoi update` can be given.
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct UpdateArgs {
+    /// The package names to update.
+    #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
+    package_names: Vec<String>,
+
+    /// Update all installed packages
+    #[arg(long, conflicts_with = "package_names")]
+    all: bool,
+
+    /// Do not actually perform the update, just show what would be done
+    #[arg(long)]
+    dry_run: bool,
+    /// Explain why each selected update is included or skipped
+    #[arg(long)]
+    explain: bool,
+    /// Emit machine-readable update plan JSON
+    #[arg(long, requires = "dry_run")]
+    plan_json: bool,
+    /// Show additional update details
+    #[arg(long, short)]
+    verbose: bool,
+    /// Interactively choose which upgradable packages to update (with
+    /// --all)
+    #[arg(long, requires = "all")]
+    interactive: bool,
+    /// Only update packages installed in this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>,
+    /// Only download and verify the updates' archives into the archive
+    /// cache, installing nothing (for `zoi --offline update --all` later,
+    /// as offline updates do)
+    #[arg(long, requires = "all", conflicts_with = "dry_run")]
+    download_only: bool,
+    /// Also update when installed packages need something the new
+    /// versions no longer have, without asking (--yes does not)
+    #[arg(long)]
+    allow_broken: bool,
+    /// Keep the dependencies nothing needs any more after the update
+    /// (`zoi autoremove` removes them later)
+    #[arg(long, alias = "noautoremove")]
+    keep_deps: bool
+}
+
+/// What `zoi upgrade` can be given.
+#[derive(clap::Args)]
+struct UpgradeArgs {
+    /// Only say whether there is a newer version, and how to get it
+    #[arg(long, conflicts_with_all = ["force", "tag", "branch"])]
+    check: bool,
+
+    /// With --check, print the result as JSON
+    #[arg(long, requires = "check")]
+    json: bool,
+
+    /// Upgrade even when already on the latest version or when a package
+    /// manager installed Zoi, and download the full binary instead of a
+    /// delta
+    #[arg(long)]
+    force: bool,
+
+    /// Upgrade to a specific git tag
+    #[arg(long)]
+    tag: Option<String>,
+
+    /// Upgrade to the latest release of a specific branch (e.g. Prod, Pub)
+    #[arg(long)]
+    branch: Option<String>
+}
+
+/// What `zoi autoremove` can be given.
+#[derive(clap::Args)]
+struct AutoremoveArgs {
+    /// Do not actually remove packages, just show what would be done
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Only remove packages installed in this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>,
+
+    /// Print what would be removed as JSON
+    #[arg(long, requires = "dry_run")]
+    json: bool,
+
+    /// Print what is done to each package, also on a terminal
+    #[arg(long)]
+    verbose: bool
+}
+
+/// What `zoi history` can be given.
+#[derive(clap::Args)]
+struct HistoryArgs {
+    /// Verify audit log chain integrity instead of printing history
+    /// entries
+    #[arg(long, conflicts_with = "export")]
+    verify: bool,
+    /// Export audit history to a file (default format: JSON array with
+    /// chain fields)
+    #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "verify")]
+    export: Option<std::path::PathBuf>,
+    /// Export in newline-delimited JSON (ndjson) instead of a JSON array
+    #[arg(long, requires = "export")]
+    ndjson: bool,
+    /// Print the history as JSON
+    #[arg(long, conflicts_with_all = ["verify", "export"])]
+    json: bool
+}
+
+/// What `zoi search` can be given.
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct SearchArgs {
+    /// The term to search for (e.g. 'editor', 'cli')
+    search_term: String,
+    /// Filter by registry handle (e.g. 'zoidberg')
+    #[arg(long)]
+    registry: Option<String>,
+    /// Filter by repository (e.g. 'main', 'extra')
+    #[arg(long)]
+    repo: Option<String>,
+    /// Filter by package type (package, app, collection, extension)
+    #[arg(long = "type")]
+    package_type: Option<String>,
+    /// Filter by tags (any match). Multiple via comma or repeated -t
+    #[arg(short = 't', long = "tag", value_delimiter = ',', num_args = 1)]
+    tags: Option<Vec<String>>,
+    /// Sort results by field (name, repo, type, version)
+    #[arg(long, default_value = "name")]
+    sort: String,
+    /// Search for files provided by packages instead of package names
+    #[arg(short, long)]
+    files: bool,
+    /// With --files, also search the registries' full file lists
+    /// (fetched once, then cached), even when the local database answers
+    #[arg(long, requires = "files")]
+    refresh: bool,
+    /// Open results in an interactive TUI
+    #[arg(short = 'i', long)]
+    interactive: bool,
+    /// List each sub-package of a split package (shown as `name:sub`)
+    /// instead of one result per package
+    #[arg(short = 's', long)]
+    sub_packages: bool
+}
+
+/// What `zoi shell` can be given.
+#[derive(clap::Args)]
+struct ShellArgs {
+    /// The shell to set up completions for
+    #[arg(value_enum)]
+    shell: Option<Shell>,
+    /// Generate a shell hook for automatic environment activation
+    #[arg(long)]
+    hook: bool,
+    /// Remove what setting up the shell added: the completions and Zoi's
+    /// directory on PATH
+    #[arg(
+        long,
+        requires = "shell",
+        conflicts_with_all = ["hook", "packages", "run"]
+    )]
+    remove: bool,
+    /// The scope to apply the setup to (user or system-wide)
+    #[arg(long, value_enum, default_value = "user")]
+    scope: SetupScope,
+    /// Packages to include in the ephemeral environment
+    #[arg(short, long = "package", value_name = "ALL_PACKAGES")]
+    packages: Vec<String>,
+    /// Command to run in the ephemeral environment instead of an
+    /// interactive shell
+    #[arg(short, long)]
+    run: Option<String>,
+    /// Show additional details (resolution, installation progress, etc.)
+    #[arg(long, short)]
+    verbose: bool
+}
+
+/// What `zoi exec` can be given.
+#[derive(clap::Args)]
+struct ExecArgs {
+    /// Specific binary to run (required if package provides multiple
+    /// binaries)
+    #[arg(long)]
+    bin: Option<String>,
+
+    /// Show additional execution details
+    #[arg(long, short)]
+    verbose: bool,
+
+    /// The package to run, followed by the arguments to pass to its
+    /// binary (flags included)
+    #[arg(
+        value_name = "PACKAGE [ARGS]",
+        required = true,
+        num_args = 1..,
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    package_and_args: Vec<String>
+}
+
+/// What `zoi downgrade` can be given.
+#[derive(clap::Args)]
+struct DowngradeArgs {
+    /// The package identifier.
+    #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
+    package: String,
+
+    /// The older version to install (1.2.0, or 1.2.0-2 for that build);
+    /// asked for when left out
+    #[arg(value_name = "VERSION")]
+    version: Option<String>,
+
+    /// Only the copy installed in this scope
+    #[arg(long, value_enum)]
+    scope: Option<InstallScope>
+}
+
+/// What `zoi man` can be given.
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct ManArgs {
+    /// A package, or a page (`zoi.1`; without the section, the only page
+    /// so named)
+    #[arg(value_name = "ALL_PACKAGES")]
+    package_name: String,
+    /// Show the registry's page even when the package is installed
+    #[arg(long)]
+    upstream: bool,
+    /// Print the page instead of opening a viewer
+    #[arg(long)]
+    raw: bool,
+    /// Print the page laid out as plain text, 80 columns wide
+    #[arg(long, conflicts_with_all = ["raw", "list"])]
+    text: bool,
+    /// Show a specific manual page (e.g. 'zbsdiff.1' or 'zbsdiff.3').
+    /// Defaults to the page matching the package name in section 1.
+    #[arg(long)]
+    page: Option<String>,
+    /// List the package's manual pages instead of showing one
+    #[arg(short, long, conflicts_with = "page")]
+    list: bool
+}
+
+/// What `zoi doctor` can be given.
+#[derive(clap::Args)]
+struct DoctorArgs {
+    /// Rebuild the database of installed packages and their files from
+    /// the package store, instead of running the checks
+    #[arg(long)]
+    rebuild_db: bool,
+    /// Print what the checks find as JSON
+    #[arg(long, conflicts_with = "rebuild_db")]
+    json: bool,
+    /// Do something about a finding, instead of running the checks
+    #[arg(long, value_enum, value_name = "FIX", conflicts_with_all = ["rebuild_db", "json"])]
+    fix: Option<DoctorFix>
+}
+
+/// What `zoi audit` can be given.
+#[derive(clap::Args)]
+struct AuditArgs {
+    /// Show all vulnerabilities from the database, not just for installed
+    /// packages
+    #[arg(short, long)]
+    all: bool,
+    /// Filter by registry handle
+    #[arg(long)]
+    registry: Option<String>,
+    /// Filter by repository
+    #[arg(long)]
+    repo: Option<String>,
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
+    /// Audit what a fresh system of this distribution (parlex, zoios)
+    /// would get with these packages, instead of what is installed
+    #[arg(
+        long = "for",
+        value_name = "DISTRO",
+        requires = "packages",
+        conflicts_with_all = ["all", "registry", "repo"]
+    )]
+    for_distro: Option<String>,
+    /// The packages to audit with --for
+    #[arg(value_name = "PACKAGE", requires = "for_distro")]
+    packages: Vec<String>
 }
 
 /// The extension management command.
@@ -1527,38 +1617,38 @@ pub fn shim_name(
 fn command_name(command: &Commands) -> &'static str {
     match command {
         Commands::GenerateCompletions { .. } => "generate-completions",
-        Commands::Complete { .. } => "complete",
+        Commands::Complete(_) => "complete",
         Commands::Version => "version",
         Commands::About => "about",
         Commands::Info => "info",
-        Commands::Download { .. } => "download",
-        Commands::Sync { .. } => "sync",
-        Commands::List { .. } => "list",
-        Commands::Show { .. } => "show",
-        Commands::Pin { .. } => "pin",
-        Commands::Provides { .. } => "provides",
-        Commands::CommandNotFound { .. } => "command-not-found",
+        Commands::Download(_) => "download",
+        Commands::Sync(_) => "sync",
+        Commands::List(_) => "list",
+        Commands::Show(_) => "show",
+        Commands::Pin(_) => "pin",
+        Commands::Provides(_) => "provides",
+        Commands::CommandNotFound(_) => "command-not-found",
         Commands::Debuginfo(_) => "debuginfo",
-        Commands::Tree { .. } => "tree",
+        Commands::Tree(_) => "tree",
         Commands::Unpin { .. } => "unpin",
-        Commands::Mark { .. } => "mark",
-        Commands::Update { .. } => "update",
+        Commands::Mark(_) => "mark",
+        Commands::Update(_) => "update",
         Commands::Install(_) => "install",
         Commands::Uninstall(_) => "uninstall",
         Commands::Run { .. } => "run",
         Commands::Env { .. } => "env",
         Commands::Dev { .. } => "dev",
-        Commands::Upgrade { .. } => "upgrade",
-        Commands::Autoremove { .. } => "autoremove",
+        Commands::Upgrade(_) => "upgrade",
+        Commands::Autoremove(_) => "autoremove",
         Commands::Why { .. } => "why",
         Commands::Owner { .. } => "owner",
         Commands::Files { .. } => "files",
         Commands::Alt(_) => "alt",
-        Commands::History { .. } => "history",
-        Commands::Search { .. } => "search",
+        Commands::History(_) => "history",
+        Commands::Search(_) => "search",
         Commands::Service(_) => "service",
-        Commands::Shell { .. } => "shell",
-        Commands::Exec { .. } => "exec",
+        Commands::Shell(_) => "shell",
+        Commands::Exec(_) => "exec",
         Commands::Clone { .. } => "clone",
         Commands::Cache { .. } => "cache",
         Commands::Transaction { .. } => "transaction",
@@ -1570,15 +1660,15 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Telemetry { .. } => "telemetry",
         Commands::Create { .. } => "create",
         Commands::Init { .. } => "init",
-        Commands::Downgrade { .. } => "downgrade",
+        Commands::Downgrade(_) => "downgrade",
         Commands::Extension(_) => "extension",
         Commands::Rollback { .. } => "rollback",
-        Commands::Man { .. } => "man",
+        Commands::Man(_) => "man",
         Commands::Package(_) => "package",
         Commands::Pgp(_) => "pgp",
         Commands::Helper(_) => "helper",
-        Commands::Doctor { .. } => "doctor",
-        Commands::Audit { .. } => "audit",
+        Commands::Doctor(_) => "doctor",
+        Commands::Audit(_) => "audit",
         Commands::External(_) => "external"
     }
 }
@@ -1591,9 +1681,9 @@ fn runs_in_a_hook(command: &Commands) -> bool {
         Commands::Env {
             export_shell: Some(_),
             ..
-        } | Commands::Shell { hook: true, .. }
-            | Commands::CommandNotFound { .. }
-            | Commands::Complete { .. }
+        } | Commands::Shell(ShellArgs { hook: true, .. })
+            | Commands::CommandNotFound(_)
+            | Commands::Complete(_)
     )
 }
 
@@ -1611,26 +1701,26 @@ fn run_hook_command(command: &Commands) -> Option<anyhow::Result<()>> {
             env_alias,
             export_shell: shell @ Some(_)
         } => cmd::env::run(env_alias.as_deref(), *shell),
-        Commands::Shell {
+        Commands::Shell(ShellArgs {
             shell: named,
             hook: true,
             ..
-        } => cmd::shell::print_hook(
+        }) => cmd::shell::print_hook(
             named
                 .or_else(crate::pkg::utils::get_current_shell)
                 .unwrap_or(Shell::Bash)
         ),
-        Commands::CommandNotFound {
+        Commands::CommandNotFound(CommandNotFoundArgs {
             shell,
             no_run,
             command,
             args
-        } => cmd::command_not_found::run(shell, command, args, *no_run),
-        Commands::Complete {
+        }) => cmd::command_not_found::run(shell, command, args, *no_run),
+        Commands::Complete(CompleteArgs {
             shell,
             index,
             words
-        } => cmd::complete::run(*shell, *index, words),
+        }) => cmd::complete::run(*shell, *index, words),
         _ => return None
     })
 }
@@ -1663,7 +1753,7 @@ fn uses_project_registries(command: &Commands) -> bool {
     !runs_in_a_hook(command)
         && !matches!(
             command,
-            Commands::Sync { .. }
+            Commands::Sync(_)
                 | Commands::Registry(_)
                 | Commands::Config(_)
                 | Commands::System(_)
@@ -1759,7 +1849,9 @@ fn run_command_line() -> anyhow::Result<()> {
     // and a local sync makes the project's database anew.
     if matches!(
         cli.command,
-        Some(Commands::Helper(_) | Commands::Sync { local: true, .. })
+        Some(
+            Commands::Helper(_) | Commands::Sync(SyncArgs { local: true, .. })
+        )
     ) {
         zoi_core::project_trust::ignore_projects();
     }
@@ -1953,9 +2045,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 Ok(())
             }
             // Already run above.
-            Commands::Complete { .. } | Commands::CommandNotFound { .. } => {
-                Ok(())
-            }
+            Commands::Complete(_) | Commands::CommandNotFound(_) => Ok(()),
             Commands::Version => {
                 cmd::version::run(BRANCH, STATUS, NUMBER, commit);
                 Ok(())
@@ -1965,7 +2055,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 Ok(())
             }
             Commands::Info => cmd::info::run(BRANCH, STATUS, NUMBER, commit),
-            Commands::Sync {
+            Commands::Sync(SyncArgs {
                 command,
                 verbose,
                 fallback,
@@ -1978,7 +2068,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 no_outdated,
                 notice,
                 output
-            } => {
+            }) => {
                 if let Some(dir) = output {
                     crate::pkg::sync::set_full_history(full_history);
                     cmd::sync::run_to_dir(&dir, verbose, fallback)
@@ -2023,7 +2113,7 @@ fn run_command_line() -> anyhow::Result<()> {
                     Ok(())
                 }
             }
-            Commands::List {
+            Commands::List(ListArgs {
                 all,
                 outdated,
                 registry,
@@ -2033,7 +2123,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 names,
                 completion,
                 sub_packages
-            } => cmd::list::run(
+            }) => cmd::list::run(
                 all,
                 outdated,
                 registry.as_deref(),
@@ -2044,26 +2134,26 @@ fn run_command_line() -> anyhow::Result<()> {
                 completion,
                 sub_packages
             ),
-            Commands::Show {
+            Commands::Show(ShowArgs {
                 package_name,
                 raw,
                 purl,
                 versions,
                 scope
-            } => cmd::show::run(
+            }) => cmd::show::run(
                 &package_name,
                 raw,
                 purl,
                 versions,
                 scope.map(Into::into)
             ),
-            Commands::Pin {
+            Commands::Pin(PinArgs {
                 package,
                 version,
                 max,
                 forbid,
                 scope
-            } => match package.as_deref() {
+            }) => match package.as_deref() {
                 Some("list") | None
                     if version.is_none()
                         && max.is_none()
@@ -2084,21 +2174,21 @@ fn run_command_line() -> anyhow::Result<()> {
                 ),
                 None => Err(anyhow::anyhow!("Name a package to pin."))
             },
-            Commands::Provides {
+            Commands::Provides(ProvidesArgs {
                 term,
                 refresh,
                 json: true
-            } => print_json(&cmd::provides::report(&term, refresh)?),
-            Commands::Provides { term, refresh, .. } => {
+            }) => print_json(&cmd::provides::report(&term, refresh)?),
+            Commands::Provides(ProvidesArgs { term, refresh, .. }) => {
                 cmd::provides::run(&term, refresh)
             }
             Commands::Debuginfo(args) => cmd::debuginfo::run(args),
-            Commands::Tree {
+            Commands::Tree(TreeArgs {
                 packages,
                 reverse,
                 all,
                 optional
-            } => {
+            }) => {
                 if reverse {
                     cmd::tree::run_reverse(&packages)
                 } else {
@@ -2106,18 +2196,18 @@ fn run_command_line() -> anyhow::Result<()> {
                 }
             }
             Commands::Unpin { package } => cmd::unpin::run(&package, cli.yes),
-            Commands::Mark {
+            Commands::Mark(MarkArgs {
                 packages,
                 as_dependency,
                 as_explicit,
                 scope
-            } => cmd::mark::run(
+            }) => cmd::mark::run(
                 &packages,
                 as_dependency,
                 as_explicit,
                 scope.map(Into::into)
             ),
-            Commands::Update {
+            Commands::Update(UpdateArgs {
                 package_names,
                 all,
                 dry_run,
@@ -2129,7 +2219,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 download_only,
                 allow_broken,
                 keep_deps
-            } => {
+            }) => {
                 cmd::update::set_download_only(download_only);
                 cmd::update::set_allow_broken(allow_broken);
                 cmd::update::set_keep_deps(keep_deps);
@@ -2173,9 +2263,9 @@ fn run_command_line() -> anyhow::Result<()> {
                 export_shell
             } => cmd::env::run(env_alias.as_deref(), export_shell),
             Commands::Dev { run, repo } => cmd::dev::run(run, repo),
-            Commands::Upgrade {
+            Commands::Upgrade(UpgradeArgs {
                 check: true, json, ..
-            } => {
+            }) => {
                 let found = cmd::upgrade::check(BRANCH, STATUS, NUMBER)?;
                 if json {
                     print_json(&found)
@@ -2184,9 +2274,9 @@ fn run_command_line() -> anyhow::Result<()> {
                     Ok(())
                 }
             }
-            Commands::Upgrade {
+            Commands::Upgrade(UpgradeArgs {
                 force, tag, branch, ..
-            } => {
+            }) => {
                 match cmd::upgrade::run(
                     BRANCH, STATUS, NUMBER, force, tag, branch
                 ) {
@@ -2214,16 +2304,16 @@ fn run_command_line() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            Commands::Autoremove {
+            Commands::Autoremove(AutoremoveArgs {
                 scope, json: true, ..
-            } => cmd::autoremove::plan(scope.map(Into::into))
+            }) => cmd::autoremove::plan(scope.map(Into::into))
                 .and_then(|plan| print_json(&plan)),
-            Commands::Autoremove {
+            Commands::Autoremove(AutoremoveArgs {
                 dry_run,
                 scope,
                 verbose,
                 ..
-            } => {
+            }) => {
                 if verbose {
                     zoi_core::screen::show_details();
                 }
@@ -2243,13 +2333,13 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Files { package, scope } => {
                 cmd::files::run(&package, scope.map(Into::into))
             }
-            Commands::History {
+            Commands::History(HistoryArgs {
                 verify,
                 export,
                 ndjson,
                 json
-            } => cmd::history::run(verify, export, ndjson, json),
-            Commands::Search {
+            }) => cmd::history::run(verify, export, ndjson, json),
+            Commands::Search(SearchArgs {
                 search_term,
                 registry,
                 repo,
@@ -2260,7 +2350,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 refresh,
                 interactive,
                 sub_packages
-            } => cmd::search::run(
+            }) => cmd::search::run(
                 &search_term,
                 registry.as_deref(),
                 repo.as_deref(),
@@ -2273,7 +2363,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 sub_packages
             ),
             Commands::Service(args) => cmd::service::run(args),
-            Commands::Shell {
+            Commands::Shell(ShellArgs {
                 shell,
                 // Already run above.
                 hook: _,
@@ -2282,7 +2372,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 packages,
                 run,
                 verbose
-            } => {
+            }) => {
                 let target_shell = shell
                     .or_else(crate::pkg::utils::get_current_shell)
                     .unwrap_or(Shell::Bash);
@@ -2299,17 +2389,17 @@ fn run_command_line() -> anyhow::Result<()> {
                     cmd::shell::run(target_shell, scope)
                 }
             }
-            Commands::Exec {
+            Commands::Exec(ExecArgs {
                 bin,
                 verbose,
                 package_and_args
-            } => match package_and_args.split_first() {
+            }) => match package_and_args.split_first() {
                 Some((source, args)) => {
                     cmd::exec::run(source, bin, args, verbose)
                 }
                 None => Err(anyhow::anyhow!("No package given to run"))
             },
-            Commands::Download {
+            Commands::Download(DownloadArgs {
                 packages,
                 archive: _,
                 source,
@@ -2322,7 +2412,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 platform,
                 scope,
                 db
-            } => {
+            }) => {
                 if deps {
                     cmd::download::run_deps(&cmd::download::DepsRequest {
                         packages,
@@ -2435,11 +2525,11 @@ fn run_command_line() -> anyhow::Result<()> {
                 Some(&plugin_manager)
             ),
             Commands::Init { force } => cmd::init::run(cli.yes, force),
-            Commands::Downgrade {
+            Commands::Downgrade(DowngradeArgs {
                 package,
                 version,
                 scope
-            } => cmd::downgrade::run(
+            }) => cmd::downgrade::run(
                 &package,
                 version.as_deref(),
                 scope.map(Into::into),
@@ -2455,14 +2545,14 @@ fn run_command_line() -> anyhow::Result<()> {
                 cli.yes,
                 Some(&plugin_manager)
             ),
-            Commands::Man {
+            Commands::Man(ManArgs {
                 package_name,
                 upstream,
                 raw,
                 text,
                 page,
                 list
-            } => {
+            }) => {
                 if list {
                     cmd::man::list(&package_name, upstream, raw)
                 } else {
@@ -2484,25 +2574,25 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Package(args) => cmd::package::run(args),
             Commands::Pgp(args) => cmd::pgp::run(args),
             Commands::Helper(args) => cmd::helper::run(args),
-            Commands::Doctor {
+            Commands::Doctor(DoctorArgs {
                 rebuild_db: true, ..
-            } => cmd::doctor::rebuild_db(),
-            Commands::Doctor {
+            }) => cmd::doctor::rebuild_db(),
+            Commands::Doctor(DoctorArgs {
                 fix: Some(DoctorFix::GhostDependents),
                 ..
-            } => cmd::doctor::prune_dependents(),
-            Commands::Doctor { json: true, .. } => {
+            }) => cmd::doctor::prune_dependents(),
+            Commands::Doctor(DoctorArgs { json: true, .. }) => {
                 print_json(&cmd::doctor::report())
             }
-            Commands::Doctor { .. } => cmd::doctor::run(),
-            Commands::Audit {
+            Commands::Doctor(_) => cmd::doctor::run(),
+            Commands::Audit(AuditArgs {
                 all,
                 registry,
                 repo,
                 json,
                 for_distro,
                 packages
-            } => {
+            }) => {
                 let vulnerable = match for_distro {
                     Some(name) => cmd::audit::run_for(&name, &packages, json),
                     None => {
@@ -2598,8 +2688,8 @@ fn is_dry_run(command: &Commands) -> bool {
     match command {
         Commands::Install(args) => args.dry_run,
         Commands::Uninstall(args) => args.dry_run,
-        Commands::Update { dry_run, .. }
-        | Commands::Autoremove { dry_run, .. }
+        Commands::Update(UpdateArgs { dry_run, .. })
+        | Commands::Autoremove(AutoremoveArgs { dry_run, .. })
         | Commands::Cache {
             command: CacheCommands::Clear { dry_run, .. }
         } => *dry_run,
@@ -2613,16 +2703,16 @@ fn needs_store_lock(command: &Commands) -> bool {
     match command {
         Commands::Install { .. }
         | Commands::Uninstall { .. }
-        | Commands::Update { .. }
-        | Commands::Autoremove { .. }
+        | Commands::Update(_)
+        | Commands::Autoremove(_)
         | Commands::Rollback { .. }
-        | Commands::Downgrade { .. }
-        | Commands::Mark { .. }
+        | Commands::Downgrade(_)
+        | Commands::Mark(_)
         | Commands::Unpin { .. }
-        | Commands::Doctor {
+        | Commands::Doctor(DoctorArgs {
             rebuild_db: true, ..
-        }
-        | Commands::Doctor { fix: Some(_), .. }
+        })
+        | Commands::Doctor(DoctorArgs { fix: Some(_), .. })
         | Commands::Cache {
             command: CacheCommands::Clear { store: true, .. }
         }
@@ -2632,7 +2722,7 @@ fn needs_store_lock(command: &Commands) -> bool {
                 | TransactionCommands::Commit { .. }
         } => true,
         // Without a package, or for `list`, the locks are only shown.
-        Commands::Pin { package, .. } => {
+        Commands::Pin(PinArgs { package, .. }) => {
             package.as_ref().is_some_and(|package| package != "list")
         }
         Commands::Home(home) => home.needs_lock(),
@@ -2645,7 +2735,25 @@ fn needs_store_lock(command: &Commands) -> bool {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Commands};
+    use super::{Cli, Commands, DowngradeArgs, ExecArgs};
+
+    /// The arguments of all commands are built each time Zoi starts. In one
+    /// function, without optimizations, they took more than the 2 MB of a
+    /// test's thread: a command with many has a struct of its own for them.
+    #[test]
+    fn the_command_line_needs_little_stack() {
+        let parse = || {
+            Cli::try_parse_from(["zoi", "update", "--all", "--keep-deps"])
+                .is_ok_and(|cli| cli.command.is_some())
+        };
+        let parsed = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(parse)
+            .expect("a thread")
+            .join()
+            .expect("it fits");
+        assert!(parsed);
+    }
 
     /// Pressing Tab must not load plugins, whose trust prompt nobody sees.
     #[test]
@@ -2783,11 +2891,11 @@ mod tests {
     fn parse_exec(argv: &[&str]) -> (Option<String>, bool, Vec<String>) {
         let cli =
             Cli::try_parse_from(argv).expect("exec arguments should parse");
-        let Some(Commands::Exec {
+        let Some(Commands::Exec(ExecArgs {
             bin,
             verbose,
             package_and_args
-        }) = cli.command
+        })) = cli.command
         else {
             panic!("expected the exec command");
         };
@@ -2910,9 +3018,11 @@ mod tests {
         let parse = |argv: &[&str]| {
             let cli =
                 Cli::try_parse_from(argv).expect("arguments should parse");
-            let Some(Commands::Downgrade {
-                package, version, ..
-            }) = cli.command
+            let Some(Commands::Downgrade(DowngradeArgs {
+                package,
+                version,
+                ..
+            })) = cli.command
             else {
                 panic!("expected the downgrade command");
             };
