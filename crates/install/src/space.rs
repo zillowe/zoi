@@ -228,17 +228,6 @@ pub fn check(needs: &[FileSystemNeed]) -> Result<()> {
         .mark(anyhow!("Not enough disk space.\n  {}", short.join("\n  "))))
 }
 
-/// Prints what each file system has to hold, as part of a plan.
-pub fn print(needs: &[FileSystemNeed]) {
-    if needs.is_empty() {
-        return;
-    }
-    println!("Disk space:");
-    for need in needs {
-        println!("  {need}");
-    }
-}
-
 /// Whether a snapshot of `/` is taken before an update: the files it
 /// replaces then keep their space.
 fn snapshot_keeps_old_files() -> bool {

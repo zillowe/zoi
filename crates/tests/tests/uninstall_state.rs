@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::tempdir;
-use zoi::pkg::{autoremove, db, local, resolve, types, uninstall, utils};
+use zoi::pkg::{db, local, resolve, types, uninstall, utils};
 
 mod common;
 
@@ -284,7 +284,7 @@ fn test_autoremove_removes_dependency_in_its_own_scope() {
         })
     );
 
-    autoremove::run(true, false).expect("unwrap failed");
+    zoi::cmd::autoremove::run(true, false).expect("unwrap failed");
 
     assert!(
         !is_installed("auto-dep", types::Scope::User),

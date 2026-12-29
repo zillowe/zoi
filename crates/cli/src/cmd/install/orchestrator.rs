@@ -24,7 +24,7 @@ use zoi_resolver::local;
 use zoi_transaction as transaction;
 
 use super::Outcome;
-use crate::cmd::ux;
+use crate::cmd::{listing, ux};
 use crate::utils as cli_utils;
 
 /// Options for the installation orchestrator.
@@ -485,6 +485,63 @@ fn is_same_node(a: &resolver::InstallNode, b: &resolver::InstallNode) -> bool {
         && a.pkg.repo == b.pkg.repo
         && a.pkg.name == b.pkg.name
         && a.sub_package == b.sub_package
+}
+
+/// The list of what an install of `graph` with `actions` does, for the user to
+/// agree to: what they asked for, what comes with it, the packages of other
+/// managers (`external`), and what it takes.
+fn listing_of(
+    graph: &resolver::DependencyGraph,
+    actions: &HashMap<String, plan::InstallAction>,
+    external: &[String],
+    download: plan::DownloadSize,
+    installed_size: u64,
+    space: &[zoi_install::space::FileSystemNeed],
+    config: &zoi_core::types::Config
+) -> listing::Listing {
+    let mut packages = Vec::new();
+    let mut dependencies = Vec::new();
+    for (id, node) in &graph.nodes {
+        let action = actions.get(id);
+        let known = match action {
+            Some(plan::InstallAction::DownloadAndInstall(details)) => {
+                details.installed_size
+            }
+            _ => 0
+        };
+        let size = if known > 0 {
+            known
+        } else {
+            node.pkg.installed_size.unwrap_or(0)
+        };
+        let mut package = listing::Package::of_node(node, size, config);
+        if matches!(action, Some(plan::InstallAction::BuildAndInstall)) {
+            package = package.marked("built from source");
+        }
+        if matches!(node.reason, types::InstallReason::Direct) {
+            packages.push(package);
+        } else {
+            dependencies.push(package);
+        }
+    }
+    let mut list = listing::Listing::default();
+    list.table("Packages", listing::Kind::Coming, &packages);
+    list.columns("Dependencies", &dependencies, external);
+    if download != plan::DownloadSize::default() {
+        list.total(
+            "Download",
+            format!("{}{}", listing::size(download.download), download.note())
+        );
+    }
+    let unknown = listing::unknown_note(packages.iter().chain(&dependencies));
+    if installed_size > 0 || !unknown.is_empty() {
+        list.total(
+            "Disk space",
+            format!("{}{unknown}", listing::size(installed_size))
+        );
+    }
+    list.needs(space);
+    list
 }
 
 /// What `updates` install before the packages of `graph`, for the checks of
@@ -2640,30 +2697,18 @@ impl<'a> Orchestrator<'a> {
             return Ok(Outcome::Planned);
         }
 
+        let config = zoi_core::config::read_config()?;
+        let listing = listing_of(
+            &graph,
+            &install_plan,
+            &non_zoi_deps,
+            download_size,
+            total_installed_size,
+            &space,
+            &config
+        );
         if options.dry_run {
-            // The plan itself is listed below the dry-run return otherwise.
-            let names = |nodes: &[&resolver::InstallNode]| {
-                nodes
-                    .iter()
-                    .map(|n| format!("{}@{}", n.pkg.name, n.version))
-                    .collect::<Vec<_>>()
-                    .join("  ")
-            };
-            println!(
-                "\n{} Packages ({}): {}",
-                "::".bold().blue(),
-                direct_packages.len(),
-                names(&direct_packages)
-            );
-            if !dependencies.is_empty() {
-                println!(
-                    "{} Dependencies ({}): {}",
-                    "::".bold().blue(),
-                    dependencies.len(),
-                    names(&dependencies)
-                );
-            }
-            zoi_install::space::print(&space);
+            listing.print();
             println!(
                 "\n{} Dry-run: nothing was installed.",
                 "::".bold().yellow()
@@ -2678,34 +2723,7 @@ impl<'a> Orchestrator<'a> {
             local::get_store_base_dir(scope_override.unwrap_or_default())?;
         std::fs::create_dir_all(&install_path)?;
 
-        let config = zoi_core::config::read_config()?;
-
-        println!(
-            "\n{} Packages ({})",
-            "::".bold().blue(),
-            direct_packages.len()
-        );
-        let direct_list: Vec<_> = direct_packages
-            .iter()
-            .map(|n| {
-                let display_name = ux::format_display_name(
-                    &n.registry_handle,
-                    &n.pkg.repo,
-                    &n.pkg.name,
-                    n.sub_package.as_deref(),
-                    &config
-                );
-                let version_display = if n.revision == "1" {
-                    n.version.clone()
-                } else {
-                    format!("{}-{}", n.version, n.revision)
-                };
-                format!("{display_name}@{version_display}")
-                    .cyan()
-                    .to_string()
-            })
-            .collect();
-        println!(" {}", direct_list.join("  "));
+        listing.print();
 
         if options.verbose {
             println!("\n{} Package origins", "::".bold().blue());
@@ -2753,53 +2771,6 @@ impl<'a> Orchestrator<'a> {
                 );
             }
         }
-
-        if !dependencies.is_empty() || !non_zoi_deps.is_empty() {
-            println!(
-                "\n{} Dependencies ({})",
-                "::".bold().blue(),
-                dependencies.len() + non_zoi_deps.len()
-            );
-            let mut dep_list = Vec::new();
-            for n in &dependencies {
-                let display_name = ux::format_display_name(
-                    &n.registry_handle,
-                    &n.pkg.repo,
-                    &n.pkg.name,
-                    n.sub_package.as_deref(),
-                    &config
-                );
-                let version_display = if n.revision == "1" {
-                    n.version.clone()
-                } else {
-                    format!("{}-{}", n.version, n.revision)
-                };
-                dep_list.push(
-                    format!("zoi:{display_name}@{version_display}")
-                        .dimmed()
-                        .to_string()
-                );
-            }
-            for d in &non_zoi_deps {
-                dep_list.push(d.dimmed().to_string());
-            }
-            println!(" {}", dep_list.join("  "));
-        }
-
-        if download_size != plan::DownloadSize::default() {
-            println!(
-                "\nTotal Download Size:  {}{}",
-                zoi_core::utils::format_bytes(download_size.download),
-                download_size.note()
-            );
-        }
-        if total_installed_size > 0 {
-            println!(
-                "Total Installed Size: {}",
-                zoi_core::utils::format_bytes(total_installed_size)
-            );
-        }
-        zoi_install::space::print(&space);
 
         if options.verbose {
             let preflight =
@@ -2899,7 +2870,7 @@ impl<'a> Orchestrator<'a> {
         }
 
         let yes = options.yes;
-        if !crate::utils::confirm_command("\nProceed with installation?", yes)?
+        if !crate::utils::confirm_command("\n:: Install these packages?", yes)?
         {
             return Ok(Outcome::Declined);
         }

@@ -6,8 +6,6 @@
 #[macro_use]
 extern crate zoi_core;
 
-/// Logic for automatically removing unused dependencies.
-pub mod autoremove;
 /// Rebuilding the database of installed packages.
 pub mod database;
 /// Removing what interrupted installs and old versions left in the store.

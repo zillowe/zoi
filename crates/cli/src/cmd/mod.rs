@@ -65,6 +65,8 @@ pub mod installed_select;
 pub mod kernel;
 /// The `list` command.
 pub mod list;
+/// The lists of packages a command is about to change.
+pub(crate) mod listing;
 /// The `man` command.
 pub mod man;
 /// The `mark` command.

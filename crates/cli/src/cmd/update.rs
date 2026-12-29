@@ -13,7 +13,7 @@ use serde_json::json;
 use zoi_core::progress::{self, Code, Phase, State};
 use zoi_core::screen::{Live, Stage};
 
-use crate::cmd::{utils as cmd_utils, ux};
+use crate::cmd::{listing, utils as cmd_utils, ux};
 use crate::pkg::install::{pipeline, split};
 use crate::pkg::merge::handle_backup_files;
 use crate::pkg::uninstall::plan::Installed;
@@ -2251,6 +2251,59 @@ pub(crate) fn update_together(
     Ok(true)
 }
 
+/// What is asked before packages are updated.
+const UPDATE_QUESTION: &str = "\n:: Update these packages?";
+
+/// The installed packages outside of `graph` that need the package of `node`,
+/// which an update in `scope` brings along.
+///
+/// # Errors
+///
+/// Returns an error if its directory in the store cannot be determined.
+fn affected_by(
+    node: &install::resolver::InstallNode,
+    graph: &install::resolver::DependencyGraph,
+    scope: types::Scope
+) -> Result<Vec<String>> {
+    let dir = local::get_package_dir(
+        scope,
+        &node.registry_handle,
+        &node.pkg.repo,
+        &node.pkg.name
+    )?;
+    Ok(local::get_dependents(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| !graph.nodes.contains_key(id))
+        .collect())
+}
+
+/// The list of what an update does, for the user to agree to: `updates`, the
+/// `dependencies` that are new, and what it takes. By `net_size` bytes the
+/// installed packages grow.
+fn update_listing(
+    updates: &[listing::Package],
+    dependencies: &[listing::Package],
+    download: install::plan::DownloadSize,
+    net_size: i64,
+    space: &[install::space::FileSystemNeed]
+) -> listing::Listing {
+    let mut list = listing::Listing::default();
+    list.table("Updates", listing::Kind::Coming, updates);
+    list.columns("New dependencies", dependencies, &[]);
+    list.total(
+        "Download",
+        format!("{}{}", listing::size(download.download), download.note())
+    );
+    let unknown = listing::unknown_note(updates.iter().chain(dependencies));
+    list.total(
+        "Disk space",
+        format!("{}{unknown}", listing::size_change(net_size))
+    );
+    list.needs(space);
+    list
+}
+
 /// Logic for updating a single package.
 ///
 /// Returns whether the package was upgraded or skipped (already up to date,
@@ -2498,10 +2551,11 @@ fn run_update_single_logic(
 
     let mut total_download_size: u64 = 0;
     let mut total_installed_size_diff: i64 = 0;
-    let mut packages_to_upgrade = Vec::new();
+    let mut updates = Vec::new();
+    let mut dependencies = Vec::new();
     let config = config::read_config().unwrap_or_default();
 
-    for (pkg_id, node) in &graph.nodes {
+    for node in graph.nodes.values() {
         let target = target_of(node, &graph.nodes, &targets);
         let is_requested = target.is_some();
 
@@ -2518,28 +2572,10 @@ fn run_update_single_logic(
             old_manifest.scope
         )?;
 
-        let (current_version_display, needs_update) = if installed.is_empty() {
-            if let Some(target) = target {
-                let display = if target.revision == "1" {
-                    target.version.clone()
-                } else {
-                    format!("{}-{}", target.version, target.revision)
-                };
-                (Some(display), true)
-            } else {
-                (None, true)
-            }
-        } else {
-            let m = installed
-                .first()
-                .ok_or_else(|| anyhow!("installed list unexpectedly empty"))?;
-            let display = if m.revision == "1" {
-                m.version.clone()
-            } else {
-                format!("{}-{}", m.version, m.revision)
-            };
-            (
-                Some(display),
+        let (replaced, needs_update) = match installed.first() {
+            None => (target.map(types::InstallManifest::store_version), true),
+            Some(m) => (
+                Some(m.store_version()),
                 zoi_core::version::is_newer(
                     zoi_core::version::FullVersion::new(
                         m.epoch,
@@ -2569,77 +2605,20 @@ fn run_update_single_logic(
                 .unwrap_or(0);
             total_installed_size_diff += inst_size as i64 - old_size as i64;
 
-            let display_name = ux::format_display_name(
-                &node.registry_handle,
-                &node.pkg.repo,
-                &node.pkg.name,
-                node.sub_package.as_deref(),
-                &config
-            );
-
-            let new_version_display = if node.revision == "1" {
-                node.version.clone()
-            } else {
-                format!("{}-{}", node.version, node.revision)
+            let mut package =
+                listing::Package::of_node(node, inst_size, &config);
+            let Some(replaced) = replaced else {
+                dependencies.push(package);
+                continue;
             };
-
-            packages_to_upgrade.push((
-                display_name,
-                current_version_display,
-                new_version_display,
-                pkg_id.clone(),
-                !is_requested
-            ));
-        }
-    }
-
-    if !plan_json {
-        println!(
-            "\n{} Packages ({})\n",
-            "::".bold().blue(),
-            packages_to_upgrade.len()
-        );
-    }
-
-    for (name, old_ver, new_ver, pkg_id, is_dep) in &packages_to_upgrade {
-        let transition = if let Some(old) = old_ver {
-            format!(
-                "{} -> {}",
-                format!("{name}@{old}").cyan(),
-                format!("{name}@{new_ver}").cyan()
-            )
-        } else {
-            format!("{} (new dependency)", format!("{name}@{new_ver}").cyan())
-        };
-        if !plan_json {
-            println!("  {transition}");
-        }
-
-        if *is_dep {
-            let node = graph.nodes.get(pkg_id).ok_or_else(|| {
-                anyhow!("Package node '{pkg_id}' missing from graph")
-            })?;
-            let pkg_dir = local::get_package_dir(
-                old_manifest.scope,
-                &node.registry_handle,
-                &node.pkg.repo,
-                &node.pkg.name
-            )?;
-            if let Ok(dependents) = local::get_dependents(&pkg_dir) {
-                let external_dependents: Vec<_> = dependents
-                    .into_iter()
-                    .filter(|dep_id| !graph.nodes.contains_key(dep_id))
-                    .collect();
-
-                if !external_dependents.is_empty() && !plan_json {
-                    println!(
-                        "   {} Updating {} may affect: {}",
-                        "Warning:".bold().yellow(),
-                        node.pkg.name.cyan(),
-                        external_dependents.join(", ").dimmed()
-                    );
+            if !is_requested {
+                let affected = affected_by(node, &graph, old_manifest.scope)?;
+                if !affected.is_empty() {
+                    package = package
+                        .noted(format!("May affect {}", affected.join(", ")));
                 }
             }
+            updates.push(package.replacing(replaced));
         }
     }
 
@@ -2648,14 +2627,22 @@ fn run_update_single_logic(
     let net_str = zoi_core::utils::format_size_diff(total_installed_size_diff);
 
     if !plan_json {
-        println!("\nTotal Download Size: {down_str:>10}{}", size.note());
-        println!("Net Upgrade Size:    {net_str:>10}");
-        install::space::print(&space);
+        update_listing(
+            &updates,
+            &dependencies,
+            size,
+            total_installed_size_diff,
+            &space
+        )
+        .print();
     }
 
     if verbose && !plan_json {
         let preflight = ux::PreflightSummary::new("Update preflight")
-            .row("Candidates", packages_to_upgrade.len().to_string())
+            .row(
+                "Candidates",
+                (updates.len() + dependencies.len()).to_string()
+            )
             .row("Scope", format!("{:?}", old_manifest.scope))
             .row("Download size", &down_str)
             .row("Net size", &net_str);
@@ -2735,14 +2722,7 @@ fn run_update_single_logic(
         return Ok(UpdateOutcome::Skipped);
     }
 
-    println!();
-    let prompt = if packages_to_upgrade.len() > 1 {
-        "Do you want to upgrade these packages?".to_string()
-    } else {
-        format!("Update from {} to {}?", old_manifest.version, new_version)
-    };
-
-    if !crate::utils::confirm_command(&prompt, yes)? {
+    if !crate::utils::confirm_command(UPDATE_QUESTION, yes)? {
         return Ok(UpdateOutcome::Skipped);
     }
 
@@ -3092,6 +3072,24 @@ struct UpdateCandidate {
 }
 
 impl UpdateCandidate {
+    /// How it is listed for the user.
+    fn listed(&self, config: &types::Config) -> listing::Package {
+        listing::Package::of_manifest(
+            &types::InstallManifest {
+                epoch: self.new_pkg.epoch,
+                version: self.new_version.clone(),
+                revision: self.new_pkg.revision.clone(),
+                ..self.old_manifest.clone()
+            },
+            self.new_installed_size,
+            config
+        )
+        .replacing(self.old_manifest.store_version())
+        .with_advisories(
+            self.new_advisories as i64 - self.old_advisories as i64
+        )
+    }
+
     /// By how many bytes the update grows the installed package.
     fn net_size(&self) -> i64 {
         self.new_installed_size as i64
@@ -3542,69 +3540,17 @@ fn run_update_all_logic(
     }
 
     let dependencies = resolved.new_dependencies();
-    println!(
-        "\n{} Packages ({})",
-        "::".bold().blue(),
-        candidates.len() + dependencies.len()
-    );
     let config = config::read_config().unwrap_or_default();
-
-    for candidate in &candidates {
-        let delta =
-            candidate.new_advisories as i64 - candidate.old_advisories as i64;
-        let advisory_suffix = match delta.cmp(&0) {
-            std::cmp::Ordering::Greater => {
-                format!(" (advisories +{delta})").red().to_string()
-            }
-            std::cmp::Ordering::Less => {
-                format!(" (advisories {delta})").green().to_string()
-            }
-            std::cmp::Ordering::Equal => String::new()
-        };
-
-        let display_name = ux::format_display_name(
-            &candidate.old_manifest.registry_handle,
-            &candidate.old_manifest.repo,
-            &candidate.old_manifest.name,
-            candidate.old_manifest.sub_package.as_deref(),
-            &config
-        );
-        let old_display = if candidate.old_manifest.revision == "1" {
-            candidate.old_manifest.version.clone()
-        } else {
-            format!(
-                "{}-{}",
-                candidate.old_manifest.version, candidate.old_manifest.revision
-            )
-        };
-        let new_display = if candidate.new_pkg.revision == "1" {
-            candidate.new_version.clone()
-        } else {
-            format!("{}-{}", candidate.new_version, candidate.new_pkg.revision)
-        };
-
-        println!(
-            "  {} -> {}{}",
-            format!("{display_name}@{old_display}").cyan(),
-            format!("{display_name}@{new_display}").cyan(),
-            advisory_suffix
-        );
-    }
-    for node in &dependencies {
-        let name = ux::format_display_name(
-            &node.registry_handle,
-            &node.pkg.repo,
-            &node.pkg.name,
-            node.sub_package.as_deref(),
-            &config
-        );
-        let version = if node.revision == "1" {
-            node.version.clone()
-        } else {
-            format!("{}-{}", node.version, node.revision)
-        };
-        println!("  {} (new dependency)", format!("{name}@{version}").cyan());
-    }
+    let updates: Vec<listing::Package> = candidates
+        .iter()
+        .map(|candidate| candidate.listed(&config))
+        .collect();
+    let listed_dependencies: Vec<listing::Package> = dependencies
+        .iter()
+        .map(|node| {
+            listing::Package::of_node(node, node_sizes(node).1, &config)
+        })
+        .collect();
 
     let (download_size, net_size) = total_sizes(&candidates, &dependencies);
     let size = if resolved.groups.is_empty() {
@@ -3621,11 +3567,14 @@ fn run_update_all_logic(
     };
     let down_str = zoi_core::utils::format_bytes(size.download);
     let net_str = zoi_core::utils::format_size_diff(net_size);
-    println!("\nTotal Download Size: {down_str:>10}{}", size.note());
-    println!("Net Upgrade Size:    {net_str:>10}");
-    install::space::print(&space_needs(
-        resolved.groups.iter().map(|group| &group.update)
-    )?);
+    update_listing(
+        &updates,
+        &listed_dependencies,
+        size,
+        net_size,
+        &space_needs(resolved.groups.iter().map(|group| &group.update))?
+    )
+    .print();
 
     if verbose {
         let preflight = ux::PreflightSummary::new("Update preflight")
@@ -3672,10 +3621,7 @@ fn run_update_all_logic(
         return download_upgrades(&resolved.groups, yes);
     }
 
-    if !crate::utils::confirm_command(
-        "Do you want to upgrade these packages?",
-        yes
-    )? {
+    if !crate::utils::confirm_command(UPDATE_QUESTION, yes)? {
         return Ok(());
     }
 

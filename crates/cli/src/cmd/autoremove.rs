@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use colored::Colorize;
 
+use crate::cmd::{listing, uninstall};
 use crate::pkg::uninstall::plan::Installed;
 use crate::pkg::{local, types};
 
@@ -104,22 +105,23 @@ pub fn run_scoped(
         println!("{}", "No unused dependencies to remove.".green());
         return Ok(());
     }
+    let config = crate::pkg::config::read_config().unwrap_or_default();
+    let sizes: Vec<u64> =
+        unused.iter().map(uninstall::installed_size).collect();
+    let packages: Vec<listing::Package> =
+        uninstall::listed(&unused, &sizes, &config)
+            .into_iter()
+            .zip(&unused)
+            .map(|(package, manifest)| {
+                package.marked(manifest.scope.to_string())
+            })
+            .collect();
+    uninstall::removal_listing(&packages, sizes.iter().sum()).print();
     if dry_run {
-        println!("\nThe following packages WOULD BE REMOVED (Dry-run):");
-    } else {
-        println!("\nThe following packages will be REMOVED:");
-    }
-    for package in &unused {
-        println!(
-            "    - {} ({})",
-            local::installed_manifest_source(package).yellow(),
-            package.scope
-        );
-    }
-    if dry_run {
+        println!("\n{} Dry-run: nothing was removed.", "::".bold().yellow());
         return Ok(());
     }
-    if !crate::utils::confirm_command("\nDo you want to continue?", yes)? {
+    if !crate::utils::confirm_command(uninstall::REMOVAL_QUESTION, yes)? {
         println!("Operation aborted.");
         return Ok(());
     }
@@ -137,7 +139,7 @@ pub fn run_scoped(
             .cloned()
             .collect();
         if !packages.is_empty() {
-            crate::cmd::uninstall::remove_all(
+            uninstall::remove_all(
                 &packages,
                 &HashSet::new(),
                 scope,

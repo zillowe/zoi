@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 use zoi::cli::InstallScope;
 use zoi::pkg::uninstall::plan::Installed;
-use zoi::pkg::{autoremove, local, resolve, types};
+use zoi::pkg::{local, resolve, types};
 use zoi::{Scope, cmd};
 
 mod common;
@@ -285,7 +285,7 @@ fn autoremove_removes_chains_and_cycles_in_one_run() {
         user("third", false, &["second"], root);
         user("used", false, &[], root);
         user("app", true, &["used"], root);
-        autoremove::run(true, true).expect("dry run");
+        cmd::autoremove::run(true, true).expect("dry run");
         assert_eq!(installed(Scope::User).len(), 5);
         cmd::autoremove::run(true, false).expect("autoremove");
         assert_eq!(installed(Scope::User), ["app", "used"]);

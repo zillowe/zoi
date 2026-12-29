@@ -16,7 +16,7 @@ use zoi_core::progress::{self, Code, Phase, State};
 use zoi_core::screen::Live;
 use zoi_install::split;
 
-use crate::cmd::{utils, ux};
+use crate::cmd::{listing, utils, ux};
 use crate::pkg::uninstall::plan::{Installed, same_package};
 use crate::pkg::uninstall::{needed_error, unversioned_manifest_source};
 use crate::pkg::{self, transaction, types};
@@ -157,64 +157,14 @@ pub fn run(
         installed.removal_order(manifests_to_uninstall);
     let removing = going(&manifests_to_uninstall);
 
-    let mut total_size_freed_bytes: u64 = 0;
-    for manifest in &manifests_to_uninstall {
-        if let Some(size) = manifest.installed_size
-            && size > 0
-        {
-            total_size_freed_bytes += size;
-            continue;
-        }
-
-        let Ok(version_dir) = pkg::local::get_package_version_dir(
-            manifest.scope,
-            &manifest.registry_handle,
-            &manifest.repo,
-            &manifest.name,
-            &manifest.store_version()
-        ) else {
-            continue;
-        };
-
-        let mut package_size: u64 = 0;
-        for file_path_str in &manifest.installed_files {
-            let Ok(expanded) = pkg::utils::expand_placeholders(
-                file_path_str,
-                &version_dir,
-                manifest.scope
-            ) else {
-                continue;
-            };
-            let path = Path::new(&expanded);
-            if !path.exists() {
-                continue;
-            }
-            if path.is_dir() {
-                package_size += WalkDir::new(path)
-                    .into_iter()
-                    .filter_map(std::result::Result::ok)
-                    .filter_map(|e| e.metadata().ok())
-                    .filter(walkdir::Metadata::is_file)
-                    .map(|m| m.len())
-                    .sum::<u64>();
-            } else if let Ok(metadata) = fs::metadata(path) {
-                package_size += metadata.len();
-            }
-        }
-        total_size_freed_bytes += package_size;
-    }
+    let sizes: Vec<u64> =
+        manifests_to_uninstall.iter().map(installed_size).collect();
+    let total_size_freed_bytes: u64 = sizes.iter().sum();
 
     if !plan_json {
-        println!("Packages to remove:");
-        for manifest in &manifests_to_uninstall {
-            let source_str = uninstall_source_str(manifest, &version_pinned);
-            println!("  - {source_str}");
-        }
-
-        println!(
-            "\nTotal size to be freed: {}",
-            crate::pkg::utils::format_bytes(total_size_freed_bytes)
-        );
+        let config = pkg::config::read_config().unwrap_or_default();
+        let packages = listed(&manifests_to_uninstall, &sizes, &config);
+        removal_listing(&packages, total_size_freed_bytes).print();
     }
 
     // Packages that others, which stay, still need.
@@ -258,7 +208,7 @@ pub fn run(
             "Estimated freed size",
             crate::pkg::utils::format_bytes(total_size_freed_bytes)
         );
-    if !plan_json {
+    if !plan_json && zoi_core::screen::shows_details() {
         ux::print_preflight(&preflight);
     }
 
@@ -336,7 +286,7 @@ pub fn run(
         return Ok(());
     }
 
-    if !crate::utils::confirm_command(":: Proceed with removal?", yes)? {
+    if !crate::utils::confirm_command(REMOVAL_QUESTION, yes)? {
         ux::print_transaction_summary(&ux::TransactionSummary {
             command: "uninstall".to_string(),
             success: 0,
@@ -355,6 +305,70 @@ pub fn run(
         plugin_manager,
         "uninstall"
     )
+}
+
+/// What is asked before packages are removed.
+pub(crate) const REMOVAL_QUESTION: &str = "\n:: Remove these packages?";
+
+/// How the installed packages `manifests`, which take `sizes` bytes, are
+/// listed.
+pub(crate) fn listed(
+    manifests: &[types::InstallManifest],
+    sizes: &[u64],
+    config: &types::Config
+) -> Vec<listing::Package> {
+    manifests
+        .iter()
+        .zip(sizes)
+        .map(|(manifest, &size)| {
+            listing::Package::of_manifest(manifest, size, config)
+        })
+        .collect()
+}
+
+/// The list of what a removal of `packages` does, for the user to agree to.
+/// It frees `freed` bytes.
+pub(crate) fn removal_listing(
+    packages: &[listing::Package],
+    freed: u64
+) -> listing::Listing {
+    let mut list = listing::Listing::default();
+    list.table("Remove", listing::Kind::Going, packages);
+    let unknown = listing::unknown_note(packages);
+    list.total("Frees", format!("{}{unknown}", listing::size(freed)));
+    list
+}
+
+/// How many bytes the installed package `manifest` takes: as it says, or
+/// what its files take now.
+pub(crate) fn installed_size(manifest: &types::InstallManifest) -> u64 {
+    if let Some(size) = manifest.installed_size.filter(|&size| size > 0) {
+        return size;
+    }
+    let Ok(version_dir) = pkg::local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    ) else {
+        return 0;
+    };
+    let size_of = |file: &String| {
+        let path =
+            pkg::utils::expand_placeholders(file, &version_dir, manifest.scope)
+                .ok()?;
+        let path = Path::new(&path);
+        if !path.is_dir() {
+            return fs::metadata(path).ok().map(|metadata| metadata.len());
+        }
+        let files = WalkDir::new(path)
+            .into_iter()
+            .filter_map(|entry| entry.ok()?.metadata().ok())
+            .filter(walkdir::Metadata::is_file);
+        Some(files.map(|metadata| metadata.len()).sum())
+    };
+    manifest.installed_files.iter().filter_map(size_of).sum()
 }
 
 /// Removes `manifests`, in the order given and already confirmed, as one

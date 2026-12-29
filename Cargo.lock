@@ -11262,6 +11262,7 @@ dependencies = [
  "spdx",
  "tar",
  "tempfile",
+ "unicode-width",
  "walkdir 3.1.1",
  "winreg",
  "yaml_serde",

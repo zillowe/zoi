@@ -668,6 +668,33 @@ If the package is installed in a different scope than requested, Zoi notes that 
 
 On a terminal, one line at the bottom shows how far Zoi is (`Installing [#####-----] 57/322 libxcb:main`), with the archives being downloaded below it. Everything else is printed above and stays: warnings, errors and the output of hooks that fail. At the end one line sums it up (`Installed 322 packages in 1m 12s`). `--verbose` also prints a line for each package, and what the hooks of packages print. Undoing an install that failed, `zoi update`, `zoi uninstall`, `zoi autoremove`, `zoi exec`, `zoi shell`, `zoi dev` and `zoi sync` work the same way (since Zoi 1.42.0). When the output is not a terminal, or with `NO_COLOR` set or `TERM=dumb`, there is no such line, and everything is printed as ordinary lines.
 
+Before the question, `zoi install`, `zoi update`, `zoi uninstall`, `zoi autoremove` and the ZoiOS commands that install packages (`zoi system distro build` and `apply`) list what they will do (a table since Zoi 1.44.0):
+
+```text
+:: Updates (3)
+  Package          Sub-package   Installed           New                      Size
+  @core/linux      main          7.3.10.parlex.3-1 → 7.3.10.parlex.4-1   194.2 MiB
+  @core/zoi        main          1.42.0-1          → 1.43.0-1             58.2 MiB
+  @main/plymouth   main          26.134.222-2      → 26.134.222-3          2.1 MiB
+
+:: New dependencies (1)
+  @main/libraqm:main 0.10.5-1
+
+:: Removed, no longer needed (3)
+  @main/aalib      main          1.4rc5-1                                  481 KiB
+  @main/cups       main, libs    2.4.21-2                                 14.2 MiB
+
+──────────────────────────────────────────────────────────────────────────────────
+  Download    194.6 MiB
+  Disk space  -14.3 MiB
+  Needs       389.2 MiB on /, 83.0 GiB free
+```
+
+- The number in a heading counts sub-packages, as the progress line does. Sub-packages of one package that go from and to the same version share a row.
+- `Size` is what the packages take once they are installed, or `-` when the registry does not say. `Download` leaves out what is in the archive cache already. `Disk space` is by how much the used space changes, `Needs` what each file system must have free.
+- A package that is not in your default registry has its registry before it (`#handle@repo/name`). Behind a row, or below it, stands what is special about it: `built from source`, or `advisories -1` when the update has one known security problem less.
+- The list fits the width of the terminal, and is 100 columns wide when the output is not a terminal. In a narrow one, the versions stand below the names. Scripts should read `--plan-json`.
+
 Zoi asks before it installs. Without a terminal to ask on (a CI job, cron, a Dockerfile) and without `-y`, the command fails and changes nothing. The same goes for `zoi uninstall`, `zoi update`, `zoi autoremove` and `zoi transaction undo`.
 
 **Arguments:**

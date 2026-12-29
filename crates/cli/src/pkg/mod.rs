@@ -10,7 +10,6 @@ pub mod builtin_registries {
 pub use zoi_db as db;
 pub use zoi_deps as dependencies;
 pub use zoi_plugins::extension;
-pub use zoi_uninstall::autoremove;
 pub mod helper;
 /// Package merging utilities.
 pub mod merge;
