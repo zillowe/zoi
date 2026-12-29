@@ -468,7 +468,7 @@ fn run(mut args: Args) -> Result<()> {
     }
     let args = &args;
     let mut config = match &args.config {
-        Some(source) => read_config(source)?,
+        Some(source) => read_config(source, &distro)?,
         None => InstallConfig::defaults(&distro)
     };
     let mut credentials = match &args.creds {

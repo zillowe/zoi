@@ -1515,10 +1515,8 @@ impl InstallConfig {
             network: distro
                 .default_profile
                 .as_deref()
-                .and_then(|name| distro.profile(name))
-                .or_else(|| distro.profiles.first())
-                .and_then(|p| p.network)
-                .map(Network::from)
+                .or_else(|| distro.profiles.first().map(|p| p.name.as_str()))
+                .and_then(|name| distro.network_of(name))
                 .unwrap_or_default(),
             links: Vec::new(),
             proxy: None,
@@ -1566,11 +1564,8 @@ impl InstallConfig {
     pub fn choose_profile(&mut self, distro: &Distro, profile: &str) {
         let changed = self.profile != profile;
         self.profile = profile.to_string();
-        if changed
-            && let Some(network) =
-                distro.profile(profile).and_then(|p| p.network)
-        {
-            self.network = Network::from(network);
+        if changed && let Some(network) = distro.network_of(profile) {
+            self.network = network;
         }
         self.app_groups.retain(|name| {
             distro.app_groups_for(profile).any(|g| g.name == *name)
@@ -2366,24 +2361,28 @@ pub fn read_json<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
 }
 
 /// Reads a configuration as [`read_json`] does, refusing one made for a
-/// newer version of the format, whose settings would be lost.
+/// newer version of the format, whose settings would be lost. Without a
+/// `network`, it gets the one its profile in `distro` wants, as when the
+/// profile is chosen in an installer.
 ///
 /// # Errors
 ///
 /// Returns an error if it cannot be read, is for a newer version, or has a
 /// setting there is not (a typo must not go unnoticed).
-pub fn read_config(source: &str) -> Result<InstallConfig> {
-    /// Only the version.
+pub fn read_config(source: &str, distro: &Distro) -> Result<InstallConfig> {
+    /// What is looked at before the rest.
     #[derive(Deserialize)]
-    struct Version {
-        /// It.
+    struct Head {
+        /// The version of the format.
         #[serde(default = "config_version")]
-        version: u32
+        version: u32,
+        /// The network, if there is one.
+        network: Option<serde::de::IgnoredAny>
     }
 
     let text = read_text(source)?;
     let parsing = || format!("parsing {source}");
-    let found: Version = serde_json::from_str(&text).with_context(parsing)?;
+    let found: Head = serde_json::from_str(&text).with_context(parsing)?;
     if found.version > CONFIG_VERSION {
         return Err(anyhow!(
             "{source} is version {} of the configuration, and this installer \
@@ -2391,7 +2390,14 @@ pub fn read_config(source: &str) -> Result<InstallConfig> {
             found.version
         ));
     }
-    serde_json::from_str(&text).with_context(parsing)
+    let mut config: InstallConfig =
+        serde_json::from_str(&text).with_context(parsing)?;
+    if found.network.is_none()
+        && let Some(network) = distro.network_of(&config.profile)
+    {
+        config.network = network;
+    }
+    Ok(config)
 }
 
 /// The environment variable a sealed credentials file's password can be
@@ -3350,6 +3356,29 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_network_follows_the_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let network = |profile: &str, rest: &str| {
+            let text = format!(
+                r#"{{"hostname": "h", "timezone": "UTC", "locale": "C.UTF-8",
+                    "keymap": "us", "profile": "{profile}"{rest}}}"#
+            );
+            std::fs::write(&path, text).expect("written");
+            read_config(&path.to_string_lossy(), &Distro::example())
+                .expect("reads")
+                .network
+        };
+        assert_eq!(network("gnome", ""), Network::NetworkManager);
+        assert_eq!(network("minimal", ""), Network::Networkd);
+        // One that is given stays, also the default.
+        let networkd = r#", "network": {"type": "networkd"}"#;
+        assert_eq!(network("gnome", networkd), Network::Networkd);
+        let none = r#", "network": {"type": "none"}"#;
+        assert_eq!(network("gnome", none), Network::None);
+    }
+
+    #[test]
     fn a_misspelled_setting_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.json");
@@ -3359,7 +3388,8 @@ mod tests {
                     "keymap": "us", "profile": "minimal", {rest}}}"#
             );
             std::fs::write(&path, text).expect("written");
-            read_config(&path.to_string_lossy()).map_err(|e| format!("{e:#}"))
+            read_config(&path.to_string_lossy(), &Distro::example())
+                .map_err(|e| format!("{e:#}"))
         };
         assert!(read(r#""hibernate": false"#).is_ok());
         for (text, wrong) in [

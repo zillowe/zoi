@@ -551,6 +551,12 @@ impl Distro {
         self.profiles.iter().find(|p| p.name == name)
     }
 
+    /// The network the profile named `name` wants, if it wants a certain one.
+    #[must_use]
+    pub fn network_of(&self, name: &str) -> Option<crate::config::Network> {
+        self.profile(name)?.network.map(Into::into)
+    }
+
     /// Says that there is no profile `name`, and which there are.
     #[must_use]
     pub fn no_profile(&self, name: &str) -> String {

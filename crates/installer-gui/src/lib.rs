@@ -184,7 +184,7 @@ pub fn prepare(
 ) -> Result<(Options, InstallConfig, Credentials, Option<String>)> {
     let (distro, source) = Distro::load(args.distro.as_deref())?;
     let mut config = match &args.config {
-        Some(source) => read_config(source)?,
+        Some(source) => read_config(source, &distro)?,
         None => InstallConfig::defaults(&distro)
     };
     zoios_installer::diskname::find(&mut config);

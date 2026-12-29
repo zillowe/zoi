@@ -382,10 +382,11 @@ when Secure Boot is on). With SELinux every file is labelled at the end of the
 installation.
 Absent, the next is used with a warning when the first cannot be installed, but
 never *none*: the installation then stops before the disks are changed.
-*network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
+*network* is `{"type": "networkd"}` (DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
 "interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
-[...]}`. *dns* (absent: the distribution's default, Quad9 on Parlex) is *quad9*,
+[...]}`. Absent, it is the one the profile wants (*NetworkManager* for a
+desktop), else *networkd*. *dns* (absent: the distribution's default, Quad9 on Parlex) is *quad9*,
 *cloudflare*, *network* (the servers the network gives) or a list of servers,
 `["194.242.2.2#dns.mullvad.net"]`: an address, and after *#* the name in its
 certificate, without which it is asked unencrypted. It becomes *dns* in
