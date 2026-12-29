@@ -8,10 +8,10 @@
 //! through `PackageKit` (on `ZoiOS`, `zoid`).
 //!
 //! A registry publishes its catalog the way it publishes its file lists
-//! (see [`crate::index`]): `appstream/catalog.json` (or
-//! `appstream/<platform>.json`) in its tree names the compressed catalog and
-//! an icons tarball with their sizes and SHA-512, so they are covered by the
-//! registry's signature like the recipes, and the files themselves are
+//! (see [`crate::index`]): `index/appstream/catalog.json` (or
+//! `index/appstream/<platform>.json`) in its tree names the compressed catalog
+//! and an icons tarball with their sizes and SHA-512, so they are covered by
+//! the registry's signature like the recipes, and the files themselves are
 //! fetched from wherever the pointer says. See `docs/repositories.mdx`.
 //!
 //! `zoi sync` installs it system-wide where `AppStream` looks for catalog
@@ -36,7 +36,7 @@ use zoi_core::{sysroot, types, utils as core_utils};
 use crate::index::{self, FileListsRef};
 
 /// The directory of the registry tree the catalog pointer lives in.
-pub const APPSTREAM_DIR: &str = "appstream";
+pub const APPSTREAM_DIR: &str = "index/appstream";
 
 /// The pointer read when there is none for the client's platform.
 pub const DEFAULT_POINTER: &str = "catalog.json";
@@ -69,7 +69,7 @@ const MAX_ICONS_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CATALOG_HEAD_BYTES: u64 = 64 * 1024;
 
 /// What a registry tree says about its `AppStream` catalog
-/// (`appstream/catalog.json`).
+/// (`index/appstream/catalog.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogPointer {
     /// Format version, [`CATALOG_FORMAT`].
@@ -648,7 +648,7 @@ mod tests {
     }
 
     /// Writes a registry tree publishing `catalog` and `icons` in the tree
-    /// under `appstream/`, with origin `origin`.
+    /// under `index/appstream/`, with origin `origin`.
     fn registry(
         dir: &Path,
         origin: &str,
@@ -662,7 +662,7 @@ mod tests {
             "format": 1,
             "origin": origin,
             "catalog": {
-                "path": "appstream/zoidberg.xml.gz",
+                "path": "index/appstream/zoidberg.xml.gz",
                 "sha512": sha512(catalog),
                 "size": catalog.len()
             },
@@ -673,7 +673,7 @@ mod tests {
             pointer.as_object_mut().expect("object").insert(
                 "icons".to_string(),
                 serde_json::json!({
-                "path": "appstream/icons.tar.gz",
+                "path": "index/appstream/icons.tar.gz",
                 "sha512": sha512(icons),
                 "size": icons.len()
                 })
@@ -732,8 +732,8 @@ mod tests {
         assert_eq!(
             pointer_rel_paths("linux-arm64"),
             [
-                "appstream/linux-arm64.json".to_string(),
-                "appstream/catalog.json".to_string()
+                "index/appstream/linux-arm64.json".to_string(),
+                "index/appstream/catalog.json".to_string()
             ]
         );
     }
@@ -834,7 +834,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         registry(tree.path(), "zoidberg", &gzip(FIXTURE.as_bytes()), None);
         fs::write(
-            tree.path().join("appstream/zoidberg.xml.gz"),
+            tree.path().join("index/appstream/zoidberg.xml.gz"),
             gzip(b"<components origin=\"zoidberg\">")
         )
         .expect("write");

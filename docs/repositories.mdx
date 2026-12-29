@@ -612,7 +612,7 @@ Registries without an index, and clients that do not know it, work as before. Se
 
 GNOME Software, KDE Discover and other software centers do not show packages: they show AppStream catalog data (names, summaries, icons, screenshots and categories of applications, and fonts, codecs and add-ons), whose components name the package that installs them (`<pkgname>`). They install that package through PackageKit, which on ZoiOS is `zoid`. A registry publishes a catalog for them the way it publishes its file lists: a pointer in its tree names the files, which are stored anywhere.
 
-`appstream/catalog.json` (or `appstream/<platform>.json`, preferred by clients of that platform):
+`index/appstream/catalog.json` (or `index/appstream/<platform>.json`, preferred by clients of that platform). Zoi before 1.43.0 reads these files from `appstream/` at the root of the registry instead:
 
 ```json
 {
