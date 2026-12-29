@@ -378,9 +378,7 @@ fn ensure_can_write_usrroot(package: &str, scope: types::Scope) -> Result<()> {
 /// installed last.
 ///
 /// `owned_files` is the caller's existing footprint for this package. It is
-/// still needed because the ownership index is only populated once a package
-/// has been installed at least once, and it is also the only record for a
-/// package installed before this index existed.
+/// needed because the ownership index may not be readable.
 ///
 /// Files inside a kernel module tree that Zoi's kernel retention restored
 /// (see [`retained_module_marker`]) are not conflicts: no package owns
@@ -400,10 +398,8 @@ fn check_and_handle_file_conflicts(
     let mut owned_by_others: Vec<FileConflict> = Vec::new();
 
     // `owned_files` holds placeholder-form paths such as
-    // `${usrroot}/usr/bin/zoi` (older manifests may hold absolute ones).
-    // Incoming files are compared both by their placeholder form and by
-    // their absolute path against the expanded records, so either form of
-    // a previous claim is recognized.
+    // `${usrroot}/usr/bin/zoi`. Incoming files are compared both in that form
+    // and by their absolute path, which can be written with either placeholder.
     let scope = package.map_or(types::Scope::User, |pkg| pkg.scope);
     let owned_expanded: HashSet<String> = owned_files
         .iter()
@@ -451,7 +447,6 @@ fn check_and_handle_file_conflicts(
         // on the way is a symlink (usr/sbin -> bin, lib64 -> usr/lib).
         let alias = real_tracked(file);
         let is_self_owned = owned_files.contains(&file.tracked)
-            || owned_files.contains(&absolute)
             || owned_expanded.contains(&absolute)
             || alias.as_ref().is_some_and(|a| owned_files.contains(a));
         if is_self_owned {
@@ -470,18 +465,12 @@ fn check_and_handle_file_conflicts(
             continue;
         }
 
-        // `package_files` stores the placeholder form; legacy rows may hold
-        // the absolute path, so that is consulted as a fallback.
         let owners = conn
             .as_ref()
             .map(|c| {
                 let mut owners =
                     db::get_other_owners(c, &file.tracked, current_pkg_id)
                         .unwrap_or_default();
-                if owners.is_empty() {
-                    owners = db::get_other_owners(c, &absolute, current_pkg_id)
-                        .unwrap_or_default();
-                }
                 if owners.is_empty()
                     && let Some(alias) = &alias
                 {

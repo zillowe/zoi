@@ -296,7 +296,6 @@ fn read_config_from_path(path: &Path) -> Result<Config> {
 /// `git_repos` is not one of them: those of a project the user approved are
 /// added to the configured ones.
 pub const PROJECT_IGNORED_KEYS: [&str; 7] = [
-    "registry",
     "default_registry",
     "added_registries",
     "pkg_dirs",
@@ -892,20 +891,6 @@ fn read_config_uncached() -> Result<Config> {
     {
         merged_cfg.policy.signature_enforcement =
             user_cfg.policy.signature_enforcement;
-    }
-
-    if let Some(url) = merged_cfg.registry.take()
-        && merged_cfg.default_registry.is_none()
-    {
-        merged_cfg.default_registry = Some(Registry {
-            handle: String::new(),
-            url,
-            name: None,
-            description: None,
-            advisory_prefix: None,
-            authorities: None,
-            signing_keys: None
-        });
     }
 
     if merged_cfg.default_registry.is_none() {

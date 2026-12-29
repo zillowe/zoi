@@ -771,18 +771,7 @@ fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
         HashMap::new()
     };
 
-    if let Some(known_hash) = trusted.get(&hook.name)
-        && zoi_core::hash::bytes_match_hex(
-            hook.action.exec.as_bytes(),
-            known_hash
-        )
-    {
-        // Trust recorded as SHA-256 by an earlier version: record the
-        // SHA-512 from now on. Failing to rewrite the file changes nothing.
-        if known_hash != &hash {
-            trusted.insert(hook.name.clone(), hash);
-            let _ = write_trusted_hashes(&trusted_path, &trusted, as_root);
-        }
+    if trusted.get(&hook.name) == Some(&hash) {
         return Ok(true);
     }
 

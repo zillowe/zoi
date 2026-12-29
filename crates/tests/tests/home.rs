@@ -294,7 +294,7 @@ fn what_is_deleted_by_hand_goes() {
     assert!(home.path("dots/zshrc").exists());
 }
 
-/// What an earlier Zoi left behind is not guessed at.
+/// What was there before the first apply is not guessed at.
 #[test]
 fn the_first_apply_removes_nothing() {
     let home = Home::new();

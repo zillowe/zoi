@@ -2330,9 +2330,6 @@ pub struct Config {
     /// Whether audit logging is enabled.
     #[serde(default)]
     pub audit_log_enabled: bool,
-    /// The handle of the primary registry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<String>,
     /// The default registry configuration.
     #[serde(default)]
     pub default_registry: Option<Registry>,
@@ -2429,15 +2426,12 @@ pub struct Config {
 pub enum SnapshotPolicy {
     /// Before `zoi system apply` and rollbacks, and before every
     /// system-scope install, update and uninstall.
-    #[serde(alias = "all")]
     Auto,
     /// Before `zoi system apply` and rollbacks, and before system-scope
     /// updates (the default).
     #[default]
-    #[serde(alias = "apply-and-upgrades")]
     Upgrades,
     /// Only before `zoi system apply` and rollbacks.
-    #[serde(alias = "apply")]
     ApplyOnly,
     /// Never automatically (`zoi system snapshot create` still works).
     #[serde(alias = "none", alias = "false")]
@@ -2490,7 +2484,6 @@ impl Default for Config {
             native_package_manager: None,
             telemetry_enabled: false,
             audit_log_enabled: false,
-            registry: None,
             default_registry: None,
             added_registries: Vec::new(),
             git_repos: Vec::new(),

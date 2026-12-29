@@ -1,9 +1,9 @@
-//! Tests for the `<algo>-<hex>` digests Zoi records (SHA-512) and still
-//! reads (SHA-256).
+//! Tests for the `<algo>-<hex>` digests Zoi records (SHA-512) and also reads
+//! (SHA-256).
 
 use zoi_core::hash::{
     DEFAULT_ALGORITHM, HashAlgorithm, bytes_digest, bytes_match_digest,
-    bytes_match_hex, calculate_string_hash, format_digest, parse_digest
+    calculate_string_hash, format_digest, parse_digest
 };
 
 #[test]
@@ -32,11 +32,6 @@ fn digests_of_either_algorithm_are_checked() {
         b"other",
         &format_digest(HashAlgorithm::Sha512, &sha512)
     ));
-
-    // Bare digests are told apart by their length.
-    assert!(bytes_match_hex(b"zoi", &sha256));
-    assert!(bytes_match_hex(b"zoi", &sha512));
-    assert!(!bytes_match_hex(b"other", &sha512));
 }
 
 #[test]
@@ -48,5 +43,4 @@ fn malformed_digests_are_refused() {
     assert!(parse_digest("md5-0123456789abcdef0123456789abcdef").is_none());
     assert!(parse_digest(&sha512).is_none());
     assert!(!bytes_match_digest(b"zoi", "sha512-"));
-    assert!(!bytes_match_hex(b"zoi", "abc"));
 }

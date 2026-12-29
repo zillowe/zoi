@@ -24,7 +24,7 @@ The files are loaded and merged in the following order of precedence (lower numb
 
 3. **Project:** Overrides for one project, such as `jobs` or `offline_mode`.
    - **Path:** `./.zoi/pkgs/config.yaml` (relative to the current directory)
-   - Anyone can put this file into a repository you clone, so it cannot change where packages come from or what is trusted. Zoi ignores these settings there, with a warning that names them: `default_registry`, `registry`, `added_registries`, `pkg_dirs`, `cache_mirrors`, `policy` and `remote_policy`. Its `git_repos` are added to yours only once you have [approved the project](/docs/zds/zoi/project-config#approving-a-project). Set them in your own configuration, or declare a project's registries in [`zoi.lua`](/docs/zds/zoi/project-config).
+   - Anyone can put this file into a repository you clone, so it cannot change where packages come from or what is trusted. Zoi ignores these settings there, with a warning that names them: `default_registry`, `added_registries`, `pkg_dirs`, `cache_mirrors`, `policy` and `remote_policy`. Its `git_repos` are added to yours only once you have [approved the project](/docs/zds/zoi/project-config#approving-a-project). Set them in your own configuration, or declare a project's registries in [`zoi.lua`](/docs/zds/zoi/project-config).
 
 When Zoi works on another root (`--root`, `zoi system distro build`), it reads these files inside that root. Since Zoi 1.43.0, `jobs` and `download_jobs` come from the machine Zoi runs on when the files in that root do not set them.
 
@@ -148,13 +148,6 @@ Overrides the detected native package manager used by `native:` dependencies, co
 
 - **Type:** `string`
 - **Example:** `native_package_manager: pacman`
-
-### `registry`
-
-Legacy shorthand for setting the default registry URL. If `default_registry` is not set, Zoi converts this into `default_registry.url`.
-
-- **Type:** `string`
-- **Example:** `registry: https://github.com/zillowe/zoidberg.git`
 
 ### `telemetry_enabled`
 

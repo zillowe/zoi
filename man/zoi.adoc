@@ -404,9 +404,9 @@ machine's libraries (host compatibility) nor its installed packages
 satisfy anything, in the system scope, with no other package manager.
 *--distro* _ID_|_FILE_:: Also download what an installation of the
 distribution may need, by its definition (see *zoios-installer*(8)): a file,
-or the *id* of the installed one (*parlex*, from *@core/parlex/installer*;
-built in before Zoi 1.41.0). That is its base packages, kernels, profile (*--profile*,
-repeatable; default its default one), every installer feature's packages
+or the *id* of the installed one (*parlex*, from *@core/parlex/installer*).
+That is its base packages, kernels, profile (*--profile*, repeatable;
+default its default one), every installer feature's packages
 (filesystems, bootloaders, encryption, LVM, RAID, networking) and all
 firmware. Implies *--for*. Packages may then be omitted.
 *--platform* _PLATFORM_:: Only this machine's platform is supported.

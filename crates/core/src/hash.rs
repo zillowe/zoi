@@ -95,19 +95,6 @@ pub fn bytes_digest(bytes: &[u8]) -> String {
     format_digest(DEFAULT_ALGORITHM, &hex::encode(Sha512::digest(bytes)))
 }
 
-/// Whether `bytes` match a bare hex digest, whose algorithm is told by its
-/// length (128 characters for SHA-512, 64 for SHA-256).
-///
-/// For records that store bare digests (plugin and hook trust, the audit
-/// log): new ones are SHA-512, and SHA-256 ones written by earlier versions
-/// still match.
-#[must_use]
-pub fn bytes_match_hex(bytes: &[u8], hex: &str) -> bool {
-    HashAlgorithm::from_len(hex.len()).is_some_and(|algo| {
-        bytes_match_digest(bytes, &format_digest(algo, hex))
-    })
-}
-
 /// Whether `bytes` match `digest` (`<algo>-<hex>`, either algorithm).
 #[must_use]
 pub fn bytes_match_digest(bytes: &[u8], digest: &str) -> bool {

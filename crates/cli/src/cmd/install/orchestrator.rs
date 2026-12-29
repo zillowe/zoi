@@ -2158,22 +2158,11 @@ impl<'a> Orchestrator<'a> {
                 // upgraded (or downgraded).
                 let is_local = node.registry_handle == "local";
                 // So does asking for another version than the installed one.
-                // An earlier Zoi can have left builds from two registries:
-                // the one asked for now stays.
                 let is_asked_for = is_direct
                     && !is_project_install
                     && !options.deps_only
-                    && ((!already_at_target
-                        && asks_for_another(
-                            &installed,
-                            node,
-                            &sources_to_process
-                        ))
-                        || installed.first().is_some_and(|first| {
-                            installed.iter().any(|m| {
-                                local::is_from_another_registry(m, first)
-                            })
-                        }));
+                    && !already_at_target
+                    && asks_for_another(&installed, node, &sources_to_process);
                 // A frozen install brings the project to the locked builds,
                 // so another build does not count as installed.
                 if ((options.frozen || (is_direct && is_local))

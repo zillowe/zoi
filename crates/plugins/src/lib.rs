@@ -821,12 +821,6 @@ impl PluginManager {
 
             let known_hash = trusted.get(&plugin_name);
             let is_trusted = trust_of(&script, known_hash) == Trust::Trusted;
-            // Trust recorded as SHA-256 by an earlier version: keep it and
-            // record the SHA-512 from now on.
-            if is_trusted && known_hash != Some(&hash) {
-                trusted.insert(plugin_name.clone(), hash.clone());
-                trusted_changed = true;
-            }
 
             // The name as printed: control characters (a terminal escape
             // sequence in a file name, say) are shown escaped.
@@ -1129,7 +1123,11 @@ fn trust_of(script: &str, known: Option<&String>) -> Trust {
     match known {
         None => Trust::New,
         Some(known)
-            if zoi_core::hash::bytes_match_hex(script.as_bytes(), known) =>
+            if *known
+                == zoi_core::hash::calculate_string_hash(
+                    script,
+                    zoi_core::hash::DEFAULT_ALGORITHM
+                ) =>
         {
             Trust::Trusted
         }

@@ -596,21 +596,3 @@ fn a_build_from_a_file_takes_the_place_of_the_registry_s() {
     assert_eq!(text_of(EXTRA), None);
     assert_eq!(dependents(), needing);
 }
-
-#[test]
-fn two_records_an_earlier_zoi_left_become_one() {
-    let _registry = with_files_and_a_dependent();
-    install(&["dep"]).expect("install");
-    let leave_two = || {
-        let mut other = installed("abc").expect("abc");
-        other.registry_handle = "local".into();
-        other.version = "1.18".into();
-        zoi_resolver::local::write_manifest(&other).expect("a second record");
-        assert_eq!(records().len(), 2);
-    };
-    leave_two();
-    install(&["abc"]).expect("install");
-    assert_eq!(records(), only("idx", "1.20"));
-    assert_eq!(text_of(TOOL).as_deref(), Some("1.20"));
-    assert_eq!(dependents().len(), 1);
-}

@@ -243,8 +243,6 @@ Zoi Specification v2 lockfiles are designed for absolute reproducibility. They p
 - A local recipe (`kind: "local"`) inside the project, such as an import's export, is recorded relative to the project root, as are `imports.*.exports` (`.zoi/imports/base/shared.pkg.lua`). A recipe outside the project keeps its absolute path.
 - `install_method` is how this install got the package: `"pre-compiled"` for a published archive, `"source"` when it was built.
 
-Lockfiles written by older versions, which recorded registry packages as `kind: "local"` with the absolute path of the recipe in the user's registry copy, are still read: such an entry is installed from its registry (`#registry@repo/name@version`).
-
 ### Other Platforms
 
 A `zoi.lock` belongs to the platform it was written on. When it is from another one, Zoi leaves it alone and reads and writes `zoi.<platform>.lock` next to it (`zoi.macos-arm64.lock`), so a team on several systems can commit one lockfile for each. With `--frozen`, the project must already be locked for your platform.

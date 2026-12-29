@@ -64,16 +64,9 @@ const SUMS: &str = "SHA512SUMS";
 /// Returns an error when `number` is not a valid `SemVer` version, or when the
 /// projected string cannot be parsed back.
 fn zfvm_to_semver(number: &str, status: &str) -> Result<String> {
-    // - `stable` is not a ZFVM status. It is accepted here because tags
-    // - predating the ZFVM vocabulary may carry it, and rejecting it would
-    // - strand those installs on the full-download path.
-    let parsed_status = if status.eq_ignore_ascii_case("stable") {
-        zfvm::Status::Release
-    } else {
-        status
-            .parse::<zfvm::Status>()
-            .map_err(|e| anyhow!("Malformed ZFVM status '{status}': {e}"))?
-    };
+    let parsed_status = status
+        .parse::<zfvm::Status>()
+        .map_err(|e| anyhow!("Malformed ZFVM status '{status}': {e}"))?;
 
     let core = semver::Version::parse(number).map_err(|e| {
         anyhow!("Malformed ZFVM version number '{number}': {e}")
@@ -801,15 +794,6 @@ bbb  Zoi-Prod-Release-1.39.0.tar.gz
     #[test]
     fn release_status_projects_to_a_bare_version() {
         assert_eq!(project("1.29.0", "Release"), "1.29.0");
-    }
-
-    // `stable` is not a ZFVM status. It predates the vocabulary and is
-    // accepted case-insensitively so those tags keep resolving.
-    #[test]
-    fn legacy_stable_status_projects_to_a_bare_version() {
-        assert_eq!(project("1.29.0", "stable"), "1.29.0");
-        assert_eq!(project("1.29.0", "Stable"), "1.29.0");
-        assert_eq!(project("1.29.0", "STABLE"), "1.29.0");
     }
 
     // Every other status becomes a numeric pre-release ordinal, matching the

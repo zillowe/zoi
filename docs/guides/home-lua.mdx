@@ -225,7 +225,7 @@ end
 
 Other names in `SYSTEM` are an error. There is no `SYSTEM.DE`: over SSH there is no desktop, so a condition on it would differ there.
 
-`require("./more")` runs `more.lua` or `more.luau` next to `home.lua` and gives what it returns. Before Zoi 1.41.0, it started from the current directory.
+`require("./more")` runs `more.lua` or `more.luau` next to `home.lua` and gives what it returns.
 
 ---
 
@@ -321,7 +321,7 @@ They carry out only their own change, not others you made to the file by hand si
 
 ### Shell Integration
 
-Before Zoi 1.41.0, you had to add this to your `.bashrc` or `.zshrc` to have the variables. It still works, and Zoi adds no line of its own then:
+Zoi makes your shell load the variables. To place the line yourself, add this to your `.bashrc` or `.zshrc`, and Zoi adds none of its own:
 
 ```bash
 # Source Zoi user environment

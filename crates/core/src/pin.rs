@@ -13,8 +13,7 @@ use crate::types::Scope;
 )]
 #[serde(rename_all = "lowercase")]
 pub enum LockKind {
-    /// Only the recorded version (`zoi pin foo`, `zoi pin foo 1.2`). Pins
-    /// written before lock kinds existed are of this kind.
+    /// Only the recorded version (`zoi pin foo`, `zoi pin foo 1.2`).
     #[default]
     Keep,
     /// Only versions in the recorded range (`zoi pin foo@<2`,
@@ -39,8 +38,7 @@ impl LockKind {
 /// A lock on a package, by name: see [`LockKind`].
 ///
 /// Stored in `pinned.json` as `{ "source": name, "kind": ..., "version":
-/// ... }`; entries without a kind (the format before lock kinds) are
-/// [`LockKind::Keep`] locks, so old files keep working unchanged.
+/// ... }`; entries without a kind are [`LockKind::Keep`] locks.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PinnedPackage {
     /// The package's name (a lock covers every sub-package).

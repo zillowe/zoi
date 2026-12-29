@@ -1735,7 +1735,7 @@ fn package_single_zpa(
         partial.commit()?;
     }
 
-    // Legacy metadata files for compatibility
+    // The metadata files next to the archive, which registries index.
     let mut files_list = std::collections::HashSet::new();
 
     // Include the actual destination paths for all sub-packages and scopes

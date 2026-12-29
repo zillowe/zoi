@@ -495,7 +495,7 @@ When Zoi executes your script, it provides a rich environment of global variable
 | `UTILS.FS.chmod(path, mode)`              | Changes a file's permissions right away (Unix only); `mode` as for `zchmod`.                                                                                                                                                                                                                                                                                       |
 | `UTILS.PARSE.checksumFile(content, file)` | Returns the checksum a checksum file (e.g. the content of `SHA256SUMS`) lists for `file`, or nil. Accepts `<hash>  <file>`, `<hash> *<file>`, `./<file>` and BSD `SHA256 (<file>) = <hash>` lines.                                                                                                                                                                 |
 
-`cmd` returns text: bytes in the output that are not UTF-8 are shown and returned as `�`. Before Zoi 1.40.0 they ended the build with "stream did not contain valid UTF-8".
+`cmd` returns text: bytes in the output that are not UTF-8 are shown and returned as `�`.
 
 ### Staging Files with `zcp`
 
@@ -712,8 +712,6 @@ A package can be split later, without a new name and without `replaces`: publish
 - `zoi transaction undo` puts it back in one piece.
 
 Sub-packages that are neither in `main_subs` nor needed by one of these or another installed package are not installed: what they have is gone after the update. List a sub-package in `main_subs`, or have the main one recommend it, if people expect it to stay.
-
-Zoi 1.38 and 1.39 refuse such an update, or install a needed sub-package next to the old build. With Zoi 1.40.1 or later, the next `zoi update --all` repairs that: it installs the sub-packages of `main_subs` that are missing, and removes what only the old build had once all of them are there.
 
 ### Sub-package Archive Structure
 

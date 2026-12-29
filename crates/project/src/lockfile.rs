@@ -220,7 +220,7 @@ pub fn locked_packages(lockfile: &types::ZoiLockV2) -> Vec<FrozenLockPackage> {
     let mut packages = Vec::new();
 
     for detail in lockfile.installed_packages.values() {
-        let legacy_source = if let Some(sub_package) = &detail.sub_package {
+        let registry_source = if let Some(sub_package) = &detail.sub_package {
             format!(
                 "#{}@{}/{}:{}@{}",
                 detail.registry,
@@ -235,16 +235,7 @@ pub fn locked_packages(lockfile: &types::ZoiLockV2) -> Vec<FrozenLockPackage> {
                 detail.registry, detail.repo, detail.name, detail.version
             )
         };
-        let from_registry =
-            !detail.registry.is_empty() && detail.registry != "local";
         let source = match detail.source.as_ref() {
-            // Older lockfiles recorded a registry package by the path of its
-            // recipe in the local copy of the registry (`kind: local`, an
-            // absolute path under the home directory); it is installed from
-            // its registry like any other.
-            Some(source) if source.kind == "local" && from_registry => {
-                legacy_source
-            }
             Some(source) if source.kind == "local" => source
                 .path
                 .clone()
@@ -252,11 +243,11 @@ pub fn locked_packages(lockfile: &types::ZoiLockV2) -> Vec<FrozenLockPackage> {
                 .or_else(|| {
                     (!source.request.is_empty()).then(|| source.request.clone())
                 })
-                .unwrap_or(legacy_source),
+                .unwrap_or(registry_source),
             Some(source) if !source.request.is_empty() => {
                 source.request.clone()
             }
-            _ => legacy_source
+            _ => registry_source
         };
         let git_sha = detail.git_sha.clone().or_else(|| {
             detail

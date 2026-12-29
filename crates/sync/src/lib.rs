@@ -3960,20 +3960,6 @@ pub fn run(
             if let Some(entry) = entry {
                 record_sync_result(entry, &reg);
                 needs_config_update = true;
-            } else if is_default
-                && user_config.default_registry.is_none()
-                && user_config.registry.as_deref() == Some(reg.url.as_str())
-            {
-                // The legacy `registry: <url>` key: record the registry it
-                // names in its place, as earlier versions did.
-                let mut entry = reg.clone();
-                if config::is_official_registry_url(&entry.url) {
-                    // Added back from this Zoi's own keys on every read.
-                    entry.authorities = None;
-                }
-                user_config.default_registry = Some(entry);
-                user_config.registry = None;
-                needs_config_update = true;
             } else if let Err(e) = config::write_pinned_keys(&db_root, &reg) {
                 eprintln!(
                     "Warning: could not record the keys of registry '{}': {e}",
@@ -3993,20 +3979,6 @@ pub fn run(
         };
         if let Err(e) = config::write_detected_package_managers(&detected) {
             eprintln!("Warning: could not record package managers: {e}");
-        }
-        // Older versions wrote the detected values into the user's own
-        // configuration, where they now read as settings. Values that are
-        // exactly what is detected now were almost certainly written that
-        // way, so they are removed; anything else is the user's.
-        if user_config.package_managers.as_ref() == Some(&detected.available) {
-            user_config.package_managers = None;
-            needs_config_update = true;
-        }
-        if user_config.native_package_manager.is_some()
-            && user_config.native_package_manager == detected.native
-        {
-            user_config.native_package_manager = None;
-            needs_config_update = true;
         }
     }
 

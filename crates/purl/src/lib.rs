@@ -473,8 +473,7 @@ pub fn fetch_and_store_purl_package_with_db<S: ::std::hash::BuildHasher>(
     Ok(ident)
 }
 
-/// Whether `registry_dir` holds a registry that `zoi sync` fetched, rather
-/// than recipes that earlier versions of Zoi put there for a PURL.
+/// Whether `registry_dir` holds a registry that `zoi sync` fetched.
 #[must_use]
 pub fn is_synced(registry_dir: &Path) -> bool {
     [".git", "repo.yaml", "packages.json"]

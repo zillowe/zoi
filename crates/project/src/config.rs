@@ -114,7 +114,7 @@ pub struct ProjectConfig {
     /// Registries scoped specifically to this project.
     #[serde(default)]
     pub registries: HashMap<String, RegistrySpec>,
-    /// Declarative package checks (legacy v1).
+    /// Commands that check that a package is there (`checks({ ... })`).
     #[serde(default)]
     pub packages: Vec<PackageCheck>,
     /// A flat list of simple package dependencies. Each entry may be a plain
