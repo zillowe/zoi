@@ -1,10 +1,10 @@
-//! The service on a real bus, asked by a real client: `pkcon`, whose library
+//! The service on a real bus, asked by a real client: `pkgcli`, whose library
 //! is the one GNOME Software and Discover use, on a private bus with the
-//! policy that is shipped.
+//! policy that is shipped. A `PackageKit` before 1.3.4 only has `pkcon`.
 //!
 //! The service is this test binary run again ([`the_service`]), with a
 //! `zoi` that only tells what a real one would, and a polkit that lets
-//! everyone refresh the registries. Without `dbus-daemon` or `pkcon` nothing
+//! everyone refresh the registries. Without `dbus-daemon` or a client nothing
 //! is tested.
 
 use std::io::{BufRead as _, BufReader};
@@ -59,7 +59,7 @@ echo '{"event":"phase","phase":"sync","cancel":"now"}'
 if [ -e hang ]; then
   trap 'echo > stopped; trap - TERM; kill -TERM $$' TERM
   echo > hanging
-  while :; do sleep 0.05; done
+  while [ -e hang ]; do sleep 0.05; done
 fi
 if [ -e fail ]; then
   echo '{"event":"end","ok":false,"changed":"no","code":"offline","message":"No way out."}'
@@ -137,29 +137,57 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Runs `pkcon <args>` on the bus in `dir`.
-fn pkcon(dir: &Path, args: &[&str]) -> Running {
-    let output = std::fs::File::create(dir.join("output")).expect("a file");
-    let child = Command::new("pkcon")
-        .args(["--plain", "--noninteractive"])
-        .args(args)
-        .env("DBUS_SYSTEM_BUS_ADDRESS", bus_address(dir))
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(output.try_clone().expect("a handle"))
-        .stderr(output)
-        .spawn()
-        .expect("pkcon runs");
-    Running(child)
+/// A command-line client of `PackageKit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Client {
+    /// `pkgcli`.
+    Pkgcli,
+    /// `pkcon`, which it replaces.
+    Pkcon
 }
 
-/// What `pkcon <args>` prints on the bus in `dir`, once it ended.
-fn answer(dir: &Path, args: &[&str]) -> String {
-    let mut client = pkcon(dir, args);
-    wait_until(&format!("pkcon {args:?}"), || {
-        client.0.try_wait().expect("its state").is_some()
-    });
-    std::fs::read_to_string(dir.join("output")).expect("its output")
+impl Client {
+    /// The program.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pkgcli => "pkgcli",
+            Self::Pkcon => "pkcon"
+        }
+    }
+
+    /// Runs it with `args` on the bus in `dir`.
+    fn start(self, dir: &Path, args: &[&str]) -> Running {
+        let output = std::fs::File::create(dir.join("output")).expect("a file");
+        let options: &[&str] = match self {
+            Self::Pkgcli => &["--no-color", "--yes"],
+            Self::Pkcon => &["--plain", "--noninteractive"]
+        };
+        let child = Command::new(self.name())
+            .args(options)
+            .args(args)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", bus_address(dir))
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().expect("a handle"))
+            .stderr(output)
+            .spawn()
+            .expect("the client runs");
+        Running(child)
+    }
+
+    /// Whether it succeeds with `args` on the bus in `dir`, and what it
+    /// prints.
+    fn answer(self, dir: &Path, args: &[&str]) -> (bool, String) {
+        let mut client = self.start(dir, args);
+        let mut status = None;
+        wait_until(&format!("{} {args:?}", self.name()), || {
+            status = client.0.try_wait().expect("its state");
+            status.is_some()
+        });
+        let output =
+            std::fs::read_to_string(dir.join("output")).expect("its output");
+        (status.is_some_and(|status| status.success()), output)
+    }
 }
 
 /// The address of the bus in `dir`.
@@ -256,13 +284,18 @@ fn start(dir: &Path) -> (Running, Running) {
 
 #[test]
 fn desktop_clients_are_served_on_the_bus() {
-    if !is_there("dbus-daemon") || !is_there("pkcon") {
-        eprintln!("skipped: it needs dbus-daemon and pkcon");
+    let client = [Client::Pkgcli, Client::Pkcon]
+        .into_iter()
+        .find(|client| is_there(client.name()));
+    let Some(client) = client.filter(|_| is_there("dbus-daemon")) else {
+        eprintln!("skipped: it needs dbus-daemon and pkgcli or pkcon");
         return;
-    }
+    };
+    let is_pkgcli = client == Client::Pkgcli;
     let dir = tempfile::tempdir().expect("a directory");
     let dir = dir.path();
     let _running = start(dir);
+    let answer = |args: &[&str]| client.answer(dir, args);
     let touch = |name: &str| {
         std::fs::write(dir.join(name), "").expect("a file");
     };
@@ -271,46 +304,76 @@ fn desktop_clients_are_served_on_the_bus() {
     };
 
     // The properties of the root object.
-    let backend = answer(dir, &["backend-details"]);
+    let (_, backend) = answer(&[if is_pkgcli {
+        "backend"
+    } else {
+        "backend-details"
+    }]);
     assert!(backend.contains(BACKEND_DESCRIPTION), "{backend}");
 
     // Queries, with ids the library takes.
+    let hello = if is_pkgcli {
+        "hello 1.0.noarch [core]"
+    } else {
+        "hello-1.0.noarch (core)"
+    };
     for query in [["resolve", "hello"], ["search", "hello"]] {
-        let found = answer(dir, &query);
-        assert!(found.contains("hello-1.0.noarch (core)"), "{found}");
+        let (_, found) = answer(&query);
+        assert!(found.contains(hello), "{found}");
     }
-    let updates = answer(dir, &["get-updates"]);
-    assert!(updates.contains("no updates"), "{updates}");
+    if is_pkgcli {
+        // It says nothing when there are none.
+        assert_eq!(answer(&["list-updates"]), (true, String::new()));
+        // Something zoid does not do has an answer too.
+        let (done, refused) = answer(&["search", "file", "bin/hello"]);
+        assert!(!done && refused.contains("zoi provides"), "{refused}");
+    } else {
+        let (_, updates) = answer(&["get-updates"]);
+        assert!(updates.contains("no updates"), "{updates}");
+    }
 
     // What `zoi` does for a client: that it worked, and why it did not.
-    let refreshed = answer(dir, &["refresh"]);
-    assert!(refreshed.contains("Results:"), "{refreshed}");
-    assert!(!refreshed.contains("failed"), "{refreshed}");
+    let (done, refreshed) = answer(&["refresh"]);
+    assert!(done, "{refreshed}");
+    let result = if is_pkgcli { "refreshed" } else { "Results:" };
+    assert!(refreshed.contains(result), "{refreshed}");
     let asked =
         std::fs::read_to_string(dir.join("asked")).expect("zoi was run");
     assert_eq!(asked.trim(), "--progress-fd 1 sync --yes --scope system");
     touch("fail");
-    let failed = answer(dir, &["refresh"]);
+    let (done, failed) = answer(&["refresh"]);
+    assert!(!done, "{failed}");
     // Some versions of `pkcon` put the name of the error before the message.
-    assert!(failed.contains("Fatal error: "), "{failed}");
+    let error = if is_pkgcli {
+        "Error: "
+    } else {
+        "Fatal error: "
+    };
+    assert!(failed.contains(error), "{failed}");
     assert!(failed.contains("No way out."), "{failed}");
     remove("fail");
 
-    // Ctrl+C in `pkcon` cancels its transaction, and that ends `zoi`.
+    // Ctrl+C in a client cancels its transaction, and that ends `zoi`.
+    // `pkgcli` ends without waiting for that, and its request to cancel can
+    // be lost then, so `pkcon` is taken for it where it is there.
+    let waits = is_there(Client::Pkcon.name());
+    let interrupted = if waits { Client::Pkcon } else { client };
     touch("hang");
-    let mut client = pkcon(dir, &["refresh"]);
+    let mut running = interrupted.start(dir, &["refresh"]);
     wait_until("zoi", || dir.join("hanging").exists());
-    let pid = i32::try_from(client.0.id()).expect("a process ID");
+    let pid = i32::try_from(running.0.id()).expect("a process ID");
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid),
         nix::sys::signal::Signal::SIGINT
     )
-    .expect("pkcon is told");
-    wait_until("zoi to be stopped", || dir.join("stopped").exists());
-    wait_until("pkcon", || {
-        client.0.try_wait().expect("its state").is_some()
+    .expect("the client is told");
+    if waits {
+        wait_until("zoi to be stopped", || dir.join("stopped").exists());
+    }
+    wait_until("the client", || {
+        running.0.try_wait().expect("its state").is_some()
     });
     remove("hang");
-    let again = answer(dir, &["refresh"]);
-    assert!(!again.contains("failed"), "{again}");
+    let (done, again) = answer(&["refresh"]);
+    assert!(done, "{again}");
 }

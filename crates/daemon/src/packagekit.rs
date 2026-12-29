@@ -1,7 +1,7 @@
 //! PackageKit-compatible D-Bus service.
 //!
 //! `PackageKit` is the cross-desktop standard for package management over
-//! D-Bus. Without it, GNOME Software, KDE Discover, `pkcon`, `gpk-application`
+//! D-Bus. Without it, GNOME Software, KDE Discover, `pkgcli`, `gpk-application`
 //! and a long tail of smaller tools simply do not function on a distribution.
 //! Implementing it is what makes a `ZoiOS` system usable as a desktop and not
 //! only from a terminal.
@@ -282,6 +282,10 @@ mod role {
     pub(super) const RESOLVE: u32 = 17;
     /// Search package details.
     pub(super) const SEARCH_DETAILS: u32 = 18;
+    /// Search by file name.
+    pub(super) const SEARCH_FILE: u32 = 19;
+    /// Search by package group.
+    pub(super) const SEARCH_GROUP: u32 = 20;
     /// Search by package name.
     pub(super) const SEARCH_NAME: u32 = 21;
     /// Update packages.
@@ -292,8 +296,16 @@ mod role {
     pub(super) const DOWNLOAD_PACKAGES: u32 = 25;
     /// Get available distribution upgrades.
     pub(super) const GET_DISTRO_UPGRADES: u32 = 26;
+    /// Get the package categories.
+    pub(super) const GET_CATEGORIES: u32 = 27;
     /// Get the transactions run before.
     pub(super) const GET_OLD_TRANSACTIONS: u32 = 28;
+    /// Repair what is installed.
+    pub(super) const REPAIR_SYSTEM: u32 = 29;
+    /// Get the details of package files.
+    pub(super) const GET_DETAILS_LOCAL: u32 = 30;
+    /// Get the file lists of package files.
+    pub(super) const GET_FILES_LOCAL: u32 = 31;
     /// Remove a repository.
     pub(super) const REPO_REMOVE: u32 = 32;
     /// Upgrade the whole system.
@@ -4751,6 +4763,91 @@ impl PackageKitTransaction {
             role::INSTALL_SIGNATURE,
             &header,
             "Signing keys are managed with 'zoi pgp import'."
+        )
+    }
+
+    /// Searches the files of packages.
+    #[zbus(name = "SearchFiles")]
+    fn search_files(
+        &self,
+        _filter: u64,
+        _values: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::SEARCH_FILE,
+            &header,
+            "Files of packages are found with 'zoi provides'."
+        )
+    }
+
+    /// Lists the packages of a group.
+    #[zbus(name = "SearchGroups")]
+    fn search_groups(
+        &self,
+        _filter: u64,
+        _values: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::SEARCH_GROUP,
+            &header,
+            "The packages of Zoi have no groups."
+        )
+    }
+
+    /// Lists the categories of packages.
+    #[zbus(name = "GetCategories")]
+    fn get_categories(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::GET_CATEGORIES,
+            &header,
+            "The packages of Zoi have no categories."
+        )
+    }
+
+    /// Repairs what is installed.
+    #[zbus(name = "RepairSystem")]
+    fn repair_system(
+        &self,
+        _transaction_flags: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::REPAIR_SYSTEM,
+            &header,
+            "What is installed is checked with 'zoi doctor'."
+        )
+    }
+
+    /// Tells about package files.
+    #[zbus(name = "GetDetailsLocal")]
+    fn get_details_local(
+        &self,
+        _files: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::GET_DETAILS_LOCAL,
+            &header,
+            "Package files are read with 'zoi package info'."
+        )
+    }
+
+    /// Lists what package files install.
+    #[zbus(name = "GetFilesLocal")]
+    fn get_files_local(
+        &self,
+        _files: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::GET_FILES_LOCAL,
+            &header,
+            "Package files are read with 'zoi package info'."
         )
     }
 
