@@ -1510,6 +1510,10 @@ fn run_lua_uninstall(
         true
     )
     .map_err(|e| anyhow!(e.to_string()))?;
+    // The environment has one that does nothing, for recipes without.
+    let get_uninstall =
+        || lua.globals().get::<mlua::Function>("uninstall").ok();
+    let nothing = get_uninstall();
     let lua_code = if lua_from_store {
         core_utils::read_file_within(version_dir, pkg_lua_path)?
     } else {
@@ -1524,7 +1528,9 @@ fn run_lua_uninstall(
         .exec()
         .map_err(|e| anyhow!(e.to_string()))?;
 
-    if let Ok(uninstall_fn) = lua.globals().get::<mlua::Function>("uninstall") {
+    if let Some(uninstall_fn) =
+        get_uninstall().filter(|own| Some(own) != nothing.as_ref())
+    {
         if tells(quiet) {
             println!("Running uninstall() script...");
         }
