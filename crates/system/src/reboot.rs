@@ -11,7 +11,11 @@
 //!
 //! When only userspace changed, `systemctl soft-reboot` (systemd 254+)
 //! restarts everything above the kernel, which is enough and faster.
+//!
+//! Other programs only have to be started again. Which ones still use a file
+//! that an update replaced is asked of the kernel ([`StillRunning`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -203,9 +207,333 @@ pub fn reboot_pending(root: &Path) -> bool {
     marker_dir(root).join(MARKER).is_file()
 }
 
+/// Who has to start a running program again.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RunsAs {
+    /// The system's service manager: a service, such as `sshd.service`.
+    Service(String),
+    /// The user's service manager: a service of the user with this number.
+    UserService(u32, String),
+    /// The user who started it, by the name of the program.
+    Program(String),
+    /// Nobody can while the system runs: the service manager itself, and
+    /// the message bus, which everything is connected to.
+    System(String)
+}
+
+/// The services that cannot be started again without ending what uses them.
+const HELD_SERVICES: &[&str] =
+    &["dbus.service", "dbus-broker.service", "init.scope"];
+
+/// How a control group path (`/system.slice/sshd.service`) and a program's
+/// name say who runs it. `None` for what runs in a container, which has its
+/// own files.
+fn runs_as(cgroup: &str, program: &str) -> Option<RunsAs> {
+    let parts: Vec<&str> = cgroup.split('/').collect();
+    let is_container = |part: &&str| {
+        *part == "machine.slice"
+            || ["docker-", "libpod-", "crio-", "lxc."]
+                .iter()
+                .any(|start| part.starts_with(start))
+    };
+    if parts.iter().any(is_container) {
+        return None;
+    }
+    let is_unit = |part: &&&str| {
+        part.strip_suffix(".service").is_some() || **part == "init.scope"
+    };
+    let manager = parts.iter().position(|part| part.starts_with("user@"));
+    if let Some(at) = manager {
+        let uid = parts.get(at).and_then(|part| {
+            part.strip_prefix("user@")?
+                .strip_suffix(".service")?
+                .parse()
+                .ok()
+        });
+        let unit = parts.get(at + 1..).unwrap_or_default().iter().find(is_unit);
+        return Some(match (uid, unit) {
+            (Some(uid), Some(unit)) => {
+                RunsAs::UserService(uid, (*unit).to_string())
+            }
+            _ => RunsAs::Program(program.to_string())
+        });
+    }
+    Some(match parts.iter().find(is_unit) {
+        Some(unit) if HELD_SERVICES.contains(unit) => {
+            RunsAs::System(program.to_string())
+        }
+        Some(unit) => RunsAs::Service((*unit).to_string()),
+        // A login session (`session-2.scope`), or no service manager.
+        None => RunsAs::Program(program.to_string())
+    })
+}
+
+/// The files in the text of `/proc/<pid>/maps`, and whether each is gone from
+/// the disk (another may have its name by now).
+fn mapped_files(maps: &str) -> impl Iterator<Item = (&Path, bool)> {
+    let mut last = "";
+    maps.lines().filter_map(move |line| {
+        // `address perms offset dev inode      path`
+        let path = line.find('/').and_then(|at| line.get(at..))?;
+        // Each part of a file has a line.
+        if std::mem::replace(&mut last, path) == path {
+            return None;
+        }
+        Some(match path.strip_suffix(" (deleted)") {
+            Some(path) => (Path::new(path), true),
+            None => (Path::new(path), false)
+        })
+    })
+}
+
+/// What an update did not take out of use itself: `zoi`, which is about to
+/// end, and what gave it its rights.
+const ON_THEIR_WAY_OUT: &[&str] = &["zoi", "sudo", "doas"];
+
+/// The programs that still use the old version of a replaced file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StillRunning(BTreeSet<RunsAs>);
+
+impl StillRunning {
+    /// Those that use a file `is_old` says is one: it gets its path, and
+    /// whether that file is gone from the disk. Root sees all programs,
+    /// others only their own.
+    #[must_use]
+    pub fn using(is_old: impl Fn(&Path, bool) -> bool) -> Self {
+        Self::under(Path::new("/proc"), is_old)
+    }
+
+    /// [`Self::using`], with the processes under `proc`.
+    fn under(proc: &Path, is_old: impl Fn(&Path, bool) -> bool) -> Self {
+        let mut found = BTreeSet::new();
+        let own = std::process::id();
+        for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == own {
+                continue;
+            }
+            // The program itself is in there too. Another user's process, or
+            // one that ended just now, cannot be read.
+            let dir = entry.path();
+            let Ok(maps) = fs::read(dir.join("maps")) else {
+                continue;
+            };
+            let maps = String::from_utf8_lossy(&maps);
+            if !mapped_files(&maps).any(|(file, gone)| is_old(file, gone)) {
+                continue;
+            }
+            let program = fs::read_to_string(dir.join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if ON_THEIR_WAY_OUT.contains(&program.as_str()) {
+                continue;
+            }
+            let cgroups =
+                fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
+            let cgroup = cgroups
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .unwrap_or_default();
+            found.extend(runs_as(cgroup, &program));
+        }
+        Self(found)
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the system's service `unit` is among them.
+    #[must_use]
+    pub fn has_service(&self, unit: &str) -> bool {
+        self.0.contains(&RunsAs::Service(unit.to_string()))
+    }
+
+    /// What to do about them, a line each. `ends_session` tells of a service
+    /// (and whether it is the user's own) that starting it again ends the
+    /// user's session, and `me` is the user asking.
+    #[must_use]
+    pub fn hints(
+        &self,
+        me: u32,
+        ends_session: impl Fn(&str, bool) -> bool
+    ) -> Vec<String> {
+        let mut services = Vec::new();
+        let mut own_services = Vec::new();
+        let mut others: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+        let mut programs = Vec::new();
+        let mut session = Vec::new();
+        let mut system = Vec::new();
+        for run in &self.0 {
+            match run {
+                RunsAs::Service(unit) if ends_session(unit, false) => {
+                    session.push(short(unit));
+                }
+                RunsAs::Service(unit) => services.push(short(unit)),
+                // The user's own service manager and message bus.
+                RunsAs::UserService(_, unit)
+                    if HELD_SERVICES.contains(&unit.as_str())
+                        || ends_session(unit, true) =>
+                {
+                    session.push(short(unit));
+                }
+                RunsAs::UserService(uid, unit) if *uid == me => {
+                    own_services.push(short(unit));
+                }
+                RunsAs::UserService(uid, unit) => {
+                    others.entry(*uid).or_default().push(short(unit));
+                }
+                RunsAs::Program(name) => programs.push(name.as_str()),
+                RunsAs::System(name) => system.push(name.as_str())
+            }
+        }
+        session.dedup();
+        let mut hints = Vec::new();
+        if !services.is_empty() {
+            hints.push(format!(
+                "services: zoi service restart {}",
+                services.join(" ")
+            ));
+        }
+        if !own_services.is_empty() {
+            hints.push(format!(
+                "your services: zoi service restart --user {}",
+                own_services.join(" ")
+            ));
+        }
+        for (uid, units) in others {
+            hints.push(format!(
+                "services of {}: {} (until they log in again)",
+                zoi_core::accounts::user_name(uid),
+                units.join(", ")
+            ));
+        }
+        if !programs.is_empty() {
+            hints.push(format!(
+                "programs: close and start again: {}",
+                programs.join(", ")
+            ));
+        }
+        if !session.is_empty() {
+            hints.push(format!("log out and in for: {}", session.join(", ")));
+        }
+        if !system.is_empty() {
+            hints.push(format!("reboot for: {}", system.join(", ")));
+        }
+        hints
+    }
+}
+
+/// The name of a service as people write it.
+fn short(unit: &str) -> &str {
+    unit.strip_suffix(".service").unwrap_or(unit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_group_says_who_runs_a_program() {
+        let service = |unit: &str| Some(RunsAs::Service(unit.to_string()));
+        let program = Some(RunsAs::Program("app".to_string()));
+        let user = "/user.slice/user-1000.slice";
+        for (cgroup, expected) in [
+            ("/system.slice/sshd.service", service("sshd.service")),
+            (
+                "/system.slice/system-getty.slice/getty@tty1.service",
+                service("getty@tty1.service")
+            ),
+            (
+                "/system.slice/dbus-broker.service",
+                Some(RunsAs::System("app".to_string()))
+            ),
+            ("/init.scope", Some(RunsAs::System("app".to_string()))),
+            (&format!("{user}/session-2.scope"), program.clone()),
+            (
+                &format!("{user}/user@1000.service/app.slice/a.service"),
+                Some(RunsAs::UserService(1000, "a.service".to_string()))
+            ),
+            (
+                &format!("{user}/user@1000.service/app.slice/app-b-1.scope"),
+                program.clone()
+            ),
+            ("/machine.slice/libpod-1.scope", None),
+            ("/system.slice/docker-abc.scope", None),
+            ("", program.clone())
+        ] {
+            assert_eq!(runs_as(cgroup, "app"), expected, "{cgroup}");
+        }
+    }
+
+    #[test]
+    fn programs_with_replaced_files_are_found() {
+        let proc = tempfile::tempdir().expect("tempdir");
+        let process = |pid: &str, comm: &str, cgroup: &str, maps: &str| {
+            let dir = proc.path().join(pid);
+            fs::create_dir(&dir).expect("mkdir");
+            fs::write(dir.join("comm"), format!("{comm}\n")).expect("write");
+            fs::write(dir.join("cgroup"), format!("0::{cgroup}\n"))
+                .expect("write");
+            fs::write(dir.join("maps"), maps).expect("write");
+        };
+        let line = |path: &str| {
+            format!("7f00-7f01 r-xp 00000000 fe:00 42      {path}\n")
+        };
+        let old = line("/usr/lib/libssl.so.3 (deleted)");
+        process("10", "sshd", "/system.slice/sshd.service", &old);
+        process("11", "sshd", "/system.slice/sshd.service", &old);
+        // It has the new one already.
+        process(
+            "12",
+            "cupsd",
+            "/system.slice/cups.service",
+            &line("/usr/lib/libssl.so.3")
+        );
+        // Not a file of the update.
+        process(
+            "13",
+            "app",
+            "/user.slice/user-1000.slice/session-2.scope",
+            &line("/memfd:x (deleted)")
+        );
+        process(
+            "14",
+            "firefox",
+            "/user.slice/user-1000.slice/session-2.scope",
+            &old
+        );
+        let user = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        process("15", "mpd", &format!("{user}/mpd.service"), &old);
+        process("16", "sddm", "/system.slice/sddm.service", &old);
+
+        process("17", "zoi", "/user.slice/session-2.scope", &old);
+        let still = StillRunning::under(proc.path(), |file, gone| {
+            gone && file == Path::new("/usr/lib/libssl.so.3")
+        });
+        assert!(still.has_service("sshd.service"));
+        assert!(!still.has_service("cups.service"));
+        let login = |unit: &str, _: bool| unit == "sddm.service";
+        assert_eq!(
+            still.hints(1000, login),
+            [
+                "services: zoi service restart sshd",
+                "your services: zoi service restart --user mpd",
+                "programs: close and start again: firefox",
+                "log out and in for: sddm"
+            ]
+        );
+        assert!(StillRunning::under(proc.path(), |_, _| false).is_empty());
+    }
 
     /// `names` as owned strings.
     fn strings(names: &[&str]) -> Vec<String> {

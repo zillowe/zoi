@@ -840,7 +840,8 @@ fn a_service_can_be_left_running() {
         // A sub-package of the same name adds no second line.
         let installed = [package.clone(), package.clone()];
         let upgraded = [upgraded.to_string()];
-        service::restart_notes(&installed, &upgraded, types::Scope::System)
+        let scope = types::Scope::System;
+        service::restart_notes(&installed, &upgraded, scope, |_| false)
     };
 
     service::upgrade(&package, &package).expect("upgrade");

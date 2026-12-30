@@ -1243,23 +1243,44 @@ fn remove_units(
     Ok(())
 }
 
+/// Whether starting the running system's (or, with `user`, the user's)
+/// service `name` anew ends the user's session.
+#[must_use]
+pub fn ends_session(name: &str, user: bool) -> bool {
+    // The login prompt of a text console.
+    name.starts_with("getty@")
+        || name.starts_with("serial-getty@")
+        || Target::detect(user).is_ok_and(|target| {
+            target.manager == Manager::Systemd
+                && systemd::ends_session(
+                    &target,
+                    &Unit {
+                        name: name.to_string(),
+                        generated: false
+                    }
+                )
+        })
+}
+
 /// What to tell after an upgrade of the packages named in `upgraded`: one
 /// line for each whose running service was not restarted (`restart =
-/// false`) and so still is the old version.
+/// false`) and so still is the old version. Nothing about those whose units
+/// are all `told` of already.
 #[must_use]
 pub fn restart_notes(
     installed: &[InstallManifest],
     upgraded: &[String],
-    scope: Scope
+    scope: Scope,
+    told: impl Fn(&str) -> bool
 ) -> Vec<String> {
-    let mut told: Vec<&str> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
     let mut notes = Vec::new();
     for manifest in installed {
         let name = manifest.name.as_str();
         if manifest.scope != scope
             || restarts(manifest)
             || !upgraded.contains(&manifest.name)
-            || told.contains(&name)
+            || seen.contains(&name)
         {
             continue;
         }
@@ -1267,10 +1288,10 @@ pub fn restart_notes(
             continue;
         };
         let running = running(&target, &units);
-        if running.is_empty() {
+        if running.iter().all(|unit| told(&unit.name)) {
             continue;
         }
-        told.push(name);
+        seen.push(name);
         let ends_session = target.manager == Manager::Systemd
             && running
                 .iter()

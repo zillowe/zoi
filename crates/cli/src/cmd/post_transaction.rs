@@ -26,10 +26,13 @@
 //!
 //! In system scope, an update that needs a reboot (a kernel, systemd, the C
 //! library, see [`zoi_system::reboot`]) prints a hint and writes
-//! `/run/reboot-required`.
+//! `/run/reboot-required`. In every scope, programs that still use a replaced
+//! file are named, with what starts each again.
 
 use std::collections::HashSet;
 use std::io::Write as _;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use colored::Colorize;
@@ -37,6 +40,9 @@ use serde::{Deserialize, Serialize};
 use zoi_core::progress::{self, Phase};
 use zoi_core::types::{self, Scope};
 use zoi_hooks::global::{self as global_hooks, HookTargets, HookWhen};
+#[cfg(target_os = "linux")]
+use zoi_system::reboot::REBOOT_PACKAGES;
+use zoi_system::reboot::StillRunning;
 use zoi_transaction as transaction;
 
 /// What a transaction changed, handed to `zoi helper post-transaction`.
@@ -779,24 +785,125 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
     problems
 }
 
-/// Says which upgraded packages still run their old version, as their
-/// services are not restarted by an upgrade
-/// ([`zoi_core::types::Service::restart`]).
+/// Says which programs still run the old version of what the transaction
+/// replaced, and what to do about each: Linux tells which files a program
+/// uses, and elsewhere the services that an upgrade does not restart
+/// ([`zoi_core::types::Service::restart`]) are known.
 fn announce_kept_services(targets: &[HookTargets], scope: Scope) {
-    let upgraded: Vec<String> = targets
-        .iter()
-        .filter(|t| t.operation == "upgrade")
-        .flat_map(|t| t.packages.iter().cloned())
-        .collect();
-    if upgraded.is_empty() {
+    // The programs of a system being built are not running.
+    if zoi_core::sysroot::get_sysroot().is_some()
+        || targets.iter().all(|t| t.operation == "install")
+    {
         return;
     }
     let Ok(installed) = crate::pkg::local::get_installed_packages() else {
         return;
     };
-    for note in zoi_core::service::restart_notes(&installed, &upgraded, scope) {
+    let still = still_running(targets, &installed, scope);
+    let hints = still.hints(asking_user(), zoi_core::service::ends_session);
+    if !hints.is_empty() {
+        println!(
+            "{} Still running with files from before the update:",
+            "::".bold().yellow()
+        );
+        for hint in hints {
+            println!("   {hint}");
+        }
+    }
+    let upgraded: Vec<String> = targets
+        .iter()
+        .filter(|t| t.operation == "upgrade")
+        .flat_map(|t| t.packages.iter().cloned())
+        .collect();
+    for note in
+        zoi_core::service::restart_notes(&installed, &upgraded, scope, |unit| {
+            still.has_service(unit)
+        })
+    {
         println!("{note}");
     }
+}
+
+/// The number of the user who ran Zoi, through sudo or not.
+fn asking_user() -> u32 {
+    #[cfg(unix)]
+    return crate::pkg::helper::invoking_uid()
+        .unwrap_or_else(|| nix::unistd::geteuid().as_raw());
+    #[cfg(not(unix))]
+    0
+}
+
+/// The programs that use a file `targets` replaced or removed. Not those of
+/// the packages that need a reboot, which is told already: every program uses
+/// the C library.
+#[cfg(target_os = "linux")]
+fn still_running(
+    targets: &[HookTargets],
+    installed: &[types::InstallManifest],
+    scope: Scope
+) -> StillRunning {
+    let needs_reboot = |name: &str| REBOOT_PACKAGES.contains(&name);
+    let changed: Vec<&HookTargets> = targets
+        .iter()
+        .filter(|t| t.operation != "install")
+        .collect();
+    let mut files: HashSet<&str> = changed
+        .iter()
+        .flat_map(|t| t.files.iter().map(String::as_str))
+        .collect();
+    // Every version of a package has a directory of its own in the store.
+    let mut stores: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for manifest in installed.iter().filter(|m| m.scope == scope) {
+        if needs_reboot(&manifest.name) {
+            for file in &manifest.installed_files {
+                files.remove(file.as_str());
+            }
+        } else if changed.iter().any(|t| t.packages.contains(&manifest.name))
+            && let Ok(version_dir) = crate::pkg::local::get_package_version_dir(
+                manifest.scope,
+                &manifest.registry_handle,
+                &manifest.repo,
+                &manifest.name,
+                &manifest.store_version()
+            )
+            && let Some(package_dir) = version_dir.parent()
+        {
+            stores.push((package_dir.to_path_buf(), version_dir));
+        }
+    }
+    let files: HashSet<PathBuf> = files
+        .into_iter()
+        .filter(|file| !file.starts_with("${pkgstore}"))
+        .map(|file| {
+            PathBuf::from(zoi_core::utils::expand_staging_root_placeholders(
+                file
+            ))
+        })
+        .collect();
+    if files.is_empty() && stores.is_empty() {
+        return StillRunning::default();
+    }
+    StillRunning::using(|file, gone| {
+        if gone && files.contains(file) {
+            return true;
+        }
+        let mut stores = stores
+            .iter()
+            .filter(|(package, _)| file.starts_with(package))
+            .peekable();
+        stores.peek().is_some()
+            && (gone || stores.all(|(_, now)| !file.starts_with(now)))
+    })
+}
+
+/// The programs that use a file `targets` replaced: only Linux tells.
+#[cfg(not(target_os = "linux"))]
+fn still_running(
+    _targets: &[HookTargets],
+    _installed: &[types::InstallManifest],
+    _scope: Scope
+) -> StillRunning {
+    StillRunning::default()
 }
 
 /// On the running system, as root: loads the live patch for the running

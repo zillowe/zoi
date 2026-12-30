@@ -16,7 +16,7 @@ use crate::pkg::{local, types};
 
 /// The user who started this process through sudo or doas.
 #[cfg(unix)]
-fn invoking_uid() -> Option<u32> {
+pub(crate) fn invoking_uid() -> Option<u32> {
     if let Ok(uid) = std::env::var("SUDO_UID") {
         return uid.parse().ok();
     }

@@ -722,7 +722,9 @@ suggests `systemctl soft-reboot`, which restarts userspace without the
 firmware and kernel. As root on the running system it also writes
 `/run/reboot-required` and the packages to `/run/reboot-required.pkgs`, as
 Debian does, for scripts and monitoring. `zoid` tells PackageKit frontends the
-same with `RequireRestart`, so a desktop offers the restart.
+same with `RequireRestart`, so a desktop offers the restart. For other packages
+Zoi names the [programs that still run](/docs/zds/zoi/features#zoi-install-sources) with
+files from before the update, and what starts each again.
 
 **New versions of the distribution.** A ZoiOS distribution rolls: its packages
 follow the registry, and its version (`VERSION_ID` in os-release, which one of
