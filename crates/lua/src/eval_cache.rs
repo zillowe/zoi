@@ -8,7 +8,8 @@
 //! those and reused while each of them is still the same. An evaluation that
 //! made a volatile call (a fetch, a file check, `print`) is never kept.
 //!
-//! One file per recipe path, platform and version, under
+//! One file per recipe path, platform and version (and scope, for a recipe
+//! that names it), under
 //! `<cache>/recipe-evals/`, written by atomic rename: concurrent runs (a
 //! sync's parallel indexing) never see half an entry, and the last writer
 //! wins. Nothing is kept while a sysroot is active, so a system image
@@ -26,7 +27,7 @@ use crate::trace::{EvalTrace, HostContext, host_value, same_modules};
 
 /// Changed when the entry layout or the meaning of an evaluation changes
 /// in a way the binary's identity would not reveal.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// One kept evaluation.
 #[derive(Serialize, Deserialize)]
@@ -88,16 +89,23 @@ fn cache_dir() -> Option<PathBuf> {
         .map(|root| root.join("recipe-evals"))
 }
 
-/// The file holding the entry for `path` evaluated for `platform` and
-/// `version`.
+/// The file holding the entry for `path` (whose text is `code`) evaluated for
+/// `platform`, `version` and `scope`.
+///
+/// A recipe that names the scope has an entry for each, or two scopes would
+/// replace each other's every time. That only decides where an entry is, not
+/// whether it holds: a scope that was read is among its inputs.
 fn entry_file(
     dir: &Path,
     path: &str,
     platform: &str,
-    version: Option<&str>
+    version: Option<&str>,
+    scope: Option<types::Scope>,
+    code: &str
 ) -> PathBuf {
+    let scope = scope.filter(|_| code.contains("scope"));
     let key = format!(
-        "{FORMAT}\0{path}\0{platform}\0{}",
+        "{FORMAT}\0{path}\0{platform}\0{}\0{scope:?}",
         version.map_or_else(|| "\u{1}".to_string(), |v| format!("={v}"))
     );
     let digest = zoi_core::hash::calculate_string_hash(
@@ -142,7 +150,9 @@ fn lookup_in(
     code: &str
 ) -> Option<types::Package> {
     let binary = binary_identity()?;
-    let bytes = std::fs::read(entry_file(dir, path, platform, version)).ok()?;
+    let bytes =
+        std::fs::read(entry_file(dir, path, platform, version, scope, code))
+            .ok()?;
     let entry: Entry = serde_json::from_slice(&bytes).ok()?;
     let same = entry.format == FORMAT
         && entry.binary == binary
@@ -164,13 +174,14 @@ fn lookup_in(
 }
 
 /// Keeps the evaluation of the recipe at `path` (text `code`) for
-/// `platform` and `version`, which read what `trace` records and gave
+/// `platform`, `version` and `scope`, which read what `trace` records and gave
 /// `package`. Nothing is kept for an evaluation that made a volatile call;
 /// failing to write only means the next run evaluates again.
 pub(crate) fn store(
     path: &str,
     platform: &str,
     version: Option<&str>,
+    scope: Option<types::Scope>,
     code: &str,
     trace: &EvalTrace,
     package: &types::Package
@@ -178,7 +189,7 @@ pub(crate) fn store(
     if let Some(dir) = cache_dir()
         && keepable(path)
     {
-        store_in(&dir, path, platform, version, code, trace, package);
+        store_in(&dir, path, platform, version, scope, code, trace, package);
     }
 }
 
@@ -188,6 +199,7 @@ fn store_in(
     path: &str,
     platform: &str,
     version: Option<&str>,
+    scope: Option<types::Scope>,
     code: &str,
     trace: &EvalTrace,
     package: &types::Package
@@ -221,7 +233,7 @@ fn store_in(
     if std::io::Write::write_all(&mut file, &json).is_ok() {
         let _ = zoi_core::atomic::persist(
             file.into_temp_path(),
-            &entry_file(dir, path, platform, version)
+            &entry_file(dir, path, platform, version, scope, code)
         );
     }
 }
@@ -257,6 +269,7 @@ mod tests {
             &recipe,
             "linux-amd64",
             None,
+            user,
             code,
             &trace,
             &package("x")
@@ -285,6 +298,39 @@ mod tests {
         );
     }
 
+    /// A recipe that reads the scope is resolved without one and with one in
+    /// the same run.
+    #[test]
+    fn each_scope_a_recipe_reads_has_an_evaluation() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let cache = dir.path().join("evals");
+        let recipe = dir.path().join("x.pkg.lua").display().to_string();
+        let code = "metadata({ name = 'x-' .. tostring(ZOI.scope) })";
+        let user = Some(zoi_core::types::Scope::User);
+        for (scope, value) in [(None, None), (user, Some("user"))] {
+            let mut trace = EvalTrace::default();
+            trace
+                .inputs
+                .insert("ZOI.scope".to_string(), value.map(str::to_string));
+            let name = value.unwrap_or("none");
+            store_in(
+                &cache,
+                &recipe,
+                "linux-amd64",
+                None,
+                scope,
+                code,
+                &trace,
+                &package(name)
+            );
+        }
+        for (scope, name) in [(None, "none"), (user, "user")] {
+            let hit =
+                lookup_in(&cache, &recipe, "linux-amd64", None, scope, code);
+            assert_eq!(hit.map(|p| p.name).as_deref(), Some(name));
+        }
+    }
+
     #[test]
     fn a_kept_evaluation_ends_with_the_modules_it_loaded() {
         let dir = tempfile::tempdir().expect("temporary directory");
@@ -310,6 +356,7 @@ mod tests {
             &cache,
             &path,
             "linux-amd64",
+            None,
             None,
             code,
             &trace,
@@ -341,6 +388,7 @@ mod tests {
             &cache,
             &recipe,
             "linux-amd64",
+            None,
             None,
             code,
             &trace,

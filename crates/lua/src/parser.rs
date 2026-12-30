@@ -213,6 +213,7 @@ pub fn parse_lua_package_for_platform(
         file_path,
         platform,
         version_override,
+        scope,
         &lua_code,
         &trace,
         &package
@@ -295,6 +296,7 @@ pub fn parse_lua_package_traced(
         file_path,
         platform,
         version_override,
+        scope,
         &lua_code,
         &trace,
         &package

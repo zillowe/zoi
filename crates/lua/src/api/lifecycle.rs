@@ -166,7 +166,12 @@ pub fn resolve_lua_util(package_file: &Path, name: &str) -> Option<PathBuf> {
     std::iter::once(package_dir.as_path())
         .chain(registry_root)
         .find_map(|dir| {
-            let utils_dir = fs::canonicalize(dir.join(LUA_UTILS_DIR)).ok()?;
+            let utils_dir = dir.join(LUA_UTILS_DIR);
+            // Few recipes have modules of their own.
+            if !utils_dir.is_dir() {
+                return None;
+            }
+            let utils_dir = fs::canonicalize(utils_dir).ok()?;
             let file =
                 fs::canonicalize(utils_dir.join(format!("{name}.lua"))).ok()?;
             (file.starts_with(&utils_dir) && file.is_file()).then_some(file)

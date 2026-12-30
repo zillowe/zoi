@@ -79,9 +79,14 @@ pub fn lua_util_digest(
     package_file: &std::path::Path,
     name: &str
 ) -> Option<String> {
+    /// The digests of the modules, by path: most recipes load the same few.
+    static DIGESTS: utils::FileCache<String> = utils::FileCache::new();
     let path = crate::api::lifecycle::resolve_lua_util(package_file, name)?;
-    let code = std::fs::read(path).ok()?;
-    Some(zoi_core::hash::bytes_digest(&code))
+    DIGESTS
+        .get_or_load(&path, || {
+            std::fs::read(&path).map(|code| zoi_core::hash::bytes_digest(&code))
+        })
+        .ok()
 }
 
 /// The trace of the evaluation running in a Lua state, shared with the
