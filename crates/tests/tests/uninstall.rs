@@ -584,6 +584,29 @@ fn a_shared_file_goes_with_the_last_package_that_has_it() {
     local::write_manifest(&manifest).expect("manifest");
     remove(&["a", "c"]);
     assert!(!share.join("common").exists(), "nothing has it any more");
+
+    // The link goes with its package: "d" has nothing in the directory then.
+    fs::write(share.join("common"), "again").expect("write");
+    for (name, files) in [
+        ("a", vec!["share/common"]),
+        ("b", vec!["share/common", "link"]),
+        ("c", vec!["share/common"]),
+        ("d", vec!["link/common"])
+    ] {
+        let mut manifest = sample_manifest(name, "core");
+        manifest.installed_files = files
+            .iter()
+            .map(|file| format!("${{usrroot}}/{file}"))
+            .collect::<Vec<_>>()
+            .into();
+        local::write_manifest(&manifest).expect("manifest");
+        let source = root.join(format!("{name}.pkg.lua"));
+        write_package_source(&source, name, "core", "1.0.0", None);
+        local::persist_package_source(&manifest, &source).expect("source");
+    }
+    remove(&["a", "b", "c"]);
+    assert!(!root.join("link").exists());
+    assert!(!share.join("common").exists(), "nothing leads to it");
 }
 
 /// Stages `name` 1.0.0 in the user store, installed for `reason`, needing

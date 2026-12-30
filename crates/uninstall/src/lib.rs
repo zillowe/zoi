@@ -15,7 +15,6 @@ pub mod plan;
 /// Packages the system cannot do without.
 pub mod protected;
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1532,6 +1531,7 @@ fn run_lua_uninstall(
         uninstall_fn
             .call::<()>(())
             .map_err(|e| anyhow!(e.to_string()))?;
+        forget_places();
     }
 
     if let Ok(uninstall_ops) =
@@ -2448,7 +2448,20 @@ struct OutsideFiles {
     /// `installed` and its own in that; sorted.
     by_name: Vec<(u64, usize, usize)>,
     /// For each of `installed`, whether it was removed since.
-    is_gone: Vec<AtomicBool>
+    is_gone: Vec<AtomicBool>,
+    /// Where those asked for so far are.
+    places: Mutex<Places>
+}
+
+/// Where files outside the store really are. Removing files does not change
+/// that for others; what can change it is followed by [`forget_places`].
+#[derive(Default)]
+struct Places {
+    /// By name, the places of the files called so, and the positions in
+    /// [`OutsideFiles::installed`] of the packages that have one there.
+    of_name: HashMap<String, HashMap<PathBuf, Vec<usize>>>,
+    /// Where their directories are, which are few.
+    locations: core_utils::RealLocations
 }
 
 impl OutsideFiles {
@@ -2473,15 +2486,68 @@ impl OutsideFiles {
         Ok(Self {
             is_gone: installed.iter().map(|_| AtomicBool::new(false)).collect(),
             installed,
-            by_name
+            by_name,
+            places: Mutex::default()
         })
     }
 
-    /// The files called `name`, each with its package.
+    /// Whether a package other than `manifest` that is still installed has
+    /// the file at `path`, whatever links lead to its directory.
+    fn has_other(
+        &self,
+        path: &std::path::Path,
+        manifest: &types::InstallManifest
+    ) -> bool {
+        let text = path.to_string_lossy();
+        let Some(name) = file_name(&text) else {
+            return false;
+        };
+        let mut places = self.lock_places();
+        let Places { of_name, locations } = &mut *places;
+        let found = of_name.entry(name.to_string()).or_insert_with(|| {
+            let mut found: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+            for (package, scope, file) in self.named(name) {
+                let Ok(file) = core_utils::expand_placeholders(
+                    file,
+                    std::path::Path::new(""),
+                    scope
+                ) else {
+                    continue;
+                };
+                let place = locations.of(std::path::Path::new(&file));
+                found.entry(place).or_default().push(package);
+            }
+            found
+        });
+        found.get(&locations.of(path)).is_some_and(|packages| {
+            packages.iter().any(|package| {
+                let is_there = self
+                    .is_gone
+                    .get(*package)
+                    .is_some_and(|gone| !gone.load(Ordering::Relaxed));
+                is_there
+                    && self.installed.get(*package).is_some_and(|other| {
+                        !plan::same_package(other, manifest)
+                    })
+            })
+        })
+    }
+
+    /// Locks [`Self::places`]. What a panic left behind is not used.
+    fn lock_places(&self) -> MutexGuard<'_, Places> {
+        self.places.lock().unwrap_or_else(|poisoned| {
+            let mut places = poisoned.into_inner();
+            *places = Places::default();
+            places
+        })
+    }
+
+    /// The files called `name`: the position of the package of each in
+    /// [`Self::installed`], its scope, and the recorded path.
     fn named<'a>(
         &'a self,
         name: &'a str
-    ) -> impl Iterator<Item = (&'a types::InstallManifest, &'a str)> {
+    ) -> impl Iterator<Item = (usize, types::Scope, &'a str)> {
         let hash = hash_of(name);
         let start = self.by_name.partition_point(|(other, ..)| *other < hash);
         self.by_name
@@ -2489,14 +2555,11 @@ impl OutsideFiles {
             .skip(start)
             .take_while(move |(other, ..)| *other == hash)
             .filter_map(|(_, package, file)| {
-                if self.is_gone.get(*package)?.load(Ordering::Relaxed) {
-                    return None;
-                }
                 let manifest = self.installed.get(*package)?;
                 let path = manifest.installed_files.get(*file)?.as_str();
-                Some((&**manifest, path))
+                Some((*package, manifest.scope, path))
             })
-            .filter(move |(_, path)| {
+            .filter(move |(.., path)| {
                 file_name(path).is_some_and(|other| other == name)
             })
     }
@@ -2559,6 +2622,14 @@ fn outside_files(scope: types::Scope) -> anyhow::Result<Arc<OutsideFiles>> {
     Ok(files)
 }
 
+/// Has the places of files looked for again: a link to a directory went, or
+/// code of a package ran, which may have moved some.
+fn forget_places() {
+    for files in lock_outside().iter().flat_map(HashMap::values) {
+        *files.lock_places() = Places::default();
+    }
+}
+
 /// Notes that the package of `manifest` is not installed any more. With
 /// `is_replaced`, another version of it is there now, so all is read again.
 fn note_removed(manifest: &types::InstallManifest, is_replaced: bool) {
@@ -2577,17 +2648,13 @@ fn note_removed(manifest: &types::InstallManifest, is_replaced: bool) {
     }
 }
 
-/// Where the files outside the store are that other installed packages have.
-/// Their manifests say so: the database may know the package that is removed
-/// and not the others.
+/// The files outside the store that other installed packages have. Their
+/// manifests say so: the database may know the package that is removed and
+/// not the others.
 #[derive(Default)]
 struct OtherFiles<'a> {
     /// The package that is removed, and the files of all.
-    of: Option<(&'a types::InstallManifest, Arc<OutsideFiles>)>,
-    /// Where the files are that have the names asked for so far.
-    named: RefCell<HashMap<String, HashSet<PathBuf>>>,
-    /// Where the directories of the files asked for are, which are few.
-    locations: RefCell<core_utils::RealLocations>
+    of: Option<(&'a types::InstallManifest, Arc<OutsideFiles>)>
 }
 
 impl<'a> OtherFiles<'a> {
@@ -2605,44 +2672,16 @@ impl<'a> OtherFiles<'a> {
             return Ok(Self::default());
         }
         Ok(Self {
-            of: Some((manifest, outside_files(manifest.scope)?)),
-            ..Self::default()
+            of: Some((manifest, outside_files(manifest.scope)?))
         })
-    }
-
-    /// Where the file at `path` really is. Its directory is looked for once:
-    /// removing files does not move those of other packages.
-    fn location(&self, path: &std::path::Path) -> PathBuf {
-        self.locations.borrow_mut().of(path)
     }
 
     /// Whether another package has the file at `path`, whatever links lead
     /// to its directory.
     fn have(&self, path: &std::path::Path) -> bool {
-        let Some((manifest, files)) = &self.of else {
-            return false;
-        };
-        let text = path.to_string_lossy();
-        let Some(name) = file_name(&text) else {
-            return false;
-        };
-        let mut named = self.named.borrow_mut();
-        let places = named.entry(name.to_string()).or_insert_with(|| {
-            files
-                .named(name)
-                .filter(|(other, _)| !plan::same_package(other, manifest))
-                .filter_map(|(other, file)| {
-                    let path = core_utils::expand_placeholders(
-                        file,
-                        std::path::Path::new(""),
-                        other.scope
-                    )
-                    .ok()?;
-                    Some(self.location(std::path::Path::new(&path)))
-                })
-                .collect()
-        });
-        !places.is_empty() && places.contains(&self.location(path))
+        self.of
+            .as_ref()
+            .is_some_and(|(manifest, files)| files.has_other(path, manifest))
     }
 }
 
@@ -2691,6 +2730,9 @@ fn remove_active_version(
             hooks::run_hooks(hooks, hooks::HookType::PreRemove, scope)
     {
         return Err(anyhow::anyhow!("Pre-remove hook failed: {e}"));
+    }
+    if run_hooks.is_some() {
+        forget_places();
     }
 
     if let Some(pkg_lua_path) = &loaded.lua_path
@@ -2807,7 +2849,11 @@ fn remove_active_version(
         }
 
         if meta.file_type().is_symlink() {
+            let leads_on = file_path.is_dir();
             let _ = core_utils::remove_link(&file_path);
+            if leads_on {
+                forget_places();
+            }
         } else if meta.is_dir() {
             // Only remove if empty to be safe
             if fs::read_dir(&file_path).is_ok_and(|mut e| e.next().is_none()) {
@@ -2854,6 +2900,9 @@ fn remove_active_version(
         && !quiet
     {
         eprintln!("{} post-remove hook failed: {}", "Warning:".yellow(), e);
+    }
+    if run_hooks.is_some() {
+        forget_places();
     }
     Ok(())
 }
