@@ -435,6 +435,81 @@ fn kept_manifests_follow_their_files() {
     assert_eq!(listed(), ["2.0.0"]);
 }
 
+/// What is kept of the store's directories follows them too, whoever changes
+/// them.
+#[test]
+fn kept_listings_follow_the_store() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    let scope = types::Scope::User;
+    let store = local::get_store_base_dir(scope).expect("store");
+    // Long enough ago that what was read of a directory is used again.
+    let settle = || {
+        let past =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for dir in walkdir::WalkDir::new(&store).into_iter().flatten() {
+            if dir.file_type().is_dir() {
+                fs::File::open(dir.path())
+                    .and_then(|dir| dir.set_modified(past))
+                    .expect("set time");
+            }
+        }
+    };
+    // Listed twice: read, and from memory.
+    let check = |expected: &[(&str, &str)]| {
+        for _ in 0..2 {
+            let listed: Vec<(String, String)> =
+                local::installed_in_scope(scope)
+                    .expect("list")
+                    .iter()
+                    .map(|m| (m.name.clone(), m.version.clone()))
+                    .collect();
+            assert_eq!(listed.len(), expected.len(), "{listed:?}");
+            for (name, version) in expected {
+                let found = local::is_package_installed(
+                    name,
+                    Some("core"),
+                    None,
+                    scope
+                )
+                .expect("lookup")
+                .map(|m| m.version);
+                assert_eq!(found.as_deref(), Some(*version));
+                assert!(
+                    listed.iter().any(|(n, v)| n == name && v == version),
+                    "{listed:?}"
+                );
+            }
+        }
+        settle();
+    };
+
+    let _kept = local::keep_manifests();
+    local::write_manifest(&sample_manifest("alpha", "1.0.0")).expect("write");
+    settle();
+    check(&[("alpha", "1.0.0")]);
+    check(&[("alpha", "1.0.0")]);
+    // Another build, and `latest` leads to it.
+    local::write_manifest(&sample_manifest("alpha", "2.0.0")).expect("write");
+    check(&[("alpha", "2.0.0")]);
+    // Another package, then one less.
+    local::write_manifest(&sample_manifest("beta", "1.0.0")).expect("write");
+    check(&[("alpha", "2.0.0"), ("beta", "1.0.0")]);
+    let dir = local::get_package_dir(scope, "local", "core", "alpha")
+        .expect("package dir");
+    fs::remove_dir_all(dir).expect("remove");
+    check(&[("beta", "1.0.0")]);
+    // A sub-package beside the package.
+    let mut sub = sample_manifest("beta", "1.0.0");
+    sub.sub_package = Some("libs".to_string());
+    local::write_manifest(&sub).expect("write");
+    check(&[("beta", "1.0.0"), ("beta", "1.0.0")]);
+    let found = local::installed_of_package(scope, "local", "core", "beta")
+        .expect("its manifests");
+    assert_eq!(found.len(), 2);
+}
+
 /// A new install reason for a sub-package that stayed at an older version
 /// does not make that version the active one.
 #[test]

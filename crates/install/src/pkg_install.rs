@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
@@ -2515,9 +2516,8 @@ pub(crate) fn replaced_manifests(
     if metadata.replaces_for(sub).is_empty() {
         return Vec::new();
     }
-    let installed =
-        local::get_installed_manifests_in_scope(scope).unwrap_or_default();
-    replaced_among(metadata, sub, &installed.iter())
+    let installed = local::installed_in_scope(scope).unwrap_or_default();
+    replaced_among(metadata, sub, &installed.iter().map(|m| &**m))
         .into_iter()
         .cloned()
         .collect()
@@ -2605,8 +2605,7 @@ pub(crate) fn predecessors(
 ) -> Vec<types::InstallManifest> {
     let replaces = zoi_resolver::moved::replaces_entries(metadata);
     let version = metadata.version.as_deref().unwrap_or_default();
-    let mut found =
-        local::get_installed_manifests_in_scope(scope).unwrap_or_default();
+    let mut found = local::installed_in_scope(scope).unwrap_or_default();
     let id = |m: &types::InstallManifest| {
         (m.registry_handle.clone(), m.repo.clone(), m.name.clone())
     };
@@ -2631,7 +2630,7 @@ pub(crate) fn predecessors(
                     )
                 })
         })
-        .map(id)
+        .map(|m| id(m))
         .collect();
     found.retain(|m| {
         replaces.iter().any(|entry| {
@@ -2646,7 +2645,7 @@ pub(crate) fn predecessors(
             )
         }) || successors.contains(&id(m))
     });
-    found
+    found.into_iter().map(Arc::unwrap_or_clone).collect()
 }
 
 /// A configuration file as the packages before this one had it.

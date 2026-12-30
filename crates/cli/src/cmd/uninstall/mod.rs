@@ -394,6 +394,8 @@ pub(crate) fn remove_all(
     plugin_manager: Option<&crate::pkg::plugin::PluginManager>,
     command: &str
 ) -> Result<()> {
+    // Each package looks at what is installed, several times.
+    let _kept_manifests = pkg::local::keep_manifests();
     // A snapshot of `/` before system packages go, when the `snapshots`
     // setting asks for one (held until the removal ends).
     let _snapshot = manifests_to_uninstall

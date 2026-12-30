@@ -3132,6 +3132,8 @@ impl<'a> Orchestrator<'a> {
             .transpose()?;
         // Ctrl+C from here on undoes what was installed.
         let _interrupts = crate::interrupt::start();
+        // Each package looks at what is installed, several times.
+        let _kept_manifests = local::keep_manifests();
         let transaction = Mutex::new(transaction::begin()?);
         let transaction_id = transaction
             .lock()

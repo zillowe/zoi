@@ -26,10 +26,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use zoi_core::types::{
-    DEBUG_SUB_PACKAGE, InstallManifest, InstallReason, Package
+    DEBUG_SUB_PACKAGE, InstallManifest, InstallReason, Package, Scope
 };
 use zoi_db as db;
 use zoi_resolver::local;
@@ -382,13 +382,33 @@ pub fn forget() {
 /// piece, which an undo puts back.
 #[must_use]
 pub fn pieces_before(pkg: &Package, handle: &str) -> Vec<InstallManifest> {
-    let mut installed =
-        local::get_installed_manifests_in_scope(pkg.scope).unwrap_or_default();
-    installed.retain(|manifest| {
-        is_piece(manifest.sub_package.as_deref())
-            && is_package(manifest, pkg, handle)
-    });
-    installed
+    pieces_in(pkg.scope, handle, &pkg.repo, &pkg.name)
+}
+
+/// The installed pieces of the package `name` of `repo`, from the registry
+/// `handle`, in `scope`.
+fn pieces_in(
+    scope: Scope,
+    handle: &str,
+    repo: &str,
+    name: &str
+) -> Vec<InstallManifest> {
+    local::installed_of_package(scope, handle, repo, name)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|manifest| is_piece(manifest.sub_package.as_deref()))
+        .map(Arc::unwrap_or_clone)
+        .collect()
+}
+
+/// The installed pieces of the package that `whole` is all of.
+fn pieces_of(whole: &InstallManifest) -> Vec<InstallManifest> {
+    pieces_in(
+        whole.scope,
+        &whole.registry_handle,
+        &whole.repo,
+        &whole.name
+    )
 }
 
 /// What the records say of the whole package that the piece `installed`
@@ -479,11 +499,8 @@ fn recipe_of(manifest: &InstallManifest) -> Option<Package> {
 /// The recipe kept with the newest installed piece of the package `whole`.
 #[must_use]
 pub fn kept_recipe(whole: &InstallManifest) -> Option<Package> {
-    let installed = local::get_installed_manifests_in_scope(whole.scope)
-        .unwrap_or_default();
-    installed
+    pieces_of(whole)
         .iter()
-        .filter(|piece| is_piece_of_installed(piece, whole))
         .max_by(|a, b| full_version(a).cmp(&full_version(b)))
         .and_then(recipe_of)
 }
@@ -500,11 +517,8 @@ pub fn is_installed_main(manifest: &InstallManifest) -> bool {
 /// it is missing, and the next update installs it (see [`lost`]).
 #[must_use]
 pub fn is_unfinished(whole: &InstallManifest) -> bool {
-    let installed = local::get_installed_manifests_in_scope(whole.scope)
-        .unwrap_or_default();
-    installed
-        .iter()
-        .find(|piece| is_piece_of_installed(piece, whole))
+    pieces_of(whole)
+        .first()
         .and_then(recipe_of)
         .is_some_and(|pkg| {
             installed_mains(&pkg, &whole.registry_handle).is_none()
@@ -549,14 +563,11 @@ fn without_pieces(whole: &InstallManifest) -> InstallManifest {
             .map(|path| zoi_core::utils::real_location(Path::new(&path)))
             .ok()
     };
-    let kept: BTreeSet<PathBuf> =
-        local::get_installed_manifests_in_scope(whole.scope)
-            .unwrap_or_default()
-            .iter()
-            .filter(|piece| is_piece_of_installed(piece, whole))
-            .flat_map(|piece| &piece.installed_files)
-            .filter_map(place)
-            .collect();
+    let kept: BTreeSet<PathBuf> = pieces_of(whole)
+        .iter()
+        .flat_map(|piece| &piece.installed_files)
+        .filter_map(place)
+        .collect();
     let mut left = whole.clone();
     left.installed_files
         .retain(|file| place(file).is_none_or(|path| !kept.contains(&path)));
