@@ -13,6 +13,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -403,6 +404,12 @@ fn find_conflicts(
     if wanted.is_empty() {
         return Ok(conflicts);
     }
+    // A file keeps its name wherever its directory really is, so only the
+    // files that have one of these names are looked for.
+    let names: HashSet<OsString> = wanted
+        .iter()
+        .filter_map(|real| real.file_name().map(OsStr::to_os_string))
+        .collect();
 
     // Who has these files now: packages that stay as they are, and builds
     // the transaction replaces, whose files are free to take.
@@ -433,7 +440,10 @@ fn find_conflicts(
             .map(|(index, _)| index)
             .collect();
         for file in &manifest.installed_files {
-            if file.starts_with("${pkgstore}") {
+            let has_wanted_name = Path::new(file)
+                .file_name()
+                .is_some_and(|name| names.contains(name));
+            if !has_wanted_name || file.starts_with("${pkgstore}") {
                 continue;
             }
             let Ok(path) =
