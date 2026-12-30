@@ -1551,6 +1551,12 @@ pub fn get_kernel_version() -> Option<String> {
 
 /// Probes for [`get_kernel_version`].
 fn detect_kernel_version() -> Option<String> {
+    // What `uname -r` says, without starting it.
+    if cfg!(target_os = "linux")
+        && let Ok(release) = fs::read_to_string("/proc/sys/kernel/osrelease")
+    {
+        return Some(release.trim().to_string());
+    }
     if cfg!(unix) {
         let output = Command::new("uname").arg("-r").output().ok()?;
         if output.status.success() {

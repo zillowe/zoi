@@ -31,6 +31,29 @@ fn env(build_dir: &Path, staging_dir: Option<&Path>) -> Lua {
     lua
 }
 
+/// The GPU is only looked for when it is asked for, and is no surprise then.
+#[test]
+fn the_system_table_knows_the_gpu_and_the_kernel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lua = env(dir.path(), None);
+    let system: Table = lua.globals().get("SYSTEM").expect("SYSTEM");
+    assert!(
+        system
+            .raw_get::<Option<String>>("GPU")
+            .expect("raw")
+            .is_none()
+    );
+    let gpu: Option<String> = system.get("GPU").expect("GPU");
+    assert_eq!(gpu, zoi_core::utils::get_gpu_info());
+    let kernel: Option<String> = system.get("KERNEL_VER").expect("kernel");
+    assert_eq!(kernel, zoi_core::utils::get_kernel_version());
+    if cfg!(target_os = "linux") {
+        assert!(kernel.is_some_and(|kernel| !kernel.is_empty()));
+    }
+    let other: Option<String> = system.get("NO_SUCH_KEY").expect("nil");
+    assert_eq!(other, None);
+}
+
 /// The destinations of the `zcp` operations recorded so far, by source.
 fn zcp_ops(lua: &Lua) -> Vec<(String, String)> {
     let Ok(ops) = lua.globals().get::<Table>("__ZoiBuildOperations") else {

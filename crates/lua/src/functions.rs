@@ -401,12 +401,20 @@ fn set_system_table(lua: &Lua, platform: &str) -> Result<(), mlua::Error> {
     if let Some(cpu) = utils::get_cpu_info() {
         system_table.set("CPU", cpu)?;
     }
-    if let Some(gpu) = utils::get_gpu_info() {
-        system_table.set("GPU", gpu)?;
-    }
     if let Some(manager) = zoi_core::config::native_package_manager() {
         system_table.set("MANAGER", manager)?;
     }
+    // Finding out the GPU starts another program, so only when it is asked
+    // for.
+    let metatable = lua.create_table()?;
+    metatable.set(
+        "__index",
+        lua.create_function(|_, (_, key): (Table, Value)| {
+            let is_gpu = key.as_string().is_some_and(|key| *key == "GPU");
+            Ok(is_gpu.then(utils::get_gpu_info).flatten())
+        })?
+    )?;
+    system_table.set_metatable(Some(metatable))?;
     lua.globals().set("SYSTEM", system_table)?;
     Ok(())
 }
