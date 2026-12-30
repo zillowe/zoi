@@ -146,7 +146,7 @@ dirs = { version = "7.0.0", default-features = false }
 # Default features: they are the only way to pick the pure-Rust backend
 # (libbz2-rs-sys); without them there is none.
 bzip2 = { version = "0.6.1" }
-flate2 = { version = "1.1.11", default-features = false, features = [
+flate2 = { version = "1.2.0", default-features = false, features = [
     "rust_backend",
     "runtime_detection",
 ] }
@@ -193,7 +193,7 @@ regex = { version = "1.13.2", default-features = false, features = [
 ] }
 # `http2`: archives from one host share a connection (negotiated over ALPN,
 # HTTP/1.1 otherwise).
-reqwest = { version = "0.13.5", default-features = false, features = [
+reqwest = { version = "0.13.6", default-features = false, features = [
     "blocking",
     "http2",
     "json",
@@ -221,7 +221,7 @@ serde_yaml = { package = "yaml_serde", version = "0.10.7", default-features = fa
 ] }
 sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
 zbsdiff = { version = "1.7.0", default-features = false, features = ["recompress"] }
-zbus = { version = "6.9.0", default-features = false, features = [
+zbus = { version = "6.11.0", default-features = false, features = [
     "default-rt",
     "service",
 ] }
@@ -241,7 +241,7 @@ toml = { version = "1.2.3", default-features = false, features = [
 urlencoding = { version = "2.1.3", default-features = false }
 unicode-width = { version = "0.2.3", default-features = false }
 # A terminal emulator, for the tests of what Zoi draws.
-vt100 = { version = "0.16.2", default-features = false }
+vt100 = { version = "0.18.1", default-features = false }
 uuid = { version = "1.30.0", default-features = false, features = ["v7"] }
 gpt = { version = "4.1.0", default-features = false }
 walkdir = { version = "3.1.1", default-features = false }
@@ -268,7 +268,7 @@ rusqlite = { version = "0.44.0", default-features = false, features = [
 ] }
 glob = { version = "0.3.4", default-features = false }
 pubgrub = { version = "0.4.0", default-features = false }
-thiserror = { version = "2.0.24", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.27", default-features = false, features = ["std"] }
 rustc-hash = { version = "2.1.5", default-features = false, features = ["std"] }
 json5 = { version = "1.3.9", default-features = false }
 purl = { version = "0.2.0", default-features = false, features = [
@@ -302,7 +302,7 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The graphical installer's toolkit (GPUI with its component library and
 # Lucide icons), for Wayland and X11. Only zoios-installer-gui,
 # zoi-software-center and zoios-media-writer use it.
-gpui-kit = { version = "1.1.0", default-features = false, features = [
+gpui-kit = { version = "1.2.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",
@@ -334,10 +334,10 @@ raw-window-handle = { version = "0.6.2", default-features = false }
 libflatpak = { version = "0.7.0", default-features = false, features = [
     "v1_11_1",
 ] }
-wayland-client = { version = "0.31.11", default-features = false, features = [
+wayland-client = { version = "0.31.15", default-features = false, features = [
     "system",
 ] }
-wayland-protocols = { version = "0.32.9", default-features = false, features = [
+wayland-protocols = { version = "0.32.13", default-features = false, features = [
     "client",
     "staging",
 ] }
