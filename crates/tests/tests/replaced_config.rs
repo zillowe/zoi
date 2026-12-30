@@ -2547,6 +2547,196 @@ fn a_split_package_with_a_merged_one_is_renamed() {
     update_again();
 }
 
+/// The program that needs `tool:devel`, by a recipe that says so or that has
+/// the new name.
+const APP: &str = "${usrhome}/bin/app";
+/// The development files of `tool`, whose sub-package gets a new name.
+const DEVEL: &str = "${usrhome}/include/tool.h";
+/// One only the build under the old name has.
+const DEVEL_GONE: &str = "${usrhome}/include/tool-old.h";
+
+impl Fixture {
+    /// Publishes `tool` 1.0.0 with a sub-package `devel`, and `app`, which
+    /// needs that.
+    fn publish_devel(&self) {
+        let fields =
+            "sub_packages = { \"main\", \"devel\" }, main_subs = { \"main\" },";
+        let files = [
+            ("main", TOOL, "1"),
+            ("devel", DEVEL, "1"),
+            ("devel", DEVEL_GONE, "1")
+        ];
+        self.publish("tool", "1.0.0", fields, "", &files);
+        self.publish_app("devel");
+    }
+
+    /// Publishes `tool` 1.0.1, whose `devel` is `dev` now.
+    fn publish_dev(&self) {
+        let fields = "sub_packages = { \"main\", \"dev\" }, main_subs = { \
+                      \"main\" }, sub_replaces = { dev = { \
+                      \"@core/tool:devel<=1.0.0\" } },";
+        let files = [("main", TOOL, "2"), ("dev", DEVEL, "2")];
+        self.publish("tool", "1.0.1", fields, "", &files);
+    }
+
+    /// Publishes `app` 1.0.0, always the same build, which needs the
+    /// sub-package `sub` of `tool`.
+    fn publish_app(&self, sub: &str) {
+        let needs = needs(&[&format!("@core/tool:{sub}")]);
+        self.publish("app", "1.0.0", "", &needs, &[("", APP, "1")]);
+    }
+}
+
+/// A sub-package gets a new name within its package: an update installs it
+/// under that name, for the reason the old one was there, and what needs it
+/// stays as it is, whether its recipe has the new name or not. An undo brings
+/// the old one back.
+#[test]
+fn a_sub_package_is_renamed() {
+    for main in [true, false] {
+        for direct in [true, false] {
+            for (app, new_app) in [(true, "devel"), (true, "dev"), (false, "")]
+            {
+                if !direct && !app {
+                    continue;
+                }
+                let what = format!("{main} {direct} {app} {new_app}");
+                let fixture = Fixture::new();
+                fixture.publish_devel();
+                if main {
+                    install("@core/tool");
+                }
+                if direct {
+                    install("@core/tool:devel");
+                }
+                if app {
+                    install("@core/app");
+                }
+                let before = (ids(false), ids(true));
+                fixture.publish_dev();
+                if app {
+                    fixture.publish_app(new_app);
+                }
+
+                update_all();
+
+                let new = |ids: &[String]| -> Vec<String> {
+                    ids.iter().map(|id| id.replace("devel", "dev")).collect()
+                };
+                assert_eq!(ids(false), new(&before.0), "{what}");
+                assert_eq!(ids(true), new(&before.1), "{what}");
+                assert_eq!(recorded(), new(&before.0), "{what}");
+                assert_eq!(read(DEVEL).as_deref(), Some("2"), "{what}");
+                assert_eq!(read(DEVEL_GONE), None, "{what}");
+                assert_eq!(owners(DEVEL), ["tool:dev"], "{what}");
+                assert_eq!(read(TOOL).as_deref(), main.then_some("2"));
+                assert!(unused().is_empty(), "{what}: {:?}", unused());
+                update_again();
+                if app {
+                    assert_eq!(build_of("app").version, "1.0.0");
+                }
+
+                // The old name means the new one.
+                install("@core/tool:devel");
+                assert_eq!(ids(false), new(&before.0), "{what}");
+                if app {
+                    uninstall("@core/app");
+                    if !direct {
+                        cmd::autoremove::run(true, false).expect("autoremove");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The update that renamed a sub-package can be undone.
+#[test]
+fn undoing_the_new_name_of_a_sub_package_brings_the_old_one_back() {
+    let fixture = Fixture::new();
+    fixture.publish_devel();
+    install("@core/tool:devel");
+    install("@core/app");
+    fixture.publish_dev();
+    fixture.publish_app("dev");
+    update_all();
+    assert_eq!(installed(), ["app", "tool:dev"]);
+
+    cmd::transaction::undo(None, false, true).expect("undone");
+
+    assert_eq!(installed(), ["app", "tool:devel"]);
+    assert!(is_direct("tool:devel"));
+    assert_eq!(read(DEVEL).as_deref(), Some("1"));
+    assert_eq!(read(DEVEL_GONE).as_deref(), Some("1"));
+    assert_eq!(owners(DEVEL), ["tool:devel"]);
+}
+
+/// Something new needs the sub-package under its new name while it is
+/// installed under the old one, and so does a new build of the main part.
+#[test]
+fn a_dependency_brings_the_new_name_of_a_sub_package() {
+    for whole in [true, false] {
+        let fixture = Fixture::new();
+        fixture.publish_devel();
+        install("@core/app");
+        if whole {
+            install("@core/tool");
+        }
+        fixture.publish_dev();
+        fixture.publish_app("dev");
+        let own = "${usrhome}/bin/clang";
+        let needs = needs(&["@core/tool:dev"]);
+        fixture.publish("clang", "1.0.0", "", &needs, &[("", own, "1")]);
+
+        install("@core/clang");
+        assert_eq!(read(DEVEL).as_deref(), Some("2"));
+        update_all();
+
+        let mut all = vec!["app", "clang", "tool:dev"];
+        if whole {
+            all.push("tool:main");
+            assert_eq!(read(TOOL).as_deref(), Some("2"));
+        }
+        assert_eq!(installed(), all);
+        assert!(!is_direct("tool:dev"));
+        assert_eq!(read(DEVEL).as_deref(), Some("2"));
+        assert_eq!(read(DEVEL_GONE), None);
+        assert_eq!(owners(DEVEL), ["tool:dev"]);
+        assert!(unused().is_empty(), "{:?}", unused());
+        update_again();
+    }
+}
+
+/// `zoi update` renames a sub-package by the name of its package and by its old
+/// name. A pin keeps the old one.
+#[test]
+fn a_renamed_sub_package_can_be_updated_by_name() {
+    for name in ["@core/tool", "@core/tool:devel"] {
+        let fixture = Fixture::new();
+        fixture.publish_devel();
+        install("@core/tool");
+        install("@core/tool:devel");
+        fixture.publish_dev();
+        cmd::pin::run("@core/tool", "1.0.0", true).expect("pin");
+        update_all();
+        assert_eq!(installed(), ["tool:devel", "tool:main"], "{name}");
+        assert_eq!(read(DEVEL).as_deref(), Some("1"), "{name}");
+        cmd::unpin::run("@core/tool", true).expect("unpin");
+
+        let names = [name.to_string()];
+        cmd::update::run(
+            false, &names, true, false, false, false, false, false
+        )
+        .expect("update");
+
+        assert_eq!(installed(), ["tool:dev", "tool:main"], "{name}");
+        assert_eq!(build_of("tool:main").version, "1.0.1", "{name}");
+        assert!(is_direct("tool:dev"), "{name}");
+        assert_eq!(read(DEVEL).as_deref(), Some("2"), "{name}");
+        update_again();
+    }
+}
+
 /// What the user asked for stays that when its successor was installed as a
 /// dependency before.
 #[test]

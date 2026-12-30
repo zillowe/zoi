@@ -207,7 +207,11 @@ impl Installed {
                     let is_needed = if exact {
                         sub_of(package) == request.sub_package.as_ref()
                     } else if request.sub_package.is_some() {
+                        // Or the sub-package has another name now.
                         sub_of(package).is_none()
+                            || manifests
+                                .get(package)
+                                .is_some_and(|m| moved::was_named(m, &request))
                     } else {
                         manifests
                             .get(package)

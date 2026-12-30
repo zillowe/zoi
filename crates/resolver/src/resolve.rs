@@ -910,6 +910,19 @@ pub fn requested_packages(sources: &[String]) -> Vec<PackageRequest> {
         .collect()
 }
 
+/// Whether `request` is for one build that is not the one the recipe `pkg`
+/// describes: that can have sub-packages by other names.
+fn names_another_build(request: &PackageRequest, pkg: &types::Package) -> bool {
+    let version = pkg.version.as_deref().unwrap_or_default();
+    let full =
+        zoi_core::version::file_version(pkg.epoch, version, &pkg.revision);
+    request.version_spec.as_deref().is_some_and(|spec| {
+        spec.starts_with(|c: char| c.is_ascii_digit())
+            && spec != version
+            && spec != full
+    })
+}
+
 /// Searches for a package in the synced package database: one with the name
 /// asked for, else one that provides it.
 ///
@@ -938,12 +951,16 @@ fn find_package_in_db(
         repo_type: String,
         description: String,
         license: String,
-        size: Option<u64>
+        size: Option<u64>,
+        /// The name the sub-package asked for has now, if it was renamed.
+        renamed_sub: Option<String>
     }
 
-    /// Processes a `.pkg.lua` file to extract its metadata.
+    /// Processes a `.pkg.lua` file to extract its metadata. `asked` is the
+    /// registry it is in and what is asked for, if it is by its name.
     fn process_found_package(
         path: PathBuf,
+        asked: Option<(&str, &PackageRequest)>,
         repo_name: &str,
         is_default_registry: bool,
         registry_db_path: &Path,
@@ -952,6 +969,12 @@ fn find_package_in_db(
     ) -> Result<FoundPackage> {
         // For the scope it is resolved in, so the recipe is evaluated once.
         let pkg: types::Package = parse_recipe(&path, None, scope, quiet)?;
+        let renamed_sub = asked
+            .filter(|(_, request)| !names_another_build(request, &pkg))
+            .and_then(|(handle, request)| {
+                let sub = request.sub_package.as_deref();
+                crate::moved::renamed_sub(&pkg, handle, sub)
+            });
         let major_repo = repo_name
             .split('/')
             .next()
@@ -981,7 +1004,8 @@ fn find_package_in_db(
             repo_type,
             description: pkg.description,
             license: pkg.license,
-            size: pkg.installed_size
+            size: pkg.installed_size,
+            renamed_sub
         })
     }
 
@@ -1155,6 +1179,7 @@ fn find_package_in_db(
         }
         match process_found_package(
             path.clone(),
+            Some((registry_handle.as_deref().unwrap_or_default(), request)),
             repo_name,
             is_default_registry,
             &registry_db_path,
@@ -1288,7 +1313,8 @@ fn find_package_in_db(
                         repo_type,
                         description: pkg.description,
                         license: pkg.license,
-                        size: pkg.installed_size
+                        size: pkg.installed_size,
+                        renamed_sub: None
                     });
                 }
             }
@@ -1344,6 +1370,7 @@ fn find_package_in_db(
                 moved_to = Some(new_id);
                 found_packages.push(process_found_package(
                     replacement.recipe.clone(),
+                    None,
                     &replacement.pkg.repo,
                     is_default_registry,
                     &registry_db_path,
@@ -1372,7 +1399,11 @@ fn find_package_in_db(
     let plain_id = |p: &FoundPackage| {
         format!("@{}/{}", p.repo_name, name_from_file(&p.path))
     };
-    let id_of = |p: &FoundPackage| match &request.sub_package {
+    let id_of = |p: &FoundPackage| match p
+        .renamed_sub
+        .as_ref()
+        .or(request.sub_package.as_ref())
+    {
         Some(sub) => format!("{}:{sub}", plain_id(p)),
         None => plain_id(p)
     };
@@ -1395,6 +1426,18 @@ fn find_package_in_db(
             anyhow!("Found packages list is unexpectedly empty")
         })?;
 
+        // One of its sub-packages has another name now.
+        let renamed = chosen.renamed_sub.is_some() && moved_to.is_none();
+        if renamed && !quiet {
+            println!(
+                "{} {}:{} was moved to {}.",
+                "::".bold().yellow(),
+                plain_id(chosen),
+                request.sub_package.as_deref().unwrap_or_default(),
+                id_of(chosen)
+            );
+        }
+
         Ok(ResolvedSource {
             path: chosen.path.clone(),
             source_type: chosen.source_type.clone(),
@@ -1403,7 +1446,8 @@ fn find_package_in_db(
             registry_handle: registry_handle.clone(),
             sharable_manifest: None,
             git_sha: None,
-            moved_to: moved_to.or_else(|| (!by_name).then(|| id_of(chosen))),
+            moved_to: moved_to
+                .or_else(|| (!by_name || renamed).then(|| id_of(chosen))),
             choice: None
         })
     } else {
@@ -2554,6 +2598,28 @@ fn resolve_package_and_version_uncached(
                 &pkg.revision
             )
         ));
+    }
+
+    // One of its sub-packages had another name in that build.
+    if pin.revision.is_some()
+        && let Some(old) = request.sub_package.as_deref()
+        && let Some(new) = crate::moved::renamed_sub(
+            &pkg,
+            registry_handle.as_deref().unwrap_or_default(),
+            Some(old)
+        )
+        && cached_builds(
+            &pkg.name,
+            &zoi_core::version::file_version(
+                pkg.epoch,
+                &version_string,
+                &pkg.revision
+            )
+        )
+        .iter()
+        .any(|build| build.split_once('.').is_some_and(|(_, sub)| sub == old))
+    {
+        crate::moved::restore_sub_name(&mut pkg, &new, old);
     }
 
     if pin.revision.is_some()

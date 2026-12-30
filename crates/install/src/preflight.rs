@@ -839,9 +839,21 @@ pub fn replaces_locked(
         m.name.eq_ignore_ascii_case(&node.pkg.name)
             && m.repo.eq_ignore_ascii_case(&node.pkg.repo)
     };
+    // A sub-package that has another name now is replaced, too.
+    let is_renamed = |m: &types::InstallManifest| {
+        is_node(m)
+            && zoi_resolver::moved::renamed_sub(
+                &node.pkg,
+                &m.registry_handle,
+                m.sub_package.as_deref()
+            )
+            .is_some()
+    };
     let entries = zoi_resolver::moved::replaces_entries(&node.pkg);
     let mut own = installed.iter().filter(|m| m.scope == node.pkg.scope);
-    if entries.is_empty() || own.clone().any(is_node) {
+    if entries.is_empty()
+        || (own.clone().any(is_node) && !own.clone().any(is_renamed))
+    {
         return None;
     }
     own.find_map(|m| {

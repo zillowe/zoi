@@ -129,6 +129,30 @@ fn names_after_moves(
                     m.sub_package.as_deref().is_some_and(|own| own == sub)
                 })
         };
+        // One of its sub-packages has another name now, at the new build: the
+        // others still have to follow.
+        let siblings: Vec<String> = moves
+            .gone
+            .iter()
+            .filter(|(old, _)| is_named(old))
+            .filter_map(|(old, successor)| {
+                let own: Vec<String> = installed
+                    .iter()
+                    .filter(|m| same_package(m, old))
+                    .map(unversioned_source)
+                    .collect();
+                own.contains(successor.as_ref()?).then(|| {
+                    own.into_iter()
+                        .filter(|source| Some(source) != successor.as_ref())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .flatten()
+            .collect();
+        if !siblings.is_empty() {
+            siblings.iter().for_each(&mut add);
+            continue;
+        }
         let mut still = installed.iter().filter(|m| is_named(m)).peekable();
         if still.peek().is_some() {
             let stays = still.all(|m| moves.kept.iter().any(|k| same(k, m)));
@@ -307,12 +331,11 @@ fn apply_moves_and_obsoletes(
         let replacements: Vec<(&types::Package, Option<&str>)> = moves
             .replacing
             .iter()
-            .filter(|(pkg, ..)| {
-                !(pkg.name.eq_ignore_ascii_case(&m.name)
-                    && pkg.repo.eq_ignore_ascii_case(&m.repo))
-            })
             .filter_map(|(pkg, _, entries)| {
-                let entry = entries.iter().find(|e| in_range(&e.matcher))?;
+                let entry = entries.iter().find(|e| {
+                    e.can_move(pkg, Some(&m.repo), &m.name, sub)
+                        && in_range(&e.matcher)
+                })?;
                 Some((pkg, entry.new_sub(sub)))
             })
             .collect();
@@ -3366,6 +3389,16 @@ fn scan_for_update(manifest: types::InstallManifest) -> Scanned {
     {
         return Scanned::Skipped(format!(
             "{source} (it was moved to @{}/{})",
+            new_pkg.repo, new_pkg.name
+        ));
+    }
+    if let Some(sub) = zoi_resolver::moved::renamed_sub(
+        &new_pkg,
+        &manifest.registry_handle,
+        manifest.sub_package.as_deref()
+    ) {
+        return Scanned::Skipped(format!(
+            "{source} (it was moved to @{}/{}:{sub})",
             new_pkg.repo, new_pkg.name
         ));
     }

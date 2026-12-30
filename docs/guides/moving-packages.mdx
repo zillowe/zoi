@@ -56,6 +56,26 @@ metadata({
 
 Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and the old ID resolves to it. Where `@core/lvm2` is still installed in one piece, from before it was split, `zoi update --all` updates it first and then moves `@core/device-mapper`. If an old package is named in both, `sub_replaces` decides.
 
+### Renaming a Sub-Package
+
+A sub-package that gets another name within its package is named in `sub_replaces` of the same recipe, by its old ID:
+
+```lua
+-- core/glib2/glib2.pkg.lua
+metadata({
+  name = "glib2",
+  repo = "core",
+  sub_packages = { "main", "dev" },
+  -- dev was called devel before.
+  sub_replaces = {
+    dev = { "@core/glib2:devel" },
+  },
+  -- ...
+})
+```
+
+This only counts while `sub_packages` does not have the old name. The entry needs no version, unless the old name is to be used again for something else. Give the package a new version or revision, as its archives are new ones. Packages that depend on the sub-package work with either name and don't have to be rebuilt.
+
 ### What Zoi Does
 
 - **`zoi update`** finds installed packages that another package replaces (within the version range) before it updates anything:
