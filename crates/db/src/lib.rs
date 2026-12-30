@@ -1170,10 +1170,12 @@ pub fn get_package_id(
     repo: &str,
     registry: &str
 ) -> Result<i64> {
+    // `+id`: ordered by `id` itself, SQLite reads every package of the
+    // repository by its index instead of the few with this name.
     let id = conn
         .prepare_cached(
             "SELECT id FROM packages WHERE name = ?1 AND sub_package IS ?2 \
-             AND repo = ?3 AND registry IS ?4 ORDER BY id DESC LIMIT 1"
+             AND repo = ?3 AND registry IS ?4 ORDER BY +id DESC LIMIT 1"
         )?
         .query_row(params![name, sub_package, repo, registry], |row| {
             row.get(0)
