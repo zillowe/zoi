@@ -37,7 +37,7 @@ fn sample_manifest(name: &str, version: &str) -> types::InstallManifest {
         install_method: Some("test".to_string()),
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,
@@ -57,7 +57,8 @@ fn test_owner_matches_expanded_pkgstore_file() {
     common::TestContextGuard::set_sysroot(root.clone());
 
     let mut manifest = sample_manifest("test-tool", "1.0.0");
-    manifest.installed_files = vec!["${pkgstore}/bin/mytool".to_string()];
+    manifest.installed_files =
+        vec!["${pkgstore}/bin/mytool".to_string()].into();
     local::write_manifest(&manifest).expect("write manifest");
 
     let version_dir = local::get_package_version_dir(
@@ -104,7 +105,8 @@ fn test_owner_matches_subpackage() {
 
     let mut manifest = sample_manifest("meta-suite", "2.0.0");
     manifest.sub_package = Some("cli".to_string());
-    manifest.installed_files = vec!["${pkgstore}/bin/subcli".to_string()];
+    manifest.installed_files =
+        vec!["${pkgstore}/bin/subcli".to_string()].into();
     local::write_manifest(&manifest).expect("write manifest");
 
     let version_dir = local::get_package_version_dir(
@@ -136,7 +138,8 @@ fn test_owner_follows_a_link_with_another_name() {
     common::TestContextGuard::set_sysroot(root.clone());
 
     let mut manifest = sample_manifest("foo-dev", "1.0.0");
-    manifest.installed_files = vec!["${pkgstore}/lib/libfoo.so".to_string()];
+    manifest.installed_files =
+        vec!["${pkgstore}/lib/libfoo.so".to_string()].into();
     local::write_manifest(&manifest).expect("write manifest");
     let lib_dir = local::get_package_version_dir(
         manifest.scope,

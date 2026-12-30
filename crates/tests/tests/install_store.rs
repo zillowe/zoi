@@ -385,7 +385,7 @@ fn record_installed(name: &str, version: &str) {
         install_method: None,
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: Vec::new(),
+        installed_files: Vec::new().into(),
         file_digests: None,
         signature_verified: false,
         archive: None,

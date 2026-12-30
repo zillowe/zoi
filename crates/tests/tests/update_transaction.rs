@@ -1702,7 +1702,7 @@ fn a_downgrade_activates_the_version_in_the_store() {
     fixture.publish("dep", "2.0.0", "", &[]);
     let data = "${pkgstore}/share/data.txt";
     let mut old = fixture.installed("dep", "1.0.0", Scope::User);
-    old.installed_files = vec![data.to_string()];
+    old.installed_files = vec![data.to_string()].into();
     local::write_manifest(&old).expect("write manifest");
     let dir = local::get_package_dir(Scope::User, REGISTRY, "core", "dep")
         .expect("package directory");
@@ -1759,7 +1759,7 @@ fn a_rollback_takes_files_outside_the_store_from_the_archive() {
     fixture.publish("dep", "2.0.0", "", &[]);
     fixture.installed_with("dep", &[(SHARED, "old")]);
     let mut current = fixture.installed("dep", "2.0.0", Scope::User);
-    current.installed_files = vec![SHARED.to_string()];
+    current.installed_files = vec![SHARED.to_string()].into();
     let reason = types::InstallReason::Dependency {
         parent: "#testreg@core/app@1.0.0".to_string()
     };
@@ -1993,7 +1993,7 @@ fn a_removal_that_fails_halfway_is_put_back() {
         .collect();
     fixture.publish_files("dep", fields, &files);
     let mut dep = fixture.installed("dep", "2.0.0", Scope::User);
-    dep.installed_files = dests.to_vec();
+    dep.installed_files = dests.to_vec().into();
     dep.backup = Some(names.map(|name| format!("etc/{name}")).to_vec());
     local::write_manifest(&dep).expect("write manifest");
     let dir = local::get_package_dir(Scope::User, REGISTRY, "core", "dep")
@@ -2782,7 +2782,7 @@ fn a_dependency_removed_in_part_undoes_the_update() {
     let archive = Fixture::cache_archive("lib", "1.0.0");
     write_archive_of(&archive, "lib", "1.0.0", fields, &files);
     Fixture::publish_hash("lib", &checksum(&archive));
-    lib.installed_files = dests.to_vec();
+    lib.installed_files = dests.to_vec().into();
     lib.backup = Some(names.map(|name| format!("etc/{name}")).to_vec());
     local::write_manifest(&lib).expect("write manifest");
     let dir = local::get_package_dir(Scope::User, REGISTRY, "core", "lib")

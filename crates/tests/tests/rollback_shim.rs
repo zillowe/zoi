@@ -62,7 +62,7 @@ fn test_rollback_restores_shims() {
         install_method: Some("test".to_string()),
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![bin_path.to_string_lossy().to_string()],
+        installed_files: vec![bin_path.to_string_lossy().to_string()].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,

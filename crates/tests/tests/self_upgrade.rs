@@ -37,7 +37,7 @@ fn manifest(name: &str, files: Vec<String>) -> types::InstallManifest {
         install_method: Some("test".to_string()),
         platform: String::new(),
         service: None,
-        installed_files: files,
+        installed_files: files.into(),
         file_digests: None,
         signature_verified: false,
         archive: None,

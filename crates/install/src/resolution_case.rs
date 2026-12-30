@@ -405,7 +405,7 @@ fn reduced_manifest(manifest: InstallManifest) -> InstallManifest {
         alternatives: None,
         backup: None,
         service: None,
-        installed_files: Vec::new(),
+        installed_files: Vec::new().into(),
         file_digests: None,
         sandbox: None,
         completions: None,

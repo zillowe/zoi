@@ -56,7 +56,7 @@ fn manifest_with(
         install_method: Some("pre-compiled".to_string()),
         platform: zoi::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,

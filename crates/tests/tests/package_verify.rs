@@ -125,11 +125,11 @@ fn test_verify_installed_detects_modification() {
         install_method: None,
         platform: zoi::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: installed_files.clone(),
+        installed_files: installed_files.clone().into(),
         file_digests: if digests.is_empty() {
             None
         } else {
-            Some(digests.clone())
+            Some(digests.clone().into())
         },
         signature_verified: false,
         archive: None,

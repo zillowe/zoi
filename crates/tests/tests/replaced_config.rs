@@ -1670,7 +1670,7 @@ impl Fixture {
             parent: format!("#{REGISTRY}@core/app@2.0.0")
         };
         piece.backup = None;
-        piece.installed_files = vec![file.to_string()];
+        piece.installed_files = vec![file.to_string()].into();
         piece.file_digests = None;
         fs::write(place_of(file), content).expect("write");
         local::write_manifest(&piece).expect("manifest");

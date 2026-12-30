@@ -79,7 +79,7 @@ fn manifest(
         install_method: Some("test".to_string()),
         platform: String::new(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,
@@ -181,7 +181,7 @@ fn manifest_with_file(
     file: &str
 ) -> types::InstallManifest {
     let mut m = manifest(sub, "1", scope);
-    m.installed_files = vec![format!("${{pkgstore}}/bin/{file}")];
+    m.installed_files = vec![format!("${{pkgstore}}/bin/{file}")].into();
     m
 }
 

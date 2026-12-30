@@ -38,7 +38,7 @@ fn sample_manifest(name: &str, version: &str) -> types::InstallManifest {
         install_method: Some("test".to_string()),
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,

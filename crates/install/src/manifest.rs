@@ -130,11 +130,11 @@ pub fn create_manifest(
         install_method,
         platform,
         service: pkg.service.clone(),
-        installed_files,
+        installed_files: installed_files.into(),
         file_digests: if file_digests.is_empty() {
             None
         } else {
-            Some(file_digests)
+            Some(file_digests.into())
         },
         // Set by the installer once the archive's signature has checked out.
         signature_verified: false,

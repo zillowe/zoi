@@ -445,7 +445,8 @@ fn uninstalling_a_sub_package_keeps_its_siblings() {
             installed_files: vec![
                 format!("${{pkgstore}}/shell/zsh/_{sub}"),
                 utils::tracked_path(&link, Scope::User),
-            ],
+            ]
+            .into(),
             ..base_manifest("split", "1.0.0")
         };
         local::write_manifest(&manifest).expect("manifest");
@@ -476,7 +477,8 @@ fn reactivating_a_stored_version_restores_its_completions() {
             installed_files: vec![
                 "${pkgstore}/shell/zsh/_roll".to_string(),
                 utils::tracked_path(&link, Scope::User),
-            ],
+            ]
+            .into(),
             ..base_manifest("roll", version)
         };
         let dir = local::get_package_version_dir(
@@ -640,7 +642,7 @@ fn uninstall_removes_the_kept_older_versions() {
     let (_ctx, _tmp) = isolated();
     for version in ["1.0.0", "2.0.0"] {
         stage(&types::InstallManifest {
-            installed_files: vec!["${pkgstore}/lib/data".to_string()],
+            installed_files: vec!["${pkgstore}/lib/data".to_string()].into(),
             ..base_manifest("updated", version)
         });
     }
@@ -657,7 +659,7 @@ fn a_version_with_files_outside_the_store_is_not_activated() {
     let (_ctx, _tmp) = isolated();
     for version in ["1.0.0", "2.0.0"] {
         stage(&types::InstallManifest {
-            installed_files: vec!["${usrhome}/.outside".to_string()],
+            installed_files: vec!["${usrhome}/.outside".to_string()].into(),
             ..base_manifest("outside", version)
         });
     }
@@ -674,7 +676,7 @@ fn a_shared_file_stays_without_a_database_row() {
     let entry = "${usrhome}/.shared";
     for name in ["sharing-a", "sharing-b"] {
         stage(&types::InstallManifest {
-            installed_files: vec![entry.to_string()],
+            installed_files: vec![entry.to_string()].into(),
             ..base_manifest(name, "1.0.0")
         });
     }

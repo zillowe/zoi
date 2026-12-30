@@ -50,7 +50,7 @@ fn manifest(name: &str, version: &str) -> types::InstallManifest {
         install_method: Some("test".to_string()),
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,
@@ -121,7 +121,7 @@ fn test_rollback_picks_highest_lower_version_and_ignores_junk() {
     v120.bins = Some(vec!["rb-tool".to_string()]);
     let mut v110 = manifest("rb-pkg", "1.1.0");
     v110.bins = Some(vec!["rb-tool".to_string()]);
-    v110.installed_files = vec!["${pkgstore}/bin/rb-tool".to_string()];
+    v110.installed_files = vec!["${pkgstore}/bin/rb-tool".to_string()].into();
     stage(&v100, &root);
     stage(&v120, &root);
     // 1.1.0 is active while a newer 1.2.0 is also stored.
@@ -205,9 +205,9 @@ fn test_rollback_refuses_when_previous_version_has_files_outside_store() {
 
     let shared = "${usrroot}/usr/share/rb-sys/data.txt".to_string();
     let mut v1 = manifest("rb-sys", "1.0.0");
-    v1.installed_files = vec![shared.clone()];
+    v1.installed_files = vec![shared.clone()].into();
     let mut v2 = manifest("rb-sys", "2.0.0");
-    v2.installed_files = vec![shared.clone()];
+    v2.installed_files = vec![shared.clone()].into();
     stage(&v1, &root);
     stage(&v2, &root);
 
@@ -247,7 +247,7 @@ fn test_transaction_rollback_restores_pkgstore_only_package_from_store() {
     isolate(&mut ctx, &root);
 
     let mut m = manifest("tx-store-pkg", "1.0.0");
-    m.installed_files = vec!["${pkgstore}/bin/tx-store-pkg".to_string()];
+    m.installed_files = vec!["${pkgstore}/bin/tx-store-pkg".to_string()].into();
     stage(&m, &root);
 
     // Simulate the uninstall half of a transaction: the active manifest is
@@ -348,9 +348,9 @@ fn an_undo_that_cannot_restore_a_package_changes_nothing() {
 
     let file = "${usrroot}/usr/share/undo-sys/data.txt".to_string();
     let mut v1 = manifest("undo-sys", "1.0.0");
-    v1.installed_files = vec![file.clone()];
+    v1.installed_files = vec![file.clone()].into();
     let mut v2 = manifest("undo-sys", "2.0.0");
-    v2.installed_files = vec![file];
+    v2.installed_files = vec![file].into();
     stage(&v1, &root);
     stage(&v2, &root);
     let added = manifest("undo-added", "1.0.0");
@@ -385,7 +385,7 @@ fn an_upgrade_is_undone_from_the_store() {
     let sub = |sub: &str, version: &str| {
         let mut m = manifest("undo-split", version);
         m.sub_package = Some(sub.to_string());
-        m.installed_files = vec![format!("${{pkgstore}}/bin/{sub}")];
+        m.installed_files = vec![format!("${{pkgstore}}/bin/{sub}")].into();
         m
     };
     let builds = [

@@ -55,7 +55,7 @@ fn manifest(
         install_method: Some("test".to_string()),
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,
@@ -232,7 +232,7 @@ fn test_uninstall_without_stored_source_or_registry_still_succeeds() {
     isolate(&mut ctx, &root);
 
     let mut m = manifest("no-source", "1.0.0", types::Scope::User);
-    m.installed_files = vec!["${pkgstore}/bin/no-source".to_string()];
+    m.installed_files = vec!["${pkgstore}/bin/no-source".to_string()].into();
     // Manifest only: no `package.pkg.lua` snapshot and no registry.
     local::write_manifest(&m).expect("unwrap failed");
     let vdir = local::get_package_version_dir(

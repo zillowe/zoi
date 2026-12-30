@@ -900,7 +900,7 @@ fn remove_moved(
         m.scope,
         zoi_hooks::global::HookTargets {
             operation: "remove".to_string(),
-            files,
+            files: files.into_iter().collect(),
             packages: vec![m.name.clone()]
         }
     );

@@ -101,13 +101,16 @@ fn upgrade_removes_only_what_the_new_build_dropped() {
     let default_digest =
         zoi_core::hash::file_digest(&root.join("etc/clean.conf"))
             .expect("digest");
-    previous.file_digests = Some(BTreeMap::from([
-        (
-            "${usrroot}/etc/clean.conf".to_string(),
-            default_digest.clone()
-        ),
-        ("${usrroot}/etc/changed.conf".to_string(), default_digest)
-    ]));
+    previous.file_digests = Some(
+        BTreeMap::from([
+            (
+                "${usrroot}/etc/clean.conf".to_string(),
+                default_digest.clone()
+            ),
+            ("${usrroot}/etc/changed.conf".to_string(), default_digest)
+        ])
+        .into()
+    );
     // The user edited this one since.
     fs::write(root.join("etc/changed.conf"), "edited").expect("edit");
 

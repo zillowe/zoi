@@ -3,6 +3,8 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::shared::Shared;
+
 /// Serializes a map in the order of its keys. A `HashMap` has another order in
 /// every process, so the files a registry publishes would change each time they
 /// are generated.
@@ -2204,14 +2206,14 @@ pub struct InstallManifest {
     pub service: Option<Service>,
     /// List of all files installed by this package.
     #[serde(default)]
-    pub installed_files: Vec<String>,
+    pub installed_files: Shared<Vec<String>>,
     /// Per-file SHA-256 digests recorded at install time, mapping the
     /// manifest placeholder path (or absolute path for `${createpkgdir}`)
     /// to its `sha256-<hex>` digest. Used by `zoi package verify` to detect
     /// post-install drift. Older manifests without this field are reported
     /// as "unverified" instead of failing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_digests: Option<BTreeMap<String, String>>,
+    pub file_digests: Option<Shared<BTreeMap<String, String>>>,
     /// Whether the archive this was installed from carried a signature that
     /// verified against the registry's trusted keys. Global hooks bundled by
     /// such a package run without a trust prompt. Older manifests read as

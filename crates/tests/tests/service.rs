@@ -48,7 +48,7 @@ fn manifest(
         install_method: None,
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: Some(service),
-        installed_files,
+        installed_files: installed_files.into(),
         file_digests: None,
         signature_verified: false,
         archive: None,
@@ -339,7 +339,7 @@ fn an_upgrade_replaces_a_renamed_service() {
     fs::write(&script, "").expect("script");
     let mut without = new.clone();
     without.service = None;
-    without.installed_files = vec![];
+    without.installed_files = vec![].into();
     service::upgrade(&without, &new).expect("upgrade");
     assert!(link("sshd2").is_symlink(), "another package has it");
     fs::remove_file(&script).expect("remove");
@@ -399,7 +399,7 @@ fn a_service_that_moves_between_sub_packages_stays_enabled() {
     service::activate(&old, true).expect("install");
 
     let mut without = old.clone();
-    without.installed_files = vec![];
+    without.installed_files = vec![].into();
     let mut owner = old.clone();
     owner.sub_package = Some("server".to_string());
     // The file is gone until the other sub-package is upgraded.
@@ -988,7 +988,8 @@ fn undeclared_units_are_found() {
     let mut agent = tool.clone();
     agent.name = "agent".to_string();
     agent.installed_files =
-        vec!["${usrroot}/usr/lib/systemd/user/agent.service".to_string()];
+        vec!["${usrroot}/usr/lib/systemd/user/agent.service".to_string()]
+            .into();
     let installed = [tool, agent];
     let find = |name: &str| units(name, false, &installed);
 

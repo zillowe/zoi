@@ -80,6 +80,8 @@ pub mod selinux;
 /// Background services of packages, on systemd, OpenRC, launchd and
 /// Windows.
 pub mod service;
+/// Values that are shared until they are changed.
+pub mod shared;
 /// The startup files of shells, where `PATH` is set.
 pub mod shell_profile;
 /// Declarative upstream sources of recipes.

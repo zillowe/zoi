@@ -58,7 +58,7 @@ fn manifest(name: &str, deps: &[&str]) -> types::InstallManifest {
         install_method: Some("test".to_string()),
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,
@@ -258,7 +258,7 @@ fn operations_whose_end_was_lost_are_found_on_the_disk() {
         install(m, &root);
     }
     let mut damaged = manifest("damaged", &[]);
-    damaged.installed_files = vec!["${pkgstore}/missing".to_string()];
+    damaged.installed_files = vec!["${pkgstore}/missing".to_string()].into();
     install(&damaged, &root);
 
     let mut tx = transaction::begin().expect("begin");
@@ -480,7 +480,8 @@ fn the_next_command_keeps_a_transaction_that_cannot_be_undone() {
     let mut half = manifest("half", &[]);
     half.installed_files = ["a", "b"]
         .map(|file| format!("${{pkgstore}}/{file}"))
-        .to_vec();
+        .to_vec()
+        .into();
     install(&half, &root);
     fs::write(package_dir("half").join("1.0.0-1/a"), "a").expect("write");
 
@@ -601,7 +602,8 @@ fn keeping_an_interrupted_removal_finishes_it() {
         let mut package = manifest(name, &[]);
         package.installed_files = ["a", "b"]
             .map(|file| format!("${{pkgstore}}/{file}"))
-            .to_vec();
+            .to_vec()
+            .into();
         install(&package, &root);
         let dir = package_dir(name).join("1.0.0-1");
         for file in ["a", "b"] {

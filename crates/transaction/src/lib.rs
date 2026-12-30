@@ -1374,7 +1374,7 @@ mod tests {
                 install_method: None,
                 platform: String::new(),
                 service: None,
-                installed_files: vec![],
+                installed_files: vec![].into(),
                 file_digests: None,
                 signature_verified: false,
                 archive: None,

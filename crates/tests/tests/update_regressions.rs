@@ -59,7 +59,7 @@ fn manifest(
         install_method: Some("test".to_string()),
         platform: zoi_core::utils::get_platform().unwrap_or_default(),
         service: None,
-        installed_files: vec![],
+        installed_files: vec![].into(),
         file_digests: None,
         signature_verified: false,
         archive: None,
@@ -469,10 +469,10 @@ fn rollback_is_recorded_and_keeps_the_configuration() {
     let backup = Some(vec!["${pkgstore}/config.toml".to_string()]);
     let mut v1 = manifest("conf-pkg", None, "1.0.0", "1");
     v1.backup.clone_from(&backup);
-    v1.installed_files = vec!["${pkgstore}/config.toml".to_string()];
+    v1.installed_files = vec!["${pkgstore}/config.toml".to_string()].into();
     let mut v2 = manifest("conf-pkg", None, "2.0.0", "1");
     v2.backup = backup;
-    v2.installed_files = vec!["${pkgstore}/config.toml".to_string()];
+    v2.installed_files = vec!["${pkgstore}/config.toml".to_string()].into();
     stage(&v1, &root);
     stage(&v2, &root);
     let dir = package_dir("conf-pkg");
@@ -593,7 +593,7 @@ fn mark_and_files_work_without_a_registry_recipe() {
     isolate(&mut ctx, tmp.path());
 
     let mut gone = manifest("gone", None, "1.0.0", "1");
-    gone.installed_files = vec!["${pkgstore}/bin/gone".to_string()];
+    gone.installed_files = vec!["${pkgstore}/bin/gone".to_string()].into();
     local::write_manifest(&gone).expect("write");
 
     zoi::cmd::files::run("gone", None).expect("files of an installed package");

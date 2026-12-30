@@ -3966,7 +3966,7 @@ mod tests {
             install_method: None,
             platform: String::new(),
             service: None,
-            installed_files: Vec::new(),
+            installed_files: Vec::new().into(),
             file_digests: None,
             signature_verified: false,
             archive: None,
