@@ -278,6 +278,8 @@ mod tests {
         assert_eq!(fs::read_dir(&parent).expect("parent").count(), 0);
     }
 
+    /// Not on Windows, where there is no [`boot_id`] to name one with.
+    #[cfg(unix)]
     #[test]
     fn a_kept_directory_is_shared_until_nobody_uses_it() {
         let tmp = tempfile::tempdir().expect("tempdir");
