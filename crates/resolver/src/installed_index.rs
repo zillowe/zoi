@@ -177,7 +177,7 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
 ///
 /// Returns an error if the database cannot be opened, or what `f` returns.
 fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let path = crate::resolve::get_db_root()?.join("local.db");
+    let path = crate::resolve::installed_db_root()?.join("local.db");
     let identity = file_identity(&path);
     // How it is opened depends on whether the disk is full, so one from
     // before is not used then, nor is this one kept.
@@ -202,7 +202,7 @@ fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
 
 /// Opens the local database and creates the index tables.
 fn open() -> Result<Connection> {
-    let db_root = crate::resolve::get_db_root()?;
+    let db_root = crate::resolve::installed_db_root()?;
     std::fs::create_dir_all(&db_root)?;
     let conn = crate::sqlite::open_to_write(&db_root.join("local.db"))?;
     conn.execute_batch(

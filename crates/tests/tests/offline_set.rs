@@ -525,6 +525,50 @@ impl Drop for DownloadGuard {
     }
 }
 
+/// The registries of a set are in a temporary directory; what is installed
+/// from it is still known when that is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_set_installs_is_recorded_with_the_other_packages() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _download = DownloadGuard;
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    ctx.set_env_var("HOME", &home);
+    ctx.set_current_dir(&home);
+    common::TestContextGuard::set_sysroot(tmp.path().join("host"));
+    let own = zoi_db::get_db_path("local").expect("path");
+
+    let set = tmp.path().join("set");
+    zoi_core::utils::set_db_dir_override(Some(set.clone()));
+    assert_eq!(zoi_db::get_db_path("local").expect("path"), own);
+    let registry = zoi_db::get_db_path("testreg").expect("path");
+    assert_eq!(registry, set.join("testreg.db"));
+    let conn = zoi_db::open_connection("local").expect("database");
+    zoi_db::record_installed_package(
+        &conn,
+        &zoi_core::types::Package {
+            name: "hello".to_string(),
+            ..Default::default()
+        },
+        "testreg",
+        zoi_core::types::Scope::System,
+        None,
+        &zoi_core::types::InstallReason::Direct,
+        &["/usr/bin/hello".to_string()]
+    )
+    .expect("recorded");
+    drop(conn);
+    zoi_resolver::local::get_installed_packages().expect("packages");
+    assert!(!set.join("local.db").exists());
+
+    zoi_core::utils::set_db_dir_override(None);
+    zoi_db::close_cached_connections();
+    let packages = zoi_db::list_all_packages("local").expect("packages");
+    assert_eq!(packages.len(), 1, "{packages:?}");
+}
+
 /// Resolving for a fresh system hides this machine's keyring, but the
 /// archives are still verified with the keys in it, and only those.
 #[cfg(target_os = "linux")]

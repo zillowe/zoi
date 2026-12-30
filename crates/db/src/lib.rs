@@ -19,7 +19,9 @@ use anyhow::{Result, anyhow};
 pub use rusqlite::Connection;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use zoi_core::types;
-use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
+use zoi_resolver::resolve::{
+    get_db_root, get_host_db_roots, global_db_root, installed_db_root
+};
 use zoi_resolver::sqlite;
 
 mod condition;
@@ -48,6 +50,9 @@ pub use versions::{
 pub fn get_db_path(registry_handle: &str) -> Result<PathBuf> {
     if let Some(path) = zoi_resolver::older::database(registry_handle) {
         return Ok(path);
+    }
+    if registry_handle == "local" {
+        return installed_db_path();
     }
     let target_root = get_db_root()?;
     let target_path = target_root.join(format!("{registry_handle}.db"));
@@ -79,6 +84,23 @@ pub fn get_db_path(registry_handle: &str) -> Result<PathBuf> {
     }
 
     Ok(target_path)
+}
+
+/// The path to the database of installed packages. It is never one of an
+/// offline package set, and a sysroot does not start with the host's.
+fn installed_db_path() -> Result<PathBuf> {
+    let path = installed_db_root()?.join("local.db");
+    if !path.exists() && zoi_core::utils::db_dir_from_env().is_none() {
+        // A project that has none of its own uses the global one.
+        let global = zoi_core::utils::get_db_base_dir(
+            zoi_core::utils::default_db_scope()
+        )?
+        .join("local.db");
+        if global.exists() {
+            return Ok(global);
+        }
+    }
+    Ok(path)
 }
 
 /// Opens a connection to the registry database and ensures the schema is set

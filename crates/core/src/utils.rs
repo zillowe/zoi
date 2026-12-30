@@ -1049,9 +1049,12 @@ fn db_dir_override_store() -> &'static std::sync::RwLock<Option<PathBuf>> {
     STORE.get_or_init(|| std::sync::RwLock::new(None))
 }
 
-/// Makes `dir` the package database every resolution and sync in this
+/// Makes `dir` the database of registries every resolution and sync in this
 /// process uses, as `ZOI_DB_DIR` does, but exclusively: no other database
 /// is fallen back to (see [`db_dir_is_exclusive`]). `None` clears it.
+///
+/// What is installed is recorded where it is without this: `dir` can be a
+/// temporary one.
 pub fn set_db_dir_override(dir: Option<PathBuf>) {
     if let Ok(mut guard) = db_dir_override_store().write() {
         *guard = dir;
@@ -1074,6 +1077,12 @@ pub fn db_dir_override() -> Option<PathBuf> {
     {
         return Some(dir);
     }
+    db_dir_from_env()
+}
+
+/// The database root `ZOI_DB_DIR` names, when it is set and not empty.
+#[must_use]
+pub fn db_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("ZOI_DB_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)

@@ -438,7 +438,22 @@ fn get_git_head_sha(repo_path: &Path) -> Option<String> {
 /// Returns an error if the current directory cannot be retrieved or the
 /// configuration cannot be read.
 pub fn get_db_root() -> Result<PathBuf> {
-    if let Some(path) = zoi_core::utils::db_dir_override() {
+    match zoi_core::utils::db_dir_override() {
+        Some(path) => Ok(path),
+        None => installed_db_root()
+    }
+}
+
+/// The directory of the database of installed packages (`local.db`):
+/// [`get_db_root`], but never one set in-process
+/// ([`zoi_core::utils::set_db_dir_override`]), as an offline package set's
+/// registries are gone when Zoi ends.
+///
+/// # Errors
+///
+/// Returns an error in the cases of [`get_db_root`].
+pub fn installed_db_root() -> Result<PathBuf> {
+    if let Some(path) = zoi_core::utils::db_dir_from_env() {
         return Ok(path);
     }
 
