@@ -1518,10 +1518,11 @@ fn filter_allows(filter: u64, installed: bool) -> bool {
     !(filter_wants_available(filter) && installed)
 }
 
-/// The advisories that affect the installed build `manifest`: what an update
-/// of it fixes.
-fn advisories_affecting(
-    manifest: &zoi_core::types::InstallManifest
+/// The advisories that affect the installed build `manifest` and not the build
+/// `new`: what the update to that fixes.
+fn advisories_fixed(
+    manifest: &zoi_core::types::InstallManifest,
+    new: zoi_core::version::FullVersion<'_>
 ) -> Vec<zoi_core::types::Advisory> {
     let mut advisories = zoi_db::get_advisories_for_package_in_repo(
         &manifest.registry_handle,
@@ -1530,78 +1531,41 @@ fn advisories_affecting(
         manifest.sub_package.as_deref()
     )
     .unwrap_or_default();
-    advisories.retain(|advisory| affects(advisory, manifest));
+    advisories.retain(|advisory| is_fixed(advisory, manifest, new));
     advisories
 }
 
-/// Whether `advisory` affects the build `manifest`. One whose range cannot
-/// be read is taken to.
-fn affects(
+/// Whether `advisory` affects the build `manifest` and not the build `new`.
+fn is_fixed(
     advisory: &zoi_core::types::Advisory,
-    manifest: &zoi_core::types::InstallManifest
+    manifest: &zoi_core::types::InstallManifest,
+    new: zoi_core::version::FullVersion<'_>
 ) -> bool {
-    zoi_core::version::version_in_range(
-        &advisory.affected_range,
-        zoi_core::version::FullVersion::new(
-            manifest.epoch,
-            &manifest.version,
-            &manifest.revision
-        )
-    )
-    .unwrap_or(true)
+    let affects = |build| {
+        zoi_core::version::version_in_range(&advisory.affected_range, build)
+    };
+    let installed = zoi_core::version::FullVersion::new(
+        manifest.epoch,
+        &manifest.version,
+        &manifest.revision
+    );
+    affects(installed) == Some(true) && affects(new) == Some(false)
 }
 
-/// Maps the worst of `advisories` onto a `PkInfoEnum` value.
-///
-/// This is what lets a desktop frontend sort updates by importance the way
-/// GNOME Software does, instead of showing a flat list. Zoi already tracks
-/// advisories per package, so the information is available and using it is
-/// strictly better than assuming every update is routine.
-///
-/// Returns `None` when there are none.
+/// How an update that fixes `advisories` is announced: any known security
+/// problem makes it a security update, as desktops show only those as such,
+/// and a critical one a critical update. `None` when there are none.
 fn update_info_from_advisories(
     advisories: &[zoi_core::types::Advisory]
 ) -> Option<u32> {
     use zoi_core::types::Severity;
 
-    let mut worst: Option<(u32, Severity)> = None;
-
-    for advisory in advisories {
-        let info = match advisory.severity {
-            Severity::Critical => info::CRITICAL,
-            Severity::High => info::SECURITY,
-            Severity::Medium => info::IMPORTANT,
-            Severity::Low => info::BUGFIX
-        };
-
-        let rank = match advisory.severity {
-            Severity::Critical => 4,
-            Severity::High => 3,
-            Severity::Medium => 2,
-            Severity::Low => 1
-        };
-
-        // Keep the worst seen. Severity and rank move together, so comparing
-        // ranks is enough.
-        if worst
-            .as_ref()
-            .is_none_or(|(_, seen)| rank > seen_rank(*seen))
-        {
-            worst = Some((info, advisory.severity));
-        }
-    }
-
-    worst.map(|(info, _)| info)
-}
-
-/// Returns the numeric rank of an advisory severity.
-fn seen_rank(severity: zoi_core::types::Severity) -> u8 {
-    match severity {
-        zoi_core::types::Severity::Critical => 4,
-        zoi_core::types::Severity::High => 3,
-        zoi_core::types::Severity::Medium => 2,
-        zoi_core::types::Severity::Low => 1
-    }
+    let worst = advisories.iter().map(|advisory| advisory.severity).max()?;
+    Some(if worst == Severity::Critical {
+        info::CRITICAL
+    } else {
+        info::SECURITY
+    })
 }
 
 /// Renders an installed manifest as a `Packages` tuple.
@@ -3015,8 +2979,9 @@ fn update_candidates() -> Vec<(u32, String, String)> {
 
         // Severity comes from Zoi's own advisory data, so a frontend can rank
         // a security update above a routine one.
-        let info = update_info_from_advisories(&advisories_affecting(manifest))
-            .unwrap_or(info::NORMAL);
+        let info =
+            update_info_from_advisories(&advisories_fixed(manifest, new_build))
+                .unwrap_or(info::NORMAL);
 
         entries.push((info, id, manifest.description.clone()));
     }
@@ -3142,11 +3107,22 @@ fn do_get_update_detail(
         else {
             continue;
         };
+        let entry = registry_entry(&wanted, &available);
+        let version = PkId::parse(raw).version;
+        let fixed = version.map_or_else(Vec::new, |version| {
+            let (epoch, revision) = entry.map_or((manifest.epoch, "1"), |p| {
+                (p.epoch, p.revision.as_str())
+            });
+            advisories_fixed(
+                manifest,
+                zoi_core::version::FullVersion::new(epoch, &version, revision)
+            )
+        });
         details.push(update_detail(
             raw.trim(),
             manifest,
-            &advisories_affecting(manifest),
-            registry_entry(&wanted, &available).and_then(homepage)
+            &fixed,
+            entry.and_then(homepage)
         ));
     }
     let _ =
@@ -6460,8 +6436,21 @@ mod tests {
     fn update_details_name_the_advisories_an_update_fixes() {
         let installed = manifest("htop", None, "main", "3.5.3");
         let current = advisory("ZSA-2", "<3.6");
-        assert!(affects(&current, &installed));
-        assert!(!affects(&advisory("ZSA-1", "<3.0"), &installed));
+        let new = zoi_core::version::FullVersion::parse("3.6-1");
+        assert!(is_fixed(&current, &installed, new));
+        // It is not about the installed build, or still about the new one.
+        for range in ["<3.0", "<4", "what is this"] {
+            assert!(!is_fixed(&advisory("ZSA-1", range), &installed, new));
+        }
+        // Every one makes it a security update, however bad it is.
+        let mut low = current.clone();
+        low.severity = zoi_core::types::Severity::Low;
+        let info = |of: &[_]| update_info_from_advisories(of);
+        assert_eq!(info(&[]), None);
+        assert_eq!(info(&[low.clone()]), Some(info::SECURITY));
+        let mut critical = current.clone();
+        critical.severity = zoi_core::types::Severity::Critical;
+        assert_eq!(info(&[critical, low]), Some(info::CRITICAL));
 
         let id = "htop;3.6;noarch;main";
         let detail = update_detail(

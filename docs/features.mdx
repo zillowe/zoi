@@ -1401,14 +1401,22 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 **Options:**
 
 - `--all`: Update all installed packages.
+- `--security`: Only update what fixes a known security problem (since Zoi 1.44.0). See [Security updates](#security-updates).
 - `--scope <user|system|project>`: Only update packages installed in this scope.
-- `--interactive`: Interactively choose a subset of upgrade candidates (requires `--all`).
+- `--interactive`: Interactively choose a subset of upgrade candidates (requires `--all` or `--security`).
 - `--allow-broken`: Update although that breaks installed packages, because a library they were linked against is gone, without asking (since Zoi 1.40.0). `-y` does not accept that: the command fails and names them, before anything is changed.
 - `--keep-deps` (alias `--noautoremove`): Keep the dependencies nothing needs any more after the update (since Zoi 1.44.0).
 - `--explain`: Explain why each package is selected or skipped.
 - `-v`, `--verbose`: Show additional update details.
 - `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew, and `removed` the dependencies that would be removed after the update (since Zoi 1.44.0); `net_size_bytes` counts both. With `--all`, `packages` lists the updates and `held_back` those that do not fit them, with the `reason` when it is known (since Zoi 1.40.0). A named package that is kept has no `package`, and `skipped` says why: `pinned`, `up_to_date` or, since Zoi 1.44.0, `being_built`. With `--all`, when the updates cannot be resolved, `error` says why (otherwise it is `null`).
+  Since Zoi 1.44.0, each of the `packages` has `advisories_fixed`, the known security problems its update fixes (`id`, `severity`, `summary`), and `totals.not_security` counts the updates `--security` leaves out.
 - `--dry-run`: Do not actually perform the update, just show what would be done. With `--all` it fails when the updates cannot be resolved, except with `--plan-json`.
+
+#### Security updates
+
+`zoi update --security` looks at all installed packages, as `--all` does, and updates those for which the registry knows a security problem that affects the installed version and not the new one. The updates these cannot do without come along: a dependency they need in a newer version, an installed package that does not work with the new version until it is updated too, and the other sub-packages of the same package. Everything else stays, and packages that were moved or retired are not replaced.
+
+It lists the problems it fixes, with their IDs and severities, and says how many other updates there are. `zoi update --security --dry-run` only lists them. A problem that no update fixes yet is listed by [`zoi audit`](#zoi-audit). A normal `zoi update --all` lists the problems it fixes too.
 
 ---
 

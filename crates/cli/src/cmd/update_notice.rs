@@ -123,15 +123,9 @@ fn count() -> Result<(usize, usize)> {
             continue;
         }
         updates += 1;
-        let (before, after) = super::update::advisory_counts(
-            &manifest.registry_handle,
-            &manifest.name,
-            manifest.sub_package.as_deref(),
-            old_build,
-            new_build
-        )
-        .unwrap_or((0, 0));
-        if after < before {
+        let change = super::update::advisory_change(&manifest, new_build)
+            .unwrap_or_default();
+        if !change.fixed.is_empty() {
             security += 1;
         }
     }

@@ -13,6 +13,9 @@ use serde_json::json;
 use zoi_core::progress::{self, Code, Phase, State};
 use zoi_core::screen::{Live, Stage};
 
+pub(crate) use self::security::advisory_change;
+pub use self::security::set_security_only;
+use self::security::{AdvisoryChange, security_only};
 use crate::cmd::{listing, utils as cmd_utils, ux};
 use crate::pkg::install::{pipeline, split};
 use crate::pkg::merge::handle_backup_files;
@@ -21,6 +24,8 @@ use crate::pkg::uninstall::unversioned_manifest_source;
 use crate::pkg::{
     config, db, hooks, install, local, pin, resolve, transaction, types
 };
+
+mod security;
 
 /// Outcome of attempting to update a single package.
 ///
@@ -1941,7 +1946,8 @@ pub fn run_scoped(
     let _kept_manifests = local::keep_manifests();
     // Packages that were moved, renamed or retired are dealt with first, so
     // the update below sees their replacements.
-    let mut moves = if plan_json {
+    // They are no security updates.
+    let mut moves = if plan_json || (all && security_only()) {
         Moves::default()
     } else {
         apply_moves_and_obsoletes(
@@ -3005,15 +3011,8 @@ fn run_update_single_logic(
             ),
             Vec::new()
         );
-        if let Ok((old_adv, new_adv)) = advisory_counts(
-            &old_manifest.registry_handle,
-            &new_pkg.name,
-            old_manifest.sub_package.as_deref(),
-            zoi_core::version::FullVersion::new(
-                old_manifest.epoch,
-                &old_manifest.version,
-                &old_manifest.revision
-            ),
+        if let Ok(change) = advisory_change(
+            &old_manifest,
             zoi_core::version::FullVersion::new(
                 new_pkg.epoch,
                 &new_version,
@@ -3024,9 +3023,9 @@ fn run_update_single_logic(
                 "advisories",
                 format!(
                     "old={}, new={}, delta={}",
-                    old_adv,
-                    new_adv,
-                    (new_adv as i64 - old_adv as i64)
+                    change.before,
+                    change.after,
+                    change.delta()
                 ),
                 Vec::new()
             );
@@ -3369,22 +3368,15 @@ fn scan_for_update(manifest: types::InstallManifest) -> Scanned {
         return Scanned::UpToDate(source);
     }
 
-    let (old_adv, new_adv) = advisory_counts(
-        &manifest.registry_handle,
-        &manifest.name,
-        manifest.sub_package.as_deref(),
-        zoi_core::version::FullVersion::new(
-            manifest.epoch,
-            &manifest.version,
-            &manifest.revision
-        ),
+    let advisories = advisory_change(
+        &manifest,
         zoi_core::version::FullVersion::new(
             new_pkg.epoch,
             &new_version,
             &new_pkg.revision
         )
     )
-    .unwrap_or((0, 0));
+    .unwrap_or_default();
 
     let (download_size, new_installed_size) = install::util::get_package_sizes(
         &new_pkg,
@@ -3397,11 +3389,11 @@ fn scan_for_update(manifest: types::InstallManifest) -> Scanned {
         new_pkg,
         new_version,
         old_manifest: manifest,
-        old_advisories: old_adv,
-        new_advisories: new_adv,
+        advisories,
         download_size,
         new_installed_size,
-        held_for: None
+        held_for: None,
+        held_by: None
     }))
 }
 
@@ -3416,16 +3408,17 @@ struct UpdateCandidate {
     new_version: String,
     /// What is installed.
     old_manifest: types::InstallManifest,
-    /// Advisories affecting the installed build.
-    old_advisories: usize,
-    /// Advisories affecting the update.
-    new_advisories: usize,
+    /// What it does about known security problems.
+    advisories: AdvisoryChange,
     /// Bytes to download.
     download_size: u64,
     /// Installed size of the update.
     new_installed_size: u64,
     /// Why it is held back, if it is and that is known.
-    held_for: Option<String>
+    held_for: Option<String>,
+    /// The installed package (`@repo/name[:sub]`) that does not work with
+    /// it, or that it needs in a newer version, if that is why.
+    held_by: Option<String>
 }
 
 impl UpdateCandidate {
@@ -3442,9 +3435,7 @@ impl UpdateCandidate {
             config
         )
         .replacing(self.old_manifest.store_version())
-        .with_advisories(
-            self.new_advisories as i64 - self.old_advisories as i64
-        )
+        .with_advisories(self.advisories.delta())
     }
 
     /// By how many bytes the update grows the installed package.
@@ -3720,10 +3711,19 @@ fn scan_updates(
             eprintln!("  - {skipped}");
         }
     }
+    // An updated Zoi goes on with what this one was told to update.
+    let mut others = 0;
+    if security_only() && approved_by_parent().is_none() {
+        let (chosen, rest) = security::select(candidates, quiet)?;
+        candidates = chosen;
+        others = rest.len();
+        replaced.clear();
+    }
     let left_out = LeftOut {
         pinned: pinned_sources,
         skipped: skipped_sources,
         up_to_date: up_to_date_sources.len(),
+        others,
         replaced
     };
     Ok((candidates, left_out))
@@ -3807,7 +3807,11 @@ fn run_update_all_logic(
         } else {
             "All packages that could be checked are up to date"
         };
-        println!("\n{state}.");
+        if security_only() && approved.is_none() {
+            security::print_none(left_out.others);
+        } else {
+            println!("\n{state}.");
+        }
         if !dry_run {
             left_out.finish_replaced();
         }
@@ -3941,6 +3945,7 @@ fn run_update_all_logic(
         &config
     )
     .print();
+    security::print_summary(&candidates, left_out.others);
     if own.is_some() && !dry_run && removes_unneeded_deps() {
         println!(
             "\nZoi itself is updated first. The new Zoi then lists the \
@@ -4047,7 +4052,7 @@ fn run_update_all_logic(
         rest.keep_unless_agreed(unasked)?;
         rest.print_held_back();
         apply_upgrades(&rest.groups, yes, skipped, None, verbose)?;
-        crate::cmd::update_notice::clear();
+        forget_notice();
         return Ok(());
     }
     // The run before the update of Zoi itself took the snapshot of `/`.
@@ -4056,9 +4061,16 @@ fn run_update_all_logic(
         resolved.keep_unless_agreed(unasked)?;
     }
     apply_upgrades(&resolved.groups, unasked, skipped, snapshot, verbose)?;
-    crate::cmd::update_notice::clear();
+    forget_notice();
     left_out.finish_replaced();
     Ok(())
+}
+
+/// Takes back the notice that there are updates, unless some are left.
+fn forget_notice() {
+    if !security_only() {
+        crate::cmd::update_notice::clear();
+    }
 }
 
 /// The installed packages `zoi update --all` does not update.
@@ -4069,6 +4081,8 @@ struct LeftOut {
     skipped: Vec<String>,
     /// How many have no newer version.
     up_to_date: usize,
+    /// How many updates there are that `--security` leaves out.
+    others: usize,
     /// Packages in one piece that an earlier version of Zoi replaced with the
     /// sub-packages they were split into, leaving some of them behind, each
     /// with its new build.
@@ -4097,7 +4111,7 @@ impl LeftOut {
 
     /// How many there are.
     fn count(&self) -> usize {
-        self.pinned.len() + self.skipped.len() + self.up_to_date
+        self.pinned.len() + self.skipped.len() + self.up_to_date + self.others
     }
 }
 
@@ -4351,8 +4365,9 @@ fn update_all_plan(
                 "to_revision": c.new_pkg.revision,
                 "download_bytes": c.download_size,
                 "net_size_bytes": c.net_size(),
-                "advisories_old": c.old_advisories,
-                "advisories_new": c.new_advisories,
+                "advisories_old": c.advisories.before,
+                "advisories_new": c.advisories.after,
+                "advisories_fixed": security::fixed_json(c),
             })
         })
         .collect();
@@ -4385,6 +4400,7 @@ fn update_all_plan(
             "held_back": held_back.len(),
             "pinned_skipped": left_out.pinned.len(),
             "other_skipped": left_out.skipped.len(),
+            "not_security": left_out.others,
             "up_to_date": left_out.up_to_date,
             "download_bytes": download_size,
             "net_size_bytes": net_size - freed(&unneeded),
@@ -4660,15 +4676,17 @@ impl UpgradeGroup {
                         node.sub_package.as_deref(),
                         &node.store_version()
                     );
-                    misfits.entry(id).or_insert(reason);
+                    misfits.entry(id).or_insert((reason, None));
                 }
             }
             let mut held = Vec::new();
             let mut fitting = Vec::new();
             for mut candidate in candidates {
-                candidate.held_for =
-                    held_for(&graph, &candidate.old_manifest, &misfits);
-                if candidate.held_for.is_some() {
+                if let Some((reason, by)) =
+                    held_for(&graph, &candidate.old_manifest, &misfits)
+                {
+                    candidate.held_for = Some(reason);
+                    candidate.held_by = by;
                     held.push(candidate);
                 } else {
                     fitting.push(candidate);
@@ -4734,21 +4752,25 @@ impl UpgradeGroup {
 /// The packages of `graph` (node IDs) that cannot be installed as they are:
 /// new builds an installed package that stays does not accept, those that
 /// need a newer build of a package whose update is `held_back`, and those
-/// that would replace a locked package. Each with the reason.
+/// that would replace a locked package. Each with the reason, and the
+/// installed package that has to be updated first, if that is it.
 fn misfits(
     graph: &install::resolver::DependencyGraph,
     installed: &[types::InstallManifest],
     outdated: &[install::resolver::OutdatedDependency],
     held_back: &[UpdateCandidate]
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, (String, Option<String>)> {
     let broken =
         install::requirements::broken_requirements(&graph.nodes, installed);
+    // `--security` updates only some, so what is not updated stays. It is the
+    // reason then (see `security::select`).
     let is_held = |dep: &install::resolver::OutdatedDependency| {
-        held_back.iter().any(|candidate| {
-            same_package(&candidate.old_manifest, &dep.installed)
-                && candidate.old_manifest.sub_package
-                    == dep.installed.sub_package
-        })
+        security_only()
+            || held_back.iter().any(|candidate| {
+                same_package(&candidate.old_manifest, &dep.installed)
+                    && candidate.old_manifest.sub_package
+                        == dep.installed.sub_package
+            })
     };
     broken
         .into_iter()
@@ -4757,7 +4779,7 @@ fn misfits(
                 "{} needs {}",
                 requirement.needed_by, requirement.needs
             );
-            (requirement.node, reason)
+            (requirement.node, (reason, Some(requirement.needed_by)))
         })
         .chain(outdated.iter().filter(|dep| is_held(dep)).map(|dep| {
             let reason = format!(
@@ -4765,22 +4787,22 @@ fn misfits(
                 dep.needed_by,
                 dep.name()
             );
-            (dep.parent.clone(), reason)
+            (dep.parent.clone(), (reason, Some(dep.name())))
         }))
         .chain(graph.nodes.iter().filter_map(|(id, node)| {
             install::preflight::replaces_locked(node, installed)
-                .map(|reason| (id.clone(), reason))
+                .map(|reason| (id.clone(), (reason, None)))
         }))
         .collect()
 }
 
 /// Why the build of `old` that `graph` installs cannot be: it is one of
-/// `misfits`, or needs one.
+/// `misfits`, or needs one. See there for what is returned.
 fn held_for(
     graph: &install::resolver::DependencyGraph,
     old: &types::InstallManifest,
-    misfits: &BTreeMap<String, String>
-) -> Option<String> {
+    misfits: &BTreeMap<String, (String, Option<String>)>
+) -> Option<(String, Option<String>)> {
     let mut nodes = graph
         .nodes
         .iter()
@@ -4847,14 +4869,8 @@ fn fit_candidates(
             || node.pkg.epoch != candidate.new_pkg.epoch
             || node.revision != candidate.new_pkg.revision
         {
-            candidate.new_advisories = advisory_counts(
-                &old.registry_handle,
-                &old.name,
-                old.sub_package.as_deref(),
-                installed,
-                new
-            )
-            .map_or(0, |(_, new)| new);
+            candidate.advisories =
+                advisory_change(old, new).unwrap_or_default();
             (candidate.download_size, candidate.new_installed_size) =
                 node_sizes(node);
             candidate.new_version.clone_from(&node.version);
@@ -5556,31 +5572,6 @@ fn install_group(
     )
 }
 
-/// Calculates the number of security advisories that affect a package at two
-/// builds, the installed one (`old`) and the update (`new`).
-pub(crate) fn advisory_counts(
-    registry_handle: &str,
-    package: &str,
-    sub_package: Option<&str>,
-    old: zoi_core::version::FullVersion<'_>,
-    new: zoi_core::version::FullVersion<'_>
-) -> Result<(usize, usize)> {
-    let advisories =
-        db::get_advisories_for_package(registry_handle, package, sub_package)?;
-    let affects = |range: &str, build| {
-        zoi_core::version::version_in_range(range, build) == Some(true)
-    };
-    let old_count = advisories
-        .iter()
-        .filter(|adv| affects(&adv.affected_range, old))
-        .count();
-    let new_count = advisories
-        .iter()
-        .filter(|adv| affects(&adv.affected_range, new))
-        .count();
-    Ok((old_count, new_count))
-}
-
 /// Removes store directories for versions of a package that are no longer
 /// needed after an upgrade.
 ///
@@ -5760,6 +5751,7 @@ mod tests {
             pinned: vec!["#r@core/a".to_string()],
             skipped: Vec::new(),
             up_to_date: 2,
+            others: 0,
             replaced: Vec::new()
         };
         let error = anyhow!("no version fits");

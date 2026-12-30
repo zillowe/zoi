@@ -305,6 +305,9 @@ decisions. *--plan-json*:: Machine-readable plan (requires *--dry-run*); an
 update that cannot be resolved is its *error*, not a failure.
 *-v*, *--verbose*:: Verbose output. *--interactive*:: Interactively pick
 updates (requires *--all*).
+*--security*:: Only update what fixes a known security problem of an installed
+version, with the updates that needs. Lists the problems it fixes; *zoi audit*
+lists those without a fix.
 *--allow-broken*:: Update although that breaks installed packages, without
 asking. *--yes* does not accept that.
 *--keep-deps*, *--noautoremove*:: Keep the dependencies nothing needs any

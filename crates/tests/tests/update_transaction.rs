@@ -624,6 +624,307 @@ fn an_update_another_package_cannot_use_is_held_back() {
     assert_eq!(changed_packages(), ["first"]);
 }
 
+/// Records a known security problem `id` of the versions `range` of `name`.
+fn publish_advisory(id: &str, name: &str, range: &str) {
+    let conn = zoi_db::open_connection(REGISTRY).expect("index");
+    let advisory = types::Advisory {
+        id: id.to_string(),
+        package: name.to_string(),
+        sub_package: None,
+        summary: format!("a flaw in {name}"),
+        severity: types::Severity::High,
+        cvss: None,
+        affected_range: range.to_string(),
+        fixed_in: None,
+        description: String::new(),
+        references: None
+    };
+    zoi_db::update_advisory(&conn, &advisory, "core", REGISTRY)
+        .expect("advisory");
+}
+
+/// What `zoi update --security` updates, with the problems that fixes, how
+/// many updates it leaves out, and what it holds back.
+fn security_plan() -> (Vec<(String, Vec<String>)>, u64, usize) {
+    cmd::update::set_security_only(true);
+    let plan = cmd::update::plan_all(None, true, false);
+    cmd::update::set_security_only(false);
+    let plan = plan.expect("a plan");
+    assert_eq!(plan.get("error"), Some(&serde_json::Value::Null), "{plan}");
+    let list = |value: &serde_json::Value, name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .expect("a list")
+    };
+    let text = |value: &serde_json::Value, name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .expect("a text")
+            .to_string()
+    };
+    let mut updates: Vec<_> = list(&plan, "packages")
+        .iter()
+        .map(|package| {
+            let fixed = list(package, "advisories_fixed");
+            let ids = fixed.iter().map(|a| text(a, "id")).collect();
+            (text(package, "name"), ids)
+        })
+        .collect();
+    updates.sort();
+    let others = plan
+        .pointer("/totals/not_security")
+        .and_then(serde_json::Value::as_u64)
+        .expect("a number");
+    (updates, others, list(&plan, "held_back").len())
+}
+
+/// `--security` only installs what fixes a known problem of the installed
+/// version.
+#[test]
+fn a_security_update_leaves_the_other_updates() {
+    let fixture = Fixture::new(true);
+    for name in ["fixed", "fine", "unfixed"] {
+        fixture.publish_update(name);
+        fixture.installed(name, "1.0.0", Scope::User);
+    }
+    assert_eq!(security_plan(), (Vec::new(), 3, 0));
+    publish_advisory("T-1", "fixed", "<2.0.0");
+    publish_advisory("T-2", "fine", "<1.0.0");
+    publish_advisory("T-3", "unfixed", "<3");
+    let fixed = vec![("fixed".to_string(), vec!["T-1".to_string()])];
+    assert_eq!(security_plan(), (fixed, 2, 0));
+
+    cmd::update::set_security_only(true);
+    let updated = update_all();
+    cmd::update::set_security_only(false);
+    updated.expect("update");
+
+    assert_eq!(changed_packages(), ["fixed"]);
+}
+
+/// A security update brings the updates it cannot do without: of what it
+/// needs in a newer version, and of what does not work with it.
+#[test]
+fn a_security_update_brings_what_it_needs() {
+    let fixture = Fixture::new(true);
+    fixture.publish_with_deps("app", &["zoi:@core/lib@>=2"]);
+    fixture.publish_with_deps("user", &["zoi:@core/lib"]);
+    fixture.publish_update("lib");
+    fixture.publish_update("other");
+    for name in ["app", "lib", "other"] {
+        fixture.installed(name, "1.0.0", Scope::User);
+    }
+    let mut user = fixture.installed("user", "1.0.0", Scope::User);
+    user.dependencies_v2 = Some(types::DependenciesV2 {
+        runtime: vec!["zoi:@core/lib@<2".to_string()],
+        ..Default::default()
+    });
+    local::write_manifest(&user).expect("write manifest");
+    publish_advisory("T-1", "app", "<2.0.0");
+
+    let (updates, others, held) = security_plan();
+    let names: Vec<&str> =
+        updates.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["app", "lib", "user"]);
+    assert_eq!((others, held), (1, 0));
+}
+
+/// A security update that cannot be installed is held back, and nothing is
+/// updated only for it.
+#[test]
+fn a_held_security_update_brings_nothing() {
+    let fixture = Fixture::new(true);
+    fixture.publish_with_deps("app", &["zoi:@core/lib@>=2"]);
+    fixture.publish_update("lib");
+    fixture.publish_update("fixed");
+    for name in ["app", "lib", "fixed"] {
+        fixture.installed(name, "1.0.0", Scope::User);
+    }
+    // Nothing newer of it, and it needs the old one.
+    fixture.publish("user", "1.0.0", "", &["zoi:@core/lib@<2"]);
+    let mut user = fixture.installed("user", "1.0.0", Scope::User);
+    user.dependencies_v2 = Some(types::DependenciesV2 {
+        runtime: vec!["zoi:@core/lib@<2".to_string()],
+        ..Default::default()
+    });
+    local::write_manifest(&user).expect("write manifest");
+    publish_advisory("T-1", "app", "<2.0.0");
+    publish_advisory("T-2", "fixed", "<2.0.0");
+
+    let (updates, others, held) = security_plan();
+    assert_eq!(updates, [("fixed".to_string(), vec!["T-2".to_string()])]);
+    assert_eq!((others, held), (1, 1));
+}
+
+/// The doctor finds a dependency that is gone, and the command it names
+/// brings it back as a dependency.
+#[test]
+fn the_doctor_mends_a_package_without_its_dependency() {
+    let fixture = Fixture::new(true);
+    fixture.installed_needing("lib", false, &[]);
+    let mut app = fixture.installed_needing("app", true, &["lib"]);
+    app.dependencies_v2 = Some(types::DependenciesV2 {
+        runtime: vec!["zoi:@core/lib".to_string()],
+        ..Default::default()
+    });
+    local::write_manifest(&app).expect("write manifest");
+    let commands = || -> Vec<String> {
+        cmd::doctor::findings()
+            .into_iter()
+            .filter(|finding| finding.id == "unmet-dependency")
+            .map(|finding| finding.fix.expect("a fix").command.join(" "))
+            .collect()
+    };
+    assert_eq!(commands(), [""; 0]);
+
+    let dir = local::get_package_dir(Scope::User, REGISTRY, "core", "lib")
+        .expect("package directory");
+    fs::remove_dir_all(dir).expect("remove it");
+    assert_eq!(commands(), ["install --deps-only --scope user @core/app"]);
+
+    cmd::install::run(
+        &["@core/app".to_string()],
+        None,
+        false,
+        false,
+        true,
+        Some(InstallScope::User),
+        false,
+        false,
+        false,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+        false,
+        false,
+        3,
+        false,
+        false,
+        false,
+        None
+    )
+    .expect("install what is missing");
+    assert_eq!(commands(), [""; 0]);
+    let lib = build_of("lib", Scope::User).expect("installed");
+    assert!(
+        matches!(lib.reason, types::InstallReason::Dependency { .. }),
+        "{:?}",
+        lib.reason
+    );
+}
+
+/// What `document` has at `path`.
+fn at<'a>(
+    document: &'a serde_json::Value,
+    path: &str
+) -> &'a serde_json::Value {
+    document.pointer(path).expect("the document has it")
+}
+
+/// Sets the field `name` of `object`.
+fn set(object: &mut serde_json::Value, name: &str, value: serde_json::Value) {
+    object
+        .as_object_mut()
+        .expect("an object")
+        .insert(name.to_string(), value);
+}
+
+/// `--json` of `list`, `search` and `show` has the documented fields.
+#[test]
+fn packages_are_printed_as_json() {
+    let fixture = Fixture::new(true);
+    fixture.publish_update("tool");
+    fixture.publish("other", "3.0.0", "", &["zoi:@core/tool"]);
+    fixture.installed("tool", "1.0.0", Scope::User);
+
+    let installed = serde_json::json!({
+        "name": "tool",
+        "sub_package": null,
+        "version": "1.0.0-1",
+        "registry": REGISTRY,
+        "repo": "core",
+        "type": "package",
+        "scope": "user",
+        "reason": "explicit",
+        "description": "",
+        "installed_size": null
+    });
+    let list = |all, outdated| {
+        cmd::list::report(all, outdated, None, None, None, false, false)
+            .expect("list")
+    };
+    assert_eq!(
+        list(false, false),
+        serde_json::json!({
+            "schema": "zoi.list.v1",
+            "packages": [installed]
+        })
+    );
+    let mut outdated = installed.clone();
+    set(&mut outdated, "available_version", "2.0.0-1".into());
+    assert_eq!(
+        *at(&list(false, true), "/packages"),
+        serde_json::json!([outdated])
+    );
+
+    let available = serde_json::json!({
+        "name": "other",
+        "sub_package": null,
+        "version": "3.0.0-1",
+        "registry": REGISTRY,
+        "repo": "core",
+        "type": "package",
+        "description": "other",
+        "license": "",
+        "tags": []
+    });
+    let search = |term| {
+        cmd::search::report(
+            term, None, None, None, None, "name", false, false, false
+        )
+        .expect("search")
+    };
+    assert_eq!(
+        search("other"),
+        serde_json::json!({
+            "schema": "zoi.search.v1",
+            "packages": [available]
+        })
+    );
+    assert_eq!(
+        *at(&search("nothing-like-it"), "/packages"),
+        serde_json::json!([])
+    );
+    let mut listed = available.clone();
+    set(&mut listed, "installed", false.into());
+    let all = list(true, false);
+    let all = at(&all, "/packages").as_array().expect("a list");
+    assert_eq!(all.len(), 2);
+    assert!(all.contains(&listed), "{all:?}");
+
+    let shown = cmd::show::report("tool", None).expect("show");
+    assert_eq!(*at(&shown, "/schema"), "zoi.show.v1");
+    assert_eq!(*at(&shown, "/package/version"), "2.0.0-1");
+    assert_eq!(*at(&shown, "/installed"), serde_json::json!([installed]));
+    let shown = cmd::show::report("@core/other", None).expect("show");
+    assert_eq!(*at(&shown, "/installed"), serde_json::json!([]));
+    assert_eq!(
+        *at(&shown, "/package/dependencies"),
+        serde_json::json!({
+            "runtime": ["zoi:@core/tool"],
+            "build": [],
+            "test": []
+        })
+    );
+}
+
 /// A dry run says that an update cannot be resolved, as the update would;
 /// its plan is a document that names the reason.
 #[test]

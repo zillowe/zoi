@@ -36,7 +36,16 @@ where
 
 /// Represents the severity level of a security advisory.
 #[derive(
-    Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Default,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Clone,
+    Copy,
+    Default,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {

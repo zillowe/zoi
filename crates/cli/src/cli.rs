@@ -467,7 +467,12 @@ enum Commands {
     #[command(
         alias = "up",
         arg_required_else_help = true,
-        group(clap::ArgGroup::new("target").required(true).args(["package_names", "all"]))
+        group(
+            clap::ArgGroup::new("target")
+                .required(true)
+                .multiple(true)
+                .args(["package_names", "all", "security"])
+        )
     )]
     Update(UpdateArgs),
 
@@ -1089,6 +1094,11 @@ struct MarkArgs {
 
 /// What `zoi update` can be given.
 #[derive(clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("everything")
+        .args(["all", "security"])
+        .multiple(true)
+))]
 #[allow(clippy::struct_excessive_bools)]
 struct UpdateArgs {
     /// The package names to update.
@@ -1098,6 +1108,11 @@ struct UpdateArgs {
     /// Update all installed packages
     #[arg(long, conflicts_with = "package_names")]
     all: bool,
+
+    /// Only update what fixes a known security problem, with what that
+    /// needs, among all installed packages
+    #[arg(long, conflicts_with = "package_names")]
+    security: bool,
 
     /// Do not actually perform the update, just show what would be done
     #[arg(long)]
@@ -1113,7 +1128,7 @@ struct UpdateArgs {
     verbose: bool,
     /// Interactively choose which upgradable packages to update (with
     /// --all)
-    #[arg(long, requires = "all")]
+    #[arg(long, requires = "everything")]
     interactive: bool,
     /// Only update packages installed in this scope
     #[arg(long, value_enum)]
@@ -1121,7 +1136,7 @@ struct UpdateArgs {
     /// Only download and verify the updates' archives into the archive
     /// cache, installing nothing (for `zoi --offline update --all` later,
     /// as offline updates do)
-    #[arg(long, requires = "all", conflicts_with = "dry_run")]
+    #[arg(long, requires = "everything", conflicts_with = "dry_run")]
     download_only: bool,
     /// Also update when installed packages need something the new
     /// versions no longer have, without asking (--yes does not)
@@ -2234,6 +2249,7 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Update(UpdateArgs {
                 package_names,
                 all,
+                security,
                 dry_run,
                 explain,
                 plan_json,
@@ -2244,6 +2260,8 @@ fn run_command_line() -> anyhow::Result<()> {
                 allow_broken,
                 keep_deps
             }) => {
+                let all = all || security;
+                cmd::update::set_security_only(security);
                 cmd::update::set_download_only(download_only);
                 cmd::update::set_allow_broken(allow_broken);
                 cmd::update::set_keep_deps(keep_deps);
