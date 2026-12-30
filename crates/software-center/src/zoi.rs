@@ -1820,6 +1820,9 @@ mod tests {
     fn publish(tree: &Path, ids: &[&str]) {
         use std::io::Write as _;
 
+        // File times move in ticks of some milliseconds; what is published
+        // has to be newer than what was there.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let dir = tree.join(zoi_sync::appstream::APPSTREAM_DIR);
         fs::create_dir_all(&dir).expect("a directory");
         let one = |id: &&str| {
