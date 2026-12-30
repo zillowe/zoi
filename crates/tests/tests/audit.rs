@@ -80,12 +80,7 @@ fn test_audit_hash_chain_verification_and_tamper_detection() {
     let tmp = tempdir().expect("tempdir should be created");
     ctx.set_env_var("HOME", tmp.path());
 
-    let cfg = types::Config {
-        audit_log_enabled: true,
-        ..Default::default()
-    };
-    config::write_user_config(&cfg).expect("config should be written");
-
+    // No configuration: it is on.
     let manifest_a = test_manifest("audit-a", "1.0.0");
     let manifest_b = test_manifest("audit-b", "1.1.0");
 
@@ -222,4 +217,84 @@ fn test_audit_export_json_and_ndjson() {
             "ndjson line should include hash field"
         );
     }
+}
+
+/// Logs the installation of the package `name`.
+fn log(name: &str) {
+    audit::log_event(AuditAction::Install, &test_manifest(name, "1"), None)
+        .expect("log");
+}
+
+/// A long log becomes the older one. The chain goes on, also when the one
+/// before it is gone.
+#[test]
+fn a_long_audit_log_is_continued_in_a_new_one() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let path = audit::get_audit_log_path().expect("path");
+    let older = audit::get_older_log_path().expect("path");
+    let lengthen = || {
+        // Empty lines are no entries.
+        let mut content = fs::read(&path).expect("read");
+        content.resize(content.len() + 5 * 1024 * 1024, b'\n');
+        fs::write(&path, content).expect("write");
+    };
+    let names = || -> Vec<String> {
+        audit::get_history()
+            .expect("history")
+            .into_iter()
+            .map(|entry| entry.package_name)
+            .collect()
+    };
+
+    log("a");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).expect("log").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "it has commands");
+    }
+    lengthen();
+    log("b");
+    assert!(older.exists());
+    assert!(fs::metadata(&path).expect("log").len() < 2048);
+    assert_eq!(names(), ["a", "b"]);
+    assert!(audit::verify_chain().expect("verify").valid);
+
+    log("c");
+    lengthen();
+    log("d");
+    assert_eq!(names(), ["b", "c", "d"]);
+    let report = audit::verify_chain().expect("verify");
+    assert!(report.valid, "{}", report.message);
+
+    // Without the older part it cannot be told what is gone.
+    fs::remove_file(&older).expect("remove");
+    assert!(!audit::verify_chain().expect("verify").valid);
+}
+
+/// That the history cannot be written keeps nobody from installing.
+#[test]
+fn a_history_that_cannot_be_written_fails_no_transaction() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = audit::get_audit_log_path().expect("path");
+    let dir = dir.parent().expect("a directory");
+    fs::create_dir_all(dir.parent().expect("a directory")).expect("mkdir");
+    // As on a full disk or a read-only system, also for root.
+    fs::write(dir, "in the way").expect("write");
+    let manifest = test_manifest("a", "1");
+    audit::log_event(AuditAction::Install, &manifest, None)
+        .expect_err("it cannot be written");
+
+    let mut transaction = zoi_transaction::begin().expect("a transaction");
+    zoi_transaction::record_operation(
+        &mut transaction,
+        types::TransactionOperation::Install {
+            manifest: Box::new(manifest)
+        }
+    )
+    .expect("the transaction goes on");
 }

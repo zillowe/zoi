@@ -67,8 +67,9 @@ pub fn run(
 
     let history = audit::get_history()?;
 
+    let is_on = crate::pkg::config::read_config()?.audit_log_enabled;
     if history.is_empty() {
-        println!("No history recorded. Audit logging might be disabled.");
+        println!("{}", nothing(is_on, zoi_core::utils::is_effective_root()));
         return Ok(());
     }
 
@@ -120,14 +121,54 @@ pub fn run(
     }
 
     println!("{table}");
+    if !is_on {
+        println!("{OFF}");
+    }
 
     Ok(())
 }
 
+/// Said when the history is not written.
+const OFF: &str = "Zoi does not write the history: 'audit_log_enabled' is \
+                   off. To turn it on: zoi config set audit_log_enabled true";
+
+/// Said when there is no history, which is written if `is_on`. `is_root` is
+/// about who asks.
+fn nothing(is_on: bool, is_root: bool) -> String {
+    let mut text = if is_on {
+        "Nothing is in the history yet.".to_string()
+    } else {
+        OFF.to_string()
+    };
+    if !is_root {
+        text.push_str(
+            "\nWhat was done to the whole system is in the history of root: \
+             sudo zoi history"
+        );
+    }
+    text.push_str(
+        "\n'zoi transaction list' shows the transactions, also those from \
+         before."
+    );
+    text
+}
+
 #[cfg(test)]
 mod tests {
-    use super::history_json;
+    use super::{history_json, nothing};
     use crate::pkg::{audit, types};
+
+    #[test]
+    fn an_empty_history_says_what_to_do() {
+        for (is_on, is_root) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let text = nothing(is_on, is_root);
+            assert!(text.contains("zoi transaction list"), "{text}");
+            assert_eq!(text.contains("config set audit_log_enabled"), !is_on);
+            assert_eq!(text.contains("sudo zoi history"), !is_root);
+        }
+    }
 
     /// An empty history is a document too, and an entry has the fields the
     /// documentation lists.

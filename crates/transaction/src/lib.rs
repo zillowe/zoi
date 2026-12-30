@@ -395,8 +395,8 @@ pub fn read_transaction(transaction_id: &str) -> Result<types::Transaction> {
 ///
 /// # Errors
 ///
-/// Returns an error if the audit event cannot be logged or if the transaction
-/// log file cannot be written.
+/// Returns an error if the transaction log file cannot be written. That the
+/// history cannot be written is only told.
 pub fn record_operation(
     transaction: &mut types::Transaction,
     operation: types::TransactionOperation
@@ -465,7 +465,17 @@ pub fn record_operation(
         )?
     }
     tell_journal(transaction, &action, &manifest, before.as_deref());
-    audit::log_event(action, &manifest, Some(&transaction.id))
+    if let Err(e) = audit::log_event(action, &manifest, Some(&transaction.id)) {
+        /// Said once: each package would say the same.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!(
+                "Warning: this is missing in 'zoi history', which cannot be \
+                 written: {e:#}"
+            );
+        });
+    }
+    Ok(())
 }
 
 /// Whether [`finished_operation`] can tell from the disk that `operation`,

@@ -87,19 +87,28 @@ pub struct AuditVerification {
     pub message: String
 }
 
-/// Returns the path to the audit log file, creating the parent directory if
-/// needed.
+/// How large the log gets before a new one is begun. An entry is well below a
+/// kilobyte, so that this and [`get_older_log_path`] hold many thousands.
+const MAX_SIZE: u64 = 5 * 1024 * 1024;
+
+/// Returns the path to the audit log file.
 ///
 /// # Errors
 ///
-/// Returns an error if no suitable user state directory can be found, or if
-/// the audit directory cannot be created.
+/// Returns an error if no suitable user state directory can be found.
 pub fn get_audit_log_path() -> Result<PathBuf> {
-    let zoi_dir = utils::get_user_state_dir()?.join("audit");
-    if !zoi_dir.exists() {
-        fs::create_dir_all(&zoi_dir)?;
-    }
-    Ok(zoi_dir.join("audit.json"))
+    Ok(utils::get_user_state_dir()?
+        .join("audit")
+        .join("audit.json"))
+}
+
+/// The log from before the current one was begun. The one before it is gone.
+///
+/// # Errors
+///
+/// Returns an error if no suitable user state directory can be found.
+pub fn get_older_log_path() -> Result<PathBuf> {
+    Ok(get_audit_log_path()?.with_file_name("audit.1.json"))
 }
 
 /// Calculates the SHA-512 hash for an audit entry and the previous hash.
@@ -127,21 +136,39 @@ struct AuditLog {
     entries: Vec<AuditLogLine>,
     /// The numbers (from 1) of the lines that are not entries: cut short by
     /// a crash, or changed by hand.
-    damaged: Vec<usize>
+    damaged: Vec<usize>,
+    /// Whether it was so long that there is an older part, before which
+    /// entries can be gone.
+    is_continued: bool
 }
 
-/// Reads the audit log from disk.
+/// Reads the file at `path`, nothing if there is none.
 ///
 /// # Errors
 ///
 /// Returns an error if the file exists and cannot be read.
+fn read(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        content => Ok(content?)
+    }
+}
+
+/// Reads the audit log from disk, the older part first.
+///
+/// # Errors
+///
+/// Returns an error if a file exists and cannot be read.
 fn read_audit_log() -> Result<AuditLog> {
-    let content = match fs::read(get_audit_log_path()?) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e.into())
+    let mut content = read(&get_older_log_path()?)?;
+    let mut log = AuditLog {
+        is_continued: !content.is_empty(),
+        ..AuditLog::default()
     };
-    let mut log = AuditLog::default();
+    if content.last().is_some_and(|byte| *byte != b'\n') {
+        content.push(b'\n');
+    }
+    content.extend(read(&get_audit_log_path()?)?);
     for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
         if line.trim_ascii().is_empty() {
             continue;
@@ -183,8 +210,26 @@ fn last_hash(file: &mut fs::File) -> Result<(Option<String>, bool)> {
     }
 }
 
+/// Opens the file at `path` to add to it. Only its owner may read a new one:
+/// it has the commands that were run.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be opened or made.
+fn open(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options.open(path)?)
+}
+
 /// Adds a new event, of `transaction`, to the audit log. Nothing already in the
-/// log is changed, not even a damaged line.
+/// log is changed, not even a damaged line. A log that got long becomes the
+/// older one, and a new one continues it.
+///
+/// What is done to another root (`--root`, or an image that is made) is not
+/// recorded: that system's history begins when it runs.
 ///
 /// # Errors
 ///
@@ -196,16 +241,23 @@ pub fn log_event(
     transaction: Option<&str>
 ) -> Result<()> {
     let config = config::read_config()?;
-    if !config.audit_log_enabled {
+    if !config.audit_log_enabled || zoi_core::sysroot::get_sysroot().is_some() {
         return Ok(());
     }
 
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(get_audit_log_path()?)?;
-    let (prev_hash, torn) = last_hash(&mut file)?;
+    let path = get_audit_log_path()?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut file = open(&path)?;
+    let (prev_hash, mut torn) = last_hash(&mut file)?;
+    // One that cannot be moved only gets longer.
+    if file.metadata()?.len() >= MAX_SIZE
+        && fs::rename(&path, get_older_log_path()?).is_ok()
+    {
+        file = open(&path)?;
+        torn = false;
+    }
 
     let Invocation { command, user } = zoi_core::invocation::current();
     let entry = AuditEntry {
@@ -255,9 +307,7 @@ pub fn get_history() -> Result<Vec<AuditEntry>> {
 pub fn export_history(export_path: &Path, ndjson: bool) -> Result<usize> {
     let log = read_audit_log()?;
     if log.entries.is_empty() {
-        return Err(anyhow!(
-            "No history recorded. Audit logging might be disabled."
-        ));
+        return Err(anyhow!("There is no history to export."));
     }
 
     if let Some(parent) = export_path.parent()
@@ -306,7 +356,12 @@ pub fn verify_chain() -> Result<AuditVerification> {
             message
         })
     };
-    let mut previous_hash: Option<&str> = None;
+    // What came before the older part is gone, and not proof of anything.
+    let mut previous_hash = log
+        .entries
+        .first()
+        .filter(|_| log.is_continued)
+        .and_then(|line| line.prev_hash.as_deref());
     for (index, line) in log.entries.iter().enumerate() {
         if line.prev_hash.as_deref() != previous_hash {
             return invalid(format!(

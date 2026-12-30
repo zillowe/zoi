@@ -159,11 +159,11 @@ Enables or disables Zoi's opt-in anonymous telemetry. See the [Telemetry page](/
 
 ### `audit_log_enabled`
 
-Enables or disables persistent audit logging of all package operations (install, uninstall, upgrade). Logs are stored in Zoi's user state directory under `zoi/audit/audit.json` and can be viewed with `zoi history`.
+Whether every install, uninstall and upgrade is recorded for `zoi history`: when, by whom and with which command, without passwords and tokens. The log is `audit/audit.json` in Zoi's state directory. It belongs to whoever ran Zoi, so changes made as root are in root's, and only its owner can read it. At 5 MB it is renamed to `audit.1.json`, which takes the place of an older one, and a new one goes on from there. If it cannot be written, Zoi says so and the packages are changed all the same. What is done to another root (`--root`, images) is not recorded.
 
 - **Type:** `boolean`
-- **Default:** `false`
-- **Example:** `audit_log_enabled: true`
+- **Default:** `true` (before Zoi 1.44.0: `false`)
+- **Example:** `audit_log_enabled: false`
 
 ### `rollback_enabled`
 

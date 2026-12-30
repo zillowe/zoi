@@ -640,7 +640,8 @@ the package's pages, marking the installed ones (with *--raw*, only the
 names).
 
 *history* [_OPTIONS_]::
-  Show the history of package operations.
+  Show the history of package operations. What was done as root is in the
+  history of root (*sudo zoi history*). *audit_log_enabled* turns it off.
 +
 *--verify*:: Verify history integrity. *--export*=_FILE_:: Export history
 to a file. *--ndjson*:: Export in NDJSON format (requires *--export*).

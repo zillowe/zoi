@@ -2466,7 +2466,7 @@ pub struct Config {
     #[serde(default)]
     pub telemetry_enabled: bool,
     /// Whether audit logging is enabled.
-    #[serde(default)]
+    #[serde(default = "enabled")]
     pub audit_log_enabled: bool,
     /// The default registry configuration.
     #[serde(default)]
@@ -2638,7 +2638,7 @@ impl Default for Config {
             package_managers: None,
             native_package_manager: None,
             telemetry_enabled: false,
-            audit_log_enabled: false,
+            audit_log_enabled: true,
             default_registry: None,
             added_registries: Vec::new(),
             git_repos: Vec::new(),

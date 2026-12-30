@@ -521,7 +521,7 @@ List all files owned by an installed package. The package is looked up among ins
 
 ### `zoi history`
 
-Shows the history of past package operations (install, uninstall, upgrade) from the audit log. Requires `audit_log_enabled: true` in configuration.
+Shows the history of past package operations (install, uninstall, upgrade) from the audit log, which [`audit_log_enabled`](/docs/zds/zoi/config#audit_log_enabled) turns off. What was done with `sudo` is in the history of root: `sudo zoi history`.
 
 **Options:**
 
