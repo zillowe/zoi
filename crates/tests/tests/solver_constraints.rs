@@ -698,3 +698,48 @@ fn packages_that_need_each_other_have_an_order() {
     assert_eq!(after("a"), [id("base")]);
     assert_eq!(after("b"), [id("a")]);
 }
+
+/// The same packages come out whatever order they were asked for in, and
+/// every time: neither the order of the request nor that of a hash map
+/// decides.
+#[test]
+fn the_order_of_the_request_does_not_change_the_answer() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    for name in ["x", "y", "z"] {
+        reg.add(
+            name,
+            r#"versions = { stable = "2.0.0", old = "1.0.0" }"#,
+            ""
+        );
+    }
+    let one = r#"version = "1.0.0""#;
+    reg.add(
+        "one",
+        one,
+        r#"runtime = { "(zoi:@core/x or zoi:@core/y)" }"#
+    );
+    reg.add(
+        "two",
+        one,
+        r#"runtime = { "(zoi:@core/y or zoi:@core/z)" }"#
+    );
+    reg.add("three", one, r#"runtime = { "zoi:@core/z@<2" }"#);
+    reg.add(
+        "four",
+        one,
+        r#"runtime = { "(zoi:@core/x or zoi:@core/z)" }"#
+    );
+
+    let orders = [
+        ["one", "two", "three", "four"],
+        ["four", "three", "two", "one"],
+        ["two", "four", "one", "three"],
+        ["three", "one", "four", "two"]
+    ];
+    let expected = solved(&resolve(&orders[0]).expect("resolves"));
+    for order in orders.iter().cycle().take(20) {
+        let graph = resolve(order).expect("resolves");
+        assert_eq!(solved(&graph), expected, "{order:?}");
+    }
+}
