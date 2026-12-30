@@ -861,6 +861,7 @@ pub fn requested_packages(sources: &[String]) -> Vec<PackageRequest> {
 fn find_package_in_db(
     request: &PackageRequest,
     asked: Asked<'_>,
+    scope: Option<types::Scope>,
     quiet: bool,
     yes: bool
 ) -> Result<ResolvedSource> {
@@ -882,9 +883,11 @@ fn find_package_in_db(
         repo_name: &str,
         is_default_registry: bool,
         registry_db_path: &Path,
+        scope: Option<types::Scope>,
         quiet: bool
     ) -> Result<FoundPackage> {
-        let pkg: types::Package = parse_recipe(&path, None, None, quiet)?;
+        // For the scope it is resolved in, so the recipe is evaluated once.
+        let pkg: types::Package = parse_recipe(&path, None, scope, quiet)?;
         let major_repo = repo_name
             .split('/')
             .next()
@@ -1091,6 +1094,7 @@ fn find_package_in_db(
             repo_name,
             is_default_registry,
             &registry_db_path,
+            scope,
             quiet
         ) {
             Ok(found) => found_packages.push(found),
@@ -1174,7 +1178,7 @@ fn find_package_in_db(
             };
             for recipe in recipes {
                 let parsed = if indexed.is_some() {
-                    parse_recipe(&recipe, None, None, true)
+                    parse_recipe(&recipe, None, scope, true)
                 } else {
                     // Nobody asked for most of these.
                     zoi_lua::parser::parse_lua_package_for_index(
@@ -1279,6 +1283,7 @@ fn find_package_in_db(
                     &replacement.pkg.repo,
                     is_default_registry,
                     &registry_db_path,
+                    scope,
                     quiet
                 )?);
             }
@@ -2761,7 +2766,7 @@ fn resolve_source_recursive(
         };
         resolved
     } else {
-        find_package_in_db(&request, asked, quiet, yes)?
+        find_package_in_db(&request, asked, scope, quiet, yes)?
     };
 
     let pkg_for_alt_check =
