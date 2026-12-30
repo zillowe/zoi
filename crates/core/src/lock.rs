@@ -90,6 +90,7 @@ impl Holder {
     }
 
     /// Whether its process still runs, as far as can be told.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
     fn is_alive(&self) -> bool {
         #[cfg(unix)]
         {

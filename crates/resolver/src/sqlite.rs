@@ -146,6 +146,7 @@ mod tests {
     use super::*;
 
     /// How many rows the table of the test has.
+    #[cfg(unix)]
     fn rows(conn: &Connection) -> i64 {
         conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
             .expect("rows")
