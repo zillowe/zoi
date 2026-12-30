@@ -360,7 +360,7 @@ pub fn own_value(path: &Path, setting: &Setting) -> Result<Option<Value>> {
 }
 
 /// Gives settings their values in the file at `path`; `None` removes one.
-/// Everything else in the file stays.
+/// Everything else in the file stays, comments and order too.
 ///
 /// # Errors
 ///
@@ -377,7 +377,8 @@ pub fn change(
     write(path, map)
 }
 
-/// Writes `map` to the configuration file at `path`, whole or not at all. A
+/// Writes `map` to the configuration file at `path`, whole or not at all.
+/// What did not change stays as it is written there, with the comments. A
 /// link (to a file in someone's dotfiles) stays one.
 ///
 /// # Errors
@@ -391,7 +392,13 @@ pub(crate) fn write(path: &Path, map: Mapping) -> Result<()> {
         value.clone()
     ))
     .context("the configuration would not be valid")?;
-    crate::atomic::write(path, serde_yaml::to_string(&value)?, 0o644)?;
+    let Value::Mapping(map) = value else {
+        bail!("the configuration is not a list of settings");
+    };
+    let before = read(path).unwrap_or_default();
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let text = crate::yaml_edit::update(&text, &before, &map)?;
+    crate::atomic::write(path, text, 0o644)?;
     crate::utils::invalidate_run_caches();
     Ok(())
 }
@@ -654,7 +661,8 @@ mod tests {
         change(&path, &[(jobs, Some(4.into()))]).expect("a new file");
         fs::write(
             &path,
-            "from_a_newer_zoi: 1\njobs: 4\npolicy:\n  denied_licenses: [X]\n"
+            "# Mine.\nfrom_a_newer_zoi: 1\njobs: 4\npolicy:\n  \
+             denied_licenses: [X]\n"
         )
         .expect("write");
         let denied = setting("policy.denied_licenses");
@@ -662,7 +670,7 @@ mod tests {
             .expect("a change");
         assert_eq!(
             fs::read_to_string(&path).expect("read"),
-            "from_a_newer_zoi: 1\njobs: 8\n"
+            "# Mine.\nfrom_a_newer_zoi: 1\njobs: 8\n"
         );
         assert_eq!(own_value(&path, jobs).expect("read"), Some(8.into()));
         assert_eq!(own_value(&path, denied).expect("read"), None);

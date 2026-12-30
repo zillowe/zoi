@@ -106,3 +106,5 @@ pub mod utils;
 pub mod version;
 /// Directories that belong to one running process each.
 pub mod work_dir;
+/// Changing a YAML file without losing its comments.
+pub mod yaml_edit;
