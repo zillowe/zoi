@@ -740,8 +740,9 @@ fn fetch_archive(
     {
         crate::archive_trust::scan_archive(&archive_path)?
             .manifest
+            .as_ref()
             .ok_or_else(|| anyhow!("the archive has no manifest"))
-            .and_then(|manifest| check_manifest_identity(node, &manifest))
+            .and_then(|manifest| check_manifest_identity(node, manifest))
             .map_err(|e| {
                 anyhow!(
                     "Refusing to install {archive_filename} ({}): {e}",
@@ -1380,7 +1381,7 @@ pub fn archive_detected_deps(
     {
         return None;
     }
-    let manifest = zoi_package::delta::read_manifest(archive).ok()?;
+    let manifest = crate::archive_trust::read_manifest(archive).ok()?;
     [sub.unwrap_or(""), "", "main"]
         .iter()
         .find_map(|key| manifest.mappings.get(*key)?.detected_deps.clone())

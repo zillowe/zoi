@@ -432,7 +432,7 @@ where
         }
         // An archive that cannot be read fails at its install instead.
         let Ok(manifest) =
-            zoi_package::delta::read_manifest(&prepared.archive_path)
+            crate::archive_trust::read_manifest(&prepared.archive_path)
         else {
             continue;
         };

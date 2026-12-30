@@ -839,7 +839,8 @@ pub fn place(
 
     drop(file);
 
-    // The archive is read twice. The first pass reads only its trust
+    // The archive is read twice, the first time by the checks of the
+    // transaction if there were any. The first pass reads only its trust
     // entries (manifest, signatures, package definition) and writes
     // nothing, so every check below runs before anything touches the
     // system. The second streams each pool object straight to where it is
@@ -892,50 +893,12 @@ pub fn place(
 }
 
 /// Reads the trust entries of an archive (see [`crate::archive_trust`])
-/// without writing anything: the first pass over a pooled archive. The
-/// whole archive is read, so a truncated or corrupted one is refused here.
+/// without writing anything: the first pass over a pooled archive.
 fn scan_trust_entries(
     package_file: &Path
-) -> Result<crate::archive_trust::ArchiveTrustEntries> {
-    let file = File::open(package_file)
-        .map_err(|e| anyhow!("Failed to open package archive: {e}"))?;
-    let decoder = ZstdDecoder::new(file)
-        .map_err(|e| anyhow!("Failed to initialize zstd decoder: {e}"))?;
-    let mut archive = Archive::new(decoder);
-    let mut trust_scan = crate::archive_trust::TrustScan::default();
-    for entry_res in archive
-        .entries()
-        .map_err(|e| anyhow!("Failed to read archive entries: {e}"))?
-    {
-        let mut entry = entry_res.map_err(|e| {
-            anyhow!(
-                "Failed to process archive entry: {e}. The archive may be \
-                 truncated or corrupted."
-            )
-        })?;
-        let path = entry
-            .path()
-            .map_err(|e| anyhow!("Failed to get entry path: {e}"))?
-            .into_owned();
-        let Some((kind, top_level)) =
-            crate::archive_trust::classify_entry(&path)
-        else {
-            continue;
-        };
-        let is_regular_file = entry.header().entry_type().is_file();
-        let data = if top_level.is_some() && is_regular_file {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| {
-                anyhow!("Failed to read '{}': {e}", path.display())
-            })?;
-            Some(buf)
-        } else {
-            None
-        };
-        trust_scan.record(kind, top_level.as_deref(), is_regular_file, data)?;
-    }
-    trust_scan.finish().map_err(|e| {
-        anyhow!("Refusing to install '{}': {e}", package_file.display())
+) -> Result<Arc<crate::archive_trust::ArchiveTrustEntries>> {
+    crate::archive_trust::scan_archive(package_file).map_err(|e| {
+        anyhow!("Refusing to install '{}': {e:#}", package_file.display())
     })
 }
 

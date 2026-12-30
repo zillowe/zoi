@@ -3116,6 +3116,7 @@ fn perform_transaction(
     // Everything is there and checked before the first change.
     let work = [(graph, install_plan)];
     let before = BeforeBuilds::note(install_plan.values())?;
+    let _scans = install::archive_trust::keep_scans();
     let prepared = prepare_upgrades(&work, unneeded, verbose, &live)
         .map_err(|e| {
             Code::keep(&e, anyhow!("Update failed, nothing was changed: {e:#}"))
@@ -5381,6 +5382,7 @@ fn apply_upgrades(
     let before =
         BeforeBuilds::note(work.iter().flat_map(|(_, plan)| plan.values()))?;
     let unneeded = unneeded_of(groups);
+    let _scans = install::archive_trust::keep_scans();
     let prepared = prepare_upgrades(&work, &unneeded, verbose, &live)
         .map_err(|e| {
             e.context(

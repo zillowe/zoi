@@ -772,6 +772,7 @@ fn install_graph(
             .ok_or_else(|| anyhow!("Package not found in graph: {id}"))
     };
     let done = Mutex::new(Vec::new());
+    let _scans = crate::archive_trust::keep_scans();
     let result = crate::pipeline::run(
         &tasks,
         gate,

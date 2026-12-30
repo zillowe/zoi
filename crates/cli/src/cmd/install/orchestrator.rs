@@ -3407,6 +3407,7 @@ impl<'a> Orchestrator<'a> {
         // Written once, before the transaction is committed or rolled back.
         let records = crate::pkg::recorder::Batch::open();
         let journals = zoi_install::journal::keep_files();
+        let scans = zoi_install::archive_trust::keep_scans();
         let installed = pipeline::run(
             &tasks,
             gate,
@@ -3428,7 +3429,7 @@ impl<'a> Orchestrator<'a> {
                 .map(|()| count)
                 .map_err(|error| vec![pipeline::Failure { id: None, error }])
         });
-        drop((records, journals));
+        drop((records, journals, scans));
         if installed.is_ok() {
             live.summarize("Installed", tasks.len());
         } else {

@@ -612,7 +612,7 @@ fn incoming_files(
     archive: &Path
 ) -> Result<(Vec<IncomingFile>, Layout)> {
     let scope = node.pkg.scope;
-    let manifest = zoi_package::delta::read_manifest(archive)?;
+    let manifest = crate::archive_trust::read_manifest(archive)?;
     let mut pkg = node.pkg.clone();
     narrow_backup_to_subs(&mut pkg, std::slice::from_ref(&node.sub_package));
     let backup: HashSet<String> = pkg

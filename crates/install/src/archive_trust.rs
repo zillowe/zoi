@@ -11,12 +11,15 @@
 //!   error.
 //! - `*.pkg.lua` / `*.pkg.lua.sig` are only considered at the archive root.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow};
+use zoi_core::utils::FileStamp;
 use zoi_core::{pgp, types};
 /// Key under which builds record the bundled `.pkg.lua` digest inside the
 /// pooled `manifest.json`.
@@ -84,7 +87,99 @@ pub struct ArchiveTrustEntries {
     pub pkg_lua_sigs: BTreeMap<String, Vec<u8>>
 }
 
+/// How many bytes of trust entries are kept at most (see [`keep_scans`]).
+const MOST_KEPT: usize = 64 * 1024 * 1024;
+
+/// The trust entries of an archive, and what tells that it is the same.
+struct KeptScan {
+    /// The archive when it was read.
+    stamp: FileStamp,
+    /// When reading it began.
+    read_at: SystemTime,
+    /// What is in it.
+    entries: Arc<ArchiveTrustEntries>
+}
+
+/// What is kept while there is a [`KeptScans`].
+struct Kept {
+    /// How many of these there are.
+    guards: usize,
+    /// How many bytes `scans` have.
+    bytes: usize,
+    /// The archives, by path.
+    scans: Option<HashMap<PathBuf, KeptScan>>
+}
+
+/// What is kept now.
+static KEPT: Mutex<Kept> = Mutex::new(Kept {
+    guards: 0,
+    bytes: 0,
+    scans: None
+});
+
+/// While one of these exists, [`scan_archive`] keeps what it reads.
+#[derive(Debug)]
+#[must_use = "scans are only kept while this is held"]
+pub struct KeptScans(());
+
+impl Drop for KeptScans {
+    fn drop(&mut self) {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.guards = kept.guards.saturating_sub(1);
+        if kept.guards == 0 {
+            kept.bytes = 0;
+            kept.scans = None;
+        }
+    }
+}
+
+/// Keeps the trust entries of the archives that are read until the result is
+/// dropped, for a transaction: its checks and its installs need them, and
+/// each time the whole archive has to be unpacked. What was checked is then
+/// also what is installed. An archive that changed since is read again.
+pub fn keep_scans() -> KeptScans {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner).guards += 1;
+    KeptScans(())
+}
+
+impl KeptScan {
+    /// The kept entries of the archive at `path`, if it is still the same.
+    fn find(path: &Path) -> Option<Arc<ArchiveTrustEntries>> {
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let scan = kept.scans.as_ref()?.get(path)?;
+        (scan.stamp.settled_before(scan.read_at)
+            && FileStamp::of(path) == Some(scan.stamp))
+        .then(|| Arc::clone(&scan.entries))
+    }
+
+    /// Keeps the entries of the archive at `path`.
+    fn keep(self, path: &Path) {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = kept.bytes.saturating_add(self.entries.bytes());
+        if kept.guards > 0
+            && bytes <= MOST_KEPT
+            && FileStamp::of(path) == Some(self.stamp)
+        {
+            kept.bytes = bytes;
+            kept.scans
+                .get_or_insert_default()
+                .insert(path.to_path_buf(), self);
+        }
+    }
+}
+
 impl ArchiveTrustEntries {
+    /// How many bytes they have.
+    fn bytes(&self) -> usize {
+        self.manifest
+            .iter()
+            .chain(&self.manifest_sig)
+            .chain(self.pkg_luas.values())
+            .chain(self.pkg_lua_sigs.values())
+            .map(Vec::len)
+            .sum()
+    }
+
     /// Returns the single root `.pkg.lua` of a package archive.
     ///
     /// # Errors
@@ -197,12 +292,47 @@ impl TrustScan {
 }
 
 /// Streams a `.zpa`/`.zsa` archive and collects its trust-relevant entries.
+/// All of it is read, so one that is cut off is refused. While there is a
+/// [`KeptScans`], each archive is read once.
 ///
 /// # Errors
 ///
 /// Returns an error if the archive cannot be read or breaks the uniqueness
 /// rules described in the module documentation.
-pub fn scan_archive(archive_path: &Path) -> Result<ArchiveTrustEntries> {
+pub fn scan_archive(archive_path: &Path) -> Result<Arc<ArchiveTrustEntries>> {
+    if let Some(entries) = KeptScan::find(archive_path) {
+        return Ok(entries);
+    }
+    let stamp = FileStamp::of(archive_path);
+    let read_at = SystemTime::now();
+    let entries = Arc::new(read_entries(archive_path)?);
+    if let Some(stamp) = stamp {
+        KeptScan {
+            stamp,
+            read_at,
+            entries: Arc::clone(&entries)
+        }
+        .keep(archive_path);
+    }
+    Ok(entries)
+}
+
+/// The manifest of the `.zpa` at `archive_path` (see [`scan_archive`]).
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read or has no valid
+/// `manifest.json` at its root.
+pub fn read_manifest(archive_path: &Path) -> Result<types::PooledZpaManifest> {
+    let entries = scan_archive(archive_path)?;
+    let manifest = entries.manifest.as_deref().ok_or_else(|| {
+        anyhow!("No manifest.json found in '{}'", archive_path.display())
+    })?;
+    Ok(serde_json::from_slice(manifest)?)
+}
+
+/// Reads the trust entries of an archive for [`scan_archive`].
+fn read_entries(archive_path: &Path) -> Result<ArchiveTrustEntries> {
     let file = fs::File::open(archive_path)
         .with_context(|| format!("opening {}", archive_path.display()))?;
     let decoder = zstd::stream::read::Decoder::new(file)?;
