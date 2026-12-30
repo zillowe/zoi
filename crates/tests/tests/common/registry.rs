@@ -99,8 +99,14 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    /// An empty registry.
+    /// An empty registry, for packages that go to another root.
     pub(crate) fn new() -> Self {
+        Self::for_root(true)
+    }
+
+    /// An empty registry, for packages that go to another root if it is
+    /// `elsewhere`.
+    pub(crate) fn for_root(elsewhere: bool) -> Self {
         let mut ctx = TestContextGuard::acquire();
         let tmp = tempdir().expect("tempdir");
         let root = tmp.path();
@@ -108,7 +114,9 @@ impl Registry {
         ctx.set_env_var("ZOI_DB_DIR", root.join("db"));
         ctx.set_env_var("ZOI_TEST_SKIP_SERVICE_COMMANDS", "1");
         ctx.set_current_dir(root);
-        TestContextGuard::set_sysroot(root.to_path_buf());
+        if elsewhere {
+            TestContextGuard::set_sysroot(root.to_path_buf());
+        }
         TestContextGuard::set_offline(false);
         TestContextGuard::set_pkg_dirs(Vec::new());
         zoi_core::frozen::set_frozen(false);
@@ -218,19 +226,35 @@ impl Registry {
             .expect("commit");
     }
 
-    /// The archive of `name` at `version`.
+    /// The archive of `name` (or `name:sub`) at `version`.
     pub(crate) fn archive(&self, name: &str, version: &str) -> PathBuf {
-        self.published()
-            .join(format!("{name}-{version}-1-{}.zpa", self.platform))
+        let (name, sub) = name.split_once(':').unwrap_or((name, ""));
+        let dot = if sub.is_empty() { "" } else { "." };
+        self.published().join(format!(
+            "{name}-{version}-1-{}{dot}{sub}.zpa",
+            self.platform
+        ))
     }
 
-    /// Publishes the archive of `build` of `name` at `version`.
+    /// The cached archive of `name` (or `name:sub`) at `version`, which need
+    /// not be there.
+    pub(crate) fn cached(&self, name: &str, version: &str) -> PathBuf {
+        let archive = self.archive(name, version);
+        archive_cache().join(archive.file_name().expect("name"))
+    }
+
+    /// Publishes the archive of `build` of `name` (or `name:sub`) at
+    /// `version`.
     pub(crate) fn publish(&self, name: &str, version: &str, build: Build<'_>) {
         let archive = self.archive(name, version);
         let (data, same) = (format!("{name} {version}"), same());
+        // Sub-packages share a directory in the store.
+        let (package, sub) = name.split_once(':').unwrap_or((name, ""));
+        let data_file = format!("${{pkgstore}}/share/{sub}data.txt");
+        let same_file = format!("${{pkgstore}}/share/{sub}same.txt");
         let mut files = vec![
-            ("${pkgstore}/share/data.txt", data.as_str()),
-            ("${pkgstore}/share/same.txt", same.as_str()),
+            (data_file.as_str(), data.as_str()),
+            (same_file.as_str(), same.as_str()),
         ];
         files.extend(build.files);
         let files: Vec<(&str, &[u8])> = files
@@ -241,7 +265,7 @@ impl Registry {
             &archive,
             name,
             Some(version),
-            &recipe(name, version, build),
+            &recipe(package, version, build),
             &files
         );
         let sidecar = |ext: &str, content: String| {
@@ -256,7 +280,7 @@ impl Registry {
         .expect("hash");
         sidecar("hash", hash);
         sidecar("size", format!("down: {size}\ninstall: 300\n"));
-        sidecar("files", "${pkgstore}/share/data.txt".to_string());
+        sidecar("files", data_file.clone());
         let deps = zoi_core::autodeps::DetectedDeps {
             provides: build.provides.iter().map(ToString::to_string).collect(),
             requires: build
@@ -396,6 +420,24 @@ impl Registry {
     }
 }
 
+/// The archive cache.
+pub(crate) fn archive_cache() -> PathBuf {
+    zoi_core::cache::get_archive_cache_root().expect("archive cache")
+}
+
+/// Deletes everything in the archive cache: as root, it is that of all tests.
+pub(crate) fn empty_cache() {
+    for entry in fs::read_dir(archive_cache())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.path().is_file() {
+            fs::remove_file(entry.path()).expect("remove");
+        }
+    }
+}
+
 /// What all archives contain, so that a delta is much smaller than one.
 fn same() -> String {
     (0..200)
@@ -421,7 +463,7 @@ fn recipe(name: &str, version: &str, build: Build<'_>) -> String {
     )
 }
 
-/// The installed build of `name`, if any.
+/// The installed build of `name` (or `name:sub`), if any.
 pub(crate) fn installed(name: &str) -> Option<types::InstallManifest> {
     let request =
         resolve::parse_source_string(&format!("@main/{name}")).expect("name");

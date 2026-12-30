@@ -414,6 +414,7 @@ fn download() -> InstallAction {
             mirror_urls: vec![]
         },
         download_size: 0,
+        delta: None,
         installed_size: 0
     })
 }

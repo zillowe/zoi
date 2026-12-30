@@ -1325,6 +1325,7 @@ fn an_older_archive_is_verified_by_its_own_signature() {
             mirror_urls: Vec::new()
         },
         download_size: 0,
+        delta: None,
         installed_size: 0
     };
     let fetch = || {

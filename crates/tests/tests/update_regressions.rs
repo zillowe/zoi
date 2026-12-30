@@ -149,6 +149,7 @@ fn a_forced_install_keeps_the_cached_archive_it_cannot_replace() {
             mirror_urls: vec![]
         },
         download_size: 7,
+        delta: None,
         installed_size: 7
     };
     let (path, _) = zoi_install::installer::download_and_cache_archive(

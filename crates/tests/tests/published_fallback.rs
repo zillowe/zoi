@@ -226,6 +226,7 @@ fn download_node(
             mirror_urls: Vec::new()
         },
         download_size: 0,
+        delta: None,
         installed_size: 0
     });
     (node, action)

@@ -85,7 +85,7 @@ pub(crate) fn write_zpa(
 }
 
 /// As [`write_zpa`], with files of any bytes. With a `version`, the archive
-/// says which build it is.
+/// says which build it is. `name` can name a sub-package, as `name:sub`.
 pub(crate) fn write_zpa_bytes(
     path: &Path,
     name: &str,
@@ -93,6 +93,7 @@ pub(crate) fn write_zpa_bytes(
     recipe: &str,
     files: &[(&str, &[u8])]
 ) {
+    let (name, sub) = name.split_once(':').unwrap_or((name, ""));
     let mut mapping = ScopeMapping::default();
     let mut pool = BTreeMap::new();
     let mut contents = BTreeMap::new();
@@ -123,7 +124,7 @@ pub(crate) fn write_zpa_bytes(
         version: "2".to_string(),
         pool,
         mappings: BTreeMap::from([(
-            String::new(),
+            sub.to_string(),
             SubPackageMapping {
                 scopes,
                 ..Default::default()
@@ -138,7 +139,7 @@ pub(crate) fn write_zpa_bytes(
             "package_identity".to_string(),
             serde_json::json!({
                 "name": name,
-                "sub_package": "",
+                "sub_package": sub,
                 "version": version,
                 "revision": "1"
             })

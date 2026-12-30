@@ -310,8 +310,8 @@ fn a_delta_compares_the_contents_of_zstd_files() {
     };
     let shown = std::sync::Mutex::new((0, 0));
     let rebuilt = tmp.path().join("rebuilt.zpa");
-    zoi::pkg::delta::apply_zpa_delta_with(
-        &old,
+    zoi::pkg::delta::apply_delta_to(
+        zoi_package::installed_base::Base::Archive(&old),
         &delta,
         &rebuilt,
         &|done, total| {
