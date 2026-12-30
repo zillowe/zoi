@@ -12,6 +12,7 @@ use serde_json::json;
 use zoi_core::progress::{self, Code, Phase};
 use zoi_core::screen::{Live, Stage};
 use zoi_core::types;
+use zoi_install::older::Reinstall;
 use zoi_install::pubgrub::{
     Offer, SolverOptions, offers, set_solver_options, solver_options
 };
@@ -2129,6 +2130,14 @@ impl<'a> Orchestrator<'a> {
         let successfully_installed_sources = Mutex::new(Vec::new());
         let installed_manifests = Mutex::new(Vec::new());
 
+        // `--force` is about the packages that were named, not what they
+        // need; with `--deps-only`, about that.
+        let reinstall = match (options.force, options.deps_only) {
+            (false, _) => Reinstall::Nothing,
+            (true, false) => Reinstall::Named,
+            (true, true) => Reinstall::Everything
+        };
+
         // --- Phase 2: Dependency Resolution ---
         let (mut graph, mut non_zoi_deps) =
             if let Some(locked_packages) = frozen_packages.as_ref() {
@@ -2169,11 +2178,7 @@ impl<'a> Orchestrator<'a> {
                         project_config: project_config.clone()
                     },
                     &zoi_install::older::Policy {
-                        reinstall: if options.force {
-                            zoi_install::older::Reinstall::Everything
-                        } else {
-                            zoi_install::older::Reinstall::Nothing
-                        },
+                        reinstall,
                         newest_only: Some(&newest_only),
                         silent: false
                     }
@@ -2184,7 +2189,7 @@ impl<'a> Orchestrator<'a> {
         let mut skipped_existing_count = 0usize;
         // What has to be updated before anything is installed.
         let mut first: Vec<FirstUpdate> = Vec::new();
-        if !options.force {
+        if reinstall != Reinstall::Everything {
             let mut to_remove = Vec::new();
             // What is installed for each package in `to_remove`.
             let mut kept: Vec<(String, types::InstallManifest)> = Vec::new();
@@ -2199,6 +2204,11 @@ impl<'a> Orchestrator<'a> {
                 None
             };
             for (pkg_id, node) in &graph.nodes {
+                if reinstall == Reinstall::Named
+                    && matches!(node.reason, types::InstallReason::Direct)
+                {
+                    continue;
+                }
                 // The request is built directly from the node instead of
                 // round-tripping through a source string because parsing
                 // lowercases identifiers and drops sub-package information,

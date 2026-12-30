@@ -675,7 +675,7 @@ An installed dependency is left at its version when that is one the new package 
 When such an update would stop another installed package from working, because that one accepts only the old version or was linked against a library that is gone, Zoi updates that package too, if its newest build works with the new one (since Zoi 1.44.0). It lists these packages with their versions before it asks. Nothing is downgraded or removed for it, and a package you locked with `zoi pin` stays.
 When that does not help, a build that an installed package does not accept is refused before anything is changed (since Zoi 1.40.0). `--force` and `--frozen` install it with a warning.
 Packages that need each other are installed together, in one transaction (since Zoi 1.40.0).
-If the package is installed in a different scope than requested, Zoi notes that but proceeds installing into the requested scope. `--force` bypasses these checks entirely and reinstalls. It downloads the archive again too; when that is not possible, the one in the archive cache is used.
+If the package is installed in a different scope than requested, Zoi notes that but proceeds installing into the requested scope. `--force` installs the packages you name again without these checks. It downloads their archives again too; when that is not possible, the one in the archive cache is used. What they need is left as it is. `--force --deps-only` installs that again, and not the packages you name.
 
 #### Output
 
@@ -718,7 +718,7 @@ Zoi asks before it installs. Without a terminal to ask on (a CI job, cron, a Doc
 
 - `--purl`: Treat each source as a Package URL (PURL) and resolve it before installing, e.g. `zoi install --purl pkg:zoi/zoidberg/core/curl`. From a registry you have synced, the synced recipe is used. Recipes of any other registry are only used by this command: they are kept in the cache, not in the package database.
 - `--repo <REPO>`: Install from a git repository (e.g. 'zillowe/hello', 'gh:zillowe/hello').
-- `--force`: Force re-installation even if the package is already installed.
+- `--force`: Install the packages you name again, even if they are installed. With `--deps-only`, install what they need again instead.
 - `--all-optional`: Accept all optional dependencies.
 - `--scope <user|system|project>`: The scope to install the package to.
 - `--local`: Install packages to the current project (alias for `--scope=project`).

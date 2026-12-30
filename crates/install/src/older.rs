@@ -55,7 +55,9 @@ pub enum Reinstall {
     Nothing,
     /// The packages asked for, when there is a newer build: `zoi update`.
     Requested,
-    /// Everything: `zoi install --force`.
+    /// The packages asked for, as they are: `zoi install --force`.
+    Named,
+    /// Everything: `zoi install --force --deps-only`, `zoi download --deps`.
     Everything
 }
 
@@ -438,8 +440,13 @@ fn to_install(
             wanted.insert(id.clone());
             continue;
         };
+        let is_direct = matches!(node.reason, InstallReason::Direct);
+        if reinstall == Reinstall::Named && is_direct {
+            wanted.insert(id.clone());
+            continue;
+        }
         let updated = reinstall == Reinstall::Requested
-            && matches!(node.reason, InstallReason::Direct)
+            && is_direct
             && is_newer(
                 FullVersion::new(
                     installed.epoch,

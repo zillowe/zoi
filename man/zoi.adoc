@@ -182,7 +182,9 @@ installed in that scope (since Zoi 1.44.0).
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with
   `owner/repo:name`; URL sources use a `#name` fragment.
-*--force*:: Re-install even if already installed.
+*--force*:: Install the given packages again, even if they are installed, and
+  download their archives again. What they need is left as it is; with
+  *--deps-only*, that is installed again instead.
 *--all-optional*:: Accept all optional dependencies.
 *--scope*=_user|system|project_:: Installation scope.
 *--local*:: Alias for *--scope*=project. *--global*:: Alias for

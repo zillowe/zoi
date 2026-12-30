@@ -23,8 +23,9 @@ pub struct InstallArgs {
     #[arg(long, value_name = "REPO", conflicts_with = "sources")]
     pub repo: Option<String>,
 
-    /// Force re-installation even if the package is already installed.
-    /// Cached archives are discarded and re-downloaded.
+    /// Install the given packages again even if they are installed, and
+    /// download their archives again. What they need is left as it is; with
+    /// --deps-only, that is installed again instead
     #[arg(long)]
     pub force: bool,
 

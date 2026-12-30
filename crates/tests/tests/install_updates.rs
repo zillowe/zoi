@@ -1,7 +1,9 @@
 //! An install that needs a newer build of an installed package also updates
 //! the installed packages that only work with the old one.
 
-use common::registry::{Build, Registry, install, plan_install, version_of};
+use common::registry::{
+    Build, Registry, install, installed, plan_install, version_of
+};
 
 mod common;
 
@@ -116,4 +118,82 @@ fn a_package_linked_against_the_old_library_is_updated_too() {
         // Nothing else is touched.
         ("other", Some("1.0"))
     ]);
+}
+
+/// Runs `zoi install --force` for `app`; with `deps_only`, with
+/// `--deps-only`.
+fn force_app(deps_only: bool) {
+    zoi::cmd::install::run(
+        &["app".to_string()],
+        None,
+        true,
+        false,
+        true,
+        Some(zoi::cli::InstallScope::User),
+        false,
+        false,
+        false,
+        deps_only,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+        false,
+        false,
+        3,
+        false,
+        false,
+        false,
+        None
+    )
+    .expect("install");
+}
+
+#[test]
+fn force_is_about_the_named_packages() {
+    let registry = Registry::new();
+    let (of_lib, of_app) =
+        ("${usrroot}/usr/share/lib", "${usrroot}/usr/share/app");
+    let lib = Build {
+        files: &[(of_lib, "lib")],
+        ..Build::default()
+    };
+    registry.release("lib", "1.0", lib);
+    let app = Build {
+        files: &[(of_app, "app")],
+        ..needing(&["zoi:@main/lib"])
+    };
+    registry.release("app", "1.0", app);
+    registry.index();
+    install(&["app"]).expect("install");
+    let path = |file: &str| {
+        let version_dir = std::path::Path::new("");
+        let scope = zoi_core::types::Scope::User;
+        let path =
+            zoi_core::utils::expand_placeholders(file, version_dir, scope);
+        std::path::PathBuf::from(path.expect("a path"))
+    };
+    let (of_lib, of_app) = (path(of_lib), path(of_app));
+    let lose_both = || {
+        for file in [&of_lib, &of_app] {
+            std::fs::remove_file(file).expect("it was installed");
+        }
+    };
+    lose_both();
+    force_app(false);
+    assert!(of_app.is_file());
+    assert!(!of_lib.exists(), "lib was not named");
+    std::fs::write(&of_lib, "lib").expect("write");
+
+    lose_both();
+    force_app(true);
+    assert!(of_lib.is_file());
+    assert!(!of_app.exists(), "only what app needs was asked for");
+    let lib = installed("lib").expect("lib");
+    assert!(
+        !matches!(lib.reason, zoi_core::types::InstallReason::Direct),
+        "nobody named it"
+    );
 }
