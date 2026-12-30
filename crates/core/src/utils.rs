@@ -3245,9 +3245,6 @@ fn trusted_shell_name(shell_path: Option<&str>) -> String {
 mod tests {
     use super::*;
 
-    /// Whoever looks at a package while it is updated finds one version of it
-    /// or the other.
-    #[cfg(unix)]
     /// A stamp in whole seconds is from a filesystem with nothing finer.
     #[test]
     fn stamps_settle_by_what_the_filesystem_stores() {
@@ -3267,6 +3264,9 @@ mod tests {
         assert!(settled(98_000_000_000));
     }
 
+    /// Whoever looks at a package while it is updated finds one version of it
+    /// or the other.
+    #[cfg(unix)]
     #[test]
     fn a_package_has_a_latest_version_at_any_time() {
         let package = tempfile::tempdir().expect("package directory");

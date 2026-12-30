@@ -438,6 +438,21 @@ fn kept_manifests_follow_their_files() {
     assert_eq!(listed(), ["2.0.0"]);
 }
 
+/// Opens the directory at `path` so that its time can be set.
+fn open_to_set_time(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::File::options();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // `FILE_WRITE_ATTRIBUTES` and `FILE_FLAG_BACKUP_SEMANTICS`, which
+        // directories need.
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    options.open(path)
+}
+
 /// What is kept of the store's directories follows them too, whoever changes
 /// them.
 #[test]
@@ -453,7 +468,7 @@ fn kept_listings_follow_the_store() {
             std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for dir in walkdir::WalkDir::new(&store).into_iter().flatten() {
             if dir.file_type().is_dir() {
-                fs::File::open(dir.path())
+                open_to_set_time(dir.path())
                     .and_then(|dir| dir.set_modified(past))
                     .expect("set time");
             }

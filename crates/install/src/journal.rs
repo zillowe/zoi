@@ -1498,9 +1498,13 @@ mod tests {
         install.commit();
         let dir = root.path().join("journal");
         assert_eq!(names(&dir).len(), 1);
-        let left = fs::read(dir.join(names(&dir).first().expect("name")))
-            .expect("read");
-        assert!(parse(&left).expect("parsed").done);
+        // Windows lets nobody else read a locked file.
+        #[cfg(unix)]
+        {
+            let left = fs::read(dir.join(names(&dir).first().expect("name")))
+                .expect("read");
+            assert!(parse(&left).expect("parsed").done);
+        }
         drop(files);
         assert_eq!(names(&dir), Vec::<String>::new());
     }
