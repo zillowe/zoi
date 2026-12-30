@@ -10,6 +10,7 @@ use zoi_core::types::{InstallManifest, Scope};
 use zoi_deps::DepExpr;
 use zoi_resolver::resolve::{self, PackageRequest};
 
+use crate::library_owner::{self, Explained};
 use crate::pubgrub::{build_in_range, condition_holds, entry_expr};
 use crate::requirements::reach;
 
@@ -37,7 +38,10 @@ pub enum Problem {
     Version(String),
     /// Nothing has the library or the pkg-config file, which these files of
     /// it use.
-    Library(Vec<String>)
+    Library(Vec<String>),
+    /// The library, which these files of it use, is only in the own directory
+    /// of this other package. It works if the program looks there.
+    Private(Vec<String>, String)
 }
 
 /// What is installed, as other packages can use it.
@@ -258,11 +262,14 @@ fn bare_name(entry: &str) -> Option<String> {
 /// does not have. `elsewhere` says whether something other than Zoi provides
 /// the package of that name (in lower case), and `has_file` whether a library
 /// or pkg-config file is there although no package says it provides it.
+/// `explain` says why one that is not is missing (see
+/// [`library_owner::explain`]).
 #[must_use]
 pub fn unmet_with(
     installed: &[InstallManifest],
     elsewhere: &dyn Fn(&str) -> bool,
-    has_file: &dyn Fn(&Requirement) -> bool
+    has_file: &dyn Fn(&Requirement) -> bool,
+    explain: &dyn Fn(&InstallManifest, &Requirement) -> Explained
 ) -> Vec<Unmet> {
     let present = Present::of(installed);
     // Many packages need the same libraries.
@@ -301,9 +308,16 @@ pub fn unmet_with(
                 continue;
             }
             let key = need.capabilities().join(" ");
-            if !*files.entry(key).or_insert_with(|| has_file(&need)) {
-                add(&need.describe(), Problem::Library(need.needed_by.clone()));
+            if *files.entry(key).or_insert_with(|| has_file(&need)) {
+                continue;
             }
+            let by = need.needed_by.clone();
+            let problem = match explain(manifest, &need) {
+                Explained::Fine => continue,
+                Explained::Missing => Problem::Library(by),
+                Explained::Private(owner) => Problem::Private(by, owner)
+            };
+            add(&need.describe(), problem);
         }
     }
     unmet.into_iter().collect()
@@ -337,7 +351,27 @@ pub fn unmet(
         shipped.contains(cap.name.as_str())
             || shipped.contains(format!("{}.pc", cap.name).as_str())
     };
-    unmet_with(installed, &|name| elsewhere.contains(name), &has_file)
+    let handles = crate::pubgrub::registry_handles();
+    let explain = |manifest: &InstallManifest, need: &Requirement| {
+        let recipe = zoi_db::get_indexed_package(
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name
+        );
+        library_owner::explain(
+            manifest,
+            need,
+            installed,
+            recipe.ok().flatten().as_ref(),
+            &library_owner::owners(&handles, need)
+        )
+    };
+    unmet_with(
+        installed,
+        &|name| elsewhere.contains(name),
+        &has_file,
+        &explain
+    )
 }
 
 #[cfg(test)]
@@ -370,7 +404,8 @@ mod tests {
 
     /// What `installed` lack, as `package: needs`, with the problems.
     fn found(installed: &[InstallManifest]) -> Vec<(String, Problem)> {
-        unmet_with(installed, &|name| name == "libc", &|_| false)
+        let missing = |_: &InstallManifest, _: &Requirement| Explained::Missing;
+        unmet_with(installed, &|name| name == "libc", &|_| false, &missing)
             .into_iter()
             .map(|u| (format!("{}: {}", u.package, u.needs), u.problem))
             .collect()
@@ -453,7 +488,12 @@ mod tests {
             )]
         );
         // It is on the system, though no package says so.
-        let known = unmet_with(&installed, &|_| false, &|_| true);
+        let missing = |_: &InstallManifest, _: &Requirement| Explained::Missing;
+        let known = unmet_with(&installed, &|_| false, &|_| true, &missing);
+        assert_eq!(known, []);
+        // Nothing has it, and that is as it should be.
+        let fine = |_: &InstallManifest, _: &Requirement| Explained::Fine;
+        let known = unmet_with(&installed, &|_| false, &|_| false, &fine);
         assert_eq!(known, []);
         lib.detected_deps =
             provides(&["so:libx.so.1", "so:libx.so.1(X_2)", "so:liby.so.1"]);

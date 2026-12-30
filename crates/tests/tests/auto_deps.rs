@@ -3,7 +3,7 @@
 //! through the packages that provide them, what `zoi package lint` says
 //! about them, and the installed packages a new build would break.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -675,6 +675,34 @@ fn a_declared_provider_without_a_record_is_silent() {
             let graph = resolve(&["app"]).expect("resolves");
             assert_eq!(names(&graph), expected, "strict: {strict}");
         }
+    }
+}
+
+/// `zoi doctor` knows it as well: only what no declared package has is a gap.
+#[test]
+fn a_library_of_an_optional_package_is_not_missing() {
+    use zoi_install::unmet::{Problem, unmet};
+
+    let optional = types::ComplexDependencyGroup {
+        optional: vec!["zoi:@core/toolkit: the graphical parts".to_string()],
+        ..Default::default()
+    };
+    for (runtime, is_missing) in [
+        (optional, false),
+        (types::ComplexDependencyGroup::default(), true)
+    ] {
+        let mut ctx = common::TestContextGuard::acquire();
+        let reg = registry(&mut ctx);
+        reg.unrecorded_toolkit(runtime);
+        let app = manifest("app", detected(&[], &["so:libzoitk.so"]));
+        let found = unmet(&[app], &BTreeSet::new());
+        assert_eq!(found.len(), usize::from(is_missing), "{found:?}");
+        assert!(
+            found
+                .iter()
+                .all(|one| matches!(one.problem, Problem::Library(_))),
+            "{found:?}"
+        );
     }
 }
 

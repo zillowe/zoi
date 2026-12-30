@@ -32,6 +32,8 @@ pub mod file_conflicts;
 pub mod installer;
 /// What an install changes, to undo it if it does not finish.
 pub mod journal;
+/// Which package has a library that none says it provides.
+pub mod library_owner;
 /// Package archives handed over as files.
 pub mod local_archive;
 /// Module for managing lockfiles.

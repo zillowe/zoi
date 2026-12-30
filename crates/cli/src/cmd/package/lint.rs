@@ -268,23 +268,14 @@ fn providers(
     out
 }
 
-/// The packages of registry `handle` that ship the library or pkg-config
-/// file the capability `key` names (`so:libz.so.1`, `pkgconfig:zlib`).
+/// The packages of registry `handle` that have the library or pkg-config
+/// file the capability `key` names, by their recipes or file lists
+/// (`so:libz.so.1`, `pkgconfig:zlib`).
 fn file_providers(
     handle: &str,
     key: &str
 ) -> Vec<crate::pkg::db::CapabilityProvider> {
-    if let Some(name) = key.strip_prefix(zoi_core::autodeps::SO_PREFIX) {
-        crate::pkg::db::find_library_file_providers(handle, name)
-            .unwrap_or_default()
-    } else if let Some(name) =
-        key.strip_prefix(zoi_core::autodeps::PKGCONFIG_PREFIX)
-    {
-        crate::pkg::db::find_pkgconfig_file_providers(handle, name)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    }
+    crate::pkg::install::library_owner::unrecorded(handle, key)
 }
 
 /// The dependency findings of the archive at `archive` (see

@@ -984,7 +984,7 @@ enum Unrecorded {
 }
 
 /// The handles of the configured registries, the default one first.
-fn registry_handles() -> Vec<String> {
+pub(crate) fn registry_handles() -> Vec<String> {
     let Ok(config) = zoi_core::config::read_config() else {
         return Vec::new();
     };

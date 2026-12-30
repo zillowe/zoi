@@ -483,7 +483,10 @@ fn unmet_dependencies() -> Result<Vec<Finding>> {
             .iter()
             .filter(|one| {
                 one.scope == scope
-                    && !matches!(one.problem, Problem::Version(_))
+                    && matches!(
+                        one.problem,
+                        Problem::Missing | Problem::Library(_)
+                    )
             })
             .map(|one| {
                 if default.as_ref() == Some(&one.registry) {
@@ -519,6 +522,13 @@ fn unmet_dependencies() -> Result<Vec<Finding>> {
         .iter()
         .map(|one| {
             let (package, needs) = (&one.package, &one.needs);
+            let used_by = |files: &[String]| {
+                if files.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (used by {})", files.join(", "))
+                }
+            };
             let (title, fix) = match &one.problem {
                 Problem::Missing => (
                     format!("{package} needs {needs}, which is not installed."),
@@ -530,12 +540,19 @@ fn unmet_dependencies() -> Result<Vec<Finding>> {
                     ),
                     UPDATE
                 ),
+                Problem::Private(files, owner) => {
+                    let by = used_by(files);
+                    let title = format!(
+                        "{package} needs {needs}{by}. {owner} has it in a \
+                         directory of its own: that works if the program \
+                         looks there."
+                    );
+                    return Finding::warning("private-library", title.clone())
+                        .level(Level::Note)
+                        .line(title);
+                }
                 Problem::Library(files) => {
-                    let by = if files.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (used by {})", files.join(", "))
-                    };
+                    let by = used_by(files);
                     let title = format!(
                         "{package} needs {needs}{by}, which nothing installed \
                          provides."

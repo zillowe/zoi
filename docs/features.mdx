@@ -1569,7 +1569,7 @@ On a system with systemd, each package operation, the end of a transaction and a
 
 Checks for common issues and provides actionable suggestions.
 
-Since Zoi 1.44.0 it also checks that every installed package has what it needs: its dependencies in a version it accepts, and the libraries its programs were linked against. An update that was cut off, or files that were removed by hand, can leave a package without them. For each one it prints the command that should mend it: `zoi install --deps-only <packages>` installs what is missing, and `zoi update --all` brings versions that fit together.
+Since Zoi 1.44.0 it also checks that every installed package has what it needs: its dependencies in a version it accepts, and the libraries its programs were linked against. An update that was cut off, or files that were removed by hand, can leave a package without them. For each one it prints the command that should mend it: `zoi install --deps-only <packages>` installs what is missing, and `zoi update --all` brings versions that fit together. A library of an optional dependency that you do not have is not reported, nor one that a dependency keeps in a directory of its own.
 
 Since Zoi 1.44.0 it also names each installed package of which files are not there any more, with the command that brings them back (`zoi install --force ...`). It only looks whether they are there, which takes moments; `zoi package verify` also checks what is in them. Configuration files that you deleted are left to `zoi package verify`.
 
