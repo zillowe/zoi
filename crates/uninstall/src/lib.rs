@@ -18,8 +18,11 @@ pub mod protected;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::anyhow;
 use colored::Colorize;
@@ -1702,11 +1705,10 @@ fn run_with_options(
         ));
     }
     let sub_package_to_uninstall = manifest.sub_package.clone();
-    // The removal itself loads it again where it runs (as root for a
-    // system package).
-    let LoadedPackage { pkg, .. } =
-        load_installed_package(&manifest, yes, quiet)?;
+    // A removal through the helper loads it again, as root.
+    let loaded = load_installed_package(&manifest, yes, quiet)?;
 
+    let pkg = &loaded.pkg;
     let is_collection = pkg.package_type == types::PackageType::Collection;
     if is_collection && tells(quiet) {
         println!("Uninstalling collection '{}'...", pkg.name.bold());
@@ -1757,14 +1759,14 @@ fn run_with_options(
     if core_utils::system_scope_needs_escalation(scope) {
         remove_escalated(&manifest, activate, opts.removal, yes, quiet)?;
     } else {
-        remove_installed(&manifest, activate, opts.removal, yes, quiet)?;
+        remove_loaded(&manifest, &loaded, activate, opts.removal, quiet)?;
     }
 
     if let Some((version, activated)) = &activation {
         record_activated_version(scope, version, activated, quiet);
         if let Ok(true) = telemetry::posthog_capture_event(
             "uninstall",
-            &pkg,
+            pkg,
             env!("CARGO_PKG_VERSION"),
             &manifest.registry_handle,
             None
@@ -1804,7 +1806,7 @@ fn run_with_options(
 
     if let Ok(true) = telemetry::posthog_capture_event(
         "uninstall",
-        &pkg,
+        pkg,
         env!("CARGO_PKG_VERSION"),
         &manifest.registry_handle,
         None
@@ -2004,6 +2006,22 @@ pub fn remove_installed(
     yes: bool,
     quiet: bool
 ) -> anyhow::Result<()> {
+    let loaded = load_installed_package(manifest, yes, quiet)?;
+    remove_loaded(manifest, &loaded, activate, removal, quiet)
+}
+
+/// [`remove_installed`] of a package whose definition is `loaded`.
+///
+/// # Errors
+///
+/// As [`remove_installed`].
+fn remove_loaded(
+    manifest: &types::InstallManifest,
+    loaded: &LoadedPackage,
+    activate: Option<&str>,
+    removal: Removal,
+    quiet: bool
+) -> anyhow::Result<()> {
     let scope = manifest.scope;
     let package_dir = local::get_package_dir(
         scope,
@@ -2017,8 +2035,7 @@ pub fn remove_installed(
         }
         None => None
     };
-    let loaded = load_installed_package(manifest, yes, quiet)?;
-    remove_active_version(manifest, &loaded, &package_dir, removal, quiet)?;
+    remove_active_version(manifest, loaded, &package_dir, removal, quiet)?;
 
     let Some((version, stored)) = target else {
         remove_remaining_versions(
@@ -2050,6 +2067,7 @@ pub fn remove_installed(
             version.green()
         );
     }
+    note_removed(manifest, true);
     activate_stored_files(&package_dir, scope, &version, &stored, quiet)?;
     // As above: the caller updates its own database, this is root's.
     index_activated_version(scope, &version, &stored);
@@ -2178,7 +2196,7 @@ fn save_changed_backups(
     manifest: &types::InstallManifest,
     package_dir: &std::path::Path,
     version_dir: &std::path::Path,
-    others: &OtherFiles,
+    others: &OtherFiles<'_>,
     removal: Removal,
     quiet: bool
 ) -> anyhow::Result<HashSet<PathBuf>> {
@@ -2421,75 +2439,175 @@ fn remove_shims(
     Ok(())
 }
 
-/// Where the files outside the store are that other installed packages have.
-/// Their manifests say so: the database may know the package that is removed
-/// and not the others.
-#[derive(Default)]
-struct OtherFiles {
-    /// Where they are.
-    files: HashSet<PathBuf>,
-    /// Where the directories of the files asked for are, which are few.
-    locations: RefCell<core_utils::RealLocations>
+/// The files outside the store of the packages installed in a scope, to find
+/// by name.
+struct OutsideFiles {
+    /// The packages.
+    installed: Vec<Arc<types::InstallManifest>>,
+    /// The hash of the name of each file, the position of its package in
+    /// `installed` and its own in that; sorted.
+    by_name: Vec<(u64, usize, usize)>,
+    /// For each of `installed`, whether it was removed since.
+    is_gone: Vec<AtomicBool>
 }
 
-impl OtherFiles {
-    /// Those of the packages in the scope of `manifest` that can be files of
-    /// `manifest` as well: they have the name of one.
+impl OutsideFiles {
+    /// Those of the packages installed in `scope` now.
     ///
     /// # Errors
     ///
     /// Returns an error if the installed packages cannot be read.
-    fn of(manifest: &types::InstallManifest) -> anyhow::Result<Self> {
-        let is_outside = |file: &&String| !file.starts_with("${pkgstore}");
-        let names: HashSet<&str> = manifest
+    fn read(scope: types::Scope) -> anyhow::Result<Self> {
+        let installed = local::installed_in_scope(scope)?;
+        let mut by_name = Vec::new();
+        for (package, manifest) in installed.iter().enumerate() {
+            for (file, path) in manifest.installed_files.iter().enumerate() {
+                if !path.starts_with("${pkgstore}")
+                    && let Some(name) = file_name(path)
+                {
+                    by_name.push((hash_of(name), package, file));
+                }
+            }
+        }
+        by_name.sort_unstable();
+        Ok(Self {
+            is_gone: installed.iter().map(|_| AtomicBool::new(false)).collect(),
+            installed,
+            by_name
+        })
+    }
+
+    /// The files called `name`, each with its package.
+    fn named<'a>(
+        &'a self,
+        name: &'a str
+    ) -> impl Iterator<Item = (&'a types::InstallManifest, &'a str)> {
+        let hash = hash_of(name);
+        let start = self.by_name.partition_point(|(other, ..)| *other < hash);
+        self.by_name
+            .iter()
+            .skip(start)
+            .take_while(move |(other, ..)| *other == hash)
+            .filter_map(|(_, package, file)| {
+                if self.is_gone.get(*package)?.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let manifest = self.installed.get(*package)?;
+                let path = manifest.installed_files.get(*file)?.as_str();
+                Some((&**manifest, path))
+            })
+            .filter(move |(_, path)| {
+                file_name(path).is_some_and(|other| other == name)
+            })
+    }
+}
+
+/// A number for `name`, which another name can have as well.
+fn hash_of(name: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What [`keep_outside_files`] keeps, by scope.
+static OUTSIDE: Mutex<Option<HashMap<types::Scope, Arc<OutsideFiles>>>> =
+    Mutex::new(None);
+
+/// While it exists, the files of the installed packages are not read again
+/// for each package that is removed (see [`keep_outside_files`]).
+#[must_use = "what was read is dropped with it"]
+pub struct KeptOutsideFiles(());
+
+/// Has what the installed packages have outside the store read once for all
+/// packages removed until the returned guard is dropped, not for each. To be
+/// held only by the one who holds the package lock, and while packages are
+/// only removed: what this crate removes is noted, and nobody else can change
+/// what is installed.
+pub fn keep_outside_files() -> KeptOutsideFiles {
+    *lock_outside() = Some(HashMap::new());
+    KeptOutsideFiles(())
+}
+
+impl Drop for KeptOutsideFiles {
+    fn drop(&mut self) {
+        *lock_outside() = None;
+    }
+}
+
+/// Locks [`OUTSIDE`]. Every change to it is one step, so one that a panic
+/// left behind is whole.
+fn lock_outside()
+-> MutexGuard<'static, Option<HashMap<types::Scope, Arc<OutsideFiles>>>> {
+    OUTSIDE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The files outside the store of what is installed in `scope`.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn outside_files(scope: types::Scope) -> anyhow::Result<Arc<OutsideFiles>> {
+    let mut kept = lock_outside();
+    let Some(kept) = kept.as_mut() else {
+        return Ok(Arc::new(OutsideFiles::read(scope)?));
+    };
+    if let Some(files) = kept.get(&scope) {
+        return Ok(files.clone());
+    }
+    let files = Arc::new(OutsideFiles::read(scope)?);
+    kept.insert(scope, files.clone());
+    Ok(files)
+}
+
+/// Notes that the package of `manifest` is not installed any more. With
+/// `is_replaced`, another version of it is there now, so all is read again.
+fn note_removed(manifest: &types::InstallManifest, is_replaced: bool) {
+    let mut kept = lock_outside();
+    let Some(kept) = kept.as_mut() else {
+        return;
+    };
+    if is_replaced {
+        kept.remove(&manifest.scope);
+    } else if let Some(files) = kept.get(&manifest.scope) {
+        for (other, is_gone) in files.installed.iter().zip(&files.is_gone) {
+            if plan::same_package(other, manifest) {
+                is_gone.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Where the files outside the store are that other installed packages have.
+/// Their manifests say so: the database may know the package that is removed
+/// and not the others.
+#[derive(Default)]
+struct OtherFiles<'a> {
+    /// The package that is removed, and the files of all.
+    of: Option<(&'a types::InstallManifest, Arc<OutsideFiles>)>,
+    /// Where the files are that have the names asked for so far.
+    named: RefCell<HashMap<String, HashSet<PathBuf>>>,
+    /// Where the directories of the files asked for are, which are few.
+    locations: RefCell<core_utils::RealLocations>
+}
+
+impl<'a> OtherFiles<'a> {
+    /// Those of the packages in the scope of `manifest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the installed packages cannot be read.
+    fn of(manifest: &'a types::InstallManifest) -> anyhow::Result<Self> {
+        let has_outside = manifest
             .installed_files
             .iter()
-            .filter(is_outside)
-            .filter_map(|file| file_name(file))
-            .collect();
-        if names.is_empty() {
+            .any(|file| !file.starts_with("${pkgstore}"));
+        if !has_outside {
             return Ok(Self::default());
         }
-        let installed = local::installed_in_scope(manifest.scope)?;
-        let others = Self::default();
-        let mut files = HashSet::new();
-        // The recorded directories, which many files share.
-        let mut expanded: HashMap<&str, Option<PathBuf>> = HashMap::new();
-        for other in &installed {
-            if plan::same_package(other, manifest) {
-                continue;
-            }
-            for file in other.installed_files.iter().filter(is_outside) {
-                if !file_name(file).is_some_and(|name| names.contains(name)) {
-                    continue;
-                }
-                let expand = |path: &str| {
-                    core_utils::expand_placeholders(
-                        path,
-                        std::path::Path::new(""),
-                        other.scope
-                    )
-                    .ok()
-                    .map(PathBuf::from)
-                };
-                let path = match file.rsplit_once('/') {
-                    Some((dir, name))
-                        if !dir.is_empty()
-                            && !matches!(name, "" | "." | "..")
-                            && !name.contains("${") =>
-                    {
-                        expanded
-                            .entry(dir)
-                            .or_insert_with(|| expand(dir))
-                            .as_ref()
-                            .map(|dir| dir.join(name))
-                    }
-                    _ => expand(file)
-                };
-                files.extend(path.map(|path| others.location(&path)));
-            }
-        }
-        Ok(Self { files, ..others })
+        Ok(Self {
+            of: Some((manifest, outside_files(manifest.scope)?)),
+            ..Self::default()
+        })
     }
 
     /// Where the file at `path` really is. Its directory is looked for once:
@@ -2501,7 +2619,30 @@ impl OtherFiles {
     /// Whether another package has the file at `path`, whatever links lead
     /// to its directory.
     fn have(&self, path: &std::path::Path) -> bool {
-        !self.files.is_empty() && self.files.contains(&self.location(path))
+        let Some((manifest, files)) = &self.of else {
+            return false;
+        };
+        let text = path.to_string_lossy();
+        let Some(name) = file_name(&text) else {
+            return false;
+        };
+        let mut named = self.named.borrow_mut();
+        let places = named.entry(name.to_string()).or_insert_with(|| {
+            files
+                .named(name)
+                .filter(|(other, _)| !plan::same_package(other, manifest))
+                .filter_map(|(other, file)| {
+                    let path = core_utils::expand_placeholders(
+                        file,
+                        std::path::Path::new(""),
+                        other.scope
+                    )
+                    .ok()?;
+                    Some(self.location(std::path::Path::new(&path)))
+                })
+                .collect()
+        });
+        !places.is_empty() && places.contains(&self.location(path))
     }
 }
 
@@ -2691,6 +2832,7 @@ fn remove_active_version(
     if let Some(package_dir) = version_dir.parent() {
         local::forget_installed(package_dir);
     }
+    note_removed(manifest, false);
 
     // Another sub-package of the same build keeps the version directory,
     // with the package definition they share.

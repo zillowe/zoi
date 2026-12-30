@@ -471,6 +471,7 @@ pub(crate) fn remove_all(
         .context("could not write the transaction log")?;
     // Written once, before the transaction is committed or rolled back.
     let records = pkg::recorder::Batch::open();
+    let outside = pkg::uninstall::keep_outside_files();
     for (index, manifest) in manifests_to_uninstall.iter().enumerate() {
         let source_str = uninstall_source_str(manifest, version_pinned);
         if zoi_core::process::stop_requested() {
@@ -516,7 +517,7 @@ pub(crate) fn remove_all(
             }
         }
     }
-    drop(records);
+    drop((records, outside));
     if failed_packages.is_empty() {
         live.summarize("Removed", successfully_uninstalled.len());
     } else {

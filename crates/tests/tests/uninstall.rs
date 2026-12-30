@@ -524,6 +524,67 @@ fn test_uninstall_removes_staged_completion_links() {
     assert!(fs::symlink_metadata(links.join("_other")).is_ok());
 }
 
+/// Packages removed together know which of them are gone: a file that several
+/// have goes with the last one, not before, also when a link leads to it.
+#[test]
+#[cfg(unix)]
+fn a_shared_file_goes_with_the_last_package_that_has_it() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", &root);
+    ctx.set_env_var("ZOI_DB_DIR", root.join("db"));
+    common::TestContextGuard::set_sysroot(root.clone());
+    let share = root.join("share");
+    fs::create_dir(&share).expect("share");
+    std::os::unix::fs::symlink("share", root.join("link")).expect("link");
+    for file in ["common", "of-a", "of-b", "of-c"] {
+        fs::write(share.join(file), file).expect("write");
+    }
+    for (name, common) in [("a", "share"), ("b", "link"), ("c", "share")] {
+        let mut manifest = sample_manifest(name, "core");
+        manifest.installed_files = vec![
+            format!("${{usrroot}}/share/of-{name}"),
+            format!("${{usrroot}}/{common}/common"),
+        ]
+        .into();
+        local::write_manifest(&manifest).expect("manifest");
+        let source = root.join(format!("{name}.pkg.lua"));
+        write_package_source(&source, name, "core", "1.0.0", None);
+        local::persist_package_source(&manifest, &source).expect("source");
+    }
+    let remove = |names: &[&str]| {
+        let names: Vec<String> =
+            names.iter().map(ToString::to_string).collect();
+        cmd::uninstall::run(
+            &names,
+            Some(InstallScope::User),
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+            false,
+            false,
+            false
+        )
+        .expect("removed");
+    };
+
+    remove(&["a", "b"]);
+    assert!(share.join("common").exists(), "c has it too");
+    assert!(share.join("of-c").exists());
+    assert!(!share.join("of-a").exists() && !share.join("of-b").exists());
+
+    let mut manifest = sample_manifest("a", "core");
+    manifest.installed_files =
+        vec!["${usrroot}/link/common".to_string()].into();
+    local::write_manifest(&manifest).expect("manifest");
+    remove(&["a", "c"]);
+    assert!(!share.join("common").exists(), "nothing has it any more");
+}
+
 /// Stages `name` 1.0.0 in the user store, installed for `reason`, needing
 /// the packages `deps` names.
 fn stage_with_deps(

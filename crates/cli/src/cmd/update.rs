@@ -2518,6 +2518,7 @@ fn remove_unneeded(
         .map_err(|e| anyhow!("mutex poisoned: {e}"))?;
     let live = Live::new("Removing", unneeded.len());
     let mut removed: Vec<String> = Vec::new();
+    let _outside = crate::pkg::uninstall::keep_outside_files();
     for manifest in unneeded {
         if zoi_core::process::stop_requested() {
             eprintln!(
