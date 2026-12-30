@@ -263,6 +263,36 @@ fn or_prefers_an_installed_alternative() {
     assert_eq!(names(&graph), ["a", "d"]);
 }
 
+/// Nothing more is installed when another package of the transaction, or the
+/// request, brings an alternative with it.
+#[test]
+fn or_prefers_an_alternative_that_is_installed_anyway() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.leaves(&["c", "d", "e"]);
+    reg.add(
+        "a",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "(zoi:@core/c or zoi:@core/d or zoi:@core/e)" }"#
+    );
+    reg.add(
+        "b",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/needs-d" }"#
+    );
+    reg.add(
+        "needs-d",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/d" }"#
+    );
+
+    let solve = |sources: &[&str]| names(&resolve(sources).expect("solves").0);
+    assert_eq!(solve(&["a"]), ["a", "c"]);
+    assert_eq!(solve(&["a", "e"]), ["a", "e"]);
+    assert_eq!(solve(&["a", "b"]), ["a", "b", "d", "needs-d"]);
+    assert_eq!(solve(&["b", "a"]), ["a", "b", "d", "needs-d"]);
+}
+
 /// A dependency several packages provide does not fail with `--yes`: an
 /// installed provider is taken, then one of the transaction (requested, or
 /// needed by another package), then the first.

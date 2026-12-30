@@ -945,6 +945,8 @@ pub fn resolve_with(
     inputs: &Inputs<'_>,
     policy: &crate::older::Policy<'_>
 ) -> Result<(DependencyGraph, Vec<String>)> {
+    // The solver looks at what is installed for several reasons.
+    let _kept = zoi_resolver::local::keep_manifests();
     let asked = crate::older::asked(inputs)?;
     let resolved = if asked.is_empty() {
         crate::older::settle(inputs.resolve(None)?, inputs, policy)

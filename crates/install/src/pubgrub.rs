@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use colored::Colorize;
 use pubgrub::{Dependencies, DependencyProvider, Ranges};
@@ -603,7 +605,7 @@ pub(crate) fn installed_keys() -> FxHashSet<String> {
 /// build keeps.
 struct KeptChoices {
     /// The package.
-    package: types::InstallManifest,
+    package: Arc<types::InstallManifest>,
     /// Of its `options` groups.
     options: Vec<String>,
     /// Its optional dependencies.
@@ -613,7 +615,7 @@ struct KeptChoices {
 /// What was chosen for the packages installed in `scope` (in any without
 /// one).
 fn kept_choices(scope: Option<types::Scope>) -> Vec<KeptChoices> {
-    zoi_resolver::local::get_installed_packages()
+    zoi_resolver::local::installed_manifests()
         .unwrap_or_default()
         .into_iter()
         .filter(|package| scope.is_none_or(|scope| scope == package.scope))
@@ -621,9 +623,9 @@ fn kept_choices(scope: Option<types::Scope>) -> Vec<KeptChoices> {
             !package.chosen_options.is_empty()
                 || !package.chosen_optionals.is_empty()
         })
-        .map(|mut package| KeptChoices {
-            options: std::mem::take(&mut package.chosen_options),
-            optionals: std::mem::take(&mut package.chosen_optionals),
+        .map(|package| KeptChoices {
+            options: package.chosen_options.clone(),
+            optionals: package.chosen_optionals.clone(),
             package
         })
         .collect()
@@ -804,7 +806,20 @@ pub struct ZoiDependencyProvider {
         RefCell<FxHashMap<String, (PkgName, Ranges<SemVersion>)>>,
     /// Each package's available versions (see [`Self::get_versions`]),
     /// kept for the solve: the solver asks every time it picks a version.
-    versions: RefCell<FxHashMap<PkgName, Vec<SemVersion>>>,
+    versions: RefCell<FxHashMap<PkgName, Rc<[SemVersion]>>>,
+    /// The packages this solve has decided on so far. One it went back on
+    /// can still be in it, so this only orders choices.
+    decided: RefCell<FxHashSet<PkgName>>,
+    /// See [`Self::versioned_sources`].
+    versioned_sources: std::cell::OnceCell<Vec<String>>,
+    /// The handles of the configured registries, read when first needed.
+    handles: std::cell::OnceCell<Vec<String>>,
+    /// The order of each registry's repositories (see
+    /// [`resolve::repo_order`]), by its handle.
+    repo_orders: RefCell<FxHashMap<String, Rc<[String]>>>,
+    /// The repository and name, in lower case, of the installed packages, read
+    /// when first needed.
+    installed_ids: std::cell::OnceCell<FxHashSet<(String, String)>>,
     /// The command line's choices (`--no-recommends`, `--choose`).
     pub options: SolverOptions,
     /// The locks (`zoi pin`) the solve respects.
@@ -955,10 +970,10 @@ fn provider_name(handle: &str, row: &db::CapabilityProvider) -> PkgName {
 /// `so:libc.so.6(GLIBC_2.34)`, `pkgconfig:zlib`).
 fn installed_capabilities() -> FxHashSet<String> {
     let mut caps = FxHashSet::default();
-    let Ok(installed) = zoi_resolver::local::get_installed_packages() else {
+    let Ok(installed) = zoi_resolver::local::installed_manifests() else {
         return caps;
     };
-    for manifest in installed {
+    for manifest in &installed {
         let detected = manifest
             .detected_deps
             .iter()
@@ -1357,6 +1372,11 @@ impl ZoiDependencyProvider {
             option_choices: RefCell::new(FxHashMap::default()),
             dependency_targets: RefCell::new(FxHashMap::default()),
             versions: RefCell::new(FxHashMap::default()),
+            decided: RefCell::new(FxHashSet::default()),
+            versioned_sources: std::cell::OnceCell::new(),
+            handles: std::cell::OnceCell::new(),
+            repo_orders: RefCell::new(FxHashMap::default()),
+            installed_ids: std::cell::OnceCell::new(),
             options: solver_options(),
             locks,
             lock_hits: RefCell::new(FxHashMap::default()),
@@ -1487,7 +1507,7 @@ impl ZoiDependencyProvider {
             let known = || self.in_transaction.iter().chain(&found);
             if choice.picked
                 || known().any(|known| name.is_part_named_by(known))
-                || Self::is_installed(&name)
+                || self.is_installed(&name)
             {
                 continue;
             }
@@ -1531,15 +1551,46 @@ impl ZoiDependencyProvider {
     }
 
     /// Whether a package of `name`'s repository and name is installed.
-    fn is_installed(name: &PkgName) -> bool {
-        zoi_resolver::local::get_installed_packages_with_type().is_ok_and(
-            |installed| {
-                installed.iter().any(|p| {
-                    p.name.eq_ignore_ascii_case(&name.name)
-                        && p.repo.eq_ignore_ascii_case(&name.repo)
-                })
-            }
-        )
+    fn is_installed(&self, name: &PkgName) -> bool {
+        self.installed_ids
+            .get_or_init(|| {
+                zoi_resolver::local::get_installed_packages_with_type()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            p.repo.to_ascii_lowercase(),
+                            p.name.to_ascii_lowercase()
+                        )
+                    })
+                    .collect()
+            })
+            .contains(&(
+                name.repo.to_ascii_lowercase(),
+                name.name.to_ascii_lowercase()
+            ))
+    }
+
+    /// The handles of the configured registries, the default one first.
+    fn handles(&self) -> &[String] {
+        self.handles.get_or_init(registry_handles)
+    }
+
+    /// The order of the repositories of the registry `handle`; empty when it
+    /// is not known.
+    fn repo_order(&self, handle: &str) -> Rc<[String]> {
+        if let Some(order) = self.repo_orders.borrow().get(handle) {
+            return Rc::clone(order);
+        }
+        let order: Rc<[String]> = resolve::registry_dir(handle)
+            .ok()
+            .and_then(|dir| resolve::repo_order(&dir))
+            .unwrap_or_default()
+            .into();
+        self.repo_orders
+            .borrow_mut()
+            .insert(handle.to_string(), Rc::clone(&order));
+        order
     }
 
     /// Adds, as recommended requests, the packages that supplement one in
@@ -1625,6 +1676,7 @@ impl ZoiDependencyProvider {
         self.weak_edges.borrow_mut().clear();
         self.conditions.borrow_mut().clear();
         self.auto_edges.borrow_mut().clear();
+        self.decided.borrow_mut().clear();
     }
 
     /// Whether the solve so far had a choice: an `or` dependency, several
@@ -2342,6 +2394,24 @@ impl ZoiDependencyProvider {
         Ok((dep_name, range))
     }
 
+    /// The sources that ask for a version, worked out once: there can be as
+    /// many sources as packages installed.
+    fn versioned_sources(&self) -> &[String] {
+        self.versioned_sources.get_or_init(|| {
+            self.initial_sources
+                .iter()
+                .filter(|source| {
+                    resolve::parse_source_string(source).is_ok_and(|req| {
+                        req.version_spec.is_some_and(|spec| {
+                            SemVersion::parse(&spec).is_ok()
+                        })
+                    })
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
     /// Determines if a raw source string matches a resolved `PkgName`.
     fn source_matches_package(&self, package: &PkgName, source: &str) -> bool {
         if let Some(explicit_source) = &package.explicit_source {
@@ -2383,7 +2453,7 @@ impl ZoiDependencyProvider {
     pub fn get_versions(
         &self,
         package: &PkgName
-    ) -> Result<Vec<SemVersion>, ZoiSolverError> {
+    ) -> Result<Rc<[SemVersion]>, ZoiSolverError> {
         if package.is_virtual() {
             // Alternative `i` (from 1) is version `i`; those that could not
             // be resolved are left out.
@@ -2402,12 +2472,12 @@ impl ZoiDependencyProvider {
                 .unwrap_or_default());
         }
         if let Some(hit) = self.versions.borrow().get(package) {
-            return Ok(hit.clone());
+            return Ok(Rc::clone(hit));
         }
-        let versions = self.list_versions(package)?;
+        let versions: Rc<[SemVersion]> = self.list_versions(package)?.into();
         self.versions
             .borrow_mut()
-            .insert(package.clone(), versions.clone());
+            .insert(package.clone(), Rc::clone(&versions));
         Ok(versions)
     }
 
@@ -2445,12 +2515,8 @@ impl ZoiDependencyProvider {
             }
         }
 
-        for source in &self.initial_sources {
+        for source in self.versioned_sources() {
             if self.source_matches_package(package, source)
-                && let Ok(req) = resolve::parse_source_string(source)
-                && req
-                    .version_spec
-                    .is_some_and(|spec| SemVersion::parse(&spec).is_ok())
                 // Without the epoch and revision of a pinned build
                 // (`1.0.0-2`), as the request's own range has it.
                 && let Ok(Some(version)) =
@@ -2580,17 +2646,37 @@ impl ZoiDependencyProvider {
             .flatten()
     }
 
-    /// Whether every package alternative `alt` needs is installed (and it
-    /// needs one): such alternatives are preferred.
-    fn alternative_installed(&self, alt: &Lowered) -> bool {
-        let real: Vec<&PkgName> =
-            alt.deps.keys().filter(|n| !n.is_virtual()).collect();
-        !real.is_empty()
-            && real.iter().all(|name| {
-                name.presence_keys()
-                    .first()
-                    .is_some_and(|key| self.installed().contains(key))
+    /// Whether `is_there` holds for every package alternative `alt` needs (and
+    /// it needs one).
+    fn needs_only(alt: &Lowered, is_there: impl Fn(&PkgName) -> bool) -> bool {
+        let mut real = alt.deps.keys().filter(|n| !n.is_virtual()).peekable();
+        real.peek().is_some() && real.all(is_there)
+    }
+
+    /// Which of the alternatives `allowed` of the choice `package` is best:
+    /// one that is installed, then one that is being installed anyway, else
+    /// the first as written.
+    fn best_alternative(
+        &self,
+        package: &PkgName,
+        allowed: &[&SemVersion]
+    ) -> Option<SemVersion> {
+        let first_with = |is_there: &dyn Fn(&PkgName) -> bool| {
+            allowed.iter().find(|version| {
+                self.alternative(package, version)
+                    .is_some_and(|alt| Self::needs_only(&alt, is_there))
             })
+        };
+        let is_installed = |name: &PkgName| {
+            name.presence_keys()
+                .first()
+                .is_some_and(|key| self.installed().contains(key))
+        };
+        let decided = self.decided.borrow();
+        first_with(&is_installed)
+            .or_else(|| first_with(&|name| decided.contains(name)))
+            .or_else(|| allowed.first())
+            .map(|version| (*version).clone())
     }
 }
 
@@ -2647,16 +2733,16 @@ impl ZoiDependencyProvider {
             return hit.clone();
         }
         let mut found = Vec::new();
-        for handle in registry_handles() {
+        for handle in self.handles() {
             let rows = if let Some(file) = capability.strip_prefix(LIBRARY_FILE)
             {
-                db::find_library_file_providers(&handle, file)
+                db::find_library_file_providers(handle, file)
             } else if let Some(name) = capability.strip_prefix(PKGCONFIG_FILE) {
-                db::find_pkgconfig_file_providers(&handle, name)
+                db::find_pkgconfig_file_providers(handle, name)
             } else if let Some(name) = capability.strip_prefix(LIBRARY_NAME) {
-                db::find_declared_library_providers(&handle, name)
+                db::find_declared_library_providers(handle, name)
             } else {
-                db::find_capability_providers(&handle, capability)
+                db::find_capability_providers(handle, capability)
             };
             if let Ok(rows) = rows {
                 found.extend(rows.into_iter().map(|row| (handle.clone(), row)));
@@ -2961,10 +3047,7 @@ impl ZoiDependencyProvider {
         row: &db::CapabilityProvider
     ) -> (u8, usize, usize, String, String, bool, Option<String>) {
         let name = provider_name(handle, row);
-        let repos = resolve::registry_dir(handle)
-            .ok()
-            .and_then(|dir| resolve::repo_order(&dir))
-            .unwrap_or_default();
+        let repos = self.repo_order(handle);
         let transaction = || self.in_transaction.iter();
         let in_transaction = if transaction().any(|k| name.is_part_named_by(k))
         {
@@ -2976,7 +3059,7 @@ impl ZoiDependencyProvider {
         };
         (
             in_transaction,
-            registry_handles()
+            self.handles()
                 .iter()
                 .position(|h| h == handle)
                 .unwrap_or(usize::MAX),
@@ -3234,6 +3317,7 @@ impl ZoiDependencyProvider {
                 )
             ));
         }
+        self.decided.borrow_mut().insert(package.clone());
         if package.is_virtual() {
             let deps = self
                 .alternative(package, version)
@@ -3496,9 +3580,10 @@ impl DependencyProvider for ZoiDependencyProvider {
     type VS = Ranges<SemVersion>;
     type M = String;
     /// Whether the package is pinned (an explicit source, or a single
-    /// version allowed), then how often it took part in a conflict; ties
-    /// go to the package discovered first (`PubGrub` breaks them so).
-    type Priority = (bool, u32);
+    /// version allowed), then how often it took part in a conflict, then
+    /// whether it is a package and not a choice between some; ties go to the
+    /// package discovered first (`PubGrub` breaks them so).
+    type Priority = (bool, u32, bool);
     type Err = ZoiSolverError;
 
     fn get_dependencies(
@@ -3528,20 +3613,13 @@ impl DependencyProvider for ZoiDependencyProvider {
         }
         let all_versions = self.get_versions(package)?;
         if package.is_virtual() {
-            // An installed alternative first, else the first one written.
-            let allowed: Vec<SemVersion> = all_versions
-                .into_iter()
+            let allowed: Vec<&SemVersion> = all_versions
+                .iter()
                 .filter(|v| versions.contains(v))
                 .collect();
-            let installed = allowed.iter().find(|v| {
-                self.alternative(package, v)
-                    .is_some_and(|alt| self.alternative_installed(&alt))
-            });
-            return Ok(installed.or(allowed.first()).cloned());
+            return Ok(self.best_alternative(package, &allowed));
         }
-        let best_version =
-            all_versions.into_iter().rfind(|v| versions.contains(v));
-        Ok(best_version)
+        Ok(all_versions.iter().rfind(|v| versions.contains(v)).cloned())
     }
 
     fn should_cancel(&self) -> Result<(), Self::Err> {
@@ -3555,7 +3633,8 @@ impl DependencyProvider for ZoiDependencyProvider {
 
     /// Decides pinned packages first (they leave no choice, and constrain
     /// the rest early), then the packages that conflicted most, as uv
-    /// does: settling a contested package first saves backtracking.
+    /// does: settling a contested package first saves backtracking. Choices
+    /// between packages come last, when it is known what is installed anyway.
     fn prioritize(
         &self,
         package: &Self::P,
@@ -3564,7 +3643,7 @@ impl DependencyProvider for ZoiDependencyProvider {
     ) -> Self::Priority {
         let pinned =
             package.explicit_source.is_some() || range.as_singleton().is_some();
-        (pinned, stats.conflict_count())
+        (pinned, stats.conflict_count(), !package.is_virtual())
     }
 }
 

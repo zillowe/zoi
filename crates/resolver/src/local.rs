@@ -151,17 +151,17 @@ pub fn keep_manifests() -> KeptManifests {
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or parsed.
-fn read_listed_manifest(path: &Path) -> Result<InstallManifest> {
+fn read_listed_manifest(path: &Path) -> Result<Arc<InstallManifest>> {
     let cache = KEPT_MANIFESTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .1
         .clone();
     match cache {
-        Some(cache) => cache
-            .get_or_load(path, || read_store_manifest(path).map(Arc::new))
-            .map(Arc::unwrap_or_clone),
-        None => read_store_manifest(path)
+        Some(cache) => {
+            cache.get_or_load(path, || read_store_manifest(path).map(Arc::new))
+        }
+        None => read_store_manifest(path).map(Arc::new)
     }
 }
 
@@ -347,9 +347,22 @@ fn find_installed_manifests(
 /// Returns an error if the store cannot be accessed or manifests cannot be
 /// read.
 pub fn get_installed_packages() -> Result<Vec<InstallManifest>> {
+    Ok(installed_manifests()?
+        .into_iter()
+        .map(Arc::unwrap_or_clone)
+        .collect())
+}
+
+/// [`get_installed_packages`], sharing the manifests that are kept in memory
+/// (see [`keep_manifests`]) instead of copying each with its file list.
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+pub fn installed_manifests() -> Result<Vec<Arc<InstallManifest>>> {
     let scopes = [Scope::User, Scope::System, Scope::Project];
 
-    let installed: Vec<InstallManifest> = scopes
+    let installed: Vec<Arc<InstallManifest>> = scopes
         .into_par_iter()
         .map(|scope| {
             let mut dirs = Vec::new();
@@ -626,7 +639,7 @@ fn read_installed_manifests(
                     // every lookup in this scope (install, uninstall, list,
                     // rollback) fail.
                     match read_listed_manifest(&manifest_path) {
-                        Ok(manifest) => Some(manifest),
+                        Ok(manifest) => Some(Arc::unwrap_or_clone(manifest)),
                         Err(e) => {
                             eprintln!(
                                 "{} skipping unreadable install manifest {}: \
