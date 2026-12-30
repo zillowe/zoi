@@ -227,9 +227,11 @@ pub(crate) struct IncomingFile {
 
 impl IncomingFile {
     /// Whether installing it loses nothing of what is at its path now: the
-    /// same content is there, or it is kept.
+    /// same content is there, or it is kept, or it is a link Zoi made for an
+    /// alternative.
     pub(crate) fn leaves_existing(&self) -> bool {
-        if self.backup {
+        if self.backup || zoi_core::alternatives::is_canonical_link(&self.path)
+        {
             return true;
         }
         if let Some(target) = &self.link_target {

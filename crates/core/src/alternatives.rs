@@ -220,6 +220,80 @@ fn check_replaceable(link: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The installed package that has a file or link of its own at the canonical
+/// path of `group`, if any. It stays: replaced, it would count as a changed
+/// file of that package, and the package's update or removal would take the
+/// command away.
+///
+/// Asked only when something other than the group's link is there, as every
+/// installed manifest has to be read for it.
+fn link_owner(root: &Path, group: &AlternativeGroup) -> Result<Option<String>> {
+    let link = in_root(root, &group.link);
+    let own = etc_path(&group.name)?;
+    if fs::symlink_metadata(&link).is_err()
+        || fs::read_link(&link).is_ok_and(|target| target == Path::new(&own))
+    {
+        return Ok(None);
+    }
+    let Some(name) = link.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let real = crate::utils::real_location(&link);
+    let is_link = |file: &String| {
+        let file = file.strip_prefix("${usrroot}").unwrap_or(file);
+        file.starts_with('/')
+            && file.rsplit('/').next() == Some(name)
+            && crate::utils::real_location(&in_root(root, file)) == real
+    };
+    for store in store_dirs(root) {
+        for entry in fs::read_dir(&store).into_iter().flatten().flatten() {
+            let owner = active_manifests(&entry.path())
+                .into_iter()
+                .find(|manifest| manifest.installed_files.iter().any(is_link));
+            if let Some(owner) = owner {
+                return Ok(Some(owner.name));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `path` is the canonical link of a registered group, so nobody's
+/// file: a package that installs a file there takes nothing from anyone.
+#[must_use]
+pub fn is_canonical_link(path: &Path) -> bool {
+    let Ok(target) = fs::read_link(path) else {
+        return false;
+    };
+    let etc = Path::new("/").join(ETC_ALTERNATIVES_DIR);
+    let Some(name) = target
+        .strip_prefix(etc)
+        .ok()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+    else {
+        return false;
+    };
+    let root = root();
+    get_in(&root, name).ok().flatten().is_some_and(|group| {
+        crate::utils::real_location(&in_root(&root, &group.link))
+            == crate::utils::real_location(path)
+    })
+}
+
+/// Fails when a package has a file of its own at the canonical path of
+/// `group`: a choice would change nothing.
+fn ensure_unowned(root: &Path, group: &AlternativeGroup) -> Result<()> {
+    if let Some(owner) = link_owner(root, group)? {
+        bail!(
+            "{} belongs to the package '{owner}', so there is nothing to \
+             choose until that package leaves it to the alternatives",
+            group.link
+        );
+    }
+    Ok(())
+}
+
 /// Removes a group's canonical link, unless something else has taken its
 /// place.
 fn remove_canonical(root: &Path, group: &AlternativeGroup) -> Result<()> {
@@ -353,8 +427,8 @@ fn next_sequence(group: &AlternativeGroup) -> u64 {
 ///
 /// Returns an error if an entry has a non-absolute or traversing path, an
 /// unusable group name, or a link that is its own path, if a file that is
-/// not a link is in the way, or if the state directory or a symlink cannot
-/// be written.
+/// not a link and belongs to no package is in the way, or if the state
+/// directory or a symlink cannot be written.
 pub fn register(
     entries: &[AlternativeEntry],
     package: &str
@@ -445,14 +519,15 @@ pub fn register_in(
         }
 
         // Before anything is written, so nothing is half registered.
-        check_replaceable(&in_root(root, &group.link))?;
+        if link_owner(root, &group)?.is_none() {
+            check_replaceable(&in_root(root, &group.link))?;
+        }
         check_replaceable(&in_root(root, &etc_path(name)?))?;
 
         let after = group.current().map(|a| a.path.clone());
         write_group(root, &group)?;
-        apply_links(root, &group)?;
 
-        if before != after {
+        if apply_links(root, &group)? && before != after {
             changed.push(name.to_string());
         }
     }
@@ -510,7 +585,8 @@ fn remove_group(root: &Path, group: &AlternativeGroup) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if `name` is not usable as a filename, if no such group
-/// exists, or if `path` is not one of the group's registered implementations.
+/// exists, if `path` is not one of the group's registered implementations, or
+/// if a package has a file of its own at the canonical path.
 /// Accepting an unknown path would produce a symlink to a file that does not
 /// exist.
 pub fn set(name: &str, path: &str) -> Result<()> {
@@ -540,6 +616,7 @@ pub fn set_in(root: &Path, name: &str, path: &str) -> Result<()> {
         );
     }
 
+    ensure_unowned(root, &group)?;
     group.link_set = Some(path.to_string());
     write_group(root, &group)?;
     apply_links(root, &group)?;
@@ -552,7 +629,8 @@ pub fn set_in(root: &Path, name: &str, path: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if `name` is not usable as a filename, if no such group
-/// exists, or if the state cannot be written.
+/// exists, if a package has a file of its own at the canonical path, or if
+/// the state cannot be written.
 pub fn auto(name: &str) -> Result<Option<String>> {
     auto_in(&root(), name)
 }
@@ -567,6 +645,7 @@ pub fn auto_in(root: &Path, name: &str) -> Result<Option<String>> {
         bail!("No such alternative: '{name}'.");
     };
 
+    ensure_unowned(root, &group)?;
     group.link_set = None;
     let selected = group.current().map(|a| a.path.clone());
 
@@ -637,7 +716,10 @@ fn etc_path(name: &str) -> Result<String> {
 /// what makes switching a single `rename` rather than a rewrite of the
 /// canonical path, and it keeps `/usr/bin/awk` pointing at something stable
 /// even while a different implementation is current.
-fn apply_links(root: &Path, group: &AlternativeGroup) -> Result<()> {
+///
+/// A file or link of an installed package at the canonical path stays, and is
+/// named. Returns whether the canonical path is the group's.
+fn apply_links(root: &Path, group: &AlternativeGroup) -> Result<bool> {
     let etc_dir = root.join(ETC_ALTERNATIVES_DIR);
     fs::create_dir_all(&etc_dir)
         .with_context(|| format!("Failed to create {}", etc_dir.display()))?;
@@ -646,6 +728,16 @@ fn apply_links(root: &Path, group: &AlternativeGroup) -> Result<()> {
 
     if let Some(selected) = group.current() {
         symlink_to(&selected.path, &etc_link)?;
+
+        if let Some(owner) = link_owner(root, group)? {
+            eprintln!(
+                "Note: {} belongs to the package '{owner}' and is left alone. \
+                 The alternative '{}' takes effect when that package no \
+                 longer has it.",
+                group.link, group.name
+            );
+            return Ok(false);
+        }
 
         // The canonical link points at the intermediate, never directly at
         // the implementation.
@@ -659,7 +751,7 @@ fn apply_links(root: &Path, group: &AlternativeGroup) -> Result<()> {
         remove_canonical(root, group)?;
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Creates or replaces a symlink, doing nothing when it already resolves to the
@@ -780,6 +872,23 @@ pub fn reconcile_in(root: &Path, touched: &[String]) -> Result<Vec<String>> {
         match register_in(root, &entries, name) {
             Ok(groups) => changed.extend(groups),
             Err(e) => errors.push(format!("{name}: {e:#}"))
+        }
+    }
+
+    // A package that had the command as a file of its own took it along: the
+    // others that registered it have it now.
+    for group in list_in(root)? {
+        if fs::symlink_metadata(in_root(root, &group.link)).is_ok() {
+            continue;
+        }
+        match apply_links(root, &group) {
+            Ok(_) => changed.push(group.name),
+            // Not a failure of what changed now, which may be a user's own
+            // package.
+            Err(e) => eprintln!(
+                "Warning: could not restore the alternative '{}': {e:#}",
+                group.name
+            )
         }
     }
 
@@ -1020,17 +1129,18 @@ fn deregister_group(
 
     let after = group.current().map(|a| a.path.clone());
 
-    if group.alternatives.is_empty() {
+    let is_applied = if group.alternatives.is_empty() {
         // The last implementation is gone, so the whole group goes with it.
         // Leaving behind an empty group would keep a dangling
         // `/etc/alternatives/<name>` that nothing resolves.
         remove_group(root, &group)?;
+        true
     } else {
         write_group(root, &group)?;
-        apply_links(root, &group)?;
-    }
+        apply_links(root, &group)?
+    };
 
-    Ok(before != after)
+    Ok(is_applied && before != after)
 }
 
 #[cfg(test)]

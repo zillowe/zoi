@@ -1357,6 +1357,8 @@ Each entry has four fields:
 - `link`: the absolute path of the canonical link to create, e.g. `/usr/bin/awk`. It must not be the same as `path`, and a real file there is never replaced.
 - `priority`: higher wins. Defaults to `100` when omitted.
 
+Leave the command itself out of the package and out of `bins`: `package()` must not install `/usr/bin/awk`. In a split package, an entry is registered when the sub-package that contains its `path` is installed. While a package that is installed has a file of its own at `link`, that file stays and the entry waits.
+
 Zoi maintains a two-hop symlink so switching is a single rename and the implementations never touch each other:
 
 ```text

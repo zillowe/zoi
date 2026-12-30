@@ -67,6 +67,14 @@ Each entry has four fields:
   `path`: ship the implementation under its own name (`mawk`), not as `awk`.
 - `priority`: higher wins. Defaults to `100`.
 
+A split package declares the entries of all its sub-packages together. Only
+those whose `path` is among the files of an installed sub-package are
+registered: installing `llvm:libs` does not make `clang` a choice for `cc`.
+
+Don't list the command itself (`awk`) in `bins`: no file of that name is in the
+package. `zoi provides` and the shell's command-not-found handler find the
+package by it all the same when `bins` has the implementation (`mawk`).
+
 <Callout title="Use `alternatives` only for genuine contention">
   For a package's own commands, use `bins`. Alternatives add indirection and are
   only worthwhile when several packages plausibly provide the same canonical
@@ -120,7 +128,12 @@ symlink produces a confusing one.
 
 ## Files in the way
 
-Zoi replaces links only. When a real file or directory is at the canonical path,
+A file or link at the canonical path that belongs to an installed package stays,
+and Zoi names that package. The other implementations are registered, but take
+effect only once that package is removed, or an update of it registers its
+implementation too. Until then `zoi alt set` and `zoi alt auto` refuse.
+
+For everything else, Zoi replaces links only. When a real file or directory is at the canonical path,
 it is left alone, and Zoi warns that the alternative could not be set up. Move
 the file away and reinstall the package. In the same way, a real file that took
 the place of the link is kept when the alternative goes.
@@ -129,7 +142,9 @@ the place of the link is kept when the alternative goes.
 
 Registration is a **reconciliation**, not an event. After every install, update or
 uninstall, Zoi compares what the packages' manifests declare against what is
-registered and fixes the difference.
+registered and fixes the difference. Global hooks run after that, so they find
+the commands. The environment of a `--pure` build gets its alternatives the same
+way, from the build dependencies.
 
 That design means:
 

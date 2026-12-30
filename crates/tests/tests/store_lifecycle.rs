@@ -207,6 +207,46 @@ fn a_local_archive_install_can_be_uninstalled() {
     assert!(!version_dir("zpa-local").exists());
 }
 
+/// A build that has a command as a file of its own can take the place of the
+/// link of that alternative, which is nobody's file. The link is replaced,
+/// not what it leads to.
+#[cfg(unix)]
+#[test]
+fn a_file_replaces_the_link_of_an_alternative() {
+    let (_ctx, tmp) = isolated();
+    let root = tmp.path();
+    let bin = root.join("usr/bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    fs::write(bin.join("vim"), "vim").expect("vim");
+    zoi_core::alternatives::register_in(
+        root,
+        &[types::AlternativeEntry {
+            name: "vi".to_string(),
+            path: "/usr/bin/vim".to_string(),
+            link: "/usr/bin/vi".to_string(),
+            priority: 50
+        }],
+        "vim"
+    )
+    .expect("register");
+    let archive = pooled_archive(
+        root,
+        "old-vi",
+        "",
+        &[("${usrroot}/usr/bin/vi", "vi itself")]
+    );
+    install(&archive, "old-vi", "");
+    let vi = bin.join("vi");
+    assert!(!vi.is_symlink());
+    assert_eq!(fs::read_to_string(&vi).expect("vi"), "vi itself");
+    assert_eq!(fs::read_to_string(bin.join("vim")).expect("vim"), "vim");
+
+    // The alternatives leave it alone now.
+    zoi_core::alternatives::reconcile_in(root, &["old-vi".to_string()])
+        .expect("reconcile");
+    assert_eq!(fs::read_to_string(&vi).expect("vi"), "vi itself");
+}
+
 /// Uninstall removes only the shims Zoi made for the package's `bins`;
 /// files in the bin directory it did not create stay.
 #[cfg(unix)]

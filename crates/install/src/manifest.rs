@@ -42,13 +42,25 @@ pub fn create_manifest(
         b.sort();
     }
 
+    // Only those this install brought along: a recipe declares them for all
+    // its sub-packages, and the link to a program that is not there would
+    // take the command from one that is.
+    let has_file = |path: &str| {
+        let plain = |path: &str| {
+            path.strip_prefix("${usrroot}").unwrap_or(path).to_string()
+        };
+        let path = plain(path);
+        installed_files.iter().any(|file| plain(file) == path)
+    };
     // Sorted so a package declaring two implementations of the same command
     // registers them in a stable order. Sequence numbers, and therefore
     // tie-breaking, stay deterministic across machines.
     let mut alternatives = pkg.alternatives.clone();
     if let Some(ref mut a) = alternatives {
+        a.retain(|entry| has_file(&entry.path));
         a.sort_by(|x, y| x.name.cmp(&y.name).then_with(|| x.path.cmp(&y.path)));
     }
+    let alternatives = alternatives.filter(|entries| !entries.is_empty());
 
     let mut conflicts = pkg.conflicts.clone();
     if let Some(ref mut c) = conflicts {

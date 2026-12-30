@@ -628,3 +628,158 @@ fn a_file_that_replaced_the_link_is_kept() {
         [] as [zoi::alternatives::AlternativeGroup; 0]
     );
 }
+
+/// The manifest of `name`, which installed `files` and declares
+/// `alternatives`.
+#[cfg(unix)]
+fn manifest_of(
+    name: &str,
+    files: &[&str],
+    alternatives: Vec<AlternativeEntry>
+) -> InstallManifest {
+    InstallManifest {
+        installed_files: files
+            .iter()
+            .map(|file| format!("${{usrroot}}{file}"))
+            .collect(),
+        ..manifest_with(name, alternatives)
+    }
+}
+
+/// `clang` as an alternative for `cc`.
+#[cfg(unix)]
+fn clang() -> InstallManifest {
+    manifest_of(
+        "clang",
+        &["/usr/bin/clang"],
+        vec![entry("cc", "/usr/bin/clang", "/usr/bin/cc", 50)]
+    )
+}
+
+/// `gcc` that registers `cc`.
+#[cfg(unix)]
+fn registering_gcc() -> InstallManifest {
+    manifest_of(
+        "gcc",
+        &["/usr/bin/gcc"],
+        vec![entry("cc", "/usr/bin/gcc", "/usr/bin/cc", 100)]
+    )
+}
+
+/// Installs `gcc` with a `cc` link of its own.
+#[cfg(unix)]
+fn install_owning_gcc(root: &Path) {
+    make_binary(root, "/usr/bin/gcc");
+    std::os::unix::fs::symlink("gcc", root.join("usr/bin/cc")).expect("cc");
+    // Recorded through another spelling of the directory.
+    std::os::unix::fs::symlink("bin", root.join("usr/sbin")).expect("sbin");
+    install_into_store(
+        root,
+        &manifest_of("gcc", &["/usr/bin/gcc", "/usr/sbin/cc"], Vec::new())
+    );
+}
+
+/// A command that a package has as a file of its own is not taken from it,
+/// until an update of that package registers it too.
+#[cfg(unix)]
+#[test]
+fn a_link_of_an_installed_package_is_left_alone() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    install_owning_gcc(root);
+    make_binary(root, "/usr/bin/clang");
+    install_into_store(root, &clang());
+
+    let changed = reconcile_in(root, &["clang".to_string()]);
+    assert_eq!(changed, Vec::<String>::new());
+    assert_eq!(read_link(root, "/usr/bin/cc"), "gcc");
+    let refused = zoi::alternatives::set_in(root, "cc", "/usr/bin/clang")
+        .expect_err("a choice changes nothing");
+    assert!(refused.to_string().contains("'gcc'"), "{refused}");
+
+    // The update of gcc removes the link it does not install any more.
+    install_into_store(root, &registering_gcc());
+    fs::remove_file(root.join("usr/bin/cc")).expect("remove");
+    let changed = reconcile_in(root, &["gcc".to_string()]);
+    assert_eq!(changed, ["cc"]);
+    assert_eq!(read_link(root, "/usr/bin/cc"), "/etc/alternatives/cc");
+    assert_eq!(read_link(root, "/etc/alternatives/cc"), "/usr/bin/gcc");
+    zoi::alternatives::set_in(root, "cc", "/usr/bin/clang").expect("set");
+    assert_eq!(read_link(root, "/etc/alternatives/cc"), "/usr/bin/clang");
+
+    // Undoing the update puts the link back, whatever was chosen since.
+    fs::remove_file(root.join("usr/bin/cc")).expect("remove");
+    fs::remove_file(root.join("usr/sbin")).expect("remove");
+    install_owning_gcc(root);
+    reconcile_in(root, &["gcc".to_string()]);
+    assert_eq!(read_link(root, "/usr/bin/cc"), "gcc");
+}
+
+/// When the package that had the command as a file of its own goes, the one
+/// that registered it gets it.
+#[cfg(unix)]
+#[test]
+fn a_command_goes_to_the_others_when_its_owner_is_removed() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    install_owning_gcc(root);
+    make_binary(root, "/usr/bin/clang");
+    install_into_store(root, &clang());
+    reconcile_in(root, &["clang".to_string()]);
+
+    remove_from_store(root, "gcc");
+    fs::remove_file(root.join("usr/bin/cc")).expect("remove");
+    let changed = reconcile_in(root, &["gcc".to_string()]);
+    assert_eq!(changed, ["cc"]);
+    assert_eq!(read_link(root, "/usr/bin/cc"), "/etc/alternatives/cc");
+    assert_eq!(read_link(root, "/etc/alternatives/cc"), "/usr/bin/clang");
+}
+
+/// Installing one sub-package registers what it has, not what its recipe
+/// declares for another one.
+#[test]
+fn a_sub_package_registers_only_its_own_programs() {
+    let pkg: zoi::pkg::types::Package =
+        serde_json::from_value(serde_json::json!({
+            "name": "llvm",
+            "repo": "core",
+            "version": "1.0.0",
+            "description": "test",
+            "maintainer": { "name": "t", "email": "t" },
+            "sub_packages": ["libs", "clang"],
+            "alternatives": [
+                { "name": "cc", "path": "${usrroot}/usr/bin/clang",
+                  "link": "${usrroot}/usr/bin/cc", "priority": 50 },
+                { "name": "c++", "path": "/usr/bin/clang++",
+                  "link": "/usr/bin/c++", "priority": 50 }
+            ]
+        }))
+        .expect("package");
+    let registered = |sub: &str, files: &[&str]| {
+        let manifest = zoi_install::manifest::create_manifest(
+            &pkg,
+            InstallReason::Direct,
+            Vec::new(),
+            None,
+            files.iter().map(ToString::to_string).collect(),
+            "zoidberg",
+            "official".to_string(),
+            &[],
+            &[],
+            Some(sub.to_string()),
+            std::collections::BTreeMap::new()
+        )
+        .expect("manifest");
+        manifest
+            .alternatives
+            .map(|entries| entries.into_iter().map(|e| e.name).collect())
+    };
+    assert_eq!(registered("libs", &["${usrroot}/usr/lib/libLLVM.so"]), None);
+    assert_eq!(
+        registered(
+            "clang",
+            &["${usrroot}/usr/bin/clang", "${usrroot}/usr/bin/clang++"]
+        ),
+        Some(vec!["c++".to_string(), "cc".to_string()])
+    );
+}
