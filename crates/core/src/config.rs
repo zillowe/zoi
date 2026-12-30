@@ -1030,6 +1030,18 @@ fn read_config_uncached() -> Result<Config> {
         merged_cfg.max_delta_steps = system_cfg.max_delta_steps;
     }
 
+    if project_val.get("clean_old_archives").is_some()
+        && !system_policy.clean_old_archives_unoverridable
+    {
+        merged_cfg.clean_old_archives = project_cfg.clean_old_archives;
+    } else if user_val.get("clean_old_archives").is_some()
+        && !system_policy.clean_old_archives_unoverridable
+    {
+        merged_cfg.clean_old_archives = user_cfg.clean_old_archives;
+    } else {
+        merged_cfg.clean_old_archives = system_cfg.clean_old_archives;
+    }
+
     Ok(merged_cfg)
 }
 
@@ -2016,6 +2028,9 @@ fn merge_policies(
     }
     if remote.max_delta_steps_unoverridable {
         base.max_delta_steps_unoverridable = true;
+    }
+    if remote.clean_old_archives_unoverridable {
+        base.clean_old_archives_unoverridable = true;
     }
     if remote.kernel_retention_unoverridable {
         base.kernel_retention_unoverridable = true;

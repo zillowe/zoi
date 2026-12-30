@@ -206,6 +206,8 @@ pub const SETTINGS: &[Setting] = &[
         "How many archives are fetched at once from one server. 6 when not set; 0 is one for each processor."),
     setting(Group::Downloads, "max_delta_steps", "Small updates in a row", Kind::Number(20), Some("max_delta_steps_unoverridable"),
         "How many small updates are applied one after the other before the whole package is fetched instead."),
+    setting(Group::Downloads, "clean_old_archives", "Delete old downloads", Kind::Switch, Some("clean_old_archives_unoverridable"),
+        "After an update, delete the downloaded packages that newer ones took the place of. What going back to the version before needs is kept."),
     setting(Group::Downloads, "cache_mirrors", "Mirrors", Kind::List, Some("cache_mirrors_unoverridable"),
         "Addresses packages are fetched from when their own server fails."),
     setting(Group::Downloads, "offline_mode", "Work offline", Kind::Switch, Some("offline_mode_unoverridable"),

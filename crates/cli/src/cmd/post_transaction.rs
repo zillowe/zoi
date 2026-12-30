@@ -179,6 +179,7 @@ impl Batch {
             .flat_map(|(scope, targets)| run_targets(targets, scope))
             .collect();
         record_boot_failure(&deferred.transactions, &problems);
+        let worked = problems.is_empty();
         for id in &deferred.commits {
             if let Err(e) = transaction::commit(id) {
                 add(
@@ -186,6 +187,9 @@ impl Batch {
                     format!("transaction {id} was not committed: {e:#}")
                 );
             }
+        }
+        if worked && problems.is_empty() && !deferred.commits.is_empty() {
+            clean_old_archives();
         }
         problems
     }
@@ -352,7 +356,33 @@ pub fn commit(transaction_id: &str) -> anyhow::Result<()> {
         deferred.commits.push(transaction_id.to_string());
         return Ok(());
     }
-    transaction::commit(transaction_id)
+    transaction::commit(transaction_id)?;
+    clean_old_archives();
+    Ok(())
+}
+
+/// Deletes the cached archives that were replaced (see
+/// [`transaction::old_archives`]), and says how much that freed. What was
+/// installed is there whether this works or not.
+fn clean_old_archives() {
+    match transaction::old_archives::clean() {
+        Ok(freed) if freed.archives > 0 => println!(
+            "{} Deleted {} old {} from the cache, {}.",
+            "::".bold().blue(),
+            freed.archives,
+            if freed.archives == 1 {
+                "archive"
+            } else {
+                "archives"
+            },
+            zoi_core::utils::format_bytes(freed.bytes)
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "{}: could not delete old archives from the cache: {e:#}",
+            "Warning".yellow().bold()
+        )
+    }
 }
 
 /// The scope whose steps `transaction` needs: the system's when it touched

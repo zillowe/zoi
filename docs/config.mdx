@@ -311,6 +311,23 @@ The most deltas Zoi applies one after the other to make a new archive from the i
 - **Value of 0:** Disables delta upgrades (always downloads the full archive).
 - **Example:** `max_delta_steps: 1`
 
+### `clean_old_archives`
+
+Since Zoi 1.44.0: whether the archive cache is cleaned after an install or update that worked. For each package of which the installed build's archive is in the cache, the archives of older builds are deleted, with the files next to them. The first time, that is also what earlier versions of Zoi left. Zoi says how much was freed.
+
+These are kept:
+
+- the archive of an installed build and of newer ones, such as after a downgrade;
+- while [`rollback_enabled`](#rollback_enabled) is set, the archive of the build that `zoi rollback` goes back to, if that installed files outside the package store, as system packages do: going back installs it again from its archive;
+- archives added with `zoi cache add`, and those of other platforms;
+- everything outside the archive cache: folders and sets of archives, and mirrors.
+
+Installs into another root (`--root`, `zoi system distro build`) clean nothing.
+
+- **Type:** `boolean`
+- **Default:** `true`
+- **Example:** `clean_old_archives: false`
+
 ### `pkg_dirs`
 
 A list of additional directories to search for `.zpa` archives during installation.
@@ -388,6 +405,7 @@ When a policy field is set to `true`, the corresponding configuration from the s
 - `advisory_enforcement_unoverridable`: If `true`, installing a package with a known security advisory is refused outright instead of asking for confirmation. A user config can switch it on, but not off when the system config (or remote policy) sets it.
 - `system_generations_limit_unoverridable`: If `true`, the `system_generations_limit` setting is locked.
 - `max_delta_steps_unoverridable`: If `true`, the `max_delta_steps` setting is locked.
+- `clean_old_archives_unoverridable`: If `true`, the `clean_old_archives` setting is locked.
 - `kernel_retention_unoverridable`: If `true`, the `kernel_retention` setting is locked.
 - `max_resolution_depth_unoverridable`: If `true`, the `max_resolution_depth` setting is locked.
 - `offline_mode_unoverridable`: If `true`, the `offline_mode` setting is locked.

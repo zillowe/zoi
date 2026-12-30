@@ -2391,6 +2391,10 @@ pub struct Config {
     /// upgrading a package to a newer version.
     #[serde(default = "default_max_delta_steps")]
     pub max_delta_steps: u32,
+    /// Whether the cached archives of earlier builds are deleted when a
+    /// package was updated.
+    #[serde(default = "default_clean_old_archives")]
+    pub clean_old_archives: bool,
     /// The number of previously installed kernels to keep bootable.
     ///
     /// Zoi removes a package's old files when a package is upgraded, which for
@@ -2441,6 +2445,11 @@ pub enum SnapshotPolicy {
 /// Default system generations limit.
 fn default_system_generations_limit() -> u32 {
     4
+}
+
+/// Old archives are deleted by default.
+fn default_clean_old_archives() -> bool {
+    true
 }
 
 /// Default maximum delta steps.
@@ -2502,6 +2511,7 @@ impl Default for Config {
             versions: HashMap::new(),
             system_generations_limit: 4,
             max_delta_steps: default_max_delta_steps(),
+            clean_old_archives: default_clean_old_archives(),
             kernel_retention: default_kernel_retention(),
             snapshots: SnapshotPolicy::default(),
             snapshots_keep_important: default_snapshots_keep_important(),
@@ -2549,6 +2559,9 @@ pub struct Policy {
     /// Whether maximum delta steps settings are unoverridable.
     #[serde(default, skip_serializing_if = "is_false")]
     pub max_delta_steps_unoverridable: bool,
+    /// Whether the setting to delete old archives is unoverridable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clean_old_archives_unoverridable: bool,
     /// Whether kernel retention settings can be overridden.
     #[serde(default, skip_serializing_if = "is_false")]
     pub kernel_retention_unoverridable: bool,

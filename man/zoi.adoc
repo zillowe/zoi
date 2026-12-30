@@ -734,7 +734,11 @@ something could not be checked.
 *cache* _SUBCOMMAND_::
   Manage Zoi's local cache of package archives.
 +
-*add* _FILES_...:: Add .zpa archives to the cache. *clear*, *clean*
+After an update, archives that newer ones took the place of are deleted,
+except the one *rollback* needs (*clean_old_archives* in the configuration).
++
+*add* _FILES_...:: Add .zpa archives to the cache, to stay until it is
+cleared. *clear*, *clean*
 [*--dry-run*]:: Clear the entire cache, and the packages kept from *exec* and
 *shell -p*. *clear --store*
 [*--dry-run* [*--json*]]:: Remove what interrupted installs and old versions left in
@@ -1304,7 +1308,9 @@ a setting. See the online configuration reference for every key.
 *User* (~/.config/zoi/config.yaml)::
   Per-user preferences. The most commonly adjusted keys include the
   default registry, *jobs*, *max_delta_steps* (sequential delta-upgrade
-  limit, default 3), *offline_mode*, *cache_mirrors*, *pkg_dirs*, and
+  limit, default 3), *clean_old_archives* (delete cached archives that are no
+  longer needed after an update, default true), *offline_mode*,
+  *cache_mirrors*, *pkg_dirs*, and
   *system_generations_limit* (also how many btrfs snapshots are kept).
   *snapshots* (*upgrades* by default, *auto*, *apply-only* or *off*) is read
   from the system file only: when ZoiOS snapshots / before a change (see

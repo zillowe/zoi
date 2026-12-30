@@ -72,7 +72,7 @@ This is useful when you want to undo a single package upgrade without affecting 
 
 Zoi keeps the previous version's directory in the store (if `rollback_enabled` is true in `config.yaml`). Rolling back selects the newest stored version that is **older** than the installed one, removes the current version through the normal uninstall path, and activates the stored version: its `latest` symlink, binaries, shell completions, database record and lockfile entry are all restored.
 
-The store keeps no copy of files a version installed elsewhere (for example under `/usr` for system packages). Such a version is installed again from its archive: from the archive cache, which also works offline, or from the registry. If neither has it, for example because you built the package yourself, Zoi stops with an error before changing anything.
+The store keeps no copy of files a version installed elsewhere (for example under `/usr` for system packages). Such a version is installed again from its archive: from the archive cache, which also works offline, or from the registry. When Zoi [deletes old archives](/docs/zds/zoi/config#clean_old_archives) after an update, it keeps the one that `zoi rollback` would need. If neither has it, for example because you built the package yourself, Zoi stops with an error before changing anything.
 
 ---
 

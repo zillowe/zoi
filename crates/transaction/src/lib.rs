@@ -6,6 +6,8 @@
 #[macro_use]
 extern crate zoi_core;
 
+/// Deleting cached archives that newer ones took the place of.
+pub mod old_archives;
 /// Rollback logic for Zoi transactions.
 pub mod rollback;
 /// Undoing the operations of a transaction.

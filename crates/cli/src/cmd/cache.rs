@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 
-use crate::pkg::cache;
+use crate::pkg::{cache, transaction};
 
 /// Adds files to the local archive cache.
 ///
@@ -46,6 +46,9 @@ pub fn add(files: &[PathBuf]) -> Result<()> {
         let dest_path = archive_cache_root.join(filename);
 
         println!("Adding {} to cache...", filename.to_string_lossy().cyan());
+        // Before the archive, so it is never taken for one that was
+        // downloaded, which is deleted once it is old.
+        fs::write(transaction::old_archives::added_note(&dest_path), "")?;
         fs::copy(file, &dest_path)?;
     }
 
@@ -87,7 +90,7 @@ pub fn clear(dry_run: bool) -> Result<()> {
 fn leftovers() -> Result<Vec<(PathBuf, crate::pkg::types::Scope)>> {
     use crate::pkg::types::Scope;
     use crate::pkg::uninstall::leftovers;
-    use crate::pkg::{install, transaction, utils};
+    use crate::pkg::{install, utils};
 
     if !transaction::interrupted()?.is_empty() {
         return Err(anyhow!(
@@ -296,10 +299,9 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<(usize, u64)> {
         let size = fs::metadata(&path)?.len();
         bytes += size;
         // Notes about the archive next to it.
-        if path
-            .extension()
-            .is_some_and(|ext| ext == "hash" || ext == "rebuilt")
-        {
+        if path.extension().is_some_and(|ext| {
+            ["added", "hash", "rebuilt"].iter().any(|own| ext == *own)
+        }) {
             continue;
         }
         let is_partial = path

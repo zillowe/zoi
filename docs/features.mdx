@@ -170,7 +170,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi audit`: Scan installed packages for known security vulnerabilities.
   - `zoi autoremove`: Remove packages that were installed as dependencies but are no longer needed.
   - `zoi download`: Download a package archive (.zpa) or source bundle (.zsa) to local cache or output directory.
-  - `zoi cache`: Manage and populate the local package archive cache. Use `zoi cache clear` to free disk space by wiping the entire cache.
+  - `zoi cache`: Manage and populate the local package archive cache. Archives that newer ones took the place of are deleted after an update ([`clean_old_archives`](/docs/zds/zoi/config#clean_old_archives)). Use `zoi cache clear` to free disk space by wiping the entire cache.
   - `zoi clone`: Clone the git repository of a package to a local directory.
   - `zoi dev`: Enter a development shell for the current project, with environment variables (PATH, LD_LIBRARY_PATH, CPATH, etc.) automatically set up based on dependencies.
   - `zoi downgrade`: Install an older version of a package, chosen from a list or given by you.
@@ -326,11 +326,11 @@ Removes packages that were installed as dependencies but that no package you ins
 
 ### `zoi cache`
 
-Manage Zoi's local package archive cache.
+Manage Zoi's local package archive cache. After an update, Zoi deletes the archives in it that are no longer needed (since Zoi 1.44.0, see [`clean_old_archives`](/docs/zds/zoi/config#clean_old_archives)).
 
 **Subcommands:**
 
-- `add <FILES...>`: Add `.zpa` archives to the local cache.
+- `add <FILES...>`: Add `.zpa` archives to the local cache. They stay until you clear it.
 - `list` (alias: `ls`): List all archives currently in the cache, and how much space the packages kept from `zoi exec` and `zoi shell -p` take.
 - `mirror add <URL>`: Add a binary/cache mirror base URL. It must be an `http://` or `https://` URL; archives are fetched from `<URL>/<archive file>`.
 - `mirror remove <URL>`: Remove a configured binary/cache mirror.
