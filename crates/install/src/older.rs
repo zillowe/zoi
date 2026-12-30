@@ -194,9 +194,13 @@ pub(crate) fn checksum(node: &InstallNode) -> Option<String> {
 }
 
 /// The deltas that lead to the archive `node` installs (see
-/// [`zoi_db::ArchiveInfo::deltas`]), from its registry's index. `None` when
-/// they are not known.
-pub(crate) fn deltas(node: &InstallNode) -> Option<Vec<zoi_db::DeltaStep>> {
+/// [`zoi_db::ArchiveInfo::deltas`]), from its registry's index. `newest`
+/// gives those to the newest builds of the registry. `None` when they are not
+/// known.
+pub(crate) fn deltas(
+    node: &InstallNode,
+    newest: impl FnOnce() -> std::sync::Arc<zoi_db::Deltas>
+) -> Option<Vec<zoi_db::DeltaStep>> {
     // They become parts of file names.
     let are_versions = |deltas: &Vec<zoi_db::DeltaStep>| {
         deltas.iter().all(|delta| !delta.from.contains(['/', '\\']))
@@ -208,16 +212,12 @@ pub(crate) fn deltas(node: &InstallNode) -> Option<Vec<zoi_db::DeltaStep>> {
         .pkg
         .effective_sub_package(node.sub_package.as_deref())
         .unwrap_or_default();
-    zoi_db::deltas_to(
-        &node.registry_handle,
-        &node.pkg.repo,
-        &node.pkg.name,
-        sub,
-        &node.store_version()
-    )
-    .ok()
-    .flatten()
-    .filter(are_versions)
+    newest()
+        .get(&format!("{}/{}", node.pkg.repo, node.pkg.name))?
+        .get(sub)
+        .filter(|(newest, _)| *newest == node.store_version())
+        .map(|(_, deltas)| deltas.clone())
+        .filter(are_versions)
 }
 
 /// Why a package is taken at an older build.

@@ -274,8 +274,14 @@ fn collect_needs(
                         && downloads.insert(url)
                     {
                         let need = needs.entry(cache_dir.clone()).or_default();
+                        // A delta makes the archive beside it.
                         need.added =
                             need.added.saturating_add(details.download_size);
+                        if details.delta.is_some() {
+                            need.added = need.added.saturating_add(
+                                details.to_download(plan.fresh)
+                            );
+                        }
                     }
                     if details.installed_size > 0 {
                         details.installed_size

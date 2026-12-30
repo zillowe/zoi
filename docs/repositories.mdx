@@ -473,7 +473,7 @@ repos:
 
 ### Delta Patches
 
-A delta makes the new archive of a package from an older one that is still in the archive cache, so only what changed is downloaded. Since Zoi 1.44.0 a delta is a `.zbundle`: the patches of all files are compressed together, and zstd files such as kernel modules are compared by their contents and compressed again.
+A delta makes the new archive of a package from the build before, so only what changed is downloaded. Since Zoi 1.44.0 that build does not have to be in the archive cache: its installed files do as well. A delta is now a `.zbundle`: the patches of all files are compressed together, and zstd files such as kernel modules are compared by their contents and compressed again.
 
 A delta is published beside the archive it makes and needs nothing in `repo.yaml`: Zoi takes the addresses of the `main` [`pkg` link](#pkglink-placeholders) for the archive, with `.zbundle` instead of `.zpa` in them.
 
@@ -486,11 +486,14 @@ A delta is published beside the archive it makes and needs nothing in `repo.yaml
 
 The registry's [index](#publishing-a-registry-index) lists the deltas there are, from which build each is made, its size, and what applying it needs. Without an index no deltas are used. Everything is thereby planned before anything is downloaded, and the full archive is downloaded instead when:
 
-- no delta leads to the new build from a cached one,
-- more than [`max_delta_steps`](/docs/zds/zoi/config#max_delta_steps) deltas (default `3`, and an index lists at most three) would be needed one after the other (cached `149`, target `151`: `149 -> 150`, then `150 -> 151`),
+- no delta leads to the new build from one that is installed (in the same scope, from the same registry) or in the archive cache,
+- more than [`max_delta_steps`](/docs/zds/zoi/config#max_delta_steps) deltas (default `3`, and an index lists at most three) would be needed one after the other (installed `149`, target `151`: `149 -> 150`, then `150 -> 151`),
 - the deltas are together above 80 % of the archive's size,
 - one of them needs more memory than is free (about a gigabyte for a kernel), or another version of zstd than Zoi has: files that are compressed again come out the same only with the version they were made with,
+- a file of the installed build is gone, was changed or cannot be read, and no cached archive will do,
 - a delta cannot be downloaded or verified, or does not make exactly the files the new archive has.
+
+Zoi begins with the build that leaves the least to download, and takes its archive from the cache when that is no difference. Every installed file is checked against its digest before it is used, and before a delta is downloaded. Configuration files (`backup`) can be changed: Zoi has a copy of the packaged version. The size a plan shows is that of the deltas; when a file turns out to be changed after that, Zoi says so and downloads the archive. For this, a package installed from a registry has an `archive-record.tar.zst` in its directory in the store: its archive without the files. Packages that were installed before Zoi 1.44.0 have none, so their next update needs the cached archive or a full download.
 
 The archive a delta makes must pass the same checks as a downloaded one. Applying the delta of a kernel can take minutes; Zoi shows how far it is.
 
@@ -590,7 +593,7 @@ A client syncing a registry with an index for its platform:
 - takes the archives' hash and sizes from the index when they are for the same build, and makes no request for them; archives the index does not know are fetched as before;
 - installs the last published build of a package whose newest one is not published, when that fits (since Zoi 1.44.0);
 - installs an older version from the list of older builds when one is asked for (since Zoi 1.44.0);
-- applies the chain of deltas the index names, if there is one from a cached build (since Zoi 1.44.0);
+- applies the chain of deltas the index names, if there is one from an installed or cached build (since Zoi 1.44.0);
 - downloads the file lists only when a command needs them (`zoi provides`, `zoi search --files`, `zoi man`), checking them against the digest in the index.
 
 Registries without an index, and clients that do not know it, work as before. See the [format](/docs/zds/zoi/specs#7-indexplatformjsonl-published-index).

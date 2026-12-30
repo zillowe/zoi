@@ -2621,7 +2621,12 @@ impl<'a> Orchestrator<'a> {
             match install_plan.get(id) {
                 Some(plan::InstallAction::DownloadAndInstall(details)) => {
                     if unique_downloads.insert(details.info.final_url.clone()) {
-                        total_download_size += details.download_size;
+                        total_download_size +=
+                            if plan::reuses_archive(details, options.force) {
+                                details.download_size
+                            } else {
+                                details.to_download(options.force)
+                            };
                     }
                     total_installed_size += if details.installed_size > 0 {
                         details.installed_size
@@ -3078,9 +3083,12 @@ impl<'a> Orchestrator<'a> {
             tasks.len(),
             if tasks.len() == 1 { "" } else { "s" }
         );
-        progress::plan(plan::progress_sizes(tasks.iter().filter_map(|task| {
-            Some((graph.nodes.get(&task.id)?, install_plan.get(&task.id)?))
-        })));
+        progress::plan(plan::progress_sizes(
+            tasks.iter().filter_map(|task| {
+                Some((graph.nodes.get(&task.id)?, install_plan.get(&task.id)?))
+            }),
+            options.force
+        ));
         let live = Live::packages(tasks.len(), verbose);
         // Whether anything but downloads happened: the updates above, or a
         // build, which installs what it needs.

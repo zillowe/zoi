@@ -333,7 +333,8 @@ fn fetch_from(owner: &DebugOwner, build_id: &str) -> Result<PathBuf> {
     let details = zoi_install::plan::PrebuiltDetails {
         info,
         download_size,
-        installed_size
+        installed_size,
+        delta: None
     };
     let (archive, _) = zoi_install::installer::download_and_cache_archive(
         node, &details, None, false, false

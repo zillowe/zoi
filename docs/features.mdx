@@ -60,7 +60,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Transaction Inspection:** Inspect recorded package operations and touched files with `zoi transaction list`, `zoi transaction show`, and `zoi transaction files`.
 
-- **Delta Upgrades:** When a previous version of an archive is cached, upgrades download a delta (`.zbundle`) with only what changed instead of the full archive. When the cached version is several releases behind, Zoi applies up to `max_delta_steps` (default `3`) deltas one after the other. Each is verified like an archive, and the full archive is downloaded whenever deltas are not clearly smaller, are not available, or fail (see [Delta Patches](/docs/zds/zoi/repositories#delta-patches)).
+- **Delta Upgrades:** Upgrades download a delta (`.zbundle`) with only what changed instead of the full archive, and apply it to the installed files or to a cached archive of the version before. When that version is several releases behind, Zoi applies up to `max_delta_steps` (default `3`) deltas one after the other. Each is verified like an archive, and the full archive is downloaded whenever deltas are not clearly smaller, are not available, or fail (see [Delta Patches](/docs/zds/zoi/repositories#delta-patches)).
 
 - **Embedded Signatures:** Packages can be signed so the signature travels inside the archive itself (`manifest.sig`), in addition to the legacy detached `.sig` sidecar which remains fully supported. Delta patches can also be signed and verified.
 
@@ -693,7 +693,7 @@ Before the question, `zoi install`, `zoi update`, `zoi uninstall`, `zoi autoremo
 ```
 
 - The number in a heading counts sub-packages, as the progress line does. Sub-packages of one package that go from and to the same version share a row.
-- `Size` is what the packages take once they are installed, or `-` when the registry does not say. Behind a dependency it is empty then. `Download` leaves out what is in the archive cache already. `Disk space` is by how much the used space changes, `Needs` what each file system must have free.
+- `Size` is what the packages take once they are installed, or `-` when the registry does not say. Behind a dependency it is empty then. `Download` leaves out what is in the archive cache already, and counts the deltas where they are used (since Zoi 1.44.0). `Disk space` is by how much the used space changes, `Needs` what each file system must have free.
 - A package that is not in your default registry has its registry before it (`#handle@repo/name`). Behind a row, or below it, stands what is special about it: `built from source`, or `advisories -1` when the update has one known security problem less.
 - The list fits the width of the terminal, and is 100 columns wide when the output is not a terminal. In a narrow one, the versions stand below the names. Scripts should read `--plan-json`.
 
@@ -861,7 +861,7 @@ Build, create, and manage Zoi packages.
   - `--scope <user|system>`: Scope to verify (installed mode).
   - `--file <PATH>`: Path to the `.zpa` archive to verify (required in archive mode).
   - `--json`: Output results as JSON. The exit status is `1` when a file fails verification, with and without `--json`.
-- `delta <old_archive> <new_archive>`: Write the delta (`.zbundle`) that makes the newer `.zpa` archive from the older one, with its `.hash` and `.size`. Publish them next to the new archive: `zoi install` and `zoi update` use the delta when the build it is made from is in the archive cache. See [Delta Patches](/docs/zds/zoi/repositories#delta-patches). Before Zoi 1.44.0 this wrote a `.zdelta`, which is no longer used.
+- `delta <old_archive> <new_archive>`: Write the delta (`.zbundle`) that makes the newer `.zpa` archive from the older one, with its `.hash` and `.size`. Publish them next to the new archive: `zoi install` and `zoi update` use the delta when the build it is made from is installed or in the archive cache. See [Delta Patches](/docs/zds/zoi/repositories#delta-patches). Before Zoi 1.44.0 this wrote a `.zdelta`, which is no longer used.
   - `-o, --output <PATH>`: Where to write the delta. Defaults to the new archive's name with `.zpa` replaced by `.zbundle`, next to it, which is where Zoi looks for it.
   - `--sign <KEYS>`: Also write its `.sig`, signed with one or more secret key files (comma-separated, or `env:VAR`).
 - `migrate scoop <input>`: Convert an external package manifest (such as Scoop `.json`/JSON5) into a Zoi `.pkg.lua` package file with broad field coverage.

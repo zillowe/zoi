@@ -17,6 +17,7 @@ use tar::Archive;
 use zoi_core::types::PooledZpaManifest;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
+use crate::installed_base::Base;
 use crate::predecessor::BuiltFile;
 
 /// The size from which an object counts as large (see [`new_objects`]).
@@ -492,21 +493,28 @@ pub(crate) fn unpack_pool(
     Ok(())
 }
 
+/// Whether `path` in an archive is an object of its pool.
+pub(crate) fn is_pool_entry(path: &Path) -> bool {
+    normalized_entry_name(path)
+        .is_some_and(|name| name == "pool" || name.starts_with("pool/"))
+}
+
 /// Applies the delta at `delta_path` to the archive `base_zpa`, writing the
 /// archive it makes to `output`.
 ///
 /// # Errors
 ///
-/// As [`apply_zpa_delta_with`].
+/// As [`apply_delta_to`].
 pub fn apply_zpa_delta(
     base_zpa: &Path,
     delta_path: &Path,
     output: &Path
 ) -> Result<()> {
-    apply_zpa_delta_with(base_zpa, delta_path, output, &|_, _| {})
+    apply_delta_to(Base::Archive(base_zpa), delta_path, output, &|_, _| {})
 }
 
-/// Like [`apply_zpa_delta`]; `report` is told how much is done.
+/// Applies the delta at `delta_path` to `base`, writing the archive it makes
+/// to `output`; `report` is told how much is done.
 ///
 /// The pool objects are kept in a temporary directory beside `output`, not
 /// in memory, where a large package would not fit several times.
@@ -516,19 +524,19 @@ pub fn apply_zpa_delta(
 /// Returns an error if the delta or base cannot be read, they do not belong
 /// together, there is not enough memory free, a file made is not the one it
 /// should be, or the archive cannot be written.
-pub fn apply_zpa_delta_with(
-    base_zpa: &Path,
+pub fn apply_delta_to(
+    base: Base<'_>,
     delta_path: &Path,
     output: &Path,
     report: Report<'_>
 ) -> Result<()> {
-    crate::delta_bundle::apply(base_zpa, delta_path, output, report)
+    crate::delta_bundle::apply(base, delta_path, output, report)
 }
 
 /// Writes the archive that a delta made to `output`, and checks it: the
 /// manifest (whose exact bytes are `manifest_bytes`), its `signature`, the
-/// other entries at the root, and the objects in `pool_dir`, named by their
-/// digests.
+/// other entries at the root, and the objects, each of which is in the file
+/// that `object` gives for its digest.
 ///
 /// # Errors
 ///
@@ -540,13 +548,13 @@ pub(crate) fn write_rebuilt<'a>(
     manifest_bytes: &[u8],
     signature: Option<&[u8]>,
     roots: impl IntoIterator<Item = (&'a str, &'a [u8])>,
-    pool_dir: &Path,
+    object: &dyn Fn(&str) -> PathBuf,
     progress: &Progress<'_>
 ) -> Result<()> {
     // Sanity-check the rebuilt pool satisfies the target manifest before
     // anything is written.
     for key in manifest.pool.keys() {
-        if !pool_dir.join(key).is_file() {
+        if !object(key).is_file() {
             return Err(anyhow!(
                 "Rebuilt pool is missing {key}; base archive may be \
                  incompatible with this delta"
@@ -579,13 +587,13 @@ pub(crate) fn write_rebuilt<'a>(
     // Only the target's objects: the base's others would pile up in the
     // cached archive with every delta.
     for key in manifest.pool.keys() {
-        let mut object = File::open(pool_dir.join(key))?;
-        let size = object.metadata()?.len();
+        let mut file = File::open(object(key))?;
+        let size = file.metadata()?.len();
         let mut header = tar::Header::new_gnu();
         header.set_size(size);
         header.set_mode(0o644);
         header.set_cksum();
-        builder.append_data(&mut header, format!("pool/{key}"), &mut object)?;
+        builder.append_data(&mut header, format!("pool/{key}"), &mut file)?;
         progress.add(size);
     }
     crate::archive::finish(builder)?;

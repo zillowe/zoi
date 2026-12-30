@@ -78,6 +78,17 @@ pub fn manifest_filename(sub_package: Option<&str>) -> String {
     }
 }
 
+/// The file in a package's version directory that keeps what its archive has
+/// besides the package's files, for deltas: beside the manifest of the same
+/// (sub-)package.
+#[must_use]
+pub fn archive_record_filename(sub_package: Option<&str>) -> String {
+    sub_package.map_or_else(
+        || "archive-record.tar.zst".to_string(),
+        |sub| format!("archive-record-{sub}.tar.zst")
+    )
+}
+
 /// Reads a store manifest.
 ///
 /// # Errors

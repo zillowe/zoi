@@ -60,6 +60,7 @@ Inside the store, each package has its own directory containing versioned instal
 ├── {version}/              # Actual package files
 │   ├── bin/                # Binaries (linked to PATH)
 │   ├── manifest.json       # Installation manifest for this version
+│   ├── archive-record.tar.zst  # Its archive without the files, for deltas
 │   └── ...                 # Staged package contents (libs, share, etc.)
 ├── latest                  # Symlink to the current active version directory
 └── dependents/             # Directory containing files named by hex-encoded IDs

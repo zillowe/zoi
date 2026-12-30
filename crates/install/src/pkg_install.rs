@@ -17,6 +17,7 @@ use zoi_core::screen::Step;
 use zoi_core::utils::{self, real_location};
 use zoi_core::{selinux, types};
 use zoi_db as db;
+use zoi_package::installed_base::RecordWriter;
 use zoi_resolver::local;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
@@ -1580,10 +1581,12 @@ fn pool_entry_key(path: &Path) -> Option<String> {
 
 /// Streams the pool objects in `objects` out of the archive at
 /// `package_file` straight into place: the second pass over a pooled
-/// archive.
+/// archive. Everything else in it goes to the file `record`, for deltas (see
+/// [`zoi_package::installed_base`]).
 fn stream_pool_objects(
     package_file: &Path,
     objects: &HashMap<String, PoolObject>,
+    record: Option<&Path>,
     ctx: &mut PlaceContext<'_>
 ) -> Result<()> {
     let file = File::open(package_file)
@@ -1592,6 +1595,9 @@ fn stream_pool_objects(
         .map_err(|e| anyhow!("Failed to initialize zstd decoder: {e}"))?;
     let mut archive = Archive::new(decoder);
     let mut placed: HashSet<&str> = HashSet::new();
+    let mut record = record
+        .map(|path| RecordWriter::new(File::create(path)?))
+        .transpose()?;
     for entry_res in archive
         .entries()
         .map_err(|e| anyhow!("Failed to read archive entries: {e}"))?
@@ -1607,6 +1613,9 @@ fn stream_pool_objects(
             .map_err(|e| anyhow!("Failed to get entry path: {e}"))?
             .into_owned();
         let Some(key) = pool_entry_key(&path) else {
+            if let Some(record) = &mut record {
+                record.add(&mut entry)?;
+            }
             continue;
         };
         let Some((key, object)) = objects.get_key_value(key.as_str()) else {
@@ -1627,6 +1636,9 @@ fn stream_pool_objects(
         objects.keys().find(|key| !placed.contains(key.as_str()))
     {
         return Err(anyhow!("Pool file missing: {missing}"));
+    }
+    if let Some(record) = record {
+        record.finish()?;
     }
     Ok(())
 }
@@ -2047,7 +2059,21 @@ fn extract_pooled_zpa(
             started: SystemTime::now(),
             changes: &mut changes
         };
-        stream_pool_objects(package_file, &objects, &mut ctx)?;
+        // Only a registry's archives have deltas, each of one package.
+        let record = match own_subs {
+            [sub] if registry_handle != "local" => Some(
+                staging_dir
+                    .path()
+                    .join(local::archive_record_filename(sub.as_deref()))
+            ),
+            _ => None
+        };
+        stream_pool_objects(
+            package_file,
+            &objects,
+            record.as_deref(),
+            &mut ctx
+        )?;
     }
 
     // Step 3: Create symlinks

@@ -5,6 +5,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 use zoi_core::types;
 
+use crate::delta_plan::{DeltaPlan, Planner};
 use crate::resolver::InstallNode;
 use crate::util;
 
@@ -13,10 +14,25 @@ use crate::util;
 pub struct PrebuiltDetails {
     /// Information about the pre-built archive.
     pub info: types::PrebuiltInfo,
-    /// The size of the archive to be downloaded, in bytes.
+    /// The size of the whole archive, in bytes.
     pub download_size: u64,
     /// The estimated size of the package once installed, in bytes.
-    pub installed_size: u64
+    pub installed_size: u64,
+    /// The deltas that are downloaded instead of the archive, if any.
+    pub delta: Option<DeltaPlan>
+}
+
+impl PrebuiltDetails {
+    /// How many bytes are downloaded if the archive is not here: those of the
+    /// deltas, or of the archive. With `fresh` (`--force`) no deltas are
+    /// used.
+    #[must_use]
+    pub fn to_download(&self, fresh: bool) -> u64 {
+        self.delta
+            .as_ref()
+            .filter(|_| !fresh)
+            .map_or(self.download_size, DeltaPlan::size)
+    }
 }
 
 /// Represents the action to be taken for installing a package.
@@ -32,9 +48,10 @@ pub enum InstallAction {
 
 /// The packages `items` installs as [`zoi_core::progress`] names them, with
 /// the bytes to download for each. An archive several of them are installed
-/// from counts once.
+/// from counts once. With `fresh` (`--force`) no deltas are used.
 pub fn progress_sizes<'a>(
-    items: impl IntoIterator<Item = (&'a InstallNode, &'a InstallAction)>
+    items: impl IntoIterator<Item = (&'a InstallNode, &'a InstallAction)>,
+    fresh: bool
 ) -> Vec<(String, u64)> {
     let mut seen = std::collections::HashSet::new();
     items
@@ -44,7 +61,7 @@ pub fn progress_sizes<'a>(
                 InstallAction::DownloadAndInstall(details)
                     if seen.insert(details.info.final_url.as_str()) =>
                 {
-                    details.download_size
+                    details.to_download(fresh)
                 }
                 _ => 0
             };
@@ -73,6 +90,7 @@ pub fn create_install_plan<S: std::hash::BuildHasher + Sync>(
     build_type: Option<&str>,
     build: bool
 ) -> Result<HashMap<String, InstallAction>> {
+    let planner = Planner::new();
     let decide = |(id, node): (&String, &InstallNode)| {
         let is_archive = std::path::Path::new(&node.source)
             .extension()
@@ -118,11 +136,20 @@ pub fn create_install_plan<S: std::hash::BuildHasher + Sync>(
                     &node.version
                 );
 
-                InstallAction::DownloadAndInstall(PrebuiltDetails {
+                let mut details = PrebuiltDetails {
                     info,
                     download_size: down_size,
-                    installed_size: inst_size
-                })
+                    installed_size: inst_size,
+                    delta: None
+                };
+                let has_deltas = archive_file_name(&details)
+                    .is_some_and(crate::delta_plan::is_archive);
+                if has_deltas && !archive_is_here(&details) {
+                    details.delta = planner
+                        .as_ref()
+                        .and_then(|planner| planner.plan(node, down_size));
+                }
+                InstallAction::DownloadAndInstall(details)
             }
             Ok(None) => InstallAction::BuildAndInstall,
             Err(e) => {
@@ -221,12 +248,12 @@ impl DownloadSize {
             if !seen.insert(details.info.final_url.as_str()) {
                 continue;
             }
-            let bytes = if reuses_archive(details, fresh) {
-                &mut size.here
+            let (sum, bytes) = if reuses_archive(details, fresh) {
+                (&mut size.here, details.download_size)
             } else {
-                &mut size.download
+                (&mut size.download, details.to_download(fresh))
             };
-            *bytes = bytes.saturating_add(details.download_size);
+            *sum = sum.saturating_add(bytes);
         }
         size
     }
@@ -312,7 +339,8 @@ mod tests {
                 mirror_urls: Vec::new()
             },
             download_size: 0,
-            installed_size: 0
+            installed_size: 0,
+            delta: None
         })
     }
 

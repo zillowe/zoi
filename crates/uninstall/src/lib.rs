@@ -2660,6 +2660,8 @@ fn remove_active_version(
     if manifest_path.exists() {
         fs::remove_file(&manifest_path)?;
     }
+    let record = version_dir.join(local::archive_record_filename(sub_package));
+    let _ = fs::remove_file(record);
     if let Some(package_dir) = version_dir.parent() {
         local::forget_installed(package_dir);
     }

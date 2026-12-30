@@ -33,6 +33,8 @@ pub mod doctor_system;
 pub mod flags;
 /// LSP support for package development.
 pub mod init_lsp;
+/// What a delta is applied to: an archive, or an installed build.
+pub mod installed_base;
 /// The output of sandboxed and containerized builds.
 mod isolated;
 /// Quality checks on built package archives (`zoi package lint`).

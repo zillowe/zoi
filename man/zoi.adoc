@@ -54,13 +54,14 @@ authoritative per-command help.
   operations.
 
 *Delta upgrades*::
-  When a previous version of an archive is cached, upgrades download a delta
-  (`.zbundle`) with only what changed instead of the full archive.
-  If the cached version is several releases behind, up to *max_delta_steps*
+  Upgrades download a delta (`.zbundle`) with only what changed instead of
+  the full archive, and apply it to the installed files or to a cached archive
+  of the version before.
+  If that version is several releases behind, up to *max_delta_steps*
   (a configuration value, default 3) deltas are applied one after the other.
   The registry's index names them. They are used when they are together
-  clearly smaller than the archive; any failure falls back silently to a full
-  download.
+  clearly smaller than the archive. When one fails, or an installed file it
+  needs was changed, Zoi says so and downloads the full archive.
 
 == Global options
 
@@ -880,8 +881,8 @@ Also write a detached `.sig` sidecar, signed with secret key files as for
 *build*.
 +
 Publish the delta next to the new archive, before the registry's index is
-made: *install* and *update* use it when the build it is made from is in the
-archive cache.
+made: *install* and *update* use it when the build it is made from is
+installed or in the archive cache.
 
 *abi-diff* _OLD_ _NEW_::
   Compare the shared libraries of two builds (`.zpa` archives) and report

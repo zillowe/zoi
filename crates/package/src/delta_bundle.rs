@@ -17,7 +17,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zbsdiff::bundle::{BundleReader, BundleWriter, Limits, Piece, Rebuilt};
@@ -26,8 +26,9 @@ use zoi_core::types::PooledZpaManifest;
 
 use crate::delta::{
     Progress, Report, ZpaContents, built_files, new_objects, not_enough_memory,
-    read_parts, unpack_pool, write_rebuilt
+    unpack_pool, write_rebuilt
 };
+use crate::installed_base::Base;
 use crate::predecessor::Predecessors;
 
 /// The name of the format, in the description of a bundle.
@@ -285,15 +286,16 @@ fn workers(largest: u64, windows: u64) -> Result<(usize, u64)> {
     Ok((threads, (budget - windows).min(most)))
 }
 
-/// Applies the bundle at `path` to the archive `base`, writing the archive it
-/// makes to `output`.
+/// Applies the bundle at `path` to `base`, writing the archive it makes to
+/// `output`.
 ///
 /// # Errors
 ///
 /// Returns an error if the bundle is not for `base` or this Zoi, is damaged,
-/// there is not enough memory free, or a file cannot be written.
+/// a file of an installed `base` was changed, there is not enough memory
+/// free, or a file cannot be written.
 pub(crate) fn apply(
-    base: &Path,
+    base: Base<'_>,
     path: &Path,
     output: &Path,
     report: Report<'_>
@@ -312,7 +314,7 @@ pub(crate) fn apply(
         return Err(anyhow!("The delta needs another version of zstd"));
     }
 
-    let old = read_parts(base, false)?;
+    let old = base.contents()?;
     let old_root = root_files(&old);
     let sources = Sources::new(&old.manifest, &old_root);
     let numbers = |index: usize| {
@@ -400,7 +402,9 @@ pub(crate) fn apply(
         .prefix(".zoi-delta-")
         .tempdir_in(crate::archive::parent_dir(output))?;
     let pool_dir = scratch.path();
-    unpack_pool(base, &wanted, pool_dir)?;
+    if let Base::Archive(archive) = base {
+        unpack_pool(archive, &wanted, pool_dir)?;
+    }
     let whole: u64 = manifest.pool.values().map(|object| object.size).sum();
     let made = entries.iter().fold(0_u64, |sum, entry| {
         sum.saturating_add(entry.size.max(entry.unpacked))
@@ -429,10 +433,7 @@ pub(crate) fn apply(
             }
             gate.take(*memory);
             let source = match source {
-                Some(digest) => std::fs::read(pool_dir.join(digest))
-                    .with_context(|| {
-                        format!("Base archive lacks required object {digest}")
-                    })?,
+                Some(digest) => base.read(digest, pool_dir)?,
                 None => Vec::new()
             };
             let weight = entry.size.max(entry.unpacked);
@@ -465,13 +466,20 @@ pub(crate) fn apply(
     reader.finish()?;
 
     let signature = root.remove("manifest.sig");
+    let made: HashSet<&str> = work.iter().map(|(digest, ..)| *digest).collect();
     write_rebuilt(
         output,
         &manifest,
         &manifest_raw,
         signature.as_deref(),
         root.iter().map(|(name, data)| (*name, data.as_slice())),
-        pool_dir,
+        &|digest| {
+            if made.contains(digest) {
+                pool_dir.join(digest)
+            } else {
+                base.object(digest, pool_dir)
+            }
+        },
         &progress
     )
 }
@@ -532,6 +540,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::installed_base::{Installed, RecordWriter};
 
     /// An archive with `files` (destination and content), and a recipe.
     fn archive(files: &[(&str, &[u8])]) -> ZpaContents {
@@ -608,13 +617,13 @@ mod tests {
             old.extras
                 .iter()
                 .map(|(name, data)| (name.as_str(), data.as_slice())),
-            &objects,
+            &|digest| objects.join(digest),
             &Progress::new(0, &|_, _| {})
         )?;
         let path = dir.path().join("delta");
         std::fs::write(&path, bundle)?;
         let output = dir.path().join("new.zpa");
-        let result = apply(&base, &path, &output, &|_, _| {});
+        let result = apply(Base::Archive(&base), &path, &output, &|_, _| {});
         let left = std::fs::read_dir(dir.path())?.count();
         assert_eq!(left, if result.is_ok() { 4 } else { 3 }, "files left");
         result?;
@@ -698,6 +707,115 @@ mod tests {
         let other = archive(&[("bin/a", b"other"), ("share/b", b"kept")]);
         assert!(applied(&other, &written.data).is_err());
         assert!(applied(&new, &written.data).is_err());
+    }
+
+    /// The build `old` as it is installed in `dir`, and its files by digest.
+    fn installed(
+        old: &ZpaContents,
+        dir: &Path
+    ) -> (
+        std::path::PathBuf,
+        BTreeMap<String, Vec<std::path::PathBuf>>
+    ) {
+        let record = dir.join("record");
+        let mut writer =
+            RecordWriter::new(File::create(&record).expect("create"))
+                .expect("record");
+        let mut all = tar::Builder::new(Vec::new());
+        let entries = [("manifest.json", &old.manifest_raw)]
+            .into_iter()
+            .chain(old.embedded_sig.as_ref().map(|sig| ("manifest.sig", sig)))
+            .chain(old.extras.iter().map(|(name, data)| (name.as_str(), data)));
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            all.append_data(&mut header, name, data.as_slice())
+                .expect("append");
+        }
+        let mut files = BTreeMap::new();
+        for (digest, content) in &old.pool {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            all.append_data(
+                &mut header,
+                format!("pool/{digest}"),
+                content.as_slice()
+            )
+            .expect("append");
+            let path = dir.join(format!("installed-{digest}"));
+            std::fs::write(&path, content).expect("write");
+            files.insert(digest.clone(), vec![path]);
+        }
+        let all = all.into_inner().expect("archive");
+        for entry in tar::Archive::new(all.as_slice())
+            .entries()
+            .expect("entries")
+        {
+            writer.add(&mut entry.expect("entry")).expect("add");
+        }
+        writer.finish().expect("finish");
+        (record, files)
+    }
+
+    #[test]
+    fn a_bundle_is_applied_to_an_installed_build() {
+        let (old, new) = pair();
+        let bundle = write(&old, &new).expect("write").data;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("delta");
+        std::fs::write(&path, bundle).expect("write");
+        let output = dir.path().join("new.zpa");
+        let (record, files) = installed(&old, dir.path());
+        assert!(std::fs::metadata(&record).expect("record").len() < 1000);
+        let open = || Installed::open(record.clone(), files.clone());
+        let applied = |build: &Installed| {
+            apply(Base::Installed(build), &path, &output, &|_, _| {})
+        };
+
+        let mut build = open().expect("open");
+        build.verify().expect("verify");
+        applied(&build).expect("apply");
+        let made = crate::delta::read_zpa(&output).expect("read");
+        assert_eq!(made.manifest_raw, new.manifest_raw);
+        assert_eq!(made.pool, new.pool);
+        assert_eq!(made.embedded_sig, new.embedded_sig);
+        assert_eq!(made.extras, new.extras);
+        std::fs::remove_file(&output).expect("remove");
+
+        for (digest, content) in &old.pool {
+            let file = files.get(digest).and_then(|f| f.first()).expect("file");
+            // Of the same size, so only reading it tells.
+            let mut other = content.clone();
+            *other.first_mut().expect("byte") ^= 1;
+            std::fs::write(file, &other).expect("write");
+            let mut build = open().expect("open");
+            assert!(build.verify().is_err());
+            assert!(applied(&build).is_err());
+            // Another file with the same contents does.
+            let copy = dir.path().join("copy");
+            std::fs::write(&copy, content).expect("write");
+            let mut more = files.clone();
+            more.get_mut(digest).expect("places").push(copy);
+            let mut build =
+                Installed::open(record.clone(), more).expect("open");
+            build.verify().expect("verify");
+            applied(&build).expect("apply");
+            std::fs::remove_file(&output).expect("remove");
+            // Another size, a link and none at all are seen at once.
+            std::fs::write(file, b"another size").expect("write");
+            assert!(open().is_err());
+            std::fs::remove_file(file).expect("remove");
+            assert!(open().is_err());
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(dir.path().join("copy"), file)
+                    .expect("link");
+                assert!(open().is_err());
+                std::fs::remove_file(file).expect("remove");
+            }
+            std::fs::write(file, content).expect("write");
+        }
+        assert!(Installed::open(record.clone(), BTreeMap::new()).is_err());
     }
 
     #[test]

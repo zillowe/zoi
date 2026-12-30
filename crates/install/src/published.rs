@@ -834,7 +834,8 @@ pub fn last_published_fallback(
             InstallAction::DownloadAndInstall(PrebuiltDetails {
                 info,
                 download_size,
-                installed_size
+                installed_size,
+                delta: None
             })
         ));
     }

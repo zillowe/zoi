@@ -2897,7 +2897,7 @@ fn run_update_single_logic(
     let mut dependencies = Vec::new();
     let config = config::read_config().unwrap_or_default();
 
-    for node in graph.nodes.values() {
+    for (id, node) in &graph.nodes {
         let target = target_of(node, &graph.nodes, &targets);
         let is_requested = target.is_some();
 
@@ -2934,11 +2934,8 @@ fn run_update_single_logic(
         };
 
         if needs_update {
-            let (down_size, inst_size) = install::util::get_package_sizes(
-                &node.pkg,
-                &node.registry_handle,
-                &node.version
-            );
+            let (down_size, inst_size) =
+                planned_sizes(node, install_plan.get(id));
             total_download_size += down_size;
 
             let old_size = installed
@@ -3050,8 +3047,8 @@ fn run_update_single_logic(
                 "net_size_bytes": total_installed_size_diff - freed(&unneeded),
             },
             "removed": unneeded.iter().map(removed_json).collect::<Vec<_>>(),
-            "new_dependencies": new_dependencies(&graph, &targets)
-                .into_iter()
+            "new_dependencies": new_dependencies(&graph, &install_plan, &targets)
+                .iter()
                 .map(new_dependency_json)
                 .collect::<Vec<_>>(),
         });
@@ -3911,7 +3908,7 @@ fn run_update_all_logic(
     let listed_dependencies: Vec<listing::Package> = dependencies
         .iter()
         .map(|node| {
-            listing::Package::of_node(node, node_sizes(node).1, &config)
+            listing::Package::of_node(node.node, node.installed, &config)
         })
         .collect();
 
@@ -4239,15 +4236,16 @@ fn nothing_to_update(
 /// downloads, and by how many the installed packages grow.
 fn total_sizes(
     candidates: &[UpdateCandidate],
-    dependencies: &[&install::resolver::InstallNode]
+    dependencies: &[NewDependency<'_>]
 ) -> (u64, i64) {
     let sizes = candidates
         .iter()
         .map(|c| (c.download_size, c.net_size()))
-        .chain(dependencies.iter().map(|node| {
-            let (download, installed) = node_sizes(node);
-            (download, installed as i64)
-        }));
+        .chain(
+            dependencies
+                .iter()
+                .map(|node| (node.download, node.installed as i64))
+        );
     sizes.fold((0, 0), |(download, net), (d, n)| (download + d, net + n))
 }
 
@@ -4260,34 +4258,68 @@ fn node_sizes(node: &install::resolver::InstallNode) -> (u64, u64) {
     install::util::get_package_sizes(&pkg, &node.registry_handle, &node.version)
 }
 
-/// The packages `graph` installs that replace none of `targets`, by node
-/// ID.
+/// The download and installed size of `node`, installed with `action`.
+fn planned_sizes(
+    node: &install::resolver::InstallNode,
+    action: Option<&install::plan::InstallAction>
+) -> (u64, u64) {
+    let (whole, installed) = node_sizes(node);
+    let download = match action {
+        Some(install::plan::InstallAction::DownloadAndInstall(details)) => {
+            details.to_download(false)
+        }
+        _ => whole
+    };
+    (download, installed)
+}
+
+/// A package that is installed anew for an update.
+struct NewDependency<'a> {
+    /// It.
+    node: &'a install::resolver::InstallNode,
+    /// How many bytes are downloaded for it.
+    download: u64,
+    /// How many it has installed.
+    installed: u64
+}
+
+/// The packages `graph` installs with `plan` that replace none of `targets`,
+/// by node ID.
 fn new_dependencies<'a>(
     graph: &'a install::resolver::DependencyGraph,
+    plan: &HashMap<String, install::plan::InstallAction>,
     targets: &[types::InstallManifest]
-) -> Vec<&'a install::resolver::InstallNode> {
+) -> Vec<NewDependency<'a>> {
     let mut nodes: Vec<_> = graph
         .nodes
         .iter()
         .filter(|(_, node)| target_of(node, &graph.nodes, targets).is_none())
         .collect();
     nodes.sort_by_key(|(id, _)| *id);
-    nodes.into_iter().map(|(_, node)| node).collect()
+    nodes
+        .into_iter()
+        .map(|(id, node)| {
+            let (download, installed) = planned_sizes(node, plan.get(id));
+            NewDependency {
+                node,
+                download,
+                installed
+            }
+        })
+        .collect()
 }
 
 /// A new dependency in a `--plan-json` plan.
-fn new_dependency_json(
-    node: &install::resolver::InstallNode
-) -> serde_json::Value {
-    let (download_size, installed_size) = node_sizes(node);
+fn new_dependency_json(dependency: &NewDependency<'_>) -> serde_json::Value {
+    let node = dependency.node;
     json!({
         "source": node.progress_name(),
         "name": node.pkg.name,
         "sub_package": node.sub_package,
         "version": node.version,
         "revision": node.revision,
-        "download_bytes": download_size,
-        "net_size_bytes": installed_size,
+        "download_bytes": dependency.download,
+        "net_size_bytes": dependency.installed,
     })
 }
 
@@ -4358,7 +4390,7 @@ fn update_all_plan(
         "held_back": held_back,
         "packages": packages,
         "new_dependencies": dependencies
-            .into_iter()
+            .iter()
             .map(new_dependency_json)
             .collect::<Vec<_>>(),
         "removed": unneeded.iter().map(removed_json).collect::<Vec<_>>(),
@@ -4513,13 +4545,14 @@ fn download_upgrades(groups: &[UpgradeGroup], yes: bool) -> Result<()> {
         groups.iter().map(|group| &group.update).collect();
     check_space(updates.iter().copied())?;
 
-    progress::plan(install::plan::progress_sizes(updates.iter().flat_map(
-        |update| {
+    progress::plan(install::plan::progress_sizes(
+        updates.iter().flat_map(|update| {
             update.plan.iter().filter_map(|(id, action)| {
                 Some((update.graph.nodes.get(id)?, action))
             })
-        }
-    )));
+        }),
+        false
+    ));
     progress::phase(Phase::Download);
     let mut downloaded = 0usize;
     let mut from_source = Vec::new();
@@ -4847,7 +4880,8 @@ impl Resolved {
     }
 
     /// Works out which dependencies the updates leave that nothing needs any
-    /// more, and takes them out of the updates: they are removed.
+    /// more, and takes them out of the updates: they are removed. How much is
+    /// downloaded for the others is settled then.
     ///
     /// # Errors
     ///
@@ -4874,6 +4908,15 @@ impl Resolved {
                     )
                 })
             });
+            for candidate in &mut group.candidates {
+                let node = group.update.graph.nodes.iter().find(|(_, node)| {
+                    is_build_of(node, &candidate.old_manifest)
+                });
+                if let Some((id, node)) = node {
+                    (candidate.download_size, _) =
+                        planned_sizes(node, group.update.plan.get(id));
+                }
+            }
         }
         Ok(())
     }
@@ -4913,11 +4956,15 @@ impl Resolved {
     }
 
     /// The packages that are installed anew for the updates.
-    fn new_dependencies(&self) -> Vec<&install::resolver::InstallNode> {
+    fn new_dependencies(&self) -> Vec<NewDependency<'_>> {
         self.groups
             .iter()
             .flat_map(|group| {
-                new_dependencies(&group.update.graph, &group.targets)
+                new_dependencies(
+                    &group.update.graph,
+                    &group.update.plan,
+                    &group.targets
+                )
             })
             .collect()
     }
@@ -5174,7 +5221,8 @@ pub(crate) fn prepare_upgrades(
         .map(|manifest| (crate::cmd::uninstall::progress_name(manifest), 0));
     progress::plan(
         install::plan::progress_sizes(
-            items.values().map(|(_, _, node, action)| (*node, *action))
+            items.values().map(|(_, _, node, action)| (*node, *action)),
+            false
         )
         .into_iter()
         .chain(removed)

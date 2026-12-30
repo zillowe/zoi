@@ -29,7 +29,7 @@ pub use older::{
 };
 pub use versions::{
     DeltaStep, Deltas, PackageVersions, VERSION_LIST_FORMAT, VersionList,
-    deltas_to, set_deltas, set_version_list, version_list
+    newest_deltas, set_deltas, set_version_list, version_list
 };
 
 /// Gets the path to the database for a specific registry. While this thread

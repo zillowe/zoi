@@ -137,30 +137,16 @@ pub fn version_list(registry_handle: &str) -> Result<Option<PublishedFile>> {
         .and_then(|json| serde_json::from_str(&json).ok()))
 }
 
-/// The deltas that lead to build `version` of a package's archive
-/// (`sub_package` is `""` for its own), by what the last sync of registry
-/// `registry_handle` found about its newest build. `None` when the index says
-/// nothing about it.
+/// The deltas that lead to the newest builds of registry `registry_handle`,
+/// as its last sync found them. Empty when the index says nothing about them.
 ///
 /// # Errors
 ///
 /// Returns an error if the database cannot be read.
-pub fn deltas_to(
-    registry_handle: &str,
-    repo: &str,
-    name: &str,
-    sub_package: &str,
-    version: &str
-) -> Result<Option<Vec<DeltaStep>>> {
+pub fn newest_deltas(registry_handle: &str) -> Result<Deltas> {
     Ok(meta(registry_handle, DELTAS_META_KEY)?
-        .and_then(|json| serde_json::from_str::<Deltas>(&json).ok())
-        .and_then(|mut deltas| {
-            deltas
-                .remove(&format!("{repo}/{name}"))?
-                .remove(sub_package)
-        })
-        .filter(|(newest, _)| newest == version)
-        .map(|(_, deltas)| deltas))
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default())
 }
 
 #[cfg(test)]

@@ -16,6 +16,8 @@ pub mod build_deps;
 pub mod compat;
 /// Module for creating package installations.
 pub mod create;
+/// Which deltas make an archive, and from what.
+pub mod delta_plan;
 /// Module for installing dependencies.
 pub mod dep_install;
 /// Files of other packages or the user that an install would overwrite.
