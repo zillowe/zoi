@@ -419,6 +419,106 @@ fn recommends_are_installed_unless_turned_off() {
     assert_eq!(names(&graph), ["a"]);
 }
 
+/// Records the packages of `graph` but for those in `without` as installed
+/// in user scope.
+fn install(graph: &DependencyGraph, without: &[&str]) {
+    for node in graph.nodes.values() {
+        if without.contains(&node.pkg.name.as_str()) {
+            continue;
+        }
+        let mut pkg = node.pkg.clone();
+        pkg.version = Some(node.version.clone());
+        pkg.scope = types::Scope::User;
+        let mut manifest = zoi_install::manifest::create_manifest(
+            &pkg,
+            node.reason.clone(),
+            node.dependencies.clone(),
+            None,
+            Vec::new(),
+            &node.registry_handle,
+            node.repo_type.clone(),
+            &[],
+            &[],
+            node.sub_package.clone(),
+            std::collections::BTreeMap::new()
+        )
+        .expect("manifest");
+        manifest.recommended.clone_from(&node.recommended);
+        local::write_manifest(&manifest).expect("write");
+    }
+}
+
+/// A recommended package can be removed on its own, is not left over while
+/// it is there, and does not come back with the next build. One the next
+/// build is the first to recommend does.
+#[test]
+fn a_removed_recommendation_stays_removed() {
+    use zoi_uninstall::plan::Installed;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.leaves(&["extra", "needed", "new"]);
+    reg.add(
+        "a",
+        r#"version = "1.0.0""#,
+        r#"runtime = { required = { "zoi:@core/needed" }, recommends = { "zoi:@core/extra", "zoi:@core/new" } }"#
+    );
+    let (graph, _) = resolve(&["a"]).expect("resolves");
+    assert_eq!(names(&graph), ["a", "extra", "needed", "new"]);
+    // The installed build did not recommend `new` yet. A recipe is only read
+    // once per process, so it is the manifest that says so.
+    install(&graph, &["new"]);
+    let mut a = local::get_installed_packages()
+        .expect("installed")
+        .into_iter()
+        .find(|m| m.name == "a")
+        .expect("it is installed");
+    a.recommended.retain(|entry| !entry.contains("@core/new"));
+    assert_ne!(a.recommended, Vec::<String>::new());
+    local::write_manifest(&a).expect("write");
+
+    let installed =
+        Installed::new(local::get_installed_packages().expect("installed"))
+            .expect("plan");
+    let manifest = |name: &str| {
+        local::get_installed_packages()
+            .expect("installed")
+            .into_iter()
+            .find(|m| m.name == name)
+            .expect("it is installed")
+    };
+    let is_a = |found: Vec<types::InstallManifest>| {
+        found.iter().map(|m| m.name.as_str()).eq(["a"])
+    };
+    assert!(is_a(installed.needed_by(&manifest("needed"), &[])));
+    assert!(installed.needed_by(&manifest("extra"), &[]).is_empty());
+    assert!(is_a(installed.recommended_by(&manifest("extra"))));
+    assert!(installed.unused().is_empty(), "nothing is left over");
+    let mut left: Vec<String> = installed
+        .unneeded_without(&[manifest("a")])
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    left.sort();
+    assert_eq!(left, ["extra", "needed"]);
+
+    let extra = manifest("extra");
+    let dir = local::get_package_dir(
+        extra.scope,
+        &extra.registry_handle,
+        &extra.repo,
+        &extra.name
+    )
+    .expect("directory");
+    fs::remove_dir_all(dir).expect("removed");
+    let (graph, _) = resolve(&["a"]).expect("resolves");
+    assert_eq!(names(&graph), ["a", "needed", "new"]);
+    // It stays declined after that update too.
+    install(&graph, &[]);
+    let (graph, _) = resolve(&["a"]).expect("resolves");
+    assert_eq!(names(&graph), ["a", "needed", "new"]);
+}
+
 #[test]
 fn a_recommendation_that_conflicts_is_left_out() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -482,6 +582,11 @@ fn supplements_join_the_package_they_supplement() {
         "{:?}",
         node.reason
     );
+
+    // Once removed it stays away.
+    install(&graph, &["langpack"]);
+    let (graph, _) = resolve(&["desktop"]).expect("resolves");
+    assert_eq!(names(&graph), ["desktop"]);
 
     let (graph, _) = resolve(&["unrelated"]).expect("resolves");
     assert_eq!(names(&graph), ["unrelated"]);
@@ -553,6 +658,7 @@ fn installed_manifest(name: &str) -> types::InstallManifest {
         provides: None,
         detected_deps: None,
         backup: None,
+        recommended: Vec::new(),
         installed_dependencies: vec![],
         dependencies_v2: None,
         chosen_options: vec![],

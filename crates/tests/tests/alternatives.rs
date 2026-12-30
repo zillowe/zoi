@@ -48,6 +48,7 @@ fn manifest_with(
         provides: None,
         detected_deps: None,
         backup: None,
+        recommended: Vec::new(),
         installed_dependencies: vec![],
         dependencies_v2: None,
         chosen_options: vec![],

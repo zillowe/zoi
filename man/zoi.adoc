@@ -119,7 +119,8 @@ These options may appear before any command.
   set.
 
 *--no-recommends*::
-  Leave out recommended packages (*recommends*) and supplements. Also set
+  Leave out recommended packages (*recommends*) and supplements. Updates do
+  not add those left out or removed later. Also set
   by *ZOI_NO_RECOMMENDS=1*.
 
 *--choose*=_PACKAGE_::
@@ -384,7 +385,8 @@ distribution (os-release's *VERSION_ID*, last seen in
 *autoremove* [*--dry-run* [*--json*]] [*--scope*=_SCOPE_] [*--verbose*]::
   Remove packages that were installed as dependencies and that no package
   you installed needs any more, in every scope or only in _SCOPE_
-  (*user*, *system* or *project*). *--json* prints what *--dry-run* finds as
+  (*user*, *system* or *project*). What an installed package only recommends
+  stays. *--json* prints what *--dry-run* finds as
   JSON. *--verbose* prints what is done to each package, also on a terminal.
 
 *download*, *dl* _PACKAGES_... [_OPTIONS_]::

@@ -19,6 +19,7 @@ const VERSION: &str = "2.44";
 
 fn node(sub: Option<&str>, revision: &str) -> InstallNode {
     InstallNode {
+        recommended: Vec::new(),
         pkg: types::Package {
             name: NAME.to_string(),
             repo: REPO.to_string(),
@@ -64,6 +65,7 @@ fn manifest(sub: Option<&str>, revision: &str) -> types::InstallManifest {
         provides: None,
         detected_deps: None,
         backup: None,
+        recommended: Vec::new(),
         installed_dependencies: vec![],
         dependencies_v2: None,
         chosen_options: vec![],

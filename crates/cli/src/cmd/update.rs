@@ -2392,6 +2392,7 @@ fn unneeded_after(
             };
             types::InstallManifest {
                 installed_dependencies: node.dependencies.clone(),
+                recommended: node.recommended.clone(),
                 ..installed
                     .iter()
                     .find(|m| same(m, &new))

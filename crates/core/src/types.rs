@@ -2087,6 +2087,13 @@ pub struct InstallManifest {
     /// List of names of packages that were installed as dependencies.
     #[serde(default)]
     pub installed_dependencies: Vec<String>,
+    /// What this package only recommends: the entries of its recipe, whether
+    /// they were installed or not, and those of
+    /// [`InstallManifest::installed_dependencies`] that were brought in by
+    /// them or as a supplement. It works without these, and an update does
+    /// not bring one back that was removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended: Vec<String>,
     /// Resolved dependencies at the time of installation.
     #[serde(default)]
     pub dependencies_v2: Option<DependenciesV2>,

@@ -870,6 +870,7 @@ fn manifest(name: &str, deps: DetectedDeps) -> types::InstallManifest {
         provides: None,
         detected_deps: Some(deps),
         backup: None,
+        recommended: Vec::new(),
         installed_dependencies: vec![],
         dependencies_v2: None,
         chosen_options: vec![],
@@ -889,6 +890,7 @@ fn manifest(name: &str, deps: DetectedDeps) -> types::InstallManifest {
 /// A plan node installing `name` 2.0.0 with `deps`.
 fn node(name: &str, deps: DetectedDeps) -> zoi_install::resolver::InstallNode {
     zoi_install::resolver::InstallNode {
+        recommended: Vec::new(),
         pkg: types::Package {
             name: name.to_string(),
             repo: "core".to_string(),

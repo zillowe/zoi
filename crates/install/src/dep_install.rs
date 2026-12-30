@@ -860,6 +860,7 @@ mod tests {
     #[test]
     fn build_dependencies_are_recorded_as_dependencies() {
         let node = |reason: types::InstallReason| InstallNode {
+            recommended: Vec::new(),
             pkg: types::Package::default(),
             version: "1.0".to_string(),
             revision: "1".to_string(),

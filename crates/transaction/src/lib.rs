@@ -1132,6 +1132,7 @@ mod tests {
                 provides: None,
                 detected_deps: None,
                 backup: None,
+                recommended: Vec::new(),
                 installed_dependencies: deps
                     .iter()
                     .map(|d| format!("zoi:#zoidberg@core/{d}@1.0.0"))

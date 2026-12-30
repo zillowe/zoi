@@ -51,6 +51,7 @@ fn manifest(
         provides: None,
         detected_deps: None,
         backup: None,
+        recommended: Vec::new(),
         installed_dependencies: vec![],
         dependencies_v2: None,
         chosen_options: vec![],
@@ -120,6 +121,7 @@ fn a_forced_install_keeps_the_cached_archive_it_cannot_replace() {
     fs::write(&archive, "archive").expect("write");
 
     let node = zoi_install::resolver::InstallNode {
+        recommended: Vec::new(),
         pkg: types::Package {
             name: "tool".to_string(),
             repo: "core".to_string(),

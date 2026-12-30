@@ -89,6 +89,7 @@ fn test_scope_compliance_validation() {
     graph.nodes.insert(
         "kernel@5.15".to_string(),
         InstallNode {
+            recommended: Vec::new(),
             pkg,
             version: "5.15".to_string(),
             revision: "1".to_string(),
@@ -127,6 +128,7 @@ fn scope_compliance_tells_how_to_install_a_system_only_dependency() {
     graph.nodes.insert(
         "glibc@2.43".to_string(),
         InstallNode {
+            recommended: Vec::new(),
             pkg: Package {
                 name: "glibc".to_string(),
                 scopes: Some(vec![Scope::System]),
@@ -167,6 +169,7 @@ fn zoios_errors_list_every_package_and_what_pulled_it_in() {
 
     fn node(name: &str, repo: &str, reason: InstallReason) -> InstallNode {
         InstallNode {
+            recommended: Vec::new(),
             pkg: Package {
                 name: name.to_string(),
                 repo: repo.to_string(),
@@ -249,6 +252,7 @@ fn zoios_errors_list_what_the_host_lacks_only_for_dependencies() {
 
     fn node(name: &str, reason: InstallReason) -> InstallNode {
         InstallNode {
+            recommended: Vec::new(),
             pkg: Package {
                 name: name.to_string(),
                 repo: "main".to_string(),

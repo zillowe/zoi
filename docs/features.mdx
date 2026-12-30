@@ -313,7 +313,7 @@ Exit status: `0` when no installed package is vulnerable, `3` when some are, and
 
 ### `zoi autoremove`
 
-Removes packages that were installed as dependencies but that no package you installed needs any more, directly or through others. The removals of each scope are recorded as one transaction, so `zoi transaction undo` brings them back. If the record of an installed package cannot be read, nothing is removed, as what that package needs is not known.
+Removes packages that were installed as dependencies but that no package you installed needs any more, directly or through others. What an installed package only [recommends](/docs/zds/zoi/dependencies#weak-dependencies-recommends-and-supplements) stays (since Zoi 1.44.0). The removals of each scope are recorded as one transaction, so `zoi transaction undo` brings them back. If the record of an installed package cannot be read, nothing is removed, as what that package needs is not known.
 
 **Options:**
 
@@ -776,7 +776,7 @@ Modify the installation reason of one or more packages. Only the installed packa
 
 **Options:**
 
-- `--as-dependency` (alias: `--asdeps`): Mark packages as dependencies.
+- `--as-dependency` (alias: `--asdeps`): Mark packages as dependencies. When other packages only recommend one, Zoi says so (since Zoi 1.44.0).
 - `--as-explicit` (alias: `--asexpl`): Mark packages as explicitly installed.
 - `--scope <user|system|project>`: Only mark the packages in this scope (since Zoi 1.40.0).
 

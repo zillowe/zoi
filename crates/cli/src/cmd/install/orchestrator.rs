@@ -3552,6 +3552,7 @@ mod tests {
 
     fn test_node(deps: Vec<String>) -> resolver::InstallNode {
         resolver::InstallNode {
+            recommended: Vec::new(),
             pkg: types::Package::default(),
             version: "1.0.0".to_string(),
             revision: "1".to_string(),
@@ -3907,6 +3908,7 @@ mod tests {
             provides: None,
             detected_deps: None,
             backup: None,
+            recommended: Vec::new(),
             installed_dependencies: Vec::new(),
             dependencies_v2: None,
             chosen_options: Vec::new(),

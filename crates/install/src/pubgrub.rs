@@ -190,6 +190,16 @@ impl PkgName {
             })
     }
 
+    /// Whether `installed` is a build of this very (sub-)package.
+    fn is_build(&self, installed: &types::InstallManifest) -> bool {
+        installed.sub_package == self.sub_package
+            && installed.name.eq_ignore_ascii_case(&self.name)
+            && installed.repo.eq_ignore_ascii_case(&self.repo)
+            && installed
+                .registry_handle
+                .eq_ignore_ascii_case(&self.registry)
+    }
+
     /// The names a condition (`if`/`unless`) or a supplement entry can
     /// match this package by: `name`, and `name:sub` for a sub-package,
     /// lowercase.
@@ -631,6 +641,36 @@ fn kept_choices(scope: Option<types::Scope>) -> Vec<KeptChoices> {
         .collect()
 }
 
+/// The recommendations of an installed package that are not installed: they
+/// were removed, or left out when it was installed.
+struct Declined {
+    /// The package.
+    package: types::InstallManifest,
+    /// Them, as in its recipe, and the supplements it had.
+    entries: Vec<String>
+}
+
+/// What was declined of the packages installed in `scope` (in any without
+/// one). `present` are the keys of all installed packages.
+fn declined_recommendations(
+    scope: Option<types::Scope>,
+    present: &FxHashSet<String>
+) -> Vec<Declined> {
+    zoi_resolver::local::get_installed_packages()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|package| scope.is_none_or(|scope| scope == package.scope))
+        .filter_map(|mut package| {
+            let mut entries = std::mem::take(&mut package.recommended);
+            entries.retain(|entry| {
+                entry_expr(entry)
+                    .is_ok_and(|expr| !condition_holds(&expr, present))
+            });
+            (!entries.is_empty()).then_some(Declined { package, entries })
+        })
+        .collect()
+}
+
 /// Whether two entries of dependency lists name the same package: the
 /// description behind it can change from one build to the next.
 fn is_same_entry(a: &str, b: &str) -> bool {
@@ -843,6 +883,8 @@ pub struct ZoiDependencyProvider {
     pub conditions: RefCell<Vec<(DepExpr, bool)>>,
     /// What was chosen for the installed packages (read once).
     kept_choices: std::cell::OnceCell<Vec<KeptChoices>>,
+    /// What was declined for the installed packages (read once).
+    declined: std::cell::OnceCell<Vec<Declined>>,
     /// The installed packages' keys, read when first needed.
     installed: std::cell::OnceCell<FxHashSet<String>>,
     /// The packages added because they supplement a package in the
@@ -1386,6 +1428,7 @@ impl ZoiDependencyProvider {
             extra_present: FxHashSet::default(),
             conditions: RefCell::new(Vec::new()),
             kept_choices: std::cell::OnceCell::new(),
+            declined: std::cell::OnceCell::new(),
             installed: std::cell::OnceCell::new(),
             supplement_parents: FxHashMap::default(),
             option_groups: RefCell::new(FxHashMap::default()),
@@ -1643,6 +1686,15 @@ impl ZoiDependencyProvider {
                 .iter()
                 .filter_map(|t| term_key(t))
                 .find_map(|k| keys.get(&k).map(|p| (*p).clone()));
+            let own = name.presence_keys();
+            if parent.as_ref().is_some_and(|parent| {
+                self.declined(parent)
+                    .iter()
+                    .filter_map(|entry| term_key(entry))
+                    .any(|key| own.first() == Some(&key))
+            }) {
+                continue;
+            }
             added.push((name, parent));
         }
         let any = !added.is_empty();
@@ -1949,7 +2001,11 @@ impl ZoiDependencyProvider {
         package: &PkgName,
         deps: &mut FxHashMap<PkgName, Ranges<SemVersion>>
     ) {
+        let declined = self.declined(package);
         for entry in recommends {
+            if declined.iter().any(|known| is_same_entry(known, entry)) {
+                continue;
+            }
             let lowered = self.quietly(|| {
                 entry_expr(entry).and_then(|expr| self.lower(&expr, package))
             });
@@ -2064,15 +2120,19 @@ impl ZoiDependencyProvider {
         self.kept_choices
             .get_or_init(|| kept_choices(self.scope))
             .iter()
-            .find(|kept| {
-                let installed = &kept.package;
-                installed.sub_package == package.sub_package
-                    && installed.name.eq_ignore_ascii_case(&package.name)
-                    && installed.repo.eq_ignore_ascii_case(&package.repo)
-                    && installed
-                        .registry_handle
-                        .eq_ignore_ascii_case(&package.registry)
+            .find(|kept| package.is_build(&kept.package))
+    }
+
+    /// The recommendations of `package` that whoever installed it does not
+    /// want: its next build does not bring them back.
+    fn declined(&self, package: &PkgName) -> &[String] {
+        self.declined
+            .get_or_init(|| {
+                declined_recommendations(self.scope, self.installed())
             })
+            .iter()
+            .find(|declined| package.is_build(&declined.package))
+            .map_or(&[], |declined| &declined.entries)
     }
 
     /// Whether the dependency `entry` of `package` can be resolved.

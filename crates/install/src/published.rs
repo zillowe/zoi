@@ -861,6 +861,7 @@ mod tests {
             ..Default::default()
         };
         let node = InstallNode {
+            recommended: Vec::new(),
             pkg: newer,
             version: "2.41".to_string(),
             revision: "1".to_string(),
@@ -912,6 +913,7 @@ mod tests {
             test: None
         };
         let node = InstallNode {
+            recommended: Vec::new(),
             pkg: types::Package {
                 name: "tool".to_string(),
                 version: Some("2.0".to_string()),

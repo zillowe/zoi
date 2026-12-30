@@ -1297,6 +1297,7 @@ fn an_older_archive_is_verified_by_its_own_signature() {
         .expect("a file name");
     let url = format!("https://example.invalid/{file}");
     let node = zoi_install::resolver::InstallNode {
+        recommended: Vec::new(),
         pkg: types::Package {
             name: "dep".to_string(),
             repo: "core".to_string(),

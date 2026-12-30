@@ -52,6 +52,9 @@ pub struct InstallNode {
     /// The final list of runtime dependency source strings required by this
     /// node.
     pub dependencies: Vec<String>,
+    /// What it only recommends (see [`types::InstallManifest::recommended`]).
+    #[serde(default)]
+    pub recommended: Vec<String>,
     /// The Git commit SHA of the repository when this package was resolved
     /// (used for lockfiles).
     pub git_sha: Option<String>
@@ -602,6 +605,7 @@ pub fn build_graph_from_locked_packages(
         graph.nodes.insert(
             pkg_id.clone(),
             InstallNode {
+                recommended: Vec::new(),
                 description: pkg.description.clone(),
                 repo_type: repo_type
                     .unwrap_or_else(|| "unofficial".to_string()),
@@ -1300,6 +1304,7 @@ fn resolve_once(
                     }
 
                     let node = InstallNode {
+                        recommended: Vec::new(),
                         description: pkg.description.clone(),
                         repo_type: repo_type
                             .unwrap_or_else(|| "unofficial".to_string()),
@@ -1451,14 +1456,20 @@ fn resolve_once(
                     }
                 }
 
-                let resolved_child_sources: HashMap<String, Vec<String>> =
-                    final_adj
-                        .iter()
-                        .map(|(pkg_id, children)| {
-                            let deps = children
-                                .iter()
-                                .filter_map(|child| {
-                                    final_nodes.get(child).map(|child_node| {
+                // Each with whether it is only recommended.
+                let resolved_child_sources: HashMap<
+                    String,
+                    Vec<(String, bool)>
+                > = final_adj
+                    .iter()
+                    .map(|(pkg_id, children)| {
+                        let deps = children
+                            .iter()
+                            .filter_map(|child| {
+                                let edge = (pkg_id.clone(), child.clone());
+                                let weak = recommended.contains(&edge);
+                                final_nodes.get(child).map(|child_node| {
+                                    (
                                         format!(
                                     "zoi:{}",
                                     zoi_resolver::local::package_source_string(
@@ -1468,13 +1479,15 @@ fn resolve_once(
                                         child_node.sub_package.as_deref(),
                                         &child_node.version,
                                     )
-                                )
-                                    })
+                                ),
+                                        weak
+                                    )
                                 })
-                                .collect::<Vec<_>>();
-                            (pkg_id.clone(), deps)
-                        })
-                        .collect();
+                            })
+                            .collect::<Vec<_>>();
+                        (pkg_id.clone(), deps)
+                    })
+                    .collect();
 
                 for (pkg_id, node) in &mut final_nodes {
                     let child_sources = resolved_child_sources
@@ -1493,7 +1506,26 @@ fn resolve_once(
                             InstallReason::Dependency { parent: parent_id };
                     }
 
-                    let mut resolved_deps = child_sources;
+                    node.recommended = node
+                        .declared_dependencies()
+                        .and_then(|deps| deps.runtime)
+                        .map(|runtime| {
+                            runtime
+                                .resolve_recommends(node.sub_package.as_deref())
+                        })
+                        .unwrap_or_default();
+                    node.recommended.extend(
+                        child_sources
+                            .iter()
+                            .filter(|(_, weak)| *weak)
+                            .map(|(source, _)| source.clone())
+                    );
+                    node.recommended.sort();
+                    node.recommended.dedup();
+                    let mut resolved_deps: Vec<String> = child_sources
+                        .into_iter()
+                        .map(|(source, _)| source)
+                        .collect();
                     for dep_str in &node.dependencies {
                         if let Ok(dep_req) =
                             zoi_deps::parse_dependency_string(dep_str)

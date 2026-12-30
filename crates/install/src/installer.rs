@@ -2159,6 +2159,7 @@ fn install_prepared(
             sub_package_to_install.clone(),
             file_digests
         )?;
+        install_manifest.recommended.clone_from(&node.recommended);
         install_manifest.signature_verified = prepared.signature_verified;
         // An archive from no registry (a local `.zpa`, or one built here)
         // says itself what it provides and needs, so installed packages it

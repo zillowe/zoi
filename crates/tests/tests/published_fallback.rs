@@ -195,6 +195,7 @@ fn download_node(
     use zoi::pkg::types::{InstallReason, Package, PrebuiltInfo};
 
     let node = InstallNode {
+        recommended: Vec::new(),
         pkg: Package {
             name: name.to_string(),
             repo: "main".to_string(),

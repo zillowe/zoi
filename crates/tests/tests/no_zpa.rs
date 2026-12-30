@@ -74,6 +74,7 @@ fn build_args(
 
 fn node(pkg: types::Package) -> InstallNode {
     InstallNode {
+        recommended: Vec::new(),
         pkg,
         version: "1.0.0".to_string(),
         revision: "1".to_string(),

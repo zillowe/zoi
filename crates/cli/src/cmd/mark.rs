@@ -4,6 +4,7 @@
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 
+use crate::pkg::uninstall::plan::Installed;
 use crate::pkg::{db, local, recorder, resolve, types};
 
 /// Runs the `mark` command, for the packages in the scope `only`, or in any.
@@ -81,6 +82,9 @@ pub fn run(
             local::installed_manifest_source(&manifest).cyan(),
             reason_str
         );
+        if as_dependency {
+            say_who_recommends(&manifest)?;
+        }
     }
 
     if failed > 0 {
@@ -89,6 +93,24 @@ pub fn run(
             package_names.len()
         ));
     }
+    Ok(())
+}
+
+/// Says which packages recommend `manifest`, when none needs it: `zoi
+/// autoremove` keeps it because of them.
+fn say_who_recommends(manifest: &types::InstallManifest) -> Result<()> {
+    let installed = Installed::new(local::get_installed_packages()?)?;
+    let by = installed.recommended_by(manifest);
+    if by.is_empty() || !installed.needed_by(manifest, &[]).is_empty() {
+        return Ok(());
+    }
+    let by: Vec<String> =
+        by.iter().map(local::installed_manifest_source).collect();
+    println!(
+        "It is only recommended, by {}: 'zoi autoremove' keeps it while that \
+         is installed.",
+        by.join(", ").cyan()
+    );
     Ok(())
 }
 

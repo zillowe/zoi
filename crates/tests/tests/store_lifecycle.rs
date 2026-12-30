@@ -895,6 +895,7 @@ fn the_install_helper_records_the_owner_of_files() {
     .expect("parse definition");
     pkg.scope = Scope::User;
     let node = zoi_install::resolver::InstallNode {
+        recommended: Vec::new(),
         version: "1.0.0".to_string(),
         revision: pkg.revision.clone(),
         pkg,

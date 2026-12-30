@@ -307,6 +307,7 @@ mod tests {
     /// A resolved node of package `name`.
     fn node(name: &str) -> InstallNode {
         InstallNode {
+            recommended: Vec::new(),
             pkg: types::Package {
                 name: name.to_string(),
                 repo: "core".to_string(),

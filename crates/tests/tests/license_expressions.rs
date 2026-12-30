@@ -11,6 +11,7 @@ fn graph_with_license(license: &str) -> DependencyGraph {
     graph.nodes.insert(
         id.to_string(),
         InstallNode {
+            recommended: Vec::new(),
             description: String::new(),
             repo_type: "official".to_string(),
             pkg: Package {

@@ -687,6 +687,7 @@ mod tests {
     /// A graph node for sub-package `sub` with `reason`.
     fn node(sub: &str, reason: zoi_core::types::InstallReason) -> InstallNode {
         InstallNode {
+            recommended: Vec::new(),
             pkg: zoi_core::types::Package::default(),
             version: "1.0.0".to_string(),
             revision: "1".to_string(),

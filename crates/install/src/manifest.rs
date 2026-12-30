@@ -123,6 +123,7 @@ pub fn create_manifest(
         detected_deps: pkg.detected_deps.clone(),
         backup,
         installed_dependencies,
+        recommended: Vec::new(),
         dependencies_v2,
         chosen_options,
         chosen_optionals,

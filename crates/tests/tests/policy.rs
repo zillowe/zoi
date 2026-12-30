@@ -21,6 +21,7 @@ fn graph_with_package(
     graph.nodes.insert(
         id,
         InstallNode {
+            recommended: Vec::new(),
             description: String::new(),
             repo_type: "official".to_string(),
             pkg: Package {

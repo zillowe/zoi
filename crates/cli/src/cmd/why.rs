@@ -3,6 +3,7 @@
 use anyhow::Result;
 use colored::Colorize;
 
+use crate::pkg::uninstall::plan::Installed;
 use crate::pkg::{local, resolve, types};
 
 /// Run the why command, for the package in the scope `only`, or in any.
@@ -51,7 +52,24 @@ pub fn run(package_name: &str, only: Option<types::Scope>) -> Result<()> {
     }
 
     let mut dependents = local::get_dependents(&pkg_dir)?;
+    let recommended_by: Vec<String> =
+        Installed::new(local::get_installed_packages()?)?
+            .recommended_by(&manifest)
+            .iter()
+            .map(local::installed_manifest_source)
+            .collect();
+    dependents.retain(|dependent| {
+        !recommended_by
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(dependent))
+    });
 
+    if !recommended_by.is_empty() {
+        reasons.push(format!(
+            "it is recommended by: {}",
+            recommended_by.join(", ").cyan()
+        ));
+    }
     if !dependents.is_empty() {
         dependents.sort();
         reasons.push(format!(

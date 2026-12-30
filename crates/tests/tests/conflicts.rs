@@ -356,6 +356,7 @@ metadata({
         ]
     );
     let node = zoi_install::resolver::InstallNode {
+        recommended: Vec::new(),
         pkg: Package {
             name: "tool".to_string(),
             repo: "core".to_string(),

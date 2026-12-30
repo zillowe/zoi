@@ -378,6 +378,7 @@ fn record_installed(name: &str, version: &str) {
         provides: None,
         detected_deps: None,
         backup: None,
+        recommended: Vec::new(),
         installed_dependencies: Vec::new(),
         dependencies_v2: None,
         chosen_options: Vec::new(),
@@ -409,6 +410,7 @@ fn every_parent_is_recorded_as_a_dependent() {
 
     for parent in ["parent-a", "parent-b"] {
         let node = zoi_install::resolver::InstallNode {
+            recommended: Vec::new(),
             pkg: types::Package {
                 name: parent.to_string(),
                 repo: "core".to_string(),

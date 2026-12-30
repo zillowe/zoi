@@ -104,12 +104,16 @@ pub fn asked_for<'a>(
 /// dependency, or when a link in the other's store directory names it and
 /// its manifest does not explain that link with a sibling sub-package. A
 /// link to a package that is not installed names nothing and does not count.
+/// One it only recommends does not keep the other from being removed, but is
+/// not left over either.
 #[derive(Debug)]
 pub struct Installed {
     /// Every installed package.
     manifests: Vec<InstallManifest>,
-    /// For each package, the packages that need it.
+    /// For each package, the packages that need or recommend it.
     dependents: Vec<BTreeSet<usize>>,
+    /// Of these, those that only recommend it, as `(dependent, package)`.
+    weak: BTreeSet<(usize, usize)>,
     /// Which packages the system cannot do without.
     protection: Protection
 }
@@ -180,12 +184,15 @@ impl Installed {
         // Every sub-package of what a manifest records, as `(dependent,
         // package)`: these links are explained.
         let mut explained = BTreeSet::new();
+        let mut weak = BTreeSet::new();
+        let mut strong = BTreeSet::new();
         for (index, manifest) in manifests.iter().enumerate() {
-            for request in manifest
-                .installed_dependencies
-                .iter()
-                .filter_map(|dep| crate::zoi_dependency_source(dep))
-                .filter_map(|source| resolve::parse_source_string(source).ok())
+            for (request, is_weak) in
+                manifest.installed_dependencies.iter().filter_map(|dep| {
+                    let source = crate::zoi_dependency_source(dep)?;
+                    let request = resolve::parse_source_string(source).ok()?;
+                    Some((request, manifest.recommended.contains(dep)))
+                })
             {
                 let packages = named(&request, manifest);
                 let exact = packages
@@ -209,6 +216,11 @@ impl Installed {
                         && let Some(set) = dependents.get_mut(package)
                     {
                         set.insert(index);
+                        if is_weak {
+                            weak.insert((index, package));
+                        } else {
+                            strong.insert((index, package));
+                        }
                     }
                 }
             }
@@ -241,6 +253,7 @@ impl Installed {
         Ok(Self {
             manifests,
             dependents,
+            weak: weak.difference(&strong).copied().collect(),
             protection: Protection::load()
         })
     }
@@ -263,7 +276,8 @@ impl Installed {
         manifests.iter().filter_map(|m| self.position(m)).collect()
     }
 
-    /// The packages that need the one at `index` and are not in `removing`.
+    /// The packages that need or recommend the one at `index` and are not in
+    /// `removing`.
     fn remaining(
         &self,
         index: usize,
@@ -297,7 +311,25 @@ impl Installed {
             return Vec::new();
         };
         let removing = self.positions(removing);
-        self.at(&self.remaining(index, &removing).collect())
+        self.at(&self
+            .remaining(index, &removing)
+            .filter(|&dependent| !self.weak.contains(&(dependent, index)))
+            .collect())
+    }
+
+    /// The installed packages that recommend `package` but work without it.
+    #[must_use]
+    pub fn recommended_by(
+        &self,
+        package: &InstallManifest
+    ) -> Vec<InstallManifest> {
+        let Some(index) = self.position(package) else {
+            return Vec::new();
+        };
+        self.at(&self
+            .remaining(index, &BTreeSet::new())
+            .filter(|&dependent| self.weak.contains(&(dependent, index)))
+            .collect())
     }
 
     /// Of `candidates`, those nothing outside `candidates` and `removing`

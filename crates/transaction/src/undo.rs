@@ -591,7 +591,12 @@ fn missing_choices(
     restored: &[PackageKey]
 ) -> Result<Vec<(PackageKey, String)>> {
     let mut missing = Vec::new();
-    for dep in &old.installed_dependencies {
+    // It works without what it only recommends.
+    for dep in old
+        .installed_dependencies
+        .iter()
+        .filter(|dep| !old.recommended.contains(dep))
+    {
         let Some(key) = dependency_key(dep) else {
             continue;
         };

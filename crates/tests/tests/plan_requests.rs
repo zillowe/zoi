@@ -160,6 +160,7 @@ fn serve(
 /// `name` 1.0-2, as resolved from the registry.
 fn node(name: &str) -> InstallNode {
     InstallNode {
+        recommended: Vec::new(),
         pkg: Package {
             name: name.to_string(),
             repo: "core".to_string(),
