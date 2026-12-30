@@ -16,6 +16,7 @@ making our project better. Every contribution, no matter how small, is valuable 
   - [Faster builds](#faster-builds)
   - [Development Commands](#development-commands)
   - [Measuring speed](#measuring-speed)
+  - [Resolutions that were reported](#resolutions-that-were-reported)
 - [Crash Reports](#crash-reports)
 - [Commit Messages](#commit-messages)
 - [Code of Conduct](#code-of-conduct)
@@ -159,6 +160,17 @@ scripts/bench.py                  # all commands
 scripts/bench.py --files 50000    # the same with fewer files, made faster
 scripts/bench.py --strace         # count file accesses and programs instead
 ```
+
+### Resolutions that were reported
+
+A report about packages that do not resolve can come with a file saved with
+`ZOI_SAVE_RESOLUTION`. `zoi helper replay-resolution FILE` makes that
+resolution again on your machine. Recipes in it are run, in the sandbox every
+recipe runs in.
+
+Once the result is right, `zoi helper replay-resolution --update FILE` puts it
+into the file. Add the file to `crates/tests/tests/assets/resolutions/`, and the
+test `resolution_case` checks from then on that it stays that way.
 
 ### The graphical installer
 

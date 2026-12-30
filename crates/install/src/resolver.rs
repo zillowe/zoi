@@ -949,6 +949,23 @@ pub fn resolve_with(
     inputs: &Inputs<'_>,
     policy: &crate::older::Policy<'_>
 ) -> Result<(DependencyGraph, Vec<String>)> {
+    match crate::resolution_case::wanted() {
+        Some(file) => {
+            crate::resolution_case::resolve_and_save(&file, inputs, policy)
+        }
+        None => resolve_now(inputs, policy)
+    }
+}
+
+/// Does the work of [`resolve_with`].
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+pub(crate) fn resolve_now(
+    inputs: &Inputs<'_>,
+    policy: &crate::older::Policy<'_>
+) -> Result<(DependencyGraph, Vec<String>)> {
     // The solver looks at what is installed for several reasons.
     let _kept = zoi_resolver::local::keep_manifests();
     let asked = crate::older::asked(inputs)?;

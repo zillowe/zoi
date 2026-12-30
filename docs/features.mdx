@@ -540,6 +540,8 @@ Helper commands for various tasks.
 - `get-hash <source>`: Get a hash of a local file or a file from a URL.
   - `--hash <sha512|sha256>`: The hash algorithm to use (default: `sha512`).
 - `validate <source>`: Validate a file against the Zoi spec it is: a `.pkg.lua` recipe (evaluated as an install would), `repo.yaml`, `advisories.json`, `packages.json`, a `*.sec.yaml` advisory, a `*.hook.yaml` global hook, or a built-in registry `<registry>.yaml`. Other `.json`/`.yaml` files are matched against each spec.
+- `replay-resolution <file>`: Resolve again what was [saved with `ZOI_SAVE_RESOLUTION`](/docs/zds/zoi/dependencies#reporting-a-resolution-that-fails) and compare the results (since Zoi 1.44.0).
+  - `--update`: Put the present result into the file if it is another one, for a test.
 
 ---
 

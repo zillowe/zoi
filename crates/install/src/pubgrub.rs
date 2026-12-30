@@ -430,7 +430,9 @@ impl ZoiSolverError {
 }
 
 /// Choices the command line makes for every resolution in this run.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub struct SolverOptions {
     /// Leave out recommended packages and supplements
     /// (`--no-recommends`).
@@ -2895,34 +2897,13 @@ impl ZoiDependencyProvider {
     /// meets `req` itself: it has the library, defining every symbol
     /// version needed, or the pkg-config file.
     pub(crate) fn host_meets(req: &zoi_core::autodeps::Requirement) -> bool {
-        if zoi_core::utils::is_zoios()
-            || zoi_core::sysroot::get_sysroot().is_some()
-        {
+        if !crate::compat::has_host() {
             return false;
         }
         let Some(cap) = zoi_core::autodeps::Capability::parse(&req.key) else {
             return false;
         };
-        match cap.kind {
-            zoi_core::autodeps::Kind::So => {
-                crate::compat::host_has_library(&cap.name)
-                    && (req.symbol_versions.is_empty()
-                        || crate::compat::missing_library_versions(
-                            &std::collections::BTreeMap::from([(
-                                cap.name.clone(),
-                                req.symbol_versions
-                                    .iter()
-                                    .cloned()
-                                    .collect::<std::collections::BTreeSet<_>>()
-                            )]),
-                            &[]
-                        )
-                        .is_empty())
-            }
-            zoi_core::autodeps::Kind::PkgConfig => {
-                crate::compat::host_has_pkgconfig(&cap.name)
-            }
-        }
+        crate::compat::has_capability(&cap, &req.symbol_versions)
     }
 
     /// The packages the runtime dependencies `deps` of `package` name,

@@ -52,6 +52,8 @@ pub mod pubgrub;
 pub mod published;
 /// What the installed packages need from the ones a transaction replaces.
 pub mod requirements;
+/// Saving a resolution and making it again elsewhere.
+pub mod resolution_case;
 /// Module for resolving dependencies.
 pub mod resolver;
 /// Module for managing services.

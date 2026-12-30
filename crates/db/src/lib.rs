@@ -22,9 +22,11 @@ use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 use zoi_resolver::sqlite;
 
+mod excerpt;
 mod older;
 mod versions;
 
+pub use excerpt::{Excerpt, words};
 pub use older::{
     ArchiveInfo, LastPublished, OlderPackage, PublishedBuild, older_packages,
     set_older_packages, unless_full, write_indexed_package, write_older_index

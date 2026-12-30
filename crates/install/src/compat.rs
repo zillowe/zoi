@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use zoi_core::types::{self, Compat};
 
+use crate::resolution_case::answer;
 use crate::resolver::DependencyGraph;
 
 /// A dependency the host provides, so it is not installed.
@@ -46,6 +47,27 @@ pub fn spec_for<'a>(
 /// (empty when it does).
 #[must_use]
 pub fn missing(spec: &Compat) -> Vec<String> {
+    answer(
+        || format!("missing {}", serde_json::json!(spec)),
+        || Some(look_for_missing(spec))
+    )
+    .unwrap_or_else(|| vec!["what the saved case does not say".to_string()])
+}
+
+/// Whether a system other than `ZoiOS`, whose own libraries count, is what is
+/// installed on. In a sysroot, only packages count.
+pub(crate) fn has_host() -> bool {
+    answer(
+        || "has-host".to_string(),
+        || {
+            !zoi_core::utils::is_zoios()
+                && zoi_core::sysroot::get_sysroot().is_none()
+        }
+    )
+}
+
+/// Finds out what [`missing`] tells.
+fn look_for_missing(spec: &Compat) -> Vec<String> {
     let mut missing = Vec::new();
     let lib_dirs = library_dirs();
     for lib in &spec.libs {
@@ -270,6 +292,34 @@ pub fn host_has_pkgconfig(name: &str) -> bool {
         .map(|dir| dir.join("pkgconfig"))
         .chain([PathBuf::from("/usr/share/pkgconfig")])
         .any(|dir| dir.join(&file).exists())
+}
+
+/// Whether the host has the library `cap` is about, defining every symbol
+/// version of `symbol_versions`, or its pkg-config file.
+#[must_use]
+pub fn has_capability(
+    cap: &zoi_core::autodeps::Capability,
+    symbol_versions: &std::collections::BTreeSet<String>
+) -> bool {
+    let look = || match cap.kind {
+        zoi_core::autodeps::Kind::So => {
+            host_has_library(&cap.name)
+                && (symbol_versions.is_empty()
+                    || missing_library_versions(
+                        &std::collections::BTreeMap::from([(
+                            cap.name.clone(),
+                            symbol_versions.clone()
+                        )]),
+                        &[]
+                    )
+                    .is_empty())
+        }
+        zoi_core::autodeps::Kind::PkgConfig => host_has_pkgconfig(&cap.name)
+    };
+    answer(
+        || format!("has {:?} {} {symbol_versions:?}", cap.kind, cap.name),
+        look
+    )
 }
 
 /// Adds the directories `conf` lists, following its `include` lines.

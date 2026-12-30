@@ -29,6 +29,10 @@ pub enum HelperCommands {
     #[command(alias = "val")]
     Validate(ValidateCommand),
 
+    /// Resolve again what a file saved with `ZOI_SAVE_RESOLUTION` has, and
+    /// compare the results
+    ReplayResolution(ReplayResolutionCommand),
+
     /// Internal: Hold the lock of the system's packages for the unprivileged
     /// Zoi that started this, until it closes standard input
     #[command(hide = true)]
@@ -250,6 +254,16 @@ pub struct ValidateCommand {
     pub file: std::path::PathBuf
 }
 
+/// Arguments for the replay-resolution command.
+#[derive(Parser, Debug)]
+pub struct ReplayResolutionCommand {
+    /// The saved resolution
+    pub file: std::path::PathBuf,
+    /// Put the present result into the file if it is another one, for a test
+    #[arg(long)]
+    pub update: bool
+}
+
 /// Supported hash algorithms for the get-hash command.
 #[derive(clap::ValueEnum, Clone, Debug, Copy)]
 pub enum HashAlgorithm {
@@ -269,6 +283,7 @@ pub fn run(args: HelperCommand) -> Result<()> {
         args.command,
         HelperCommands::GetHash(_)
             | HelperCommands::Validate(_)
+            | HelperCommands::ReplayResolution(_)
             | HelperCommands::HoldSystemLock
     ) {
         return run_command(args);
@@ -314,6 +329,7 @@ fn run_command(args: HelperCommand) -> Result<()> {
         HelperCommands::Validate(cmd) => {
             crate::pkg::helper::validate::run(&cmd.file)
         }
+        HelperCommands::ReplayResolution(cmd) => replay_resolution(&cmd),
         HelperCommands::HoldSystemLock => zoi_core::lock::hold_for_caller(),
         HelperCommands::ElevateInstallNode(cmd) => {
             crate::pkg::helper::elevate_install_node(&cmd)
@@ -394,6 +410,50 @@ fn run_command(args: HelperCommand) -> Result<()> {
             )
         }
     }
+}
+
+/// Makes a saved resolution again and tells whether it comes to the same.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, or the result is another one.
+fn replay_resolution(args: &ReplayResolutionCommand) -> Result<()> {
+    use zoi_install::resolution_case::{self, Outcome};
+
+    let show = |outcome: &Outcome| match outcome {
+        Outcome::Resolved { packages, external } => {
+            for package in packages.iter().chain(external) {
+                println!("  {package}");
+            }
+        }
+        Outcome::Failed(error) => {
+            for line in error.lines() {
+                println!("  {line}");
+            }
+        }
+    };
+    let file = std::path::absolute(&args.file)?;
+    let dir = tempfile::tempdir()?;
+    let replayed = resolution_case::replay(&file, dir.path())?;
+    // Else it cannot be removed everywhere.
+    std::env::set_current_dir(std::env::temp_dir())?;
+    println!(
+        "Saved by Zoi {} on {}. The result now:",
+        replayed.zoi, replayed.platform
+    );
+    show(&replayed.now);
+    if replayed.now == replayed.saved {
+        println!("It is the same as then.");
+        return Ok(());
+    }
+    println!("The result then:");
+    show(&replayed.saved);
+    if args.update {
+        resolution_case::set_outcome(&file, replayed.now)?;
+        println!("The file has the present result now.");
+        return Ok(());
+    }
+    Err(anyhow::anyhow!("The result is another one than then"))
 }
 
 #[cfg(test)]

@@ -27,12 +27,14 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use anyhow::{Context as _, Result, anyhow, bail};
 use colored::Colorize;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use zoi_core::progress::Code;
 use zoi_core::types::{self, InstallReason};
 use zoi_core::version::{FullVersion, is_newer};
 use zoi_db::OlderPackage;
 use zoi_resolver::{local, older, resolve};
 
+use crate::resolution_case::answer;
 use crate::resolver::{
     DependencyGraph, Inputs, InstallNode, Resolved, outdated_dependencies
 };
@@ -44,7 +46,9 @@ use crate::versions::{self, Fetch, shown};
 const MAX_ROUNDS: usize = 4;
 
 /// What is installed again although it is installed already.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
 pub enum Reinstall {
     /// Nothing: `zoi install`, dependencies.
     #[default]
@@ -481,9 +485,45 @@ fn is_unpublished(node: &InstallNode) -> bool {
     };
     let is_here = util::get_filename_from_url(&info.final_url)
         .is_some_and(crate::plan::file_is_here);
-    !is_here
-        && (zoi_core::offline::is_offline()
-            || util::archive_missing_cached(&info))
+    answer(
+        || format!("unpublished {}", label(node)),
+        || {
+            !is_here
+                && (zoi_core::offline::is_offline()
+                    || util::archive_missing_cached(&info))
+        }
+    )
+}
+
+/// Whether an archive can be had.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+enum Availability {
+    /// It is here, or the registry has it.
+    #[default]
+    Available,
+    /// It is not here, and Zoi is offline.
+    NotHere,
+    /// The registry does not have it any more.
+    Gone
+}
+
+/// Whether the archive `info` can be had.
+fn availability(info: &types::PrebuiltInfo) -> Availability {
+    let is_here = util::get_filename_from_url(&info.final_url)
+        .is_some_and(crate::plan::file_is_here);
+    if is_here {
+        return Availability::Available;
+    }
+    if zoi_core::offline::is_offline() {
+        return Availability::NotHere;
+    }
+    let gone = crate::published::carefully_missing(info)
+        .unwrap_or_else(|| crate::published::archive_missing(info));
+    if gone {
+        Availability::Gone
+    } else {
+        Availability::Available
+    }
 }
 
 /// The resolution `first` of `inputs`, or, when that downloads something that
@@ -699,19 +739,20 @@ fn check(
         // says, so it is asked.
         let info = util::find_prebuilt_info(node)?
             .ok_or_else(|| anyhow!("{} has no archive", label(node)))?;
-        let is_here = util::get_filename_from_url(&info.final_url)
-            .is_some_and(crate::plan::file_is_here);
-        if is_here {
-            continue;
-        }
-        if zoi_core::offline::is_offline() {
-            bail!("the archive of {} is not here", label(node));
-        }
-        let gone = crate::published::carefully_missing(&info)
-            .unwrap_or_else(|| crate::published::archive_missing(&info));
-        if gone {
-            return Err(Code::NotFound
-                .mark(anyhow!("the registry no longer has {}", label(node))));
+        match answer(
+            || format!("available {}", label(node)),
+            || availability(&info)
+        ) {
+            Availability::Available => {}
+            Availability::NotHere => {
+                bail!("the archive of {} is not here", label(node))
+            }
+            Availability::Gone => {
+                return Err(Code::NotFound.mark(anyhow!(
+                    "the registry no longer has {}",
+                    label(node)
+                )));
+            }
         }
     }
     let missing = crate::published::asking(|| {

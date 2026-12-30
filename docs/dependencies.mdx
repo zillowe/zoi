@@ -357,3 +357,24 @@ If conflicts are detected, Zoi displays the conflicts and prompts whether to con
 - Some managers require being present on PATH. Run `zoi info` to see which managers Zoi detects.
 - On macOS, GUI apps use `brew-cask`; App Store apps require `mas` to be signed in.
 - On Arch-based systems, you can choose between helpers (`yay`, `paru`, `pikaur`, `trizen`) or use `aur:` to build with `makepkg`.
+
+## Reporting a resolution that fails
+
+When Zoi finds no set of packages that fits, or not the one you expect, save what it had to work with and attach the file to your report (since Zoi 1.44.0):
+
+```sh
+ZOI_SAVE_RESOLUTION=case.tar.zst zoi install @main/foo
+```
+
+The file has the first resolution of the command that failed, or its last one if none did. It works with every command that installs packages; nothing else about the command changes.
+
+In the file are:
+
+- what was asked for, the options that matter (`--choose`, `--with`, `--no-recommends`), and the result
+- of each synced registry the recipes and index entries of the packages the resolution can be about, not the registry's address
+- of those packages also the installed versions, the pins, and the versions the project's `zoi.lua` requires
+- which of the libraries and archives that were looked for were there
+
+It has no user name, home directory, or other installed packages. Recipes from a private registry are in it if the resolution can be about them, so look into the file before you share it. A local recipe, an archive or a URL cannot be saved.
+
+`zoi helper replay-resolution case.tar.zst` makes the resolution again from the file alone, offline and without changing anything, and says whether the result is the same. An older version that was asked for (`foo@1.2`) needs the registry's server, so that is not made again.

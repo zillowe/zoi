@@ -1299,7 +1299,9 @@ a sysroot chroot with automatic mounts.
   Small utilities. *get-hash* _SOURCE_ [*--hash*=_sha512|sha256_]:: Hash
   a local file or URL. *validate* (*val*) _FILE_:: Validate a
   `.pkg.lua` recipe, `repo.yaml`, built-in registry, `packages.json`,
-  `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. Hidden
+  `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. *replay-resolution*
+  _FILE_ [*--update*]:: Resolve again what was saved with
+  *ZOI_SAVE_RESOLUTION*, and compare the results. Hidden
   subcommands (*elevate-install-node*, *elevate-uninstall*,
   *activate-services*, *post-transaction*, *finish-upgrade*, *hand-over*, *finish-split*,
   *finish-undo*,

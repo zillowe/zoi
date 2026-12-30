@@ -24,7 +24,7 @@ use crate::{
 
 /// The `registry_meta` key holding the older builds, as [`OlderPackage`]s in
 /// JSON.
-const OLDER_META_KEY: &str = "index_older_builds";
+pub(crate) const OLDER_META_KEY: &str = "index_older_builds";
 
 /// One published archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
