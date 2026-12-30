@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::pkg::install::pkg_install::Placed;
@@ -89,25 +89,30 @@ pub fn run_helper_as_root(
     subcommand: &str,
     input: &impl serde::Serialize
 ) -> Result<()> {
+    run_with_input(zoi_core::process::root_helper(subcommand)?, input)
+        .with_context(|| format!("zoi helper {subcommand}"))
+}
+
+/// Runs `cmd`, a `zoi helper` that takes `--input-json`, with `input`
+/// serialized into that file.
+///
+/// # Errors
+///
+/// Returns an error if the input cannot be written, or the helper fails (it
+/// printed why).
+pub fn run_with_input(
+    mut cmd: std::process::Command,
+    input: &impl serde::Serialize
+) -> Result<()> {
     use std::io::Write as _;
-    let escalator = zoi_core::utils::get_privilege_escalator()
-        .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
     let mut temp_file = tempfile::NamedTempFile::new()?;
     temp_file.write_all(serde_json::to_string(input)?.as_bytes())?;
-    let mut cmd = std::process::Command::new(escalator);
-    cmd.arg(std::env::current_exe()?);
-    if let Some(root) = zoi_core::sysroot::get_sysroot() {
-        cmd.arg("--root").arg(root);
-    }
-    cmd.arg("helper")
-        .arg(subcommand)
-        .arg("--input-json")
-        .arg(temp_file.path());
+    cmd.arg("--input-json").arg(temp_file.path());
     if zoi_core::process::helper_succeeded(zoi_core::screen::status(&mut cmd)?)
     {
         Ok(())
     } else {
-        Err(anyhow!("zoi helper {subcommand} failed (see above)"))
+        Err(anyhow!("it failed (see above)"))
     }
 }
 

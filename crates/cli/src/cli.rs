@@ -2045,7 +2045,11 @@ fn run_command_line() -> anyhow::Result<()> {
 
         // A closed terminal or window must not end these halfway.
         let unattended = (needs_lock
-            || matches!(command, Commands::Helper(_))
+            || matches!(&command, Commands::Helper(helper)
+            if !matches!(
+                helper.command,
+                cmd::helper::HelperCommands::HoldSystemLock
+            ))
             || matches!(&command, Commands::System(system)
                 if !system.is_interactive()))
         .then(crate::unattended::start);

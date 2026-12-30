@@ -190,7 +190,7 @@ pub fn project_lockfile_path(dir: &Path) -> Result<PathBuf> {
 /// project for project packages, next to the system store
 /// (`/var/lib/zoi/pkgs/zoi.lock` on Linux) for system packages, and in the
 /// user's state directory for user packages.
-fn get_lockfile_path(scope: types::Scope) -> Result<PathBuf> {
+pub(crate) fn get_lockfile_path(scope: types::Scope) -> Result<PathBuf> {
     let path = match scope {
         types::Scope::Project => {
             project_lockfile_path(&std::env::current_dir()?)?
@@ -277,25 +277,11 @@ fn store_lockfile(
 /// temporary file, in the same root as this process.
 fn write_system_lockfile_as_root(content: &str) -> Result<()> {
     use std::io::Write as _;
-    let escalator =
-        crate::utils::get_privilege_escalator().ok_or_else(|| {
-            anyhow!(
-                "the system lockfile needs root, but neither 'sudo' nor \
-                 'doas' was found"
-            )
-        })?;
+    let mut cmd = crate::process::root_helper(WRITE_SYSTEM_LOCKFILE_HELPER)?;
     let mut input = tempfile::NamedTempFile::new()?;
     input.write_all(content.as_bytes())?;
     input.flush()?;
-    let mut cmd = std::process::Command::new(escalator);
-    cmd.arg(std::env::current_exe()?);
-    if let Some(root) = crate::sysroot::get_sysroot() {
-        cmd.arg("--root").arg(root);
-    }
-    cmd.arg("helper")
-        .arg(WRITE_SYSTEM_LOCKFILE_HELPER)
-        .arg("--input-json")
-        .arg(input.path());
+    cmd.arg("--input-json").arg(input.path());
     if crate::screen::status(&mut cmd)?.success() {
         Ok(())
     } else {

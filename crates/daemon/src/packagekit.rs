@@ -616,6 +616,8 @@ mod action {
 struct TransactionState {
     /// `PkRoleEnum` for this transaction. Fixed for its lifetime.
     role: u32,
+    /// The user who asked for it, for Zoi's history.
+    user: Option<String>,
     /// `PkStatusEnum`, changes as work progresses.
     status: u32,
     /// Completion percentage. 101 means "not calculable", per the spec.
@@ -658,6 +660,7 @@ impl TransactionState {
         let now = Instant::now();
         Self {
             role,
+            user: None,
             status: status::WAIT,
             percentage: 0,
             packages: Vec::new(),
@@ -1798,6 +1801,9 @@ fn run_zoi_with(
     let mut cmd = Command::new("zoi");
     // Its messages go to standard error then, the progress to the pipe.
     cmd.args(["--progress-fd", "1"]).args(argv);
+    if let Some(user) = reporter.change(|state| state.user.clone()).flatten() {
+        cmd.env(zoi_core::invocation::ON_BEHALF_OF, user);
+    }
     if let Some(registries) = registries {
         cmd.env("ZOI_DB_DIR", registries);
     }
@@ -3738,6 +3744,11 @@ impl PackageKitRoot {
                 ))
             })?;
 
+        if uid != u32::MAX
+            && let Ok(mut state) = state.lock()
+        {
+            state.user = Some(zoi_core::invocation::user_name(uid));
+        }
         let interface = PackageKitTransaction {
             state,
             transaction_path: Arc::new(Mutex::new(path.clone())),

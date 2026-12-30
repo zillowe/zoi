@@ -68,6 +68,18 @@ When Zoi runs as root, including under `sudo` (and `sudo -E`), it always uses
 home directory: every root invocation then shares one install record, lock,
 pin list and history, and no root-owned files end up in a user's home.
 
+### Two changes at once
+
+Only one Zoi changes the system's packages at a time, whoever runs it: `sudo zoi`, `zoid` (so also the Software Center) or your own `zoi` with a system package. The others wait and say for whom:
+
+```
+:: Waiting for `zoi update --all`, started by anna at 14:02... (Ctrl+C to stop waiting)
+```
+
+Since Zoi 1.44.0, this holds for the whole command. When you run `zoi` as yourself, a helper started through `sudo` or `doas` takes the lock at the first change of the system and keeps it until your command ends. If the system's packages changed after your command planned its work, it stops and asks you to run it again.
+
+The lock is `/var/lib/zoi/state/pkgs/changes.lock`, which only root can open, so no other user can hold up the system's updates. `changes.json` beside it says who has the lock, or had it last. The kernel frees the lock when that process ends, also when it is killed, so there is never anything to remove by hand. Your own packages have a lock of their own in your state directory, and so does each `--root`.
+
 On macOS, system command shims are placed in `/usr/local/bin` because
 `/usr/bin` is protected by System Integrity Protection (SIP).
 

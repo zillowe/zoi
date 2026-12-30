@@ -11,6 +11,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::{Result, anyhow};
+
+use crate::progress::Code;
+
 /// Whether anything was installed or removed yet (see [`install_started`]).
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -81,6 +85,79 @@ pub fn helper_succeeded(status: ExitStatus) -> bool {
         return true;
     }
     status.success()
+}
+
+/// This Zoi as root through `sudo` or `doas`, in the same root as this
+/// process. Its command is still to be added.
+///
+/// # Errors
+///
+/// Returns an error if there is neither `sudo` nor `doas`.
+pub(crate) fn escalated_zoi() -> Result<Command> {
+    let escalator =
+        crate::utils::get_privilege_escalator().ok_or_else(|| {
+            Code::Permission.mark(anyhow!(
+                "This changes the system, which needs root, but neither \
+                 'sudo' nor 'doas' was found."
+            ))
+        })?;
+    let mut command = Command::new(escalator);
+    command.arg(std::env::current_exe()?);
+    if let Some(root) = crate::sysroot::get_sysroot() {
+        command.arg("--root").arg(root);
+    }
+    Ok(command)
+}
+
+/// `zoi helper <subcommand>` as root, for a change of the system. Its
+/// arguments are still to be added. This process holds the lock of the
+/// system's packages from now on (see [`crate::lock::hold_system`]).
+///
+/// # Errors
+///
+/// Returns an error if there is neither `sudo` nor `doas`, or the lock
+/// cannot be had.
+pub fn root_helper(subcommand: &str) -> Result<Command> {
+    let lock = crate::lock::hold_system()?;
+    let mut command = escalated_zoi()?;
+    for pattern in crate::overwrite::patterns() {
+        command.arg("--overwrite").arg(pattern);
+    }
+    command.args(["helper", subcommand, "--lock", &lock]);
+    Ok(command)
+}
+
+/// [`root_helper`] for what changes no packages, so that it does not wait for
+/// who does.
+///
+/// # Errors
+///
+/// Returns an error if there is neither `sudo` nor `doas`.
+pub fn root_helper_unlocked(subcommand: &str) -> Result<Command> {
+    let mut command = escalated_zoi()?;
+    command.args(["helper", subcommand]);
+    Ok(command)
+}
+
+/// Lets this process go on when it is asked to stop, or its terminal is
+/// closed.
+///
+/// On Windows nothing changes.
+pub(crate) fn ignore_stop_signals() {
+    #[cfg(unix)]
+    for signal in [
+        nix::sys::signal::Signal::SIGHUP,
+        nix::sys::signal::Signal::SIGINT,
+        nix::sys::signal::Signal::SIGTERM
+    ] {
+        // SAFETY: Ignoring a signal runs no code of ours.
+        let _ = unsafe {
+            nix::sys::signal::signal(
+                signal,
+                nix::sys::signal::SigHandler::SigIgn
+            )
+        };
+    }
 }
 
 /// Lets the program of `cmd` go on when the terminal is closed or Ctrl+C is

@@ -11,7 +11,10 @@ use clap::{Parser, Subcommand};
 pub struct HelperCommand {
     /// The specific helper subcommand to execute.
     #[command(subcommand)]
-    pub command: HelperCommands
+    pub command: HelperCommands,
+    /// The lock that the Zoi which started this one holds, to work under it
+    #[arg(long, global = true, hide = true)]
+    pub lock: Option<String>
 }
 
 /// Available helper subcommands.
@@ -25,6 +28,11 @@ pub enum HelperCommands {
     /// `.sec.yaml` advisory or a `.hook.yaml` hook)
     #[command(alias = "val")]
     Validate(ValidateCommand),
+
+    /// Internal: Hold the lock of the system's packages for the unprivileged
+    /// Zoi that started this, until it closes standard input
+    #[command(hide = true)]
+    HoldSystemLock,
 
     /// Internal: Perform escalated installation of a package node (requires
     /// root)
@@ -259,10 +267,16 @@ pub enum HashAlgorithm {
 pub fn run(args: HelperCommand) -> Result<()> {
     if matches!(
         args.command,
-        HelperCommands::GetHash(_) | HelperCommands::Validate(_)
+        HelperCommands::GetHash(_)
+            | HelperCommands::Validate(_)
+            | HelperCommands::HoldSystemLock
     ) {
         return run_command(args);
     }
+    // Services are not packages: starting one does not wait for an update.
+    let _lock = (!matches!(args.command, HelperCommands::ControlServices(_)))
+        .then(|| zoi_core::lock::join(args.lock.as_deref()))
+        .transpose()?;
     // Ctrl+C reaches this process too, sometimes only this one: it finishes
     // its work and tells the Zoi that started it, which undoes the rest.
     let _interrupts = crate::interrupt::start_change();
@@ -300,6 +314,7 @@ fn run_command(args: HelperCommand) -> Result<()> {
         HelperCommands::Validate(cmd) => {
             crate::pkg::helper::validate::run(&cmd.file)
         }
+        HelperCommands::HoldSystemLock => zoi_core::lock::hold_for_caller(),
         HelperCommands::ElevateInstallNode(cmd) => {
             crate::pkg::helper::elevate_install_node(&cmd)
         }
@@ -400,6 +415,28 @@ mod tests {
             parsed.command,
             HelperCommands::WriteSystemLockfile(_)
         ));
+    }
+
+    #[test]
+    fn the_lock_names_its_helper_and_the_others_join_it() {
+        let parsed = HelperCommand::try_parse_from([
+            "helper",
+            zoi_core::lock::HOLD_HELPER
+        ])
+        .expect("the lock's helper subcommand exists");
+        assert!(matches!(parsed.command, HelperCommands::HoldSystemLock));
+        let parsed = HelperCommand::try_parse_from([
+            "helper",
+            "snapshot-pre",
+            "--lock",
+            "1-2",
+            "--trigger",
+            "install",
+            "--description",
+            "a"
+        ])
+        .expect("a helper takes the lock's name");
+        assert_eq!(parsed.lock.as_deref(), Some("1-2"));
     }
 
     #[test]

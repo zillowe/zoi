@@ -338,8 +338,8 @@ fn apply(
     }
     if target.needs_root() {
         if utils::get_privilege_escalator().is_some() {
-            return crate::pkg::helper::run_helper_as_root(
-                HELPER,
+            return crate::pkg::helper::run_with_input(
+                zoi_core::process::root_helper_unlocked(HELPER)?,
                 &Request { action, services }
             )
             .map_err(|_| anyhow!("see above"));

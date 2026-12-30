@@ -2028,29 +2028,13 @@ fn install_prepared(
     }
 
     let install_manifest = if needs_escalation {
-        let escalator =
-            zoi_core::utils::get_privilege_escalator().ok_or_else(|| {
-                anyhow!(
-                    "Root privileges required for system scope installation, \
-                     but neither 'sudo' nor 'doas' was found."
-                )
-            })?;
+        let mut cmd = zoi_core::process::root_helper("elevate-install-node")?;
 
         let node_json = serde_json::to_string(node)?;
         let mut temp_file = tempfile::NamedTempFile::new()?;
         temp_file.write_all(node_json.as_bytes())?;
         let temp_path = temp_file.path();
 
-        let mut cmd = std::process::Command::new(escalator);
-        cmd.arg(std::env::current_exe()?);
-        // The helper installs into the same root as this process.
-        if let Some(root) = zoi_core::sysroot::get_sysroot() {
-            cmd.arg("--root").arg(root);
-        }
-        for pattern in zoi_core::overwrite::patterns() {
-            cmd.arg("--overwrite").arg(pattern);
-        }
-        cmd.arg("helper").arg("elevate-install-node");
         cmd.arg("--node-json").arg(temp_path);
         cmd.arg("--archive").arg(archive_path);
         cmd.arg("--install-method").arg(install_method);
@@ -2346,20 +2330,12 @@ fn activate_services_escalated(
     fresh: bool
 ) {
     let run = || -> Result<()> {
-        let escalator = zoi_core::utils::get_privilege_escalator()
-            .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
+        let mut cmd = zoi_core::process::root_helper("activate-services")?;
         let mut temp_file = tempfile::NamedTempFile::new()?;
         temp_file.write_all(serde_json::to_string(manifest)?.as_bytes())?;
         let mut before_file = tempfile::NamedTempFile::new()?;
         before_file.write_all(serde_json::to_string(before)?.as_bytes())?;
-        let mut cmd = std::process::Command::new(escalator);
-        cmd.arg(std::env::current_exe()?);
-        if let Some(root) = zoi_core::sysroot::get_sysroot() {
-            cmd.arg("--root").arg(root);
-        }
-        cmd.arg("helper")
-            .arg("activate-services")
-            .arg("--manifest-json")
+        cmd.arg("--manifest-json")
             .arg(temp_file.path())
             .arg("--before-json")
             .arg(before_file.path());

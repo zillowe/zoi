@@ -325,14 +325,10 @@ fn are_important(transactions: &[String]) -> bool {
     })
 }
 
-/// Runs `zoi helper <args>` as root and returns its standard output (its
-/// errors go to the terminal).
-fn run_helper(args: &[String]) -> Result<String> {
-    let escalator = zoi_core::utils::get_privilege_escalator()
-        .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
-    let output = std::process::Command::new(escalator)
-        .arg(std::env::current_exe()?)
-        .arg("helper")
+/// Runs `zoi helper <subcommand> <args>` as root and returns its standard
+/// output (its errors go to the terminal).
+fn run_helper(subcommand: &str, args: &[String]) -> Result<String> {
+    let output = zoi_core::process::root_helper(subcommand)?
         .args(args)
         .stderr(std::process::Stdio::inherit())
         .output()?;
@@ -350,13 +346,15 @@ fn pre_snapshot_escalated(
     trigger: Trigger,
     description: &str
 ) -> Result<Option<u32>> {
-    let out = run_helper(&[
-        "snapshot-pre".into(),
-        "--trigger".into(),
-        trigger_name(trigger).into(),
-        "--description".into(),
-        description.into()
-    ])?;
+    let out = run_helper(
+        "snapshot-pre",
+        &[
+            "--trigger".into(),
+            trigger_name(trigger).into(),
+            "--description".into(),
+            description.into()
+        ]
+    )?;
     let mut number = None;
     for line in out.lines() {
         match line.strip_prefix(NUMBER_PREFIX) {
@@ -374,11 +372,7 @@ fn record_escalated(
     transactions: &[String],
     important: bool
 ) -> Result<()> {
-    let mut args = vec![
-        "snapshot-record".to_string(),
-        "--number".into(),
-        number.to_string(),
-    ];
+    let mut args = vec!["--number".to_string(), number.to_string()];
     if important {
         args.push("--important".into());
     }
@@ -386,7 +380,7 @@ fn record_escalated(
         args.push("--transaction".into());
         args.push(id.clone());
     }
-    run_helper(&args).map(|_| ())
+    run_helper("snapshot-record", &args).map(|_| ())
 }
 
 /// `zoi helper snapshot-pre`: takes the snapshot before `trigger` as root

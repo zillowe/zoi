@@ -64,6 +64,16 @@ pub enum Request {
     Shutdown
 }
 
+/// What is sent to the daemon.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Asked {
+    /// What it is to do.
+    pub request: Request,
+    /// The command that asks, for the history and for those who wait. Only
+    /// root can reach the daemon's socket, so it is taken as it is.
+    pub invocation: zoi_core::invocation::Invocation
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 /// The daemon's reply to a [`Request`].
 pub enum Response {

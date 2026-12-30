@@ -367,7 +367,11 @@ fn handle_client(
 ) -> Result<bool> {
     // A client that asks nothing must not keep the daemon from ending.
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-    let request: Request = zoi_system::protocol::receive_message(&mut stream)?;
+    let zoi_system::protocol::Asked {
+        request,
+        invocation
+    } = zoi_system::protocol::receive_message(&mut stream)?;
+    let _for = zoi_core::invocation::give(invocation);
     // What an earlier request looked up may be out of date: `zoi` syncs and
     // installs in its own processes.
     zoi_core::utils::invalidate_run_caches();
@@ -559,12 +563,7 @@ fn rollback_snapshot(
 /// re-entrant per thread, so the library calls made while it is held (which
 /// take it themselves) do not deadlock.
 fn acquire_store_lock() -> Result<zoi_core::lock::LockGuard> {
-    zoi_core::lock::acquire_lock().map_err(|e| {
-        anyhow::anyhow!(
-            "Another Zoi operation is in progress ({e}); try again once it \
-             has finished."
-        )
-    })
+    zoi_core::lock::acquire_lock()
 }
 
 /// The locks a change to the snapshots needs: the store's, so that no package

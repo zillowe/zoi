@@ -504,4 +504,4 @@ policy:
 
 - `ZOI_DB_DIR`: The directory holding the synced registries (`<dir>/<handle>/`) and their indexes (`<dir>/<handle>.db`), instead of the scope's database directory (`$XDG_DATA_HOME/zoi/pkgs/db`, or `/var/lib/zoi/pkgs/db` as root or on a sysroot). Package resolution reads it and `zoi sync` writes it, unless `--scope` is given.
 - `ZOI_STRICT_AUTO_DEPS`: `1` makes a detected dependency no known package provides an error, as `strict_auto_deps: true` does.
-- `ZOI_LOCK_TIMEOUT`: How many seconds a command that changes the store waits for another Zoi process to release the store lock before it gives up (default `120`; `0` fails at once). The lock is held by a live process for as long as it runs and is released when it exits, so it never needs to be removed by hand.
+- `ZOI_LOCK_TIMEOUT`: How many seconds a command waits for another Zoi that is changing packages before it gives up (`0` fails at once). Without it, a command in a terminal waits until the other one is done, or until you press Ctrl+C, and any other gives up after 120 seconds. See [Two changes at once](/docs/zds/zoi/storage#two-changes-at-once).

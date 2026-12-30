@@ -297,19 +297,10 @@ fn tells(quiet: bool) -> bool {
 /// Returns an error if there is no escalator, the file cannot be written, or
 /// the helper fails (it printed why).
 pub fn run_helper_as_root(subcommand: &str, input: &str) -> anyhow::Result<()> {
-    let escalator = core_utils::get_privilege_escalator()
-        .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
+    let mut cmd = zoi_core::process::root_helper(subcommand)?;
     let mut temp_file = tempfile::NamedTempFile::new()?;
     temp_file.write_all(input.as_bytes())?;
-    let mut cmd = std::process::Command::new(escalator);
-    cmd.arg(std::env::current_exe()?);
-    if let Some(root) = zoi_core::sysroot::get_sysroot() {
-        cmd.arg("--root").arg(root);
-    }
-    cmd.arg("helper")
-        .arg(subcommand)
-        .arg("--input-json")
-        .arg(temp_file.path());
+    cmd.arg("--input-json").arg(temp_file.path());
     if zoi_core::process::helper_succeeded(zoi_core::screen::status(&mut cmd)?)
     {
         Ok(())
@@ -1952,29 +1943,16 @@ fn remove_escalated(
     yes: bool,
     quiet: bool
 ) -> anyhow::Result<()> {
-    let escalator = core_utils::get_privilege_escalator().ok_or_else(|| {
-        anyhow!(
-            "Root privileges required to remove system package, but neither \
-             'sudo' nor 'doas' was found."
-        )
-    })?;
+    let mut cmd = zoi_core::process::root_helper("elevate-uninstall")?;
     if tells(quiet) {
         println!(
-            "{} Escalating to root via {} to remove system package...",
-            "::".bold().blue(),
-            escalator
+            "{} Removing the system package as root...",
+            "::".bold().blue()
         );
     }
     let mut temp_file = tempfile::NamedTempFile::new()?;
     temp_file.write_all(serde_json::to_string(manifest)?.as_bytes())?;
 
-    let mut cmd = std::process::Command::new(escalator);
-    cmd.arg(std::env::current_exe()?);
-    // The helper removes from the same root as this process.
-    if let Some(root) = zoi_core::sysroot::get_sysroot() {
-        cmd.arg("--root").arg(root);
-    }
-    cmd.arg("helper").arg("elevate-uninstall");
     cmd.arg("--manifest-json").arg(temp_file.path());
     if let Some(version) = activate {
         cmd.arg("--activate").arg(version);

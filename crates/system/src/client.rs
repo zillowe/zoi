@@ -2,7 +2,7 @@ use std::os::unix::net::UnixStream;
 
 use anyhow::{Result, anyhow};
 
-use crate::protocol::{self, Request, Response, SOCKET_PATH};
+use crate::protocol::{self, Asked, Request, Response, SOCKET_PATH};
 
 // Taken by value because the request is serialised straight onto the socket and
 // there is no caller left to reuse it; borrowing would buy nothing, since
@@ -34,7 +34,11 @@ pub fn send_request(request: Request) -> Result<Response> {
         )
     })?;
 
-    protocol::send_message(&mut stream, &request)?;
+    let asked = Asked {
+        request,
+        invocation: zoi_core::invocation::current()
+    };
+    protocol::send_message(&mut stream, &asked)?;
     let response: Response = protocol::receive_message(&mut stream)?;
     Ok(response)
 }

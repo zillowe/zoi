@@ -577,10 +577,7 @@ fn run_now(targets: Vec<HookTargets>, scope: Scope) -> Vec<String> {
 /// Returns an error if no escalator is found, the input cannot be written,
 /// or the helper failed without saying why.
 fn run_escalated(targets: Vec<HookTargets>) -> anyhow::Result<Vec<String>> {
-    let escalator =
-        zoi_core::utils::get_privilege_escalator().ok_or_else(|| {
-            anyhow::anyhow!("neither 'sudo' nor 'doas' was found")
-        })?;
+    let mut cmd = zoi_core::process::root_helper("post-transaction")?;
     let output = tempfile::NamedTempFile::new()?;
     let input = PostTransactionInput {
         targets,
@@ -588,15 +585,7 @@ fn run_escalated(targets: Vec<HookTargets>) -> anyhow::Result<Vec<String>> {
     };
     let mut temp_file = tempfile::NamedTempFile::new()?;
     temp_file.write_all(serde_json::to_string(&input)?.as_bytes())?;
-    let mut cmd = std::process::Command::new(escalator);
-    cmd.arg(std::env::current_exe()?);
-    if let Some(root) = zoi_core::sysroot::get_sysroot() {
-        cmd.arg("--root").arg(root);
-    }
-    cmd.arg("helper")
-        .arg("post-transaction")
-        .arg("--input-json")
-        .arg(temp_file.path());
+    cmd.arg("--input-json").arg(temp_file.path());
     let succeeded = zoi_core::process::helper_succeeded(
         zoi_core::screen::status(&mut cmd)?
     );
