@@ -238,7 +238,8 @@ impl Files {
         let helpers = open_private(&self.helpers)?;
         self.wait_for(&helpers, timeout)?;
         drop(helpers);
-        crate::atomic::replace(
+        // Of a holder from before a restart nothing is to be known.
+        crate::atomic::replace_until_restart(
             &self.holder,
             serde_json::to_vec(holder)?,
             0o644

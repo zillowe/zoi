@@ -116,17 +116,57 @@ pub fn sync_filesystems(paths: &[PathBuf]) {
 /// Waits until the rename that put the file or directory at `path` there is on
 /// the disk. Its content has to be there already.
 ///
-/// The directory alone is not enough: on FAT, as `/boot` often is, the file
-/// itself has to be synced again. Until then a power loss can bring its old
-/// name back, or leave it empty. Not every filesystem can sync a directory, and
-/// the content is complete either way, so failures are not reported.
+/// The directory alone is not enough everywhere: on FAT, as `/boot` often is,
+/// the file itself has to be synced again. Until then a power loss can bring
+/// its old name back, or leave it empty. Not every filesystem can sync a
+/// directory, and the content is complete either way, so failures are not
+/// reported.
 pub fn sync_renamed(path: &Path) {
-    #[cfg(unix)]
-    for path in [Some(path), path.parent()].into_iter().flatten() {
-        let _ = fs::File::open(path).and_then(|file| file.sync_all());
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if !keeps_names_in_directories(dir) {
+        sync_directory(path);
     }
+    sync_directory(dir);
+}
+
+/// Waits until the names in the directory `dir` are on the disk (see
+/// [`sync_renamed`]).
+pub fn sync_directory(dir: &Path) {
+    #[cfg(unix)]
+    let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = dir;
+}
+
+/// Whether a file that was renamed into `dir` is there after a power loss once
+/// `dir` is synced: so on ext4, Btrfs, XFS and F2FS. Of others it is not
+/// known.
+fn keeps_names_in_directories(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::statfs::{
+            BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, FsType,
+            statfs
+        };
+        // `nix` does not name it for musl.
+        const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
+        statfs(dir).is_ok_and(|stat| {
+            [
+                BTRFS_SUPER_MAGIC,
+                EXT4_SUPER_MAGIC,
+                F2FS_SUPER_MAGIC,
+                XFS_SUPER_MAGIC
+            ]
+            .contains(&stat.filesystem_type())
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 /// Where writing to `path` ends up: links are followed, also to a file that
@@ -221,7 +261,34 @@ pub fn write(path: &Path, data: impl AsRef<[u8]>, mode: u32) -> Result<()> {
 ///
 /// Returns an error if the file cannot be written.
 pub fn replace(path: &Path, data: impl AsRef<[u8]>, mode: u32) -> Result<()> {
-    let data = data.as_ref();
+    replace_as(path, data.as_ref(), mode, true)
+}
+
+/// [`replace`] for what is of no use after a restart. It is not waited for
+/// until it is on the disk: a power loss can leave the file empty.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
+pub fn replace_until_restart(
+    path: &Path,
+    data: impl AsRef<[u8]>,
+    mode: u32
+) -> Result<()> {
+    replace_as(path, data.as_ref(), mode, false)
+}
+
+/// [`replace`], waiting for the disk if `is_lasting`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
+fn replace_as(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    is_lasting: bool
+) -> Result<()> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
         _ => PathBuf::from(".")
@@ -231,7 +298,7 @@ pub fn replace(path: &Path, data: impl AsRef<[u8]>, mode: u32) -> Result<()> {
     let existing = fs::symlink_metadata(path)
         .ok()
         .filter(fs::Metadata::is_file);
-    swap(path, &dir, data, mode, existing.as_ref())
+    swap(path, &dir, data, mode, existing.as_ref(), is_lasting)
         .or_else(|error| {
             if existing.is_some()
                 && matches!(
@@ -250,13 +317,15 @@ pub fn replace(path: &Path, data: impl AsRef<[u8]>, mode: u32) -> Result<()> {
 }
 
 /// Writes `data` to a temporary file in `dir` and renames it to `path`,
-/// with the permissions and owner of `existing`, else `mode`.
+/// with the permissions and owner of `existing`, else `mode`. Waits for the
+/// disk if `is_lasting`.
 fn swap(
     path: &Path,
     dir: &Path,
     data: &[u8],
     mode: u32,
-    existing: Option<&fs::Metadata>
+    existing: Option<&fs::Metadata>,
+    is_lasting: bool
 ) -> io::Result<()> {
     // Created readable by its owner only: it may hold passwords.
     let mut temp = tempfile::Builder::new()
@@ -284,9 +353,13 @@ fn swap(
     #[cfg(not(unix))]
     let _ = (mode, existing);
     crate::selinux::label_as(temp.path(), path);
-    temp.as_file().sync_all()?;
+    if is_lasting {
+        temp.as_file().sync_all()?;
+    }
     persist(temp.into_temp_path(), path)?;
-    sync_renamed(path);
+    if is_lasting {
+        sync_renamed(path);
+    }
     Ok(())
 }
 
@@ -324,6 +397,19 @@ mod tests {
         replace(&path, "x", 0o640).expect("write");
         assert_eq!(fs::read_to_string(&path).expect("read"), "x");
         assert_eq!(mode(&path), 0o640);
+    }
+
+    #[test]
+    fn a_file_of_use_until_a_restart_is_replaced_whole_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a/holder");
+        for text in ["longer", "new"] {
+            replace_until_restart(&path, text, 0o644).expect("write");
+            assert_eq!(fs::read_to_string(&path).expect("read"), text);
+        }
+        assert_eq!(mode(&path), 0o644);
+        let entries = fs::read_dir(dir.path().join("a")).expect("dir");
+        assert_eq!(entries.count(), 1, "nothing else is left");
     }
 
     #[test]

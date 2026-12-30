@@ -628,7 +628,7 @@ pub fn commit(transaction_id: &str) -> Result<()> {
     fs::rename(path, &dest)?;
     // Else a power loss soon after brings it back as an unfinished one.
     zoi_core::atomic::sync_renamed(&dest);
-    zoi_core::atomic::sync_renamed(&dir);
+    zoi_core::atomic::sync_directory(&dir);
     if let Some(transaction) = finished {
         let count = transaction.operations.len();
         let what = if count == 1 { "change" } else { "changes" };
