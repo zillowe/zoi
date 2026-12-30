@@ -564,6 +564,8 @@ sudo zoi --archives /run/media/live/ZOIOS-PKGS/parlex-set \
 zoi install --archives /run/media/live/ZOIOS-PKGS/parlex-set htop
 ```
 
+Opening a set checks its registries and unpacks them into Zoi's cache. Since Zoi 1.44.0, each command unpacks its own copy, so several can install from one set at the same time. The copy is removed when it is no longer used, and `zoi cache clear` leaves one that is in use alone.
+
 **The set's layout:**
 
 ```text

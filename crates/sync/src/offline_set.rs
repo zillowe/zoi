@@ -31,10 +31,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
+use zoi_core::progress::Code;
+use zoi_core::work_dir::WorkDir;
 use zoi_core::{config, pgp, types, utils as core_utils};
 use zoi_db as db;
 
@@ -207,6 +210,8 @@ pub struct OpenedSet {
     pub root: PathBuf,
     /// The working database: verified copies of the set's registries.
     pub db_root: PathBuf,
+    /// Keeps the working database until the last copy of this is dropped.
+    _work: Arc<WorkDir>,
     /// Where its archives are.
     pub archives: PathBuf,
     /// Its manifest.
@@ -328,16 +333,16 @@ pub fn import_keys(dir: &Path, manifest: &Manifest) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The working database a set at `dir` is opened into.
-fn working_root(dir: &Path) -> Result<PathBuf> {
-    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let id = zoi_core::hash::calculate_string_hash(
-        &canonical.to_string_lossy(),
-        zoi_core::hash::DEFAULT_ALGORITHM
-    );
-    Ok(zoi_core::cache::get_cache_root()?
-        .join("offline-sets")
-        .join(id.get(..16).unwrap_or(&id)))
+/// Whether `error` comes from a full disk. Git and `SQLite` only say so in
+/// their messages.
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    if Code::of(error) == Some(Code::NoSpace) {
+        return true;
+    }
+    let text = format!("{error:#}").to_lowercase();
+    ["no space left on device", "disk is full", "quota exceeded"]
+        .iter()
+        .any(|full| text.contains(full))
 }
 
 /// Copies registry `handle`'s index (and its SQLite journal) from `from`
@@ -470,11 +475,11 @@ fn open_registry(
                 let certs =
                     pgp::get_certs_by_name_or_fingerprint(&trust.authorities)?;
                 pgp::verify_trusted_signature(&snapshot, &signature, certs)
-                    .map_err(|e| {
-                        anyhow!(
+                    .with_context(|| {
+                        format!(
                             "The snapshot of registry '{handle}' in the \
                              package set does not verify against its \
-                             authorities: {e}"
+                             authorities"
                         )
                     })?;
                 if verbose {
@@ -535,10 +540,10 @@ fn open_registry(
                     &trust.authorities,
                     verbose
                 )
-                .map_err(|e| {
-                    anyhow!(
+                .with_context(|| {
+                    format!(
                         "Registry '{handle}' in the package set does not \
-                         verify: {e}"
+                         verify"
                     )
                 })?;
                 rebuild_index(&set_db, work, handle, verbose)?;
@@ -583,13 +588,8 @@ pub fn open(dir: &Path, verbose: bool) -> Result<OpenedSet> {
             manifest.platform
         );
     }
-    let work = working_root(dir)?;
-    if work.exists() {
-        db::close_cached_connections();
-        fs::remove_dir_all(&work)
-            .with_context(|| format!("clearing {}", work.display()))?;
-    }
-    fs::create_dir_all(&work)?;
+    // Each process has its own: another one may install from the same set.
+    let work = WorkDir::create(&zoi_core::cache::offline_sets_dir()?)?;
     let config = config::read_config()?;
     for registry in &manifest.registries {
         let trust = trust_for(&config, registry);
@@ -606,11 +606,25 @@ pub fn open(dir: &Path, verbose: bool) -> Result<OpenedSet> {
         if verbose && !imported.is_empty() {
             println!("Imported keys: {}", imported.join(", "));
         }
-        open_registry(dir, &work, registry, &trust, verbose)?;
+        open_registry(dir, work.path(), registry, &trust, verbose).map_err(
+            |e| {
+                if !is_disk_full(&e) {
+                    return e;
+                }
+                let place = work.path().parent().unwrap_or(work.path());
+                Code::NoSpace.mark(anyhow!(
+                    "There is not enough space to unpack registry '{}' of the \
+                     package set in {}. Free some and try again.",
+                    registry.handle,
+                    place.display()
+                ))
+            }
+        )?;
     }
     Ok(OpenedSet {
         root: dir.to_path_buf(),
-        db_root: work,
+        db_root: work.path().to_path_buf(),
+        _work: Arc::new(work),
         archives: archives_dir(dir),
         manifest
     })
@@ -699,6 +713,25 @@ mod tests {
         // A plain folder of archives is its own archives directory.
         let plain = tempfile::tempdir().expect("tempdir");
         assert_eq!(archives_dir(plain.path()), plain.path());
+    }
+
+    #[test]
+    fn a_full_disk_is_told_from_a_bad_signature() {
+        let full = |error: anyhow::Error| {
+            is_disk_full(&error.context("Registry 'r' does not verify"))
+        };
+        assert!(full(
+            std::io::Error::from(std::io::ErrorKind::StorageFull).into()
+        ));
+        assert!(full(
+            git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Os,
+                "could not write to 'x': No space left on device"
+            )
+            .into()
+        ));
+        assert!(!full(anyhow!("the signature is not one of its keys")));
     }
 
     #[test]

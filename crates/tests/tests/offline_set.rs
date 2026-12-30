@@ -203,6 +203,39 @@ fn a_signed_set_opens_into_a_working_database() {
     );
 }
 
+/// Two installs from one set at the same time: neither the second nor
+/// clearing the cache takes the database away from the first.
+#[test]
+fn a_set_in_use_is_not_cleared() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
+    ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    let tree = tmp.path().join("tree");
+    registry_tree(&tree, "1.0");
+    let key = signer(tmp.path(), "testreg-signer");
+    let set = tmp.path().join("set");
+    write_set(&set, &tree, &key, &key);
+
+    let recipe = "testreg/main/hello/hello.pkg.lua";
+    let first = offline_set::open(&set, false).expect("the first opens it");
+    let second = offline_set::open(&set, false).expect("the second too");
+    assert!(first.db_root.join(recipe).is_file());
+    let root = zoi_core::cache::get_cache_root().expect("cache");
+    fs::create_dir_all(root.join("pkgdefs")).expect("other caches");
+    drop(second);
+    zoi_core::cache::clear(false).expect("clear");
+    assert!(!root.join("pkgdefs").exists());
+    assert!(first.db_root.join(recipe).is_file());
+
+    let used = first.db_root.clone();
+    drop(first);
+    assert!(!used.exists(), "nobody needs it any more");
+    zoi_core::cache::clear(false).expect("clear");
+    assert!(!root.exists());
+}
+
 #[test]
 fn a_set_signed_by_another_key_is_refused() {
     let mut ctx = common::TestContextGuard::acquire();

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use sha2::{Digest as _, Sha256};
 use walkdir::WalkDir;
@@ -1271,7 +1271,13 @@ pub fn persist_package_source(
     if let Some(parent) = stored_source_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(source_path, stored_source_path)?;
+    fs::copy(source_path, &stored_source_path).with_context(|| {
+        format!(
+            "copying {} to {}",
+            source_path.display(),
+            stored_source_path.display()
+        )
+    })?;
     Ok(())
 }
 

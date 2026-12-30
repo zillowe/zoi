@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+
+/// The directory of [`offline_sets_dir`] in the cache.
+const OFFLINE_SETS: &str = "offline-sets";
 
 /// Returns the root directory for Zoi's cache.
 ///
@@ -57,6 +60,16 @@ pub fn system_archive_cache_root() -> PathBuf {
     base.join("archives")
 }
 
+/// Where offline package sets are unpacked, one directory for each process
+/// that uses one (see [`crate::work_dir`]).
+///
+/// # Errors
+///
+/// Returns an error if the cache root directory cannot be determined.
+pub fn offline_sets_dir() -> Result<PathBuf> {
+    Ok(get_cache_root()?.join(OFFLINE_SETS))
+}
+
 /// The archive caches `zoi cache` manages: the current one and, when running
 /// as root, also the system-wide one used for sysroot installs.
 fn managed_archive_caches() -> Result<Vec<PathBuf>> {
@@ -78,8 +91,46 @@ fn remove_cache_dir(dir: &std::path::Path, dry_run: bool) -> Result<bool> {
         println!("(Dry-run) Would remove cache directory: {}", dir.display());
     } else {
         println!("Removing cache directory: {}", dir.display());
-        fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)
+            .with_context(|| format!("removing {}", dir.display()))?;
     }
+    Ok(true)
+}
+
+/// Removes the cache at `root` (or reports it in a dry run) except for the
+/// offline package sets other processes install from right now.
+fn remove_cache_root(root: &std::path::Path, dry_run: bool) -> Result<bool> {
+    if dry_run || !root.exists() {
+        return remove_cache_dir(root, dry_run);
+    }
+    println!("Removing cache directory: {}", root.display());
+    for entry in fs::read_dir(root)
+        .with_context(|| format!("reading {}", root.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_name() == OFFLINE_SETS {
+            let used = crate::work_dir::clear_unused(&path)?;
+            if used > 0 {
+                println!(
+                    "Keeping {}: another Zoi is installing from it.",
+                    path.display()
+                );
+            } else {
+                // Not when a process has made one since.
+                let _ = fs::remove_dir(&path);
+            }
+            continue;
+        }
+        let removed = if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("removing {}", path.display()))?;
+    }
+    // Stays when something is kept.
+    let _ = fs::remove_dir(root);
     Ok(true)
 }
 
@@ -132,7 +183,7 @@ pub fn mirror_candidate_urls(url: &str) -> Vec<String> {
 ///
 /// Returns an error if a cache directory cannot be removed.
 pub fn clear(dry_run: bool) -> Result<()> {
-    let mut removed = remove_cache_dir(&get_cache_root()?, dry_run)?;
+    let mut removed = remove_cache_root(&get_cache_root()?, dry_run)?;
     for dir in managed_archive_caches()?.iter().skip(1) {
         removed |= remove_cache_dir(dir, dry_run)?;
     }

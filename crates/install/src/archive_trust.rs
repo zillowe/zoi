@@ -16,7 +16,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use zoi_core::{pgp, types};
 /// Key under which builds record the bundled `.pkg.lua` digest inside the
 /// pooled `manifest.json`.
@@ -203,7 +203,8 @@ impl TrustScan {
 /// Returns an error if the archive cannot be read or breaks the uniqueness
 /// rules described in the module documentation.
 pub fn scan_archive(archive_path: &Path) -> Result<ArchiveTrustEntries> {
-    let file = fs::File::open(archive_path)?;
+    let file = fs::File::open(archive_path)
+        .with_context(|| format!("opening {}", archive_path.display()))?;
     let decoder = zstd::stream::read::Decoder::new(file)?;
     let mut archive = tar::Archive::new(decoder);
     let mut scan = TrustScan::default();

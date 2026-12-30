@@ -688,9 +688,11 @@ pub fn run_compat_fn(
     recipe: &Path,
     sub: Option<&str>
 ) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
     use mlua::{Function, Lua};
 
-    let code = std::fs::read_to_string(recipe)?;
+    let code = std::fs::read_to_string(recipe)
+        .with_context(|| format!("reading {}", recipe.display()))?;
     let path = recipe.to_string_lossy();
     let lua = Lua::new();
     let platform = zoi_core::utils::get_platform()?;

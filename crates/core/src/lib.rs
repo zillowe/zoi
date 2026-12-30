@@ -92,3 +92,5 @@ pub mod upgrade;
 pub mod utils;
 /// Ordering of full package versions (`[epoch_]version-revision`).
 pub mod version;
+/// Directories that belong to one running process each.
+pub mod work_dir;

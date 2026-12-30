@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use mlua::LuaSerdeExt;
 use tar::Archive;
@@ -158,7 +158,8 @@ fn extract_app_template(
     archive_path: &Path,
     destination_dir: &Path
 ) -> Result<()> {
-    let file = fs::File::open(archive_path)?;
+    let file = fs::File::open(archive_path)
+        .with_context(|| format!("opening {}", archive_path.display()))?;
     let decoder = ZstdDecoder::new(file)?;
     let mut archive = Archive::new(decoder);
 
