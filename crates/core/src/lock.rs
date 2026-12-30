@@ -668,6 +668,8 @@ impl Drop for LockGuard {
         } else if self.file.is_some() {
             release_system();
             LOCK_COUNT.set(0);
+            // What was seen counts for what was planned under this lock.
+            SEEN.lock().unwrap_or_else(PoisonError::into_inner).take();
             // Only after the system's: who waits for this one may want both.
             self.file.take();
         }
