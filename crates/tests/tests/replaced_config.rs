@@ -1333,6 +1333,119 @@ fn a_package_that_was_split_is_updated_and_comes_back() {
     }
 }
 
+/// Files of `gcc:main` that a later build has in `gcc:dev`: one that is the
+/// same in both builds, one that changes.
+const MOVED: [&str; 2] = [
+    "${usrhome}/lib/gcc/crtbegin.o",
+    "${usrhome}/lib/gcc/libgcc.a"
+];
+
+impl Fixture {
+    /// Publishes `gcc` 1.0.0, a split package whose main part has all files.
+    fn publish_with_all_in_main(&self) {
+        let fields =
+            "sub_packages = { \"main\", \"libs\" }, main_subs = { \"main\" },";
+        let rest = "dependencies({ runtime = { sub_packages = { main = { \
+                    required = { \"zoi:@core/gcc:libs\" } } } } })";
+        let [same, changed] = MOVED;
+        let files = [
+            ("main", TOOL, "gcc 1"),
+            ("main", same, "crtbegin"),
+            ("main", changed, "libgcc 1"),
+            ("libs", LIB, "libgcc_s 1")
+        ];
+        self.publish("gcc", "1.0.0", fields, rest, &files);
+    }
+
+    /// Publishes `gcc` 2.0.0, whose main part needs the new `gcc:dev`, and
+    /// `clang`, which needs only that.
+    fn publish_with_dev(&self) {
+        let fields = "sub_packages = { \"main\", \"dev\", \"libs\" }, \
+                      main_subs = { \"main\" },";
+        let rest = "dependencies({ runtime = { sub_packages = { main = { \
+                    required = { \"zoi:@core/gcc:dev\", \
+                    \"zoi:@core/gcc:libs\" } }, dev = { required = { \
+                    \"zoi:@core/gcc:libs\" } } } } })";
+        let [same, changed] = MOVED;
+        let files = [
+            ("main", TOOL, "gcc 2"),
+            ("dev", same, "crtbegin"),
+            ("dev", changed, "libgcc 2"),
+            ("libs", LIB, "libgcc_s 2")
+        ];
+        self.publish("gcc", "2.0.0", fields, rest, &files);
+        let files = [("", "${usrhome}/bin/clang", "clang")];
+        let needs = needs(&["@core/gcc:dev"]);
+        self.publish("clang", "1.0.0", "", &needs, &files);
+    }
+}
+
+/// Asserts that all of `gcc` 2.0.0 is installed, each file with its package.
+fn assert_dev_is_apart() {
+    for package in ["gcc:dev", "gcc:libs", "gcc:main"] {
+        assert_eq!(build_of(package).version, "2.0.0", "{package}");
+    }
+    let [same, changed] = MOVED;
+    assert_eq!(read(TOOL).as_deref(), Some("gcc 2"));
+    assert_eq!(read(same).as_deref(), Some("crtbegin"));
+    assert_eq!(read(changed).as_deref(), Some("libgcc 2"));
+    assert_eq!(owners(TOOL), ["gcc:main"]);
+    for file in MOVED {
+        assert_eq!(owners(file), ["gcc:dev"], "{file}");
+    }
+}
+
+/// Files that move to a new sub-package, which the one that had them needs
+/// now, are neither lost nor in the way; also not when an undo brings them
+/// back.
+#[test]
+fn files_move_to_a_new_sub_package() {
+    let fixture = Fixture::new();
+    fixture.publish_with_all_in_main();
+    install("@core/gcc");
+    fixture.publish_with_dev();
+
+    update_all();
+
+    assert_eq!(installed(), ["gcc:dev", "gcc:libs", "gcc:main"]);
+    assert_dev_is_apart();
+    assert!(is_direct("gcc:main"));
+    assert!(!is_direct("gcc:dev"));
+
+    cmd::transaction::undo(None, false, true).expect("undone");
+    assert_eq!(installed(), ["gcc:libs", "gcc:main"]);
+    let [same, changed] = MOVED;
+    assert_eq!(read(same).as_deref(), Some("crtbegin"));
+    assert_eq!(read(changed).as_deref(), Some("libgcc 1"));
+    for file in MOVED {
+        assert_eq!(owners(file), ["gcc:main"], "{file}");
+    }
+}
+
+/// The new sub-package can also come with something else that needs it, while
+/// the earlier build of the one that has the files is still installed: that
+/// is updated along.
+#[test]
+fn a_new_sub_package_takes_files_of_an_installed_one() {
+    let fixture = Fixture::new();
+    fixture.publish_with_all_in_main();
+    install("@core/gcc");
+    fixture.publish_with_dev();
+
+    install("@core/clang");
+
+    assert_eq!(installed(), ["clang", "gcc:dev", "gcc:libs", "gcc:main"]);
+    assert_dev_is_apart();
+
+    // The compiler can go; what the other one needs stays.
+    uninstall("@core/gcc:main");
+    assert_eq!(read(TOOL), None);
+    for file in MOVED {
+        assert_eq!(owners(file), ["gcc:dev"], "{file}");
+        assert!(read(file).is_some(), "{file}");
+    }
+}
+
 /// An undo that is killed once the package is back in one piece, before its
 /// sub-packages are cleared away, does that when it runs again.
 #[test]
