@@ -13,4 +13,8 @@ trigger:
   operation: ["install", "upgrade", "remove"]
 action:
   when: PostTransaction
-  exec: "/usr/bin/ldconfig -r /"
+  # Without glibc there is no cache, and no failure.
+  exec: |
+    if [ -x /usr/bin/ldconfig ]; then
+      /usr/bin/ldconfig -r /
+    fi

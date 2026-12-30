@@ -138,6 +138,10 @@ fn fake_bwrap(ctx: &mut common::TestContextGuard, dir: &Path) -> PathBuf {
     let log = dir.join("log");
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).expect("mkdir");
+    // Hooks need a shell in the root they run in.
+    let shell = dir.join("root/usr/bin/bash");
+    fs::create_dir_all(shell.parent().expect("parent")).expect("mkdir");
+    fs::write(shell, "").expect("shell");
     let program = bin.join("bwrap");
     fs::write(
         &program,
@@ -236,7 +240,7 @@ fn a_pure_environment_runs_the_hooks_marked_for_it() {
     let runs = |what: &str| text.matches(what).count();
     assert_eq!(runs("run-a-fails"), 1, "{text}");
     assert_eq!(runs("run-compile"), 1, "{text}");
-    assert_eq!(runs("/usr/bin/ldconfig"), 1, "{text}");
+    assert_eq!(runs("/usr/bin/ldconfig -r /"), 1, "{text}");
     for other in ["run-unmarked", "run-not-triggered", "run-machine"] {
         assert_eq!(runs(other), 0, "{other}: {text}");
     }

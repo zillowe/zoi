@@ -301,6 +301,8 @@ package lint --recipe* check the field without downloading.
   Shell commands run at lifecycle points: *pre_install*,
   *post_install*, *pre_upgrade*, *post_upgrade*, *pre_remove*, and
   *post_remove*. Each value is a command list, optionally keyed by OS.
+  On Linux they have no network and a private `/tmp`, unless *network* or
+  *shared_tmp* is true (since Zoi 1.44.0).
 
 *service*(_table_)::
   Declare the package's background service, set up at install and managed

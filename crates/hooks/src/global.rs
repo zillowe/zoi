@@ -75,7 +75,14 @@ pub struct HookAction {
     /// When the hook should run relative to the transaction.
     pub when: HookWhen,
     /// The shell command to execute.
-    pub exec: String
+    pub exec: String,
+    /// Whether it gets the network. Without it, it has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
+    /// Whether it gets the `/tmp` of the system. Without it, it has one of
+    /// its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_tmp: bool
 }
 
 /// When a global hook should run.
@@ -674,15 +681,17 @@ pub fn pre_transaction_targets(
 /// upgraded, before any of their files change: each triggered hook once,
 /// with every matched path (see [`run_global_hooks`]).
 ///
+/// A hook that fails does not keep the others from running. Returns those
+/// that did, for the command to fail with once it is done.
+///
 /// # Errors
 ///
-/// Returns an error if loading hooks, getting the current platform, or
-/// executing a hook command fails.
+/// Returns an error if loading hooks or getting the current platform fails.
 pub fn run_pre_transaction_hooks(
     manifests: &[&types::InstallManifest],
     operation: &str,
     scope: types::Scope
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let (files, packages) = pre_transaction_targets(manifests);
     run_global_hooks(
         HookWhen::PreTransaction,
@@ -741,11 +750,23 @@ fn write_trusted_hashes(
     Ok(())
 }
 
+/// What is trusted of a hook: its command, and what it may use besides.
+fn trusted_text(action: &HookAction) -> String {
+    let mut text = action.exec.clone();
+    if action.network {
+        text.push_str("\nnetwork: true");
+    }
+    if action.shared_tmp {
+        text.push_str("\nshared_tmp: true");
+    }
+    text
+}
+
 /// Checks if a hook is trusted by comparing its hash against the trusted
 /// database.
 fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
     let hash = zoi_core::hash::calculate_string_hash(
-        &hook.action.exec,
+        &trusted_text(&hook.action),
         zoi_core::hash::DEFAULT_ALGORITHM
     );
 
@@ -782,6 +803,12 @@ fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
     );
     println!("Description: {}", hook.description);
     println!("Execution: {}", hook.action.exec.dimmed());
+    if hook.action.network {
+        println!("It uses the network.");
+    }
+    if hook.action.shared_tmp {
+        println!("It uses the shared /tmp.");
+    }
     println!(
         "Hooks can execute arbitrary commands with your user's permissions."
     );
@@ -822,15 +849,17 @@ fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
 ///   `PostTransaction` hooks, so a hook doing that work itself (a
 ///   distribution's initramfs hook) can leave it to Zoi.
 ///
+/// A hook that fails does not keep the others from running. Returns those
+/// that did, for the command to fail with once it is done.
+///
 /// # Errors
 ///
-/// Returns an error if loading hooks, getting the current platform, or
-/// executing a hook command fails.
+/// Returns an error if loading hooks or getting the current platform fails.
 pub fn run_global_hooks(
     when: HookWhen,
     targets: &[HookTargets],
     scope: types::Scope
-) -> Result<()> {
+) -> Result<Vec<String>> {
     run_global_hooks_once(when, targets, scope, &mut HashSet::new())
 }
 
@@ -839,21 +868,23 @@ pub fn run_global_hooks(
 /// each `PreTransaction` hook once, before the first transaction that
 /// triggers it.
 ///
+/// A hook that fails does not keep the others from running. Returns those
+/// that did, for the command to fail with once it is done.
+///
 /// # Errors
 ///
-/// Returns an error if loading hooks, getting the current platform, or
-/// executing a hook command fails.
+/// Returns an error if loading hooks or getting the current platform fails.
 pub fn run_global_hooks_once<S: std::hash::BuildHasher>(
     when: HookWhen,
     targets: &[HookTargets],
     scope: types::Scope,
     already_ran: &mut HashSet<String, S>
-) -> Result<()> {
+) -> Result<Vec<String>> {
     if targets
         .iter()
         .all(|t| t.files.is_empty() && t.packages.is_empty())
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let hooks = load_hooks_for_privilege(utils::is_effective_root())?;
     run_matching_hooks(&hooks, when, targets, scope, already_ran)
@@ -861,21 +892,24 @@ pub fn run_global_hooks_once<S: std::hash::BuildHasher>(
 
 /// Runs those of `hooks` that `targets` trigger (see [`run_global_hooks`]
 /// and [`run_global_hooks_once`]), each once; `hooks` are what
-/// [`load_all_hooks`] loaded.
+/// [`load_all_hooks`] loaded. Returns the hooks that failed; the others run
+/// all the same.
 ///
 /// # Errors
 ///
-/// Returns an error if getting the current platform, checking a hook's
-/// trust, or executing a hook command fails.
+/// Returns an error if getting the current platform or checking a hook's
+/// trust fails.
 pub fn run_matching_hooks<S: std::hash::BuildHasher>(
     hooks: &[GlobalHook],
     when: HookWhen,
     targets: &[HookTargets],
     scope: types::Scope,
     already_ran: &mut HashSet<String, S>
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let as_root = utils::is_effective_root();
     let current_platform = utils::get_platform()?;
+    let _umask = zoi_core::umask::SystemUmask::for_scope(scope);
+    let mut failed = Vec::new();
 
     for hook in hooks {
         if hook.action.when != when || already_ran.contains(&hook.name) {
@@ -901,18 +935,19 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
             continue;
         }
 
-        let status = run_hook(hook, &matched, when, scope, false)?;
-
-        if !status.success() {
-            eprintln!(
-                "{}: Global hook '{}' failed ({status}).",
-                "Warning".yellow().bold(),
-                hook.name
-            );
+        match run_hook(hook, &matched, when, scope, false) {
+            Ok(None) => {}
+            Ok(Some(status)) if status.success() => {}
+            Ok(Some(status)) => {
+                failed.push(format!("global hook '{}' ({status})", hook.name));
+            }
+            Err(e) => {
+                failed.push(format!("global hook '{}': {e:#}", hook.name));
+            }
         }
     }
 
-    Ok(())
+    Ok(failed)
 }
 
 /// Runs the `PostTransaction` hooks marked `pure: true` that `targets`
@@ -950,8 +985,9 @@ pub fn run_pure_hooks(targets: &[HookTargets]) -> Result<()> {
             types::Scope::System,
             true
         ) {
-            Ok(status) if status.success() => continue,
-            Ok(status) => status.to_string(),
+            Ok(None) => continue,
+            Ok(Some(status)) if status.success() => continue,
+            Ok(Some(status)) => status.to_string(),
             Err(e) => format!("{e:#}")
         };
         eprintln!(
@@ -965,7 +1001,8 @@ pub fn run_pure_hooks(targets: &[HookTargets]) -> Result<()> {
 }
 
 /// Runs the command of `hook`, which `matched` triggered, and waits for it.
-/// With `pure` it runs in the sysroot as a build does.
+/// With `pure` it runs in the sysroot as a build does. `None` when it cannot
+/// run there yet.
 ///
 /// # Errors
 ///
@@ -976,7 +1013,7 @@ fn run_hook(
     when: HookWhen,
     scope: types::Scope,
     pure: bool
-) -> Result<std::process::ExitStatus> {
+) -> Result<Option<std::process::ExitStatus>> {
     println!(
         "{} Running global hook: {} ({})",
         "::".blue().bold(),
@@ -1006,62 +1043,13 @@ fn run_hook(
         envs.insert("ZOI_KERNEL_PIPELINE".to_string(), "1".to_string());
     }
 
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let sysroot = zoi_core::sysroot::get_sysroot();
-        if let Some(root) = sysroot {
-            let mut envs = envs.clone();
-            // Hooks usually expect a basic PATH inside the root
-            envs.insert(
-                "PATH".to_string(),
-                "/usr/bin:/bin:/usr/sbin:/sbin".to_string()
-            );
-
-            // Run through a shell inside the root so multi-line
-            // scripts (e.g. the icon-cache hook with `if`/`for`) and
-            // quoted commands (e.g. ldconfig's absolute path) work
-            // exactly like they do on the host path below.
-            zoi_sandbox::wrap_command_in_root_with_profile(
-                &root,
-                Path::new("/bin/bash"),
-                &["-c".to_string(), hook.action.exec.clone()],
-                &envs,
-                &[], // No extra binds for standard hooks
-                // Root there, as in a system: real root is it already.
-                pure && !utils::is_effective_root(),
-                if pure {
-                    zoi_sandbox::RootProfile::Build
-                } else {
-                    zoi_sandbox::RootProfile::System
-                }
-            )?
-        } else {
-            let mut c = Command::new("bash");
-            c.arg("-c").arg(&hook.action.exec);
-            c.envs(&envs);
-            c
-        }
+    let access = crate::isolate::Access {
+        network: hook.action.network,
+        shared_tmp: hook.action.shared_tmp
     };
-
-    #[cfg(not(target_os = "linux"))]
-    let mut command = {
-        let mut c = if cfg!(target_os = "windows") {
-            let mut cmd = Command::new("pwsh");
-            cmd.arg("-Command").arg(&hook.action.exec);
-            cmd
-        } else {
-            let mut cmd = Command::new("bash");
-            cmd.arg("-c").arg(&hook.action.exec);
-            cmd
-        };
-        c.envs(&envs);
-        c
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let _ = pure;
-
-    run_with_stdin(&mut command, &matched.stdin())
+    crate::isolate::command(&hook.action.exec, envs, access, pure)?
+        .map(|mut command| run_with_stdin(&mut command, &matched.stdin()))
+        .transpose()
 }
 
 /// Runs the hook `command` with `input` on its standard input and waits for

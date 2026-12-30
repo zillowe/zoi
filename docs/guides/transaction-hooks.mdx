@@ -63,6 +63,8 @@ action:
 | `trigger.operation` | `list`   | (Optional) Restrict to specific operations: `install`, `upgrade`, `remove`.                                                                                                                                                                               |
 | `action.when`       | `enum`   | When to run: `PreTransaction` (before a removal or upgrade changes any file) or `PostTransaction` (after the transaction).                                                                                                                                |
 | `action.exec`       | `string` | The shell command to execute.                                                                                                                                                                                                                             |
+| `action.network`    | `bool`   | (Optional, since Zoi 1.44.0) Give the hook the network (default: `false`). See [Hook Environment](#hook-environment).                                                                                                                                     |
+| `action.shared_tmp` | `bool`   | (Optional, since Zoi 1.44.0) Let the hook use the `/tmp` of the system instead of a private one (default: `false`).                                                                                                                                       |
 
 `trigger.dirs` is preferred for directory-wide maintenance triggers such as icon themes. `trigger.paths` remains useful when a hook should only match specific filenames or extensions, such as `${usrroot}/usr/share/applications/*.desktop`. `trigger.packages` is the most reliable way to trigger a hook based on the presence of a specific package in the transaction.
 
@@ -111,6 +113,10 @@ action:
 
 Zoi runs a hook's `action.exec` with `bash -c` (`pwsh -Command` on Windows), inside the sysroot when it installs into one (`--root`, `zoi system distro build`). Closing the terminal or pressing Ctrl-C does not end it: it starts with `SIGHUP` and `SIGINT` ignored.
 
+Since Zoi 1.44.0, a hook on Linux has no network and a private, empty `/tmp`, unless it sets `network: true` or `shared_tmp: true` in `action`. It also needs `network: true` to change settings of the network, such as `sysctl net.*`. Where the system does not allow this separation (some containers), the hook runs without it, and `--verbose` says so. In the system scope its umask is `022`.
+
+**A hook that fails** (its exit status is not `0`) is reported, and the command that ran it fails at the end. The installed packages stay, and the other hooks still run.
+
 **Standard input** holds every path of the transaction that the hook's trigger matched: one path per line, each line ending with a newline, sorted and without duplicates. Paths are absolute, as the hook sees them from the root it runs in: a file installed as `${usrroot}/usr/share/icons/hicolor/index.theme` is passed as `/usr/share/icons/hicolor/index.theme`, also when Zoi installs into a sysroot; `${usrhome}` files are passed under the user's home directory. When the hook only matched by `trigger.packages`, standard input is empty. A hook does not have to read its input.
 
 ```sh
@@ -146,7 +152,7 @@ Zoi ships with several essential builtin hooks for Linux systems:
 
 ## Hook Trust
 
-Hooks can run arbitrary commands, so the first time a hook runs, Zoi shows its command and asks whether to trust it. The answer is remembered until the hook's command changes. Two kinds of hooks never ask:
+Hooks can run arbitrary commands, so the first time a hook runs, Zoi shows its command and asks whether to trust it. The answer is remembered until the hook's command, or its `network` or `shared_tmp`, changes. Two kinds of hooks never ask:
 
 - **Builtin hooks** shipped with Zoi.
 - **Hooks bundled with a signature-verified package:** the package was downloaded from a registry and its archive signature verified against that registry's trusted keys (recorded as `signature_verified` in its install manifest). Such a hook is as trusted as the package itself, which already runs its own install hooks. Packages installed from a local archive or built from source are not verified and still ask.

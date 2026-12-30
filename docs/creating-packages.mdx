@@ -886,6 +886,19 @@ Since Zoi 1.40.0, closing the terminal or pressing Ctrl-C does not end a running
 
 What an install or upgrade hook prints is shown if the hook fails (its last 20 lines). On a terminal, `--verbose` also shows it for hooks that succeed, with the package's name in front (since Zoi 1.42.0). So do not rely on a hook to tell users something they have to know.
 
+Since Zoi 1.44.0, a hook on Linux has no network and a private, empty `/tmp`, which is gone when the hook ends. A package should bring what it needs, so that everything it installs is signed; and nobody can put a file in the way of a hook that writes to `/tmp` as root. Set `network = true` or `shared_tmp = true` when a hook cannot work without:
+
+```lua
+hooks({
+  -- Asks a server for a name for this computer.
+  network = true,
+  -- Leaves a file in /tmp for a program that runs already.
+  shared_tmp = true,
+  post_install = { "my-cli register" }
+})
+```
+
+`network = true` is also needed to change settings of the network (`sysctl net.*`, `ip`, `nft`): without it, the hook changes those of its own empty network. Services a hook starts through `systemctl` are not affected. Hooks run with the umask `022` in the system scope. Where the system does not allow this separation (some containers), hooks run without it; `--verbose` says so. Older versions of Zoi ignore the two fields.
 ### Hook Definition
 
 Each hook can be defined as a simple list of command strings or as a platform-specific map. A map's keys are tried in order: the full platform (`linux-amd64`), then the OS alone (`linux`), then `default`.

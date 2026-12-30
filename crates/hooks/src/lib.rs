@@ -17,6 +17,8 @@ use zoi_core::utils;
 
 /// Manages system-wide "Global Transaction Hooks".
 pub mod global;
+/// What a hook may use of the system.
+mod isolate;
 
 /// The type of hook being executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +124,7 @@ fn execute_commands(
     commands: &[String],
     scope: types::Scope,
     hook_name: &str,
+    access: isolate::Access,
     reporter: Reporter<'_>
 ) -> Result<()> {
     let scope_str = format!("{scope:?}").to_lowercase();
@@ -131,7 +134,8 @@ fn execute_commands(
     for cmd_str in commands {
         let Some(label) = label else {
             println!("> {}", cmd_str.cyan());
-            let Some(mut command) = hook_command(cmd_str, &scope_str)? else {
+            let Some(mut command) = hook_command(cmd_str, &scope_str, access)?
+            else {
                 continue;
             };
             if !zoi_core::screen::status(&mut command)?.success() {
@@ -147,7 +151,8 @@ fn execute_commands(
                 label.cyan()
             ));
         }
-        let Some(mut command) = hook_command(cmd_str, &scope_str)? else {
+        let Some(mut command) = hook_command(cmd_str, &scope_str, access)?
+        else {
             continue;
         };
         let output = command.output()?;
@@ -179,54 +184,24 @@ fn execute_commands(
 /// Builds the command that runs one hook, or `None` if it cannot run (a
 /// sysroot without a shell yet). It finishes even when the terminal is
 /// closed or Ctrl+C is typed: Zoi finishes the package as well.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(clippy::unnecessary_wraps, reason = "only a sysroot can fail")
-)]
-fn hook_command(cmd_str: &str, scope_str: &str) -> Result<Option<Command>> {
-    #[cfg(target_os = "linux")]
-    if let Some(root) = zoi_core::sysroot::get_sysroot() {
-        let has_bash = root.join("bin/bash").exists()
-            || root.join("usr/bin/bash").exists();
-        if !has_bash {
-            eprintln!(
-                "{}: skipping hook in {}: the target has no /bin/bash yet.",
-                "Warning".yellow().bold(),
-                root.display()
-            );
-            return Ok(None);
-        }
-        let mut envs = std::collections::HashMap::new();
-        envs.insert("ZOI_SCOPE".to_string(), scope_str.to_string());
-        envs.insert(
-            "PATH".to_string(),
-            "/usr/bin:/bin:/usr/sbin:/sbin".to_string()
-        );
-        return zoi_sandbox::wrap_command_in_root(
-            &root,
-            std::path::Path::new("/bin/bash"),
-            &["-c".to_string(), cmd_str.to_string()],
-            &envs,
-            &[],
-            false
-        )
-        .map(|mut command| {
-            outlive_terminal(&mut command);
-            Some(command)
-        });
+///
+/// # Errors
+///
+/// Returns an error if the sandbox for a sysroot cannot be set up.
+fn hook_command(
+    cmd_str: &str,
+    scope_str: &str,
+    access: isolate::Access
+) -> Result<Option<Command>> {
+    let envs = std::collections::HashMap::from([(
+        "ZOI_SCOPE".to_string(),
+        scope_str.to_string()
+    )]);
+    let mut command = isolate::command(cmd_str, envs, access, false)?;
+    if let Some(command) = &mut command {
+        outlive_terminal(command);
     }
-
-    let mut command = if cfg!(target_os = "windows") {
-        let mut c = Command::new("pwsh");
-        c.arg("-Command").arg(cmd_str);
-        c
-    } else {
-        let mut c = Command::new("bash");
-        c.arg("-c").arg(cmd_str);
-        c
-    };
-    outlive_terminal(command.env("ZOI_SCOPE", scope_str));
-    Ok(Some(command))
+    Ok(command)
 }
 
 /// Runs the specified type of hooks for a package.
@@ -304,6 +279,7 @@ fn run_hooks_inner(
     reporter: Reporter<'_>
 ) -> Result<()> {
     let platform = utils::get_platform()?;
+    let _umask = zoi_core::umask::SystemUmask::for_scope(scope);
 
     let (hook_name, commands_to_run) = match hook_type {
         HookType::PreInstall => ("pre-install", &hooks.pre_install),
@@ -322,7 +298,11 @@ fn run_hooks_inner(
             }
         };
         if let Some(cmds) = cmds {
-            execute_commands(cmds, scope, hook_name, reporter)?;
+            let access = isolate::Access {
+                network: hooks.network,
+                shared_tmp: hooks.shared_tmp
+            };
+            execute_commands(cmds, scope, hook_name, access, reporter)?;
         }
     }
 

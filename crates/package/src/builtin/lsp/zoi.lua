@@ -239,6 +239,8 @@ SUBPKG = nil
 ---@field post_upgrade HookCommands?
 ---@field pre_remove HookCommands?
 ---@field post_remove HookCommands?
+---@field network boolean? Give them the network (they have none otherwise).
+---@field shared_tmp boolean? Give them the system's /tmp (they have one of their own otherwise).
 
 ---@class UpdateNotice
 ---@field type "update"|"change"|"vulnerability"

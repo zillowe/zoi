@@ -352,6 +352,53 @@ pub fn wrap_command_in_root_with_profile<S: std::hash::BuildHasher>(
     )
 }
 
+/// Wraps the script of a hook in a sysroot, run by its `/bin/bash`.
+///
+/// Without `network` it only has a loopback device.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Bubblewrap (`bwrap`) is not found.
+/// - The sysroot path cannot be canonicalized.
+/// - Essential directories cannot be created in the sysroot.
+pub fn wrap_hook_in_root<S: std::hash::BuildHasher>(
+    sysroot: &Path,
+    script: &str,
+    env: &std::collections::HashMap<String, String, S>,
+    fakeroot: bool,
+    profile: RootProfile,
+    network: bool
+) -> Result<Command> {
+    wrap_in_root(
+        sysroot,
+        Path::new("/bin/bash"),
+        &["-c".to_string(), script.to_string()],
+        env,
+        &[],
+        &[],
+        fakeroot,
+        profile,
+        true,
+        network
+    )
+}
+
+/// Whether Bubblewrap can start a program of the root `root` without the
+/// network, which some containers and systems do not allow.
+#[must_use]
+pub fn can_cut_network(root: &Path) -> bool {
+    bwrap_command()
+        .args(["--unshare-net", "--ro-bind"])
+        .arg(root)
+        .args(["/", "--", "/bin/sh", "-c", ":"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Wraps a package build (`--pure`) in a sysroot with
 /// [`RootProfile::Build`].
 ///

@@ -1484,7 +1484,14 @@ pub struct Hooks {
     pub pre_remove: Option<PlatformOrStringVec>,
     /// Commands to run after removal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_remove: Option<PlatformOrStringVec>
+    pub post_remove: Option<PlatformOrStringVec>,
+    /// Whether they get the network. Without it they have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
+    /// Whether they get the `/tmp` of the system. Without it they have one of
+    /// their own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_tmp: bool
 }
 
 /// Information about a package maintainer.

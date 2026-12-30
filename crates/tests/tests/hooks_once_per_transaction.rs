@@ -30,7 +30,9 @@ fn icon_hook(exec: &str, when: HookWhen, operations: &[&str]) -> GlobalHook {
         },
         action: HookAction {
             when,
-            exec: exec.to_string()
+            exec: exec.to_string(),
+            network: false,
+            shared_tmp: false
         },
         pure: false,
         is_builtin: true,
@@ -490,4 +492,57 @@ fn a_batch_runs_the_hooks_of_several_transactions_once() {
     let problems = zoi::cmd::post_transaction::run(&first, types::Scope::User);
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(runs(&runs_file), 2);
+}
+
+/// A hook that fails is named, and the others run all the same.
+#[test]
+fn a_failed_hook_is_returned_and_does_not_stop_the_others() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_, runs_file) = record_into(&mut ctx, dir.path());
+    let mut fails = icon_hook("exit 3", HookWhen::PostTransaction, &[]);
+    fails.name = "test-fails".to_string();
+    let works = icon_hook(RECORDING_HOOK, HookWhen::PostTransaction, &[]);
+    let failed = run_matching_hooks(
+        &[fails, works],
+        HookWhen::PostTransaction,
+        &[targets(
+            "install",
+            &["${usrroot}/usr/share/zoi-hook-test/index.theme"],
+            &["theme"]
+        )],
+        types::Scope::User,
+        &mut HashSet::new()
+    )
+    .expect("hooks run");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed.iter().all(|f| f.contains("'test-fails'")),
+        "{failed:?}"
+    );
+    assert_eq!(runs(&runs_file), 1);
+}
+
+/// What a hook of the system creates is for everybody, whatever root's umask.
+#[test]
+#[cfg(unix)]
+fn a_hook_of_the_system_does_not_get_a_strict_umask() {
+    use nix::sys::stat::{Mode, umask};
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (out, _) = record_into(&mut ctx, dir.path());
+    let hook =
+        icon_hook("umask > \"$HOOK_OUT\"", HookWhen::PostTransaction, &[]);
+    let before = umask(Mode::from_bits_truncate(0o077));
+    let ran = run_matching_hooks(
+        std::slice::from_ref(&hook),
+        HookWhen::PostTransaction,
+        &[targets("install", &[], &["icon-theme"])],
+        types::Scope::System,
+        &mut HashSet::new()
+    );
+    umask(before);
+    assert_eq!(ran.expect("hooks run"), Vec::<String>::new());
+    assert_eq!(written(&out).trim(), "0022");
 }

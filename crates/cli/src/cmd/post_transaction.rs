@@ -62,7 +62,10 @@ struct Deferred {
     pre_ran: HashSet<String>,
     /// The transactions whose steps were deferred, to record a failed
     /// kernel pipeline in.
-    transactions: Vec<String>
+    transactions: Vec<String>,
+    /// What went wrong before the steps: files without their owner, hooks
+    /// that failed before a transaction.
+    problems: Vec<String>
 }
 
 /// How every problem of the kernel pipeline starts (see
@@ -174,10 +177,12 @@ impl Batch {
             }
         }
         by_scope.sort_by_key(|(scope, _)| *scope);
-        let mut problems: Vec<String> = by_scope
-            .into_iter()
-            .flat_map(|(scope, targets)| run_targets(targets, scope))
-            .collect();
+        let mut problems = deferred.problems;
+        problems.extend(
+            by_scope
+                .into_iter()
+                .flat_map(|(scope, targets)| run_targets(targets, scope))
+        );
         record_boot_failure(&deferred.transactions, &problems);
         let worked = problems.is_empty();
         for id in &deferred.commits {
@@ -263,6 +268,9 @@ pub fn transaction_targets(
 /// `operation` (`upgrade` or `remove`), while their files are still there:
 /// each triggered hook once. Inside a [`Batch`], a hook that already ran
 /// for an earlier transaction of the command does not run again.
+///
+/// One that fails does not stop the transaction. It is one of the problems
+/// the transaction ends with.
 pub fn run_pre_transaction_hooks(
     manifests: &[&types::InstallManifest],
     operation: &str,
@@ -280,16 +288,27 @@ pub fn run_pre_transaction_hooks(
         Some(deferred) => &mut deferred.pre_ran,
         None => &mut fresh
     };
-    if let Err(e) = global_hooks::run_global_hooks_once(
+    let mut problems = Vec::new();
+    match global_hooks::run_global_hooks_once(
         HookWhen::PreTransaction,
         &targets,
         scope,
         ran
     ) {
-        eprintln!(
-            "{}: A pre-transaction hook failed: {e}",
-            "Warning".yellow().bold()
-        );
+        Ok(failed) => failed.into_iter().for_each(|e| add(&mut problems, e)),
+        Err(e) => {
+            add(
+                &mut problems,
+                format!("a pre-transaction hook failed: {e:#}")
+            );
+        }
+    }
+    match batch.as_mut() {
+        Some(deferred) => deferred.problems.extend(problems),
+        None => EARLIER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(problems)
     }
 }
 
@@ -303,7 +322,9 @@ pub fn run_pre_transaction_hooks(
 /// `/usr/bin` and the kernel pipeline all need it.
 pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
     progress::keep_changes();
-    let mut problems = Vec::new();
+    let mut problems = std::mem::take(
+        &mut *EARLIER.lock().unwrap_or_else(PoisonError::into_inner)
+    );
     if let Err(e) = transaction::record_in_place(transaction_id) {
         eprintln!(
             "{}: could not record that the packages are in place, so an \
@@ -333,9 +354,10 @@ pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
             .targets
             .extend(targets.into_iter().map(|t| (scope, t)));
         deferred.transactions.push(transaction_id.to_string());
+        deferred.problems.append(&mut problems);
         return problems;
     }
-    let problems = run_targets(targets, scope);
+    problems.extend(run_targets(targets, scope));
     record_boot_failure(&[transaction_id.to_string()], &problems);
     problems
 }
@@ -643,15 +665,16 @@ pub fn run_from_helper(input_json: &std::path::Path) -> anyhow::Result<()> {
 fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
     let _umask = zoi_core::umask::SystemUmask::for_scope(scope);
     let mut problems = Vec::new();
-    if let Err(e) = global_hooks::run_global_hooks(
+    match global_hooks::run_global_hooks(
         HookWhen::PostTransaction,
         targets,
         scope
     ) {
-        add(
+        Ok(failed) => failed.into_iter().for_each(|e| add(&mut problems, e)),
+        Err(e) => add(
             &mut problems,
-            format!("a post-transaction hook failed: {e}")
-        );
+            format!("a post-transaction hook failed: {e:#}")
+        )
     }
 
     let mut modified_files: Vec<String> = targets

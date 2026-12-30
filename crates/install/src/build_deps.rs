@@ -74,11 +74,16 @@ pub fn with_steps<T>(
             &targets,
             scope
         )
+        .and_then(|failed| {
+            if failed.is_empty() {
+                return Ok(());
+            }
+            Err(anyhow::anyhow!("{}", failed.join(", ")))
+        })
     };
     if let Err(e) = ran {
         eprintln!(
-            "{}: the hooks for the installed build dependencies did not run: \
-             {e:#}",
+            "{}: the hooks for the installed build dependencies failed: {e:#}",
             "Warning".yellow().bold()
         );
     }
