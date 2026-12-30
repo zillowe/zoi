@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::invocation::Invocation;
 use crate::types::{
     InstallManifest, PendingOperation, Transaction, TransactionOperation
 };
@@ -32,7 +33,10 @@ pub enum Event {
         start_time: String,
         /// The directory it began in.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        directory: Option<String>
+        directory: Option<String>,
+        /// The command that began it, and who ran that.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation: Option<Invocation>
     },
     /// The package operations in progress changed to these.
     Pending(Vec<PendingOperation>),
@@ -47,7 +51,9 @@ pub enum Event {
     /// Whether all packages are in place (see [`Transaction::in_place`]).
     InPlace(bool),
     /// Steps after the packages failed.
-    FailedSteps(Vec<String>)
+    FailedSteps(Vec<String>),
+    /// The transaction was finished, at this time.
+    End(String)
 }
 
 impl Event {
@@ -57,11 +63,13 @@ impl Event {
             Self::Begin {
                 id,
                 start_time,
-                directory
+                directory,
+                invocation
             } => {
                 transaction.id = id;
                 transaction.start_time = start_time;
                 transaction.directory = directory;
+                transaction.invocation = invocation;
             }
             Self::Pending(pending) => transaction.pending = pending,
             Self::Operation { operation, pending } => {
@@ -69,6 +77,7 @@ impl Event {
                 transaction.pending = pending;
             }
             Self::InPlace(in_place) => transaction.in_place = in_place,
+            Self::End(time) => transaction.end_time = Some(time),
             Self::FailedSteps(steps) => {
                 for step in steps {
                     if !transaction.failed_steps.contains(&step) {
@@ -102,7 +111,8 @@ pub fn append(
         line(&Event::Begin {
             id: transaction.id.clone(),
             start_time: transaction.start_time.clone(),
-            directory: transaction.directory.clone()
+            directory: transaction.directory.clone(),
+            invocation: transaction.invocation.clone()
         })
     };
     let mut data = line(event)?;
@@ -177,6 +187,8 @@ fn parse(content: &[u8]) -> Result<Transaction> {
         id: String::new(),
         start_time: String::new(),
         directory: None,
+        invocation: None,
+        end_time: None,
         operations: Vec::new(),
         pending: Vec::new(),
         in_place: false,
@@ -244,6 +256,8 @@ mod tests {
             id: "id".to_string(),
             start_time: "now".to_string(),
             directory: None,
+            invocation: None,
+            end_time: None,
             operations: Vec::new(),
             pending: Vec::new(),
             in_place: false,
@@ -285,6 +299,35 @@ mod tests {
         assert!(after.starts_with(&before));
         assert_eq!(pending(&path), ["b"]);
         assert_eq!(read(&path).expect("read").id, "id");
+    }
+
+    #[test]
+    fn the_log_says_who_did_it_and_when_it_ended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.jsonl");
+        let invocation = Invocation {
+            command: "zoi update --all".to_string(),
+            user: "anna".to_string()
+        };
+        let begun = Transaction {
+            invocation: Some(invocation.clone()),
+            ..transaction()
+        };
+        append(&path, &begun, &installing("a")).expect("append");
+        let logged = read(&path).expect("read");
+        assert_eq!(logged.invocation, Some(invocation));
+        assert_eq!(logged.end_time, None);
+        append(&path, &begun, &Event::End("later".to_string()))
+            .expect("append");
+        assert_eq!(
+            read(&path).expect("read").end_time.as_deref(),
+            Some("later")
+        );
+
+        // The first line of a Zoi before 1.44.
+        fs::write(&path, "{\"begin\":{\"id\":\"i\",\"start_time\":\"t\"}}\n")
+            .expect("write");
+        assert_eq!(read(&path).expect("read").invocation, None);
     }
 
     #[test]

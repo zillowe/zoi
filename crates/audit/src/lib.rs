@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use zoi_core::invocation::Invocation;
 use zoi_core::{config, types, utils};
 
 /// Manages Zoi's tamper-evident audit log.
@@ -52,7 +53,14 @@ pub struct AuditEntry {
     /// Installation scope.
     pub scope: types::Scope,
     /// Registry handle.
-    pub registry: String
+    pub registry: String,
+    /// The command that did it, without what may be secret. A Zoi before
+    /// 1.44 did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The ID of the transaction it was done in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<String>
 }
 
 /// A single line in the audit log, including cryptographic hashes.
@@ -92,18 +100,6 @@ pub fn get_audit_log_path() -> Result<PathBuf> {
         fs::create_dir_all(&zoi_dir)?;
     }
     Ok(zoi_dir.join("audit.json"))
-}
-
-/// Returns the current user's name.
-fn get_username() -> String {
-    #[cfg(unix)]
-    {
-        std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
-    }
-    #[cfg(windows)]
-    {
-        std::env::var("USERNAME").unwrap_or_else(|_| "unknown".to_string())
-    }
 }
 
 /// Calculates the SHA-512 hash for an audit entry and the previous hash.
@@ -187,8 +183,8 @@ fn last_hash(file: &mut fs::File) -> Result<(Option<String>, bool)> {
     }
 }
 
-/// Adds a new event to the audit log. Nothing already in the log is
-/// changed, not even a damaged line.
+/// Adds a new event, of `transaction`, to the audit log. Nothing already in the
+/// log is changed, not even a damaged line.
 ///
 /// # Errors
 ///
@@ -196,7 +192,8 @@ fn last_hash(file: &mut fs::File) -> Result<(Option<String>, bool)> {
 /// or if writing the event fails.
 pub fn log_event(
     action: AuditAction,
-    manifest: &types::InstallManifest
+    manifest: &types::InstallManifest,
+    transaction: Option<&str>
 ) -> Result<()> {
     let config = config::read_config()?;
     if !config.audit_log_enabled {
@@ -210,7 +207,7 @@ pub fn log_event(
         .open(get_audit_log_path()?)?;
     let (prev_hash, torn) = last_hash(&mut file)?;
 
-    let user = get_username();
+    let Invocation { command, user } = zoi_core::invocation::current();
     let entry = AuditEntry {
         timestamp: Timestamp::now(),
         user,
@@ -220,7 +217,9 @@ pub fn log_event(
         repo: manifest.repo.clone(),
         package_type: manifest.package_type,
         scope: manifest.scope,
-        registry: manifest.registry_handle.clone()
+        registry: manifest.registry_handle.clone(),
+        command: Some(command),
+        transaction: transaction.map(ToString::to_string)
     };
 
     let hash = calculate_entry_hash(&entry, prev_hash.as_deref())?;

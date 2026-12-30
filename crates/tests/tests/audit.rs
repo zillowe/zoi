@@ -59,7 +59,9 @@ fn test_audit_entry_serialization() {
         repo: manifest.repo.clone(),
         package_type: manifest.package_type,
         scope: manifest.scope,
-        registry: manifest.registry_handle.clone()
+        registry: manifest.registry_handle.clone(),
+        command: None,
+        transaction: None
     };
 
     let json = serde_json::to_string(&entry).expect("unwrap failed");
@@ -83,9 +85,9 @@ fn test_audit_hash_chain_verification_and_tamper_detection() {
     let manifest_a = test_manifest("audit-a", "1.0.0");
     let manifest_b = test_manifest("audit-b", "1.1.0");
 
-    audit::log_event(AuditAction::Install, &manifest_a)
+    audit::log_event(AuditAction::Install, &manifest_a, None)
         .expect("audit entry A should be logged");
-    audit::log_event(AuditAction::Upgrade, &manifest_b)
+    audit::log_event(AuditAction::Upgrade, &manifest_b, None)
         .expect("audit entry B should be logged");
 
     let report =
@@ -128,8 +130,12 @@ fn a_damaged_audit_log_is_reported_and_never_overwritten() {
     config::write_user_config(&cfg).expect("config should be written");
 
     for name in ["audit-a", "audit-b"] {
-        audit::log_event(AuditAction::Install, &test_manifest(name, "1.0.0"))
-            .expect("log");
+        audit::log_event(
+            AuditAction::Install,
+            &test_manifest(name, "1.0.0"),
+            None
+        )
+        .expect("log");
     }
     let log_path = audit::get_audit_log_path().expect("path");
     let mut content = fs::read(&log_path).expect("read");
@@ -137,8 +143,12 @@ fn a_damaged_audit_log_is_reported_and_never_overwritten() {
     fs::write(&log_path, &content).expect("tear");
 
     assert!(!audit::verify_chain().expect("verify").valid);
-    audit::log_event(AuditAction::Install, &test_manifest("audit-c", "1.0.0"))
-        .expect("log");
+    audit::log_event(
+        AuditAction::Install,
+        &test_manifest("audit-c", "1.0.0"),
+        None
+    )
+    .expect("log");
     let after = fs::read(&log_path).expect("read");
     assert!(after.starts_with(&content), "the history was overwritten");
     let names: Vec<String> = audit::get_history()
@@ -164,9 +174,9 @@ fn test_audit_export_json_and_ndjson() {
 
     let manifest_a = test_manifest("audit-export-a", "1.0.0");
     let manifest_b = test_manifest("audit-export-b", "1.1.0");
-    audit::log_event(AuditAction::Install, &manifest_a)
+    audit::log_event(AuditAction::Install, &manifest_a, None)
         .expect("audit entry A should be logged");
-    audit::log_event(AuditAction::Upgrade, &manifest_b)
+    audit::log_event(AuditAction::Upgrade, &manifest_b, None)
         .expect("audit entry B should be logged");
 
     let json_path = tmp.path().join("exports").join("audit-history.json");

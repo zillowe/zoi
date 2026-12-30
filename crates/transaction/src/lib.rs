@@ -21,6 +21,7 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use uuid::{Timestamp, Uuid};
 use zoi_audit as audit;
+use zoi_core::invocation::{self, Invocation};
 use zoi_core::transaction_log::{self, Event};
 use zoi_core::types;
 use zoi_install::journal;
@@ -33,12 +34,72 @@ pub struct TransactionMetadata {
     pub id: String,
     /// The RFC 3339 timestamp when the transaction began.
     pub start_time: String,
+    /// When it was finished (see [`types::Transaction::end_time`]).
+    pub end_time: Option<String>,
+    /// The command that started it, and who ran that (see
+    /// [`types::Transaction::invocation`]).
+    pub invocation: Option<Invocation>,
+    /// Where it stands.
+    pub state: State,
     /// The number of distinct package operations (install, uninstall, upgrade)
     /// recorded.
     pub operation_count: usize,
     /// The steps after the packages that failed (see
     /// [`types::Transaction::failed_steps`]).
     pub failed_steps: Vec<String>
+}
+
+/// Where a transaction stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// It is finished.
+    Done,
+    /// It is finished, but the boot files could not be written.
+    BootFailed,
+    /// Zoi is still working on it.
+    Running,
+    /// It was interrupted, and neither undone nor finished since.
+    Unfinished
+}
+
+impl State {
+    /// Where `transaction` stands.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction directory cannot be found.
+    pub fn of(transaction: &types::Transaction) -> Result<Self> {
+        let active =
+            get_transactions_dir()?.join(log_file_name(&transaction.id));
+        Ok(if active.exists() {
+            if zoi_core::lock::is_held() {
+                Self::Running
+            } else {
+                Self::Unfinished
+            }
+        } else if transaction.failed_steps.is_empty() {
+            Self::Done
+        } else {
+            Self::BootFailed
+        })
+    }
+
+    /// Its name in JSON documents.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Done => "ok",
+            Self::BootFailed => "boot-failed",
+            Self::Running => "running",
+            Self::Unfinished => "unfinished"
+        }
+    }
+}
+
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(&self.id().replace('-', " "))
+    }
 }
 
 /// Gets the directory where transaction logs are stored.
@@ -122,6 +183,8 @@ pub fn begin() -> Result<types::Transaction> {
         directory: std::env::current_dir()
             .ok()
             .map(|dir| dir.to_string_lossy().into_owned()),
+        invocation: Some(invocation::current()),
+        end_time: None,
         operations: Vec::new(),
         pending: Vec::new(),
         in_place: false,
@@ -291,7 +354,7 @@ pub fn record_operation(
     }
     // Before the audit log: undoing needs this one.
     record(transaction, Event::Operation { operation, pending })?;
-    audit::log_event(action, &manifest)
+    audit::log_event(action, &manifest, Some(&transaction.id))
 }
 
 /// Records that every package operation of `transaction_id` is done, once the
@@ -346,8 +409,16 @@ pub fn commit(transaction_id: &str) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    if let Ok(transaction) = transaction_log::read(&path) {
+    if let Ok(mut transaction) = transaction_log::read(&path) {
         sync_changes(&transaction);
+        // The packages are in place: a full disk does not make this fail.
+        let end = Event::End(jiff::Timestamp::now().to_string());
+        if let Err(e) = record(&mut transaction, end) {
+            eprintln!(
+                "{} the end of the transaction was not recorded: {e:#}",
+                "Warning:".yellow()
+            );
+        }
     }
 
     let history_dir = dir.join("history");
@@ -487,8 +558,11 @@ pub fn list_transactions() -> Result<Vec<TransactionMetadata>> {
             }
         };
         transactions.push(TransactionMetadata {
+            state: State::of(&transaction)?,
             id: transaction.id,
             start_time: transaction.start_time,
+            end_time: transaction.end_time,
+            invocation: transaction.invocation,
             operation_count: transaction.operations.len(),
             failed_steps: transaction.failed_steps
         });

@@ -2166,6 +2166,14 @@ pub struct Transaction {
     /// it changes, if it changes any in project scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    /// The command that started it, without what may be secret, and who ran
+    /// that. A Zoi before 1.44 did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<crate::invocation::Invocation>,
+    /// When it was finished. `None` while it is not, and for one of a Zoi
+    /// before 1.44.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
     /// The list of operations to be performed in this transaction.
     pub operations: Vec<TransactionOperation>,
     /// Package operations started but not finished: written before a

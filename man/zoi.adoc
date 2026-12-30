@@ -614,14 +614,17 @@ names).
 +
 *--verify*:: Verify history integrity. *--export*=_FILE_:: Export history
 to a file. *--ndjson*:: Export in NDJSON format (requires *--export*).
-*--json*:: Print the history as JSON.
+*--json*:: Print the history as JSON. Each entry says who made the change
+and with which command, without passwords and tokens.
 
 *transaction*, *tx* _SUBCOMMAND_::
   Inspect recorded transactions.
 +
-*list*, *ls* [*--json*]:: List known transaction logs (*boot failed* marks one
-whose kernel pipeline failed; with *--json*, its *failed_steps* are listed). *show* _ID_:: Show transaction details, with the
-steps that failed. *files* _ID_:: List files modified by a transaction. *commit*
+*list*, *ls* [*--json*]:: List known transaction logs, with the user and
+command that started each (*boot failed* marks one whose kernel pipeline
+failed, *unfinished* one that was interrupted; with *--json*, the
+*failed_steps* are listed). *show* _ID_:: Show transaction details, with its
+command, user, start and end, and the steps that failed. *files* _ID_:: List files modified by a transaction. *commit*
 _ID_:: Keep the changes of an interrupted transaction and record them in
 *zoi.lock*, so it is not undone; the hooks and boot files' steps run. *undo*,
 *rollback* [_ID_] [*--yes*] [*--dry-run*]:: Undo a transaction (default: the

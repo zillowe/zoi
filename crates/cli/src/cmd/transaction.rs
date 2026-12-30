@@ -4,12 +4,26 @@ use anyhow::Result;
 use colored::Colorize;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{ContentArrangement, Table};
+use zoi_core::invocation;
 
+use crate::pkg::transaction::State;
 use crate::pkg::{install, local, recorder, transaction, types};
 
 /// Returns the source of the installed manifest.
 fn manifest_source(manifest: &types::InstallManifest) -> String {
     local::installed_manifest_source(manifest)
+}
+
+/// The recorded time `time`, for people: in this machine's time zone.
+fn local_time(time: &str) -> String {
+    time.parse::<jiff::Timestamp>().map_or_else(
+        |_| time.to_string(),
+        |time| {
+            time.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        }
+    )
 }
 
 /// The document `zoi transaction list --json` prints for `transactions`.
@@ -22,6 +36,10 @@ fn list_json(
             serde_json::json!({
                 "id": entry.id,
                 "start_time": entry.start_time,
+                "end_time": entry.end_time,
+                "user": entry.invocation.as_ref().map(|by| &by.user),
+                "command": entry.invocation.as_ref().map(|by| &by.command),
+                "state": entry.state.id(),
                 "operations": entry.operation_count,
                 "failed_steps": entry.failed_steps,
             })
@@ -52,21 +70,27 @@ pub fn list(json: bool) -> Result<()> {
     table
         .load_style(UTF8_FULL)
         .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec!["ID", "Started", "Operations", "State"]);
+        .set_header(vec![
+            "ID",
+            "Started",
+            "User",
+            "Command",
+            "Operations",
+            "State",
+        ]);
 
     for entry in transactions {
-        // A transaction whose boot files could not be regenerated is not a
-        // successful one, even though its packages are in place.
-        let state = if entry.failed_steps.is_empty() {
-            "ok"
-        } else {
-            "boot failed"
-        };
+        let (user, command) = entry
+            .invocation
+            .map(|by| (by.user, invocation::shorten(&by.command, 60)))
+            .unwrap_or_default();
         table.add_row(vec![
             entry.id,
-            entry.start_time,
+            local_time(&entry.start_time),
+            user,
+            command,
             entry.operation_count.to_string(),
-            state.to_string(),
+            entry.state.to_string(),
         ]);
     }
 
@@ -164,7 +188,22 @@ pub fn show(transaction_id: &str) -> Result<()> {
         "::".bold().blue(),
         transaction.id.cyan()
     );
-    println!("Started: {}", transaction.start_time);
+    if let Some(by) = &transaction.invocation {
+        println!("Command: {}", by.command);
+        println!("User: {}", by.user);
+    }
+    println!("Started: {}", local_time(&transaction.start_time));
+    if let Some(end) = &transaction.end_time {
+        println!("Finished: {}", local_time(end));
+    }
+    match State::of(&transaction)? {
+        State::Unfinished => {
+            println!("{} it was interrupted.", "Unfinished:".red().bold());
+            say_how_to_resolve(&transaction);
+        }
+        State::Running => println!("Zoi is still working on it."),
+        State::Done | State::BootFailed => {}
+    }
     println!("Operations: {}", transaction.operations.len());
     if !transaction.failed_steps.is_empty() {
         println!(

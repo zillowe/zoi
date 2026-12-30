@@ -46,6 +46,8 @@ pub mod frozen;
 pub mod git;
 /// Hash calculation and verification.
 pub mod hash;
+/// Which command this is, and who started it.
+pub mod invocation;
 /// Lock file management.
 pub mod lock;
 /// How much memory the machine has free.

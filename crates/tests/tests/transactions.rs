@@ -210,6 +210,28 @@ fn test_transaction_read_and_list() {
     assert!(listed.iter().any(|entry| entry.id == first.id));
     assert!(listed.iter().any(|entry| entry.id == second.id));
     assert!(listed.iter().all(|entry| entry.operation_count == 1));
+    // `zoi doctor` calls them unfinished too.
+    let state_of = |id: &str| {
+        transaction::list_transactions()
+            .expect("list")
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| (entry.state, entry.end_time.is_some()))
+    };
+    assert_eq!(transaction::interrupted().expect("logs").len(), 2);
+    let unfinished = Some((transaction::State::Unfinished, false));
+    assert_eq!(state_of(&first.id), unfinished);
+    transaction::commit(&first.id).expect("commit");
+    assert_eq!(state_of(&first.id), Some((transaction::State::Done, true)));
+    assert_eq!(state_of(&second.id), unfinished);
+    transaction::record_failed_steps(&first.id, &["boot".to_string()])
+        .expect("record");
+    assert_eq!(
+        state_of(&first.id),
+        Some((transaction::State::BootFailed, true))
+    );
+    let by = listed.first().and_then(|entry| entry.invocation.clone());
+    assert_eq!(by, Some(zoi_core::invocation::current()));
 }
 
 #[test]

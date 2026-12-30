@@ -85,6 +85,7 @@ pub fn run(
             "Repo",
             "Type",
             "Scope",
+            "Command",
         ]);
 
     for entry in history {
@@ -114,6 +115,7 @@ pub fn run(
             Cell::new(entry.repo),
             Cell::new(format!("{:?}", entry.package_type)),
             Cell::new(format!("{:?}", entry.scope)),
+            Cell::new(entry.command.unwrap_or_default()),
         ]);
     }
 
@@ -145,7 +147,9 @@ mod tests {
             repo: "core".to_string(),
             package_type: types::PackageType::Package,
             scope: types::Scope::User,
-            registry: "zoidberg".to_string()
+            registry: "zoidberg".to_string(),
+            command: Some("zoi update --all".to_string()),
+            transaction: Some("id".to_string())
         };
         let document = history_json(&[entry]);
         let field = |name: &str| {
@@ -160,7 +164,9 @@ mod tests {
             ("version", "2.0.0"),
             ("repo", "core"),
             ("scope", "user"),
-            ("registry", "zoidberg")
+            ("registry", "zoidberg"),
+            ("command", "zoi update --all"),
+            ("transaction", "id")
         ] {
             assert_eq!(field(name).as_deref(), Some(value), "{name}");
         }
