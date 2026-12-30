@@ -116,6 +116,7 @@ class Fixture:
         self.registry = root / "registry"
         self.db = root / "db"
         self.store = root / "data/zoi/pkgs/store"
+        # Zoi keeps archives outside the root it installs into.
         self.archives = root / "cache/zoi/archives"
         self.env = {
             "PATH": os.environ.get("PATH", ""),
@@ -123,7 +124,7 @@ class Fixture:
             "XDG_DATA_HOME": "/data",
             "XDG_STATE_HOME": "/state",
             "XDG_CONFIG_HOME": "/config",
-            "XDG_CACHE_HOME": "/cache",
+            "XDG_CACHE_HOME": str(root / "cache"),
             "ZOI_DB_DIR": str(self.db),
             "LC_ALL": "C",
             "NO_COLOR": "1",
