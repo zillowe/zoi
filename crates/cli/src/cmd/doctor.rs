@@ -1,5 +1,7 @@
 //! Implementation of the `doctor` command for diagnosing system issues.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use anyhow::Result;
@@ -30,7 +32,7 @@ pub struct Fix {
     /// What it does, for people.
     pub about: &'static str,
     /// The arguments for `zoi` that do it.
-    pub command: &'static [&'static str]
+    pub command: Cow<'static, [Cow<'static, str>]>
 }
 
 /// Something the doctor found.
@@ -96,7 +98,7 @@ const SYNC: Fix = Fix {
     id: "sync",
     scope: "user",
     about: "Fetch the registries' lists again",
-    command: &["sync"]
+    command: Cow::Borrowed(&[Cow::Borrowed("sync")])
 };
 
 /// `zoi autoremove`.
@@ -104,7 +106,7 @@ const AUTOREMOVE: Fix = Fix {
     id: "autoremove",
     scope: "user",
     about: "Remove what nothing needs",
-    command: &["autoremove"]
+    command: Cow::Borrowed(&[Cow::Borrowed("autoremove")])
 };
 
 /// `zoi doctor --fix ghost-dependents`.
@@ -112,7 +114,11 @@ const PRUNE: Fix = Fix {
     id: "ghost-dependents",
     scope: "user",
     about: "Forget the packages that are gone",
-    command: &["doctor", "--fix", "ghost-dependents"]
+    command: Cow::Borrowed(&[
+        Cow::Borrowed("doctor"),
+        Cow::Borrowed("--fix"),
+        Cow::Borrowed("ghost-dependents")
+    ])
 };
 
 /// `zoi system boot regenerate`.
@@ -120,7 +126,19 @@ const BOOT: Fix = Fix {
     id: "boot-files",
     scope: "system",
     about: "Write the boot files again",
-    command: &["system", "boot", "regenerate"]
+    command: Cow::Borrowed(&[
+        Cow::Borrowed("system"),
+        Cow::Borrowed("boot"),
+        Cow::Borrowed("regenerate")
+    ])
+};
+
+/// `zoi update --all`.
+const UPDATE: Fix = Fix {
+    id: "update",
+    scope: "user",
+    about: "Update everything, so that it fits together",
+    command: Cow::Borrowed(&[Cow::Borrowed("update"), Cow::Borrowed("--all")])
 };
 
 /// One of the doctor's checks.
@@ -277,6 +295,13 @@ const CHECKS: &[Check] = &[
         }
     },
     Check {
+        doing: "Checking what the installed packages need",
+        good: "Every installed package has what it needs.",
+        heading: "Packages without something they need",
+        advice: "",
+        run: unmet_dependencies
+    },
+    Check {
         doing: "Checking for ghost dependents",
         good: "No ghost dependents found.",
         heading: "Broken dependent links (ghost-dependents)",
@@ -375,6 +400,131 @@ const BOOT_MENU: Check = Check {
         )
     }
 };
+
+/// `args` as they are typed in a shell.
+fn typed(args: &[Cow<'static, str>]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.starts_with('#') {
+                format!("'{arg}'")
+            } else {
+                arg.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The dependencies and libraries that installed packages need and that are
+/// not there, or only in a version they do not accept.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn unmet_dependencies() -> Result<Vec<Finding>> {
+    use pkg::install::unmet::{Problem, unmet};
+
+    let installed = pkg::local::get_installed_packages()?;
+    let elsewhere: BTreeSet<String> = pkg::recorder::get_recorded_packages()?
+        .into_iter()
+        .flat_map(|package| package.host_provided)
+        .filter_map(|dep| pkg::resolve::parse_source_string(&dep.name).ok())
+        .map(|request| request.name.to_ascii_lowercase())
+        .collect();
+    let mut unmet = unmet(&installed, &elsewhere);
+    // A package that was renamed is there under its new name.
+    unmet.retain(|one| {
+        one.problem != Problem::Missing
+            || !pkg::resolve::resolve_package_and_version(
+                &one.needs, None, true, false
+            )
+            .is_ok_and(|(new, ..)| {
+                installed.iter().any(|manifest| {
+                    manifest.name.eq_ignore_ascii_case(&new.name)
+                })
+            })
+    });
+
+    let default = pkg::config::read_config()
+        .ok()
+        .and_then(|config| config.default_registry)
+        .map(|registry| registry.handle);
+    // One command brings what all packages of a scope lack.
+    let lacking = |scope| {
+        let packages: BTreeSet<String> = unmet
+            .iter()
+            .filter(|one| {
+                one.scope == scope
+                    && !matches!(one.problem, Problem::Version(_))
+            })
+            .map(|one| {
+                if default.as_ref() == Some(&one.registry) {
+                    one.package.clone()
+                } else {
+                    format!("#{}{}", one.registry, one.package)
+                }
+            })
+            .collect();
+        let name = scope.to_string();
+        let options = ["install", "--deps-only", "--scope", name.as_str()];
+        Fix {
+            id: if scope == pkg::types::Scope::System {
+                "install-missing-system"
+            } else {
+                "install-missing"
+            },
+            scope: if scope == pkg::types::Scope::System {
+                "system"
+            } else {
+                "user"
+            },
+            about: "Install what is missing",
+            command: options
+                .into_iter()
+                .map(ToString::to_string)
+                .chain(packages)
+                .map(Cow::Owned)
+                .collect()
+        }
+    };
+    Ok(unmet
+        .iter()
+        .map(|one| {
+            let (package, needs) = (&one.package, &one.needs);
+            let (title, fix) = match &one.problem {
+                Problem::Missing => (
+                    format!("{package} needs {needs}, which is not installed."),
+                    lacking(one.scope)
+                ),
+                Problem::Version(version) => (
+                    format!(
+                        "{package} needs {needs}, but {version} is installed."
+                    ),
+                    UPDATE
+                ),
+                Problem::Library(files) => {
+                    let by = if files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (used by {})", files.join(", "))
+                    };
+                    let title = format!(
+                        "{package} needs {needs}{by}, which nothing installed \
+                         provides."
+                    );
+                    (title, lacking(one.scope))
+                }
+            };
+            let command = typed(&fix.command);
+            let line = format!("{title}\n      zoi {command}");
+            Finding::warning("unmet-dependency", title)
+                .level(Level::Error)
+                .detail(format!("This should mend it: zoi {command}"))
+                .fix(fix)
+                .line(line)
+        })
+        .collect())
+}
 
 /// The tools that are not installed.
 fn missing_tools() -> Vec<Finding> {

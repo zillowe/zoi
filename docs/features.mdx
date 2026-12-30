@@ -1481,6 +1481,8 @@ This recovery downloads nothing and builds nothing. If a package can only come b
 
 Checks for common issues and provides actionable suggestions.
 
+Since Zoi 1.44.0 it also checks that every installed package has what it needs: its dependencies in a version it accepts, and the libraries its programs were linked against. An update that was cut off, or files that were removed by hand, can leave a package without them. For each one it prints the command that should mend it: `zoi install --deps-only <packages>` installs what is missing, and `zoi update --all` brings versions that fit together.
+
 **Options:**
 
 - `--rebuild-db`: Instead of running the checks, write the database of installed packages and their files anew from the package store (since Zoi 1.40.0). Use it when Zoi reports a damaged database, or wrong owners of files. A damaged database is kept as `local.db.old`. Each user has a database of their own; root's, which Zoi asks when it installs system packages, is rebuilt with `sudo zoi doctor --rebuild-db`. Packages of other projects stay recorded as they are, unless the database was damaged. If the manifest of an installed package cannot be read, nothing is changed: reinstall that package first.

@@ -142,7 +142,7 @@ fn versioned_request(term: &str) -> Option<(PackageRequest, String)> {
 
 /// How far a scope reaches: a package only finds those in its own scope and
 /// in ones that reach further.
-fn reach(scope: Scope) -> u8 {
+pub(crate) fn reach(scope: Scope) -> u8 {
     match scope {
         Scope::Project => 0,
         Scope::User => 1,

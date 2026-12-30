@@ -64,6 +64,8 @@ pub mod space;
 pub mod split;
 /// Files an upgrade no longer installs.
 pub mod stale_files;
+/// What installed packages need and do not have.
+pub mod unmet;
 /// Utility functions.
 pub mod util;
 /// Module for integrity verification of packages and archives.
