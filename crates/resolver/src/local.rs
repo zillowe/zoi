@@ -618,6 +618,9 @@ pub fn get_installed_packages_with_type() -> Result<Vec<InstalledPackage>> {
 ///
 /// Returns an error if the store cannot be read.
 fn package_dirs_named(scope: Scope, name: &str) -> Result<Vec<PathBuf>> {
+    if utils::has_no_place(scope) {
+        return Ok(Vec::new());
+    }
     let store_root = get_store_base_dir(scope)?;
     if !store_root.exists() {
         return Ok(Vec::new());
@@ -754,6 +757,9 @@ pub fn get_installed_manifests_in_scope(
 ///
 /// Returns an error if the store cannot be read.
 pub fn installed_in_scope(scope: Scope) -> Result<Vec<Arc<InstallManifest>>> {
+    if utils::has_no_place(scope) {
+        return Ok(Vec::new());
+    }
     let store_root = get_store_base_dir(scope)?;
     if !store_root.exists() {
         return Ok(Vec::new());

@@ -488,7 +488,7 @@ impl Bounds {
                 roots.extend(utils::get_target_user_home());
             }
             Scope::Project => {
-                let dir = std::env::current_dir()?;
+                let dir = zoi_core::utils::current_dir()?;
                 roots.push(dir.clone());
                 roots.extend(utils::get_target_user_home());
                 project = Some(dir);
@@ -1078,7 +1078,7 @@ impl Place {
                 prefix: String::new()
             });
         }
-        let project = std::env::current_dir()?.canonicalize()?;
+        let project = zoi_core::utils::current_dir()?.canonicalize()?;
         let hash =
             project_trust::content_hash(project.as_os_str().as_encoded_bytes());
         // 128 bits of it: the whole hash made the path longer than the 260

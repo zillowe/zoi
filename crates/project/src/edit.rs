@@ -241,6 +241,7 @@ fn write_checked(path: &Path, before: &str, content: &str) -> Result<()> {
 pub fn add_packages_to_config(packages: &[String]) -> Result<()> {
     let config_path = Path::new("zoi.lua");
     if !config_path.exists() {
+        zoi_core::utils::current_dir()?;
         return Err(anyhow!(
             "No 'zoi.lua' file found in the current directory."
         ));

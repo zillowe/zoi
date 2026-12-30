@@ -100,6 +100,9 @@ pub fn candidates(
     request: &crate::pkg::resolve::PackageRequest,
     only: Option<types::Scope>
 ) -> Result<Vec<types::InstallManifest>> {
+    if only == Some(types::Scope::Project) {
+        zoi_core::utils::current_dir()?;
+    }
     let mut found = Vec::new();
     for scope in scopes(only) {
         found.extend(local::find_installed_manifests_matching(request, scope)?);

@@ -15,7 +15,7 @@ use crate::config::ProjectConfig;
 ///
 /// Returns an error if the current working directory cannot be determined.
 fn get_lockfile_path() -> Result<PathBuf> {
-    zoi_core::recorder::project_lockfile_path(&std::env::current_dir()?)
+    zoi_core::recorder::project_lockfile_path(&zoi_core::utils::current_dir()?)
 }
 
 /// Computes the prefixed SHA-512 hash of byte content.

@@ -101,7 +101,9 @@ fn leftovers() -> Result<Vec<(PathBuf, crate::pkg::types::Scope)>> {
     }
     let mut found = Vec::new();
     for scope in [Scope::User, Scope::System, Scope::Project] {
-        if utils::system_scope_needs_escalation(scope) {
+        if utils::system_scope_needs_escalation(scope)
+            || zoi_core::utils::has_no_place(scope)
+        {
             continue;
         }
         if install::journal::is_waiting(scope) {

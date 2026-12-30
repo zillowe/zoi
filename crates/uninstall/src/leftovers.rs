@@ -31,7 +31,7 @@ pub fn find(scope: Scope) -> anyhow::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let store = local::get_store_base_dir(scope)?;
     if scope == Scope::Project
-        && utils::has_link_below(&std::env::current_dir()?, &store)
+        && utils::has_link_below(&zoi_core::utils::current_dir()?, &store)
     {
         return Ok(found);
     }

@@ -33,7 +33,7 @@ fn get_bin_root(scope: types::Scope) -> Result<PathBuf> {
         types::Scope::User => zoi_core::utils::get_user_bin_dir(),
         types::Scope::System => Ok(zoi_core::utils::get_system_bin_dir()),
         types::Scope::Project => {
-            let current_dir = std::env::current_dir()?;
+            let current_dir = zoi_core::utils::current_dir()?;
             Ok(current_dir.join(".zoi").join("pkgs").join("bin"))
         }
     }
@@ -1097,7 +1097,7 @@ fn finalize_installation(
                 home_dir.join("Applications")
             }
             types::Scope::Project => {
-                std::env::current_dir()?.join("Applications")
+                zoi_core::utils::current_dir()?.join("Applications")
             }
         };
 
@@ -2964,7 +2964,7 @@ pub(crate) fn expand_pooled_path(
             .ok_or_else(|| anyhow!("Home dir not found"))?;
         safe_join(home_dir, rel)
     } else if let Some(rel) = path.strip_prefix("${createpkgdir}/") {
-        safe_join(std::env::current_dir()?, rel)
+        safe_join(zoi_core::utils::current_dir()?, rel)
     } else {
         Err(anyhow!("Invalid pooled path placeholder: {path}"))
     }

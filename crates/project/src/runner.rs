@@ -95,7 +95,7 @@ pub fn run(
     }
 
     let stages = group_tasks_into_stages(&resolved_tasks, config)?;
-    let root = std::env::current_dir()?;
+    let root = zoi_core::utils::current_dir()?;
 
     for stage in stages {
         stage.into_par_iter().try_for_each(|task_alias| {
@@ -330,7 +330,7 @@ pub fn append_args(command: &str, args: &[String]) -> String {
 
 /// Returns the path to the task cache file.
 fn get_task_cache_path() -> Result<PathBuf> {
-    let current_dir = std::env::current_dir()?;
+    let current_dir = zoi_core::utils::current_dir()?;
     let cache_dir = current_dir.join(".zoi").join("cache");
     fs::create_dir_all(&cache_dir)?;
     Ok(cache_dir.join("tasks.json"))

@@ -442,8 +442,9 @@ pub fn get_db_root() -> Result<PathBuf> {
         return Ok(path);
     }
 
-    if let Some(local_db) =
-        zoi_core::project_trust::usable_project_db(&std::env::current_dir()?)?
+    if let Some(dir) = zoi_core::utils::current_dir_if_any()?
+        && let Some(local_db) =
+            zoi_core::project_trust::usable_project_db(&dir)?
     {
         return Ok(local_db);
     }
@@ -2490,6 +2491,9 @@ fn resolve_source_recursive(
     {
         let path = PathBuf::from(source);
         if !path.exists() {
+            if path.is_relative() {
+                zoi_core::utils::current_dir()?;
+            }
             return Err(anyhow!("Local file not found at '{source}'"));
         }
         println!("Using local sharable manifest file: {}", path.display());
@@ -2707,6 +2711,9 @@ fn resolve_source_recursive(
     } else if let Some(path_part) = path_part {
         let path = zoi_core::utils::expand_tilde(path_part);
         if !path.exists() {
+            if path.is_relative() {
+                zoi_core::utils::current_dir()?;
+            }
             return Err(anyhow!(
                 "Local file not found at '{}'",
                 path.display()

@@ -434,11 +434,13 @@ pub fn check() -> Result<Vec<Problem>> {
         .unwrap_or_default();
     let mut problems = Vec::new();
     for (layer, path) in [
-        (Layer::System, path(true)?),
-        (Layer::User, path(false)?),
+        (Layer::System, Some(path(true)?)),
+        (Layer::User, Some(path(false)?)),
         (Layer::Project, crate::config::get_project_config_path()?)
     ] {
-        check_file(layer, &path, &policy, &mut problems);
+        if let Some(path) = path {
+            check_file(layer, &path, &policy, &mut problems);
+        }
     }
     Ok(problems)
 }

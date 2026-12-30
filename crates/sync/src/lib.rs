@@ -3331,7 +3331,7 @@ pub fn run_local(
 ) -> Result<()> {
     progress::phase(Phase::Sync);
     let _caches = RunCacheReset::new();
-    let project = std::env::current_dir()?;
+    let project = zoi_core::utils::current_dir()?;
     let local_db_root = project_trust::project_db_path(&project);
     // A link in a checkout could lead anywhere, and files are deleted there.
     if let Some(link) = local_db_root

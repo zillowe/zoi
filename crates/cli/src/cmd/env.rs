@@ -11,9 +11,9 @@ use zoi_project::{config, environment, trust};
 ///
 /// Returns an error if there is no `zoi.lua` in this directory or above.
 fn current_project() -> Result<std::path::PathBuf> {
-    config::find_project_root(&std::env::current_dir()?).ok_or_else(|| {
-        anyhow!("No 'zoi.lua' found in this directory or above.")
-    })
+    config::find_project_root(&zoi_core::utils::current_dir()?).ok_or_else(
+        || anyhow!("No 'zoi.lua' found in this directory or above.")
+    )
 }
 
 /// Lets the shell hook activate the current project, and the project add its

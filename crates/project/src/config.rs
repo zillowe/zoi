@@ -298,6 +298,7 @@ pub fn load_with_env<S: ::std::hash::BuildHasher>(
 ) -> Result<ProjectConfig> {
     let lua_path = Path::new("zoi.lua");
     if !lua_path.exists() {
+        zoi_core::utils::current_dir()?;
         return Err(anyhow!(
             "No 'zoi.lua' file found in the current directory."
         ));

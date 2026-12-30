@@ -841,7 +841,7 @@ pub fn get_completions_dir(
     match scope {
         crate::types::Scope::User => get_user_completions_dir(shell),
         crate::types::Scope::System => Ok(get_system_completions_dir(shell)),
-        crate::types::Scope::Project => Ok(std::env::current_dir()?
+        crate::types::Scope::Project => Ok(current_dir()?
             .join(".zoi")
             .join("pkgs")
             .join("shell")
@@ -1112,10 +1112,47 @@ pub fn get_store_base_dir(scope: crate::types::Scope) -> Result<PathBuf> {
             Ok(get_system_data_dir().join("pkgs").join("store"))
         }
         crate::types::Scope::Project => {
-            let current_dir = std::env::current_dir()?;
+            let current_dir = current_dir()?;
             Ok(current_dir.join(".zoi").join("pkgs").join("store"))
         }
     }
+}
+
+/// The directory Zoi was started in; `None` when it was deleted since, for
+/// what only looks whether there is a project in it.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be determined for another reason.
+pub fn current_dir_if_any() -> Result<Option<PathBuf>> {
+    match std::env::current_dir() {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!("The current directory is not known: {e}"))
+    }
+}
+
+/// The directory Zoi was started in, for what cannot do without it.
+///
+/// # Errors
+///
+/// Returns an error that says so if it was deleted, or if it cannot be
+/// determined for another reason.
+pub fn current_dir() -> Result<PathBuf> {
+    current_dir_if_any()?.ok_or_else(|| {
+        anyhow!(
+            "The current directory no longer exists. Go to another one with \
+             'cd', and try again."
+        )
+    })
+}
+
+/// Whether nothing can be in `scope`: that of the project in a directory
+/// that was deleted. What goes over all scopes leaves it out.
+#[must_use]
+pub fn has_no_place(scope: crate::types::Scope) -> bool {
+    scope == crate::types::Scope::Project
+        && matches!(current_dir_if_any(), Ok(None))
 }
 
 /// Returns the root directory of the package database for a given scope.
@@ -1133,7 +1170,7 @@ pub fn get_db_base_dir(scope: crate::types::Scope) -> Result<PathBuf> {
             Ok(get_system_data_dir().join("pkgs").join("db"))
         }
         crate::types::Scope::Project => {
-            let current_dir = std::env::current_dir()?;
+            let current_dir = current_dir()?;
             Ok(current_dir.join(".zoi").join("pkgs").join("db"))
         }
     }
@@ -1154,7 +1191,7 @@ pub fn get_git_base_dir(scope: crate::types::Scope) -> Result<PathBuf> {
             Ok(get_system_data_dir().join("pkgs").join("git"))
         }
         crate::types::Scope::Project => {
-            let current_dir = std::env::current_dir()?;
+            let current_dir = current_dir()?;
             Ok(current_dir.join(".zoi").join("pkgs").join("git"))
         }
     }

@@ -600,7 +600,7 @@ pub fn add(
         None
     };
     let project_file_path = if has_project_change {
-        Some(std::env::current_dir()?.join("zoi.lua"))
+        Some(zoi_core::utils::current_dir()?.join("zoi.lua"))
     } else {
         None
     };

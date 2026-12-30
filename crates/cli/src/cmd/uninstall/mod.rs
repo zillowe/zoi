@@ -64,6 +64,9 @@ pub fn run(
         scope_override = Some(zoi_project::config::resolve_fallback_scope());
     }
 
+    if scope_override == Some(types::Scope::Project) {
+        zoi_core::utils::current_dir()?;
+    }
     if save && scope_override != Some(types::Scope::Project) {
         return Err(anyhow!(
             "The --save flag can only be used with project-scoped uninstalls."

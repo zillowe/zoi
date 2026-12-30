@@ -204,6 +204,9 @@ pub fn resolve_to_installed_bin(
     }
 
     for scope in [Scope::Project, Scope::User, Scope::System] {
+        if zoi_core::utils::has_no_place(scope) {
+            continue;
+        }
         let store_root = local::get_store_base_dir(scope)?;
         if !store_root.exists() {
             continue;
@@ -243,7 +246,10 @@ pub fn resolve_to_installed_bin(
 /// after the first on a line, so those binaries fell through to `latest`
 /// instead of the pinned version.
 fn find_tool_versions_version(bin_name: &str) -> Result<Option<String>> {
-    find_tool_versions_version_from(bin_name, &env::current_dir()?)
+    match zoi_core::utils::current_dir_if_any()? {
+        Some(dir) => find_tool_versions_version_from(bin_name, &dir),
+        None => Ok(None)
+    }
 }
 
 /// Searches `start` and its parent directories for a `.tool-versions` entry for
@@ -367,6 +373,9 @@ fn search_store_for_version(
     bin_name: &str
 ) -> Result<Option<PathBuf>> {
     for scope in [Scope::Project, Scope::User, Scope::System] {
+        if zoi_core::utils::has_no_place(scope) {
+            continue;
+        }
         let store_root = local::get_store_base_dir(scope)?;
         if !store_root.exists() {
             continue;

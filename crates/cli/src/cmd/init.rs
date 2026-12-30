@@ -67,6 +67,7 @@ fn template(project_name: &str) -> String {
 /// be determined or is declined at the prompt, or if the file cannot be
 /// written.
 pub fn run(yes: bool, force: bool) -> Result<()> {
+    zoi_core::utils::current_dir()?;
     let config_path = Path::new("zoi.lua");
 
     if config_path.exists() && !force {

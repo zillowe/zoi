@@ -1171,6 +1171,9 @@ fn recover_installs(transaction: &types::Transaction) -> Result<()> {
         types::Scope::System,
         types::Scope::Project
     ] {
+        if zoi_core::utils::has_no_place(scope) {
+            continue;
+        }
         let store = local::get_store_base_dir(scope)?;
         let is_about = transaction
             .pending

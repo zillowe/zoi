@@ -193,7 +193,7 @@ pub fn project_lockfile_path(dir: &Path) -> Result<PathBuf> {
 pub(crate) fn get_lockfile_path(scope: types::Scope) -> Result<PathBuf> {
     let path = match scope {
         types::Scope::Project => {
-            project_lockfile_path(&std::env::current_dir()?)?
+            project_lockfile_path(&crate::utils::current_dir()?)?
         }
         types::Scope::System => crate::utils::get_system_data_dir()
             .join("pkgs")

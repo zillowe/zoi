@@ -45,6 +45,10 @@ const REPOSITORY_VARIABLES: [&str; 20] = [
 pub fn command() -> Command {
     let mut git = Command::new("git");
     leave_repository(&mut git);
+    // Git does not start in a directory that was deleted.
+    if crate::utils::current_dir_if_any().is_ok_and(|dir| dir.is_none()) {
+        git.current_dir(std::env::temp_dir());
+    }
     git
 }
 

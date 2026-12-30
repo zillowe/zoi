@@ -131,7 +131,7 @@ pub fn write_detected_package_managers(
 /// call while parsing every recipe.
 fn configured_value(key: &str) -> Option<Value> {
     let paths = [
-        get_project_config_path().ok(),
+        get_project_config_path().ok().flatten(),
         get_user_config_path().ok(),
         Some(get_system_config_path())
     ];
@@ -213,16 +213,18 @@ fn host_job_settings() -> (Option<usize>, Option<usize>) {
     )
 }
 
-/// Returns the path to the project-local configuration file.
+/// Returns the path to the project-local configuration file; `None` when the
+/// current directory was deleted.
 ///
 /// # Errors
 ///
 /// Returns an error if the current directory cannot be determined.
-pub fn get_project_config_path() -> Result<PathBuf> {
-    let current_dir = std::env::current_dir()?;
-    Ok(apply_sysroot(current_dir.join(".zoi"))
-        .join("pkgs")
-        .join("config.yaml"))
+pub fn get_project_config_path() -> Result<Option<PathBuf>> {
+    Ok(crate::utils::current_dir_if_any()?.map(|dir| {
+        apply_sysroot(dir.join(".zoi"))
+            .join("pkgs")
+            .join("config.yaml")
+    }))
 }
 
 /// Returns the path to the directory where git repositories are cloned.
@@ -511,7 +513,7 @@ fn config_input_paths() -> Result<Vec<PathBuf>> {
     Ok(vec![
         get_system_config_path(),
         get_user_config_path()?,
-        get_project_config_path()?,
+        get_project_config_path()?.unwrap_or_default(),
         get_remote_policy_cache_path(),
         get_detected_package_managers_path()?,
         get_db_root()?,
@@ -616,8 +618,10 @@ fn read_config_uncached() -> Result<Config> {
     let system_val = read_config_value(&system_path)?;
     let user_path = get_user_config_path()?;
     let user_val = read_config_value(&user_path)?;
-    let (project_val, project_cfg) =
-        read_project_config(&get_project_config_path()?);
+    let (project_val, project_cfg) = match get_project_config_path()? {
+        Some(path) => read_project_config(&path),
+        None => (Value::Mapping(Mapping::new()), Config::default())
+    };
 
     let mut system_cfg = parse_config(&system_path, &system_val)?;
     let user_cfg = parse_config(&user_path, &user_val)?;
@@ -1222,7 +1226,9 @@ pub fn fixed_repos() -> Vec<String> {
     let system =
         read_config_from_path(&get_system_config_path()).unwrap_or_default();
     let project = get_project_config_path()
-        .and_then(|path| read_config_from_path(&path))
+        .ok()
+        .flatten()
+        .and_then(|path| read_config_from_path(&path).ok())
         .unwrap_or_default();
     system.repos.into_iter().chain(project.repos).collect()
 }

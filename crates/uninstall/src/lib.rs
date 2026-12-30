@@ -37,7 +37,7 @@ fn get_bin_root(scope: types::Scope) -> anyhow::Result<PathBuf> {
         types::Scope::User => core_utils::get_user_bin_dir(),
         types::Scope::System => Ok(core_utils::get_system_bin_dir()),
         types::Scope::Project => {
-            let current_dir = std::env::current_dir()?;
+            let current_dir = zoi_core::utils::current_dir()?;
             Ok(current_dir.join(".zoi").join("pkgs").join("bin"))
         }
     }

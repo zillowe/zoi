@@ -67,7 +67,7 @@ pub fn setup(
 
     // The project's own packages count as installed.
     let mut check_env = HashMap::new();
-    add_project_path(&std::env::current_dir()?, config, &mut check_env);
+    add_project_path(&zoi_core::utils::current_dir()?, config, &mut check_env);
     check_packages(config, &check_env)?;
 
     let platform = utils::get_platform()?;
@@ -94,7 +94,7 @@ pub fn setup(
             .cloned()
             .unwrap_or_default()
     };
-    add_project_path(&std::env::current_dir()?, config, &mut env_vars);
+    add_project_path(&zoi_core::utils::current_dir()?, config, &mut env_vars);
 
     for cmd_str in &run_cmds {
         executor::run_shell_command(cmd_str, &env_vars)?;
@@ -522,7 +522,9 @@ pub fn export_shell(env_alias: Option<&str>, shell: Shell) -> Result<String> {
         let config = config::load_from(root)?;
         hook_target(root, &config, env_alias).map(Some)
     };
-    let target = match config::find_project_root(&std::env::current_dir()?) {
+    let root = zoi_core::utils::current_dir_if_any()?
+        .and_then(|dir| config::find_project_root(&dir));
+    let target = match root {
         Some(root) => match approved_target(&root) {
             Ok(None) => {
                 unapproved = Some(root);
