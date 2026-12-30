@@ -1473,6 +1473,7 @@ fn install_upgrade_graph(
         pipeline::Gate::Overlap
     };
     let upgrades = Mutex::new(Vec::new());
+    let _journals = install::journal::keep_files();
     // The packages that were split since whose replacement has begun.
     let begun: Mutex<Vec<types::InstallManifest>> = Mutex::new(Vec::new());
     pipeline::run(
@@ -1519,7 +1520,7 @@ fn install_upgrade_graph(
             } else {
                 "install"
             };
-            transaction::record_pending(&mut *lock()?, node.pending(intent)?)?;
+            transaction::record_pending_of(transaction, node.pending(intent)?)?;
             let mut installed = install::installer::install_prepared_node(
                 node,
                 &prepared,

@@ -1,14 +1,21 @@
 //! The log file of a package transaction.
 //!
-//! One JSON line per [`Event`], added at the end and synced: recording an
-//! operation costs the same however many came before it. Reading the log
-//! plays the events back into a [`Transaction`]. A last line cut short by a
-//! crash is ignored when reading and removed by the next write; what it was
-//! about to record had not been confirmed to anyone.
+//! One JSON line per [`Event`], added at the end: recording an operation costs
+//! the same however many came before it. Reading the log plays the events back
+//! into a [`Transaction`]. What a crash left of the end (a line cut short, or
+//! zeros where the data did not reach the disk) is ignored when reading and
+//! removed by the next write; what it was about to record had not been
+//! confirmed to anyone.
+//!
+//! [`append`] waits until the event is on the disk. [`write`] and [`wait`] are
+//! its two halves: several threads that write at once can wait together, for
+//! one write to the disk. An event that only repeats what the disk tells too
+//! need not be waited for: the next one that is brings it along.
 
 use std::fs;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -40,7 +47,19 @@ pub enum Event {
     },
     /// The package operations in progress changed to these.
     Pending(Vec<PendingOperation>),
-    /// A package operation finished.
+    /// These package operations begin, besides those in progress.
+    Begun(Vec<PendingOperation>),
+    /// A package operation in progress finished.
+    Finished {
+        /// What was done.
+        operation: TransactionOperation,
+        /// Its [`PendingOperation::store_dir`].
+        store_dir: String,
+        /// Its [`PendingOperation::sub_package`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_package: Option<String>
+    },
+    /// A package operation finished that was not noted before.
     Operation {
         /// What was done.
         operation: TransactionOperation,
@@ -72,6 +91,24 @@ impl Event {
                 transaction.invocation = invocation;
             }
             Self::Pending(pending) => transaction.pending = pending,
+            Self::Begun(begun) => {
+                for operation in begun {
+                    if !transaction.pending.contains(&operation) {
+                        transaction.pending.push(operation);
+                    }
+                }
+            }
+            Self::Finished {
+                operation,
+                store_dir,
+                sub_package
+            } => {
+                transaction.operations.push(operation);
+                transaction.pending.retain(|pending| {
+                    pending.store_dir != store_dir
+                        || pending.sub_package != sub_package
+                });
+            }
             Self::Operation { operation, pending } => {
                 transaction.operations.push(operation);
                 transaction.pending = pending;
@@ -96,13 +133,71 @@ fn line(event: &Event) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-/// Adds `event` to the log of `transaction` at `path` and syncs it. The
-/// first event creates the file.
+/// The log this process writes to: its path, and how much of it is known to be
+/// on the disk.
+static WRITTEN: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
+/// Adds `event` to the log of `transaction` at `path` and waits until it is on
+/// the disk. The first event creates the file.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be written.
+pub fn append(
+    path: &Path,
+    transaction: &Transaction,
+    event: &Event
+) -> Result<()> {
+    write(path, transaction, event)?;
+    wait(path)
+}
+
+/// Waits until everything that was written to the log at `path` so far is on
+/// the disk. Threads that wait at the same time do so for one write.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be written to the disk.
+pub fn wait(path: &Path) -> Result<()> {
+    let sync = || -> std::io::Result<()> {
+        // For writing: Windows syncs no other file.
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        let needed = file.metadata()?.len();
+        let mut written =
+            WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if written
+            .as_ref()
+            .is_some_and(|(log, length)| log == path && *length >= needed)
+        {
+            return Ok(());
+        }
+        // With what others added while this one waited for the lock.
+        let length = file.metadata()?.len();
+        file.sync_data()?;
+        *written = Some((path.to_path_buf(), length));
+        Ok(())
+    };
+    sync().with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Whether this process has written to the log at `path`. If not, it may be
+/// one that a crash damaged.
+fn is_known(path: &Path) -> bool {
+    WRITTEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(log, _)| log == path)
+}
+
+/// Adds `event` to the log of `transaction` at `path`, without waiting for the
+/// disk ([`wait`]) unless it is the first event, which creates the file. Not
+/// for several threads at once.
 ///
 /// # Errors
 ///
 /// Returns an error if the log cannot be written; it is left as it was.
-pub fn append(
+pub fn write(
     path: &Path,
     transaction: &Transaction,
     event: &Event
@@ -123,6 +218,8 @@ pub fn append(
             let mut content = begin()?;
             content.append(&mut data);
             crate::atomic::replace(path, &content, 0o644)?;
+            *WRITTEN.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((path.to_path_buf(), content.len() as u64));
             if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
                 reserve(&file, content.len() as u64);
             }
@@ -133,20 +230,32 @@ pub fn append(
                 .with_context(|| format!("Failed to open {}", path.display()));
         }
     };
-    let end = complete_length(&mut file)?;
+    let length = file.metadata()?.len();
+    let end = if is_known(path) && ends_a_line(&mut file)? {
+        length
+    } else {
+        let mut content = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut content)?;
+        *WRITTEN.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((path.to_path_buf(), 0));
+        complete_lines(&content).len() as u64
+    };
     if end == 0 {
         let mut content = begin()?;
         content.append(&mut data);
         data = content;
     }
     // Not without need: it can give back the space of `reserve`.
-    if file.metadata()?.len() != end {
+    if length != end {
         file.set_len(end)?;
     }
     file.seek(SeekFrom::Start(end))?;
-    if let Err(e) = file.write_all(&data).and_then(|()| file.sync_data()) {
+    if let Err(e) = file.write_all(&data) {
         // A full disk: do not leave half a line for the next event to follow.
         let _ = file.set_len(end);
+        // Another thread can have synced that half.
+        *WRITTEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
         return Err(e)
             .with_context(|| format!("Failed to write {}", path.display()));
     }
@@ -192,26 +301,28 @@ fn reserve(file: &fs::File, end: u64) {
 #[cfg(not(target_os = "linux"))]
 fn reserve(_file: &fs::File, _end: u64) {}
 
-/// The length of the complete lines in `file`: all of it, unless a crash
-/// cut its last line short.
-fn complete_length(file: &mut fs::File) -> Result<u64> {
-    let length = file.metadata()?.len();
-    if length == 0 {
-        return Ok(0);
-    }
+/// Whether `file` ends with a line that is not cut short.
+fn ends_a_line(file: &mut fs::File) -> std::io::Result<bool> {
     let mut last = [0_u8; 1];
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
     file.seek(SeekFrom::End(-1))?;
     file.read_exact(&mut last)?;
-    if last == *b"\n" {
-        return Ok(length);
-    }
-    let mut content = Vec::new();
-    file.seek(SeekFrom::Start(0))?;
-    file.read_to_end(&mut content)?;
-    Ok(content
+    Ok(last == *b"\n")
+}
+
+/// The lines in `content` that are complete: all of them, unless a crash cut
+/// the last one short. A line has no zero byte, but where data did not reach
+/// the disk it reads as zeros.
+#[must_use]
+pub fn complete_lines(content: &[u8]) -> &[u8] {
+    let whole = content.split(|byte| *byte == 0).next().unwrap_or_default();
+    let length = whole
         .iter()
         .rposition(|byte| *byte == b'\n')
-        .map_or(0, |newline| newline as u64 + 1))
+        .map_or(0, |newline| newline + 1);
+    whole.get(..length).unwrap_or_default()
 }
 
 /// Reads the transaction logged at `path`.
@@ -240,7 +351,7 @@ fn parse(content: &[u8]) -> Result<Transaction> {
         in_place: false,
         failed_steps: Vec::new()
     };
-    let mut lines = content
+    let mut lines = complete_lines(content)
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
         .peekable();
@@ -429,6 +540,74 @@ mod tests {
         assert_eq!(pending(&path), ["a"]);
         append(&path, &transaction(), &installing("b")).expect("append");
         assert_eq!(pending(&path), ["b"]);
+    }
+
+    /// A power loss can leave the length of what was not waited for, but not
+    /// its data.
+    #[test]
+    fn data_that_did_not_reach_the_disk_is_ignored_and_then_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.jsonl");
+        append(&path, &transaction(), &installing("a")).expect("append");
+        for tail in [&b"\0\0\0\0"[..], b"{\"beg\0\0\0]}\n", b"\0\0{}\n"] {
+            let mut content = fs::read(&path).expect("read");
+            let whole = content.len();
+            content.extend_from_slice(tail);
+            fs::write(&path, &content).expect("tear");
+            assert_eq!(pending(&path), ["a"]);
+            // As another process does, which finds it like that.
+            *WRITTEN.lock().expect("lock") = None;
+            append(&path, &transaction(), &installing("a")).expect("append");
+            assert_eq!(pending(&path), ["a"]);
+            let content = fs::read(&path).expect("read");
+            assert!(content.len() > whole);
+            assert!(!content.contains(&0));
+        }
+    }
+
+    /// Several operations are in progress at once, and each ends on its own.
+    #[test]
+    fn operations_begin_and_finish_on_their_own() {
+        let operation = |name: &str| PendingOperation {
+            action: "remove".to_string(),
+            label: name.to_string(),
+            store_dir: format!("/store/{name}"),
+            sub_package: None,
+            previous: None,
+            previous_whole: false,
+            removed: None
+        };
+        let manifest: InstallManifest =
+            serde_json::from_value(serde_json::json!({
+                "name": "b", "version": "1", "revision": "1",
+                "repo": "core", "repo_type": "official",
+                "registry_handle": "reg", "package_type": "package",
+                "description": "", "reason": "Direct", "scope": "user",
+                "bins": null, "conflicts": null, "replaces": null,
+                "provides": null, "backup": null,
+                "installed_dependencies": [], "chosen_options": [],
+                "chosen_optionals": [], "install_method": null,
+                "service": null, "installed_files": []
+            }))
+            .expect("a manifest");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.jsonl");
+        let all = Event::Begun(vec![operation("a"), operation("b")]);
+        write(&path, &transaction(), &all).expect("write");
+        let again = Event::Begun(vec![operation("b"), operation("c")]);
+        write(&path, &transaction(), &again).expect("write");
+        assert_eq!(pending(&path), ["a", "b", "c"]);
+        let finished = Event::Finished {
+            operation: TransactionOperation::Uninstall {
+                manifest: Box::new(manifest)
+            },
+            store_dir: "/store/b".to_string(),
+            sub_package: None
+        };
+        write(&path, &transaction(), &finished).expect("write");
+        wait(&path).expect("wait");
+        assert_eq!(pending(&path), ["a", "c"]);
+        assert_eq!(read(&path).expect("read").operations.len(), 1);
     }
 
     #[test]

@@ -39,6 +39,23 @@ pub fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Has the kernel begin to write what `file` has so far to the disk, without
+/// waiting for it. Else it keeps that in memory for up to half a minute, and
+/// [`sync_filesystems`] at the end of an install has to wait for all of it.
+/// Does nothing where the kernel cannot.
+pub fn start_writing(file: &fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::fcntl::{PosixFadviseAdvice, posix_fadvise};
+        // What is not on the disk yet cannot be dropped from memory, so all
+        // this does is to start writing it.
+        let _ =
+            posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
 /// Waits until everything written to the filesystems `paths` are on is on the
 /// disk. Paths that are not there are left out. Does nothing on Windows.
 pub fn sync_filesystems(paths: &[PathBuf]) {

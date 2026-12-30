@@ -16,6 +16,7 @@ pub mod undo;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -195,8 +196,20 @@ pub fn begin() -> Result<types::Transaction> {
 /// Adds `event` to `transaction`'s log, synced to disk, then to
 /// `transaction`.
 fn record(transaction: &mut types::Transaction, event: Event) -> Result<()> {
-    let path = get_transactions_dir()?.join(log_file_name(&transaction.id));
-    transaction_log::append(&path, transaction, &event)?;
+    transaction_log::append(&active_log(transaction)?, transaction, &event)?;
+    event.apply(transaction);
+    Ok(())
+}
+
+/// The log `transaction` is written to while it is not finished.
+fn active_log(transaction: &types::Transaction) -> Result<PathBuf> {
+    Ok(get_transactions_dir()?.join(log_file_name(&transaction.id)))
+}
+
+/// Adds `event` to `transaction`'s log, then to `transaction`, without waiting
+/// for the disk.
+fn note(transaction: &mut types::Transaction, event: Event) -> Result<()> {
+    transaction_log::write(&active_log(transaction)?, transaction, &event)?;
     event.apply(transaction);
     Ok(())
 }
@@ -213,11 +226,67 @@ pub fn record_pending(
     transaction: &mut types::Transaction,
     pending: types::PendingOperation
 ) -> Result<()> {
-    let mut all = transaction.pending.clone();
-    if !all.contains(&pending) {
-        all.push(pending);
+    if transaction.pending.contains(&pending) {
+        return Ok(());
     }
-    record(transaction, Event::Pending(all))
+    record(transaction, Event::Begun(vec![pending]))
+}
+
+/// [`record_pending`] for one of several threads that work on `transaction`.
+/// They wait for the disk together, not one after the other.
+///
+/// # Errors
+///
+/// Returns an error if the transaction log cannot be written.
+pub fn record_pending_of(
+    transaction: &Mutex<types::Transaction>,
+    pending: types::PendingOperation
+) -> Result<()> {
+    let path = {
+        let mut transaction =
+            transaction.lock().unwrap_or_else(PoisonError::into_inner);
+        if !transaction.pending.contains(&pending) {
+            note(&mut transaction, Event::Begun(vec![pending]))?;
+        }
+        active_log(&transaction)?
+    };
+    // Also for one that is there: another thread may just have written it.
+    transaction_log::wait(&path)
+}
+
+/// Records that `transaction` is about to remove the packages of `manifests`,
+/// all at once: that is one wait for the disk instead of one for each. One
+/// that is not begun when Zoi is interrupted is found to be whole, and stays.
+/// So a package with a missing file is left out, and has to be recorded when
+/// it is its turn.
+///
+/// # Errors
+///
+/// Returns an error if the transaction log cannot be written.
+pub fn record_pending_removals(
+    transaction: &mut types::Transaction,
+    manifests: &[&types::InstallManifest]
+) -> Result<()> {
+    let mut begun = Vec::new();
+    for manifest in manifests {
+        if undo::is_intact(manifest) {
+            begun.push(removal_pending(manifest)?);
+        }
+    }
+    if begun.is_empty() {
+        return Ok(());
+    }
+    record(transaction, Event::Begun(begun))
+}
+
+/// Whether work on the package of `pending` can have begun: removals are
+/// recorded some time before (see [`record_pending_removals`]).
+#[must_use]
+pub fn was_begun(pending: &types::PendingOperation) -> bool {
+    pending
+        .removed
+        .as_ref()
+        .is_none_or(|manifest| !undo::is_intact(manifest))
 }
 
 /// Drops `pending` from `transaction` and writes the log: for an operation
@@ -351,17 +420,80 @@ pub fn record_operation(
         _ => None
     };
 
-    let mut pending = transaction.pending.clone();
-    pending.retain(|p| !pending_matches(p, &manifest));
-    if let types::TransactionOperation::Upgrade { old_manifest, .. } =
-        &operation
-    {
-        pending.retain(|p| !pending_matches(p, old_manifest));
+    let pending = transaction
+        .pending
+        .iter()
+        .find(|p| pending_matches(p, &manifest))
+        .cloned();
+    let removed = match &operation {
+        types::TransactionOperation::Upgrade { old_manifest, .. } => {
+            transaction
+                .pending
+                .iter()
+                .filter(|p| pending_matches(p, old_manifest))
+                .filter(|p| Some(*p) != pending.as_ref())
+                .cloned()
+                .collect()
+        }
+        _ => Vec::new()
+    };
+    for old in removed {
+        clear_pending(transaction, &old)?;
     }
     // Before the audit log: undoing needs this one.
-    record(transaction, Event::Operation { operation, pending })?;
+    match pending {
+        Some(pending) => {
+            // Until then the disk tells that it was done (see [`settle`]).
+            let can_wait = is_found_again(&pending, &operation);
+            let event = Event::Finished {
+                operation,
+                store_dir: pending.store_dir,
+                sub_package: pending.sub_package
+            };
+            if can_wait {
+                note(transaction, event)?;
+            } else {
+                record(transaction, event)?;
+            }
+        }
+        None => record(
+            transaction,
+            Event::Operation {
+                operation,
+                pending: transaction.pending.clone()
+            }
+        )?
+    }
     tell_journal(transaction, &action, &manifest, before.as_deref());
     audit::log_event(action, &manifest, Some(&transaction.id))
+}
+
+/// Whether [`finished_operation`] can tell from the disk that `operation`,
+/// which was recorded as `pending` when it began, was done.
+fn is_found_again(
+    pending: &types::PendingOperation,
+    operation: &types::TransactionOperation
+) -> bool {
+    match operation {
+        types::TransactionOperation::Install { .. } => {
+            pending.previous.is_none() && pending.removed.is_none()
+        }
+        types::TransactionOperation::Uninstall { .. } => {
+            pending.removed.is_some()
+        }
+        // The old build is looked for next to the new one.
+        types::TransactionOperation::Upgrade {
+            old_manifest: old,
+            new_manifest: new
+        } => {
+            pending.previous.as_deref() == Some(&old.store_version())
+                // The same build again is not told from one that was not.
+                && old.store_version() != new.store_version()
+                && !local::is_from_another_registry(old, new)
+                && old.name == new.name
+                && old.repo == new.repo
+        }
+    }
 }
 
 /// Tells the systemd journal, if there is one, that `transaction` did `action`
@@ -911,7 +1043,7 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
 pub fn preview(transaction_id: &str) -> Result<()> {
     let transaction = read_transaction(transaction_id)?;
     check_project(&transaction)?;
-    for pending in &transaction.pending {
+    for pending in transaction.pending.iter().filter(|p| was_begun(p)) {
         println!(
             "{} was not finished: what was changed so far is put back.",
             pending.label.cyan()
@@ -1017,8 +1149,9 @@ pub fn settle(transaction_id: &str) -> Result<Option<types::Transaction>> {
         } else {
             remove_unfinished(&pending)?;
         }
-        clear_pending(&mut transaction, &pending)?;
     }
+    // At once: none of them is changed again before.
+    record(&mut transaction, Event::Pending(Vec::new()))?;
     Ok(Some(transaction))
 }
 
@@ -1181,6 +1314,18 @@ fn transaction_log_paths() -> Result<Vec<PathBuf>> {
         }
     }
     Ok(paths)
+}
+
+/// The ids of every recorded transaction, finished or not.
+///
+/// # Errors
+///
+/// Returns an error if the transaction directory cannot be read.
+pub fn ids() -> Result<Vec<String>> {
+    Ok(transaction_log_paths()?
+        .iter()
+        .filter_map(|path| path.file_stem()?.to_str().map(str::to_string))
+        .collect())
 }
 
 #[cfg(test)]

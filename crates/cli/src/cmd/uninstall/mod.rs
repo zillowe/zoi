@@ -7,7 +7,7 @@ use std::path::Path;
 /// Command-line arguments for the `uninstall` command.
 pub mod args;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use colored::Colorize;
 use mlua::LuaSerdeExt;
 use serde_json::json;
@@ -396,8 +396,6 @@ pub(crate) fn remove_all(
     plugin_manager: Option<&crate::pkg::plugin::PluginManager>,
     command: &str
 ) -> Result<()> {
-    // Each package looks at what is installed, several times.
-    let _kept_manifests = pkg::local::keep_manifests();
     // A snapshot of `/` before system packages go, when the `snapshots`
     // setting asks for one (held until the removal ends).
     let _snapshot = manifests_to_uninstall
@@ -456,6 +454,18 @@ pub(crate) fn remove_all(
     let mut successfully_uninstalled = Vec::new();
     let live = Live::new("Removing", manifests_to_uninstall.len());
 
+    // Noted together. What is not on its own turn: a kept older version is no
+    // part of the transaction, and a file can be missing.
+    let active: Vec<&types::InstallManifest> = manifests_to_uninstall
+        .iter()
+        .filter(|manifest| {
+            pkg::uninstall::installed_build(manifest).is_none_or(|active| {
+                pkg::uninstall::same_build(&active, manifest)
+            })
+        })
+        .collect();
+    transaction::record_pending_removals(&mut transaction, &active)
+        .context("could not write the transaction log")?;
     // Written once, before the transaction is committed or rolled back.
     let records = pkg::recorder::Batch::open();
     for (index, manifest) in manifests_to_uninstall.iter().enumerate() {

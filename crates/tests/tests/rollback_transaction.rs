@@ -243,6 +243,82 @@ fn an_interrupted_transaction_is_found_and_undone() {
     assert_eq!(transaction::interrupted().expect("interrupted").len(), 0);
 }
 
+/// That an operation finished is not waited for. A power loss that takes the
+/// end of the log leaves what began, and the disk tells which of that was done.
+#[test]
+fn operations_whose_end_was_lost_are_found_on_the_disk() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+
+    let gone = manifest("gone", &[]);
+    let kept = manifest("kept", &[]);
+    for m in [&gone, &kept] {
+        install(m, &root);
+    }
+    let mut damaged = manifest("damaged", &[]);
+    damaged.installed_files = vec!["${pkgstore}/missing".to_string()];
+    install(&damaged, &root);
+
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_pending_removals(&mut tx, &[&gone, &kept, &damaged])
+        .expect("pending");
+    let labels: Vec<&str> =
+        tx.pending.iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(labels, ["gone 1.0.0-1", "kept 1.0.0-1"]);
+    assert!(tx.pending.iter().all(|p| !transaction::was_begun(p)));
+    let added = manifest("added", &[]);
+    transaction::record_pending(&mut tx, pending_install("added"))
+        .expect("pending");
+    let log = zoi::pkg::utils::get_user_state_dir()
+        .expect("state directory")
+        .join("transactions")
+        .join(format!("{}.jsonl", tx.id));
+    let on_disk = fs::read(&log).expect("log");
+
+    fs::remove_dir_all(package_dir("gone")).expect("remove");
+    install(&added, &root);
+    for operation in [
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(gone)
+        },
+        types::TransactionOperation::Install {
+            manifest: Box::new(added)
+        }
+    ] {
+        transaction::record_operation(&mut tx, operation).expect("record");
+    }
+    assert_eq!(tx.pending.len(), 1);
+    let names = |tx: &types::Transaction| -> Vec<String> {
+        tx.operations
+            .iter()
+            .map(|operation| match operation {
+                types::TransactionOperation::Install { manifest } => {
+                    format!("+{}", manifest.name)
+                }
+                types::TransactionOperation::Uninstall { manifest } => {
+                    format!("-{}", manifest.name)
+                }
+                types::TransactionOperation::Upgrade { .. } => String::new()
+            })
+            .collect()
+    };
+    assert_eq!(names(&tx), ["-gone", "+added"]);
+
+    let mut torn = on_disk;
+    torn.extend_from_slice(&[0; 100]);
+    fs::write(&log, torn).expect("lose the end");
+    let settled = transaction::settle(&tx.id)
+        .expect("settled")
+        .expect("the transaction");
+    assert_eq!(settled.pending, vec![]);
+    assert_eq!(names(&settled), ["-gone", "+added"]);
+    let read = transaction::read_transaction(&tx.id).expect("read");
+    assert_eq!(names(&read), names(&settled));
+    assert!(is_installed("kept"));
+}
+
 /// Keeping an interrupted transaction's changes stops it being reported,
 /// and a store directory with a manifest is never removed as half done.
 #[test]

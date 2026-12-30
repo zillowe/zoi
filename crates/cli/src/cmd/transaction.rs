@@ -405,7 +405,7 @@ fn describe_interrupted(tx: &types::Transaction) {
         tx.start_time,
         tx.operations.len()
     );
-    for pending in &tx.pending {
+    for pending in tx.pending.iter().filter(|p| transaction::was_begun(p)) {
         let doing = match pending.action.as_str() {
             "remove" => "removing",
             "upgrade" => "upgrading to",

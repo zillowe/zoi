@@ -10,6 +10,7 @@ use colored::Colorize;
 use tar::Archive;
 use tempfile::{Builder, TempPath};
 use walkdir::WalkDir;
+use zoi_core::atomic::start_writing;
 use zoi_core::hash::{
     HashAlgorithm, calculate_file_hash, calculate_reader_hash
 };
@@ -1580,6 +1581,7 @@ fn place_pool_object(
             ));
         }
     }
+    start_writing(primary.as_file());
     let primary = primary.into_temp_path();
     set_mtime(&primary, ctx.mtime(first));
 
@@ -1618,6 +1620,9 @@ fn place_pool_object(
             let copy = temp_builder()
                 .make_in(&dir, |path| fs::copy(&primary, path).map(|_| ()))?;
             set_mtime(copy.path(), ctx.mtime(placement));
+            if let Ok(file) = File::open(copy.path()) {
+                start_writing(&file);
+            }
             copy
         };
         others.push(temp.into_temp_path());
@@ -2120,7 +2125,19 @@ fn extract_pooled_zpa(
             }
         }
     }
-    changes.plan(&files, &dirs)?;
+    // Of a new package, how it gets into the store is known by now: then all
+    // of it is one write to the disk.
+    let is_split = metadata
+        .sub_packages
+        .as_ref()
+        .is_some_and(|s| !s.is_empty());
+    let store = if is_split {
+        None
+    } else {
+        Some(store_change(staging_dir.path(), &version_dir)?)
+            .filter(|change| change.fresh)
+    };
+    changes.plan_with(&files, &dirs, store)?;
 
     // Step 1: Create directories
     let ordinary_dir = types::FileAttributes {
@@ -2247,10 +2264,7 @@ fn extract_pooled_zpa(
         staging_dir.path(),
         &version_dir,
         own_subs,
-        metadata
-            .sub_packages
-            .as_ref()
-            .is_some_and(|s| !s.is_empty()),
+        is_split,
         &store_backup_paths(metadata),
         &mut changes
     )?;
@@ -2480,6 +2494,26 @@ fn place_version_dir(
     )
 }
 
+/// How moving `staging` to `version_dir` changes the package's directory in
+/// the store, when nothing of the same build is there.
+///
+/// # Errors
+///
+/// Returns an error if `version_dir` is not in a directory.
+fn store_change(staging: &Path, version_dir: &Path) -> Result<StoreChange> {
+    let parent = version_dir.parent().ok_or_else(|| {
+        anyhow!("Version directory has no parent: {}", version_dir.display())
+    })?;
+    Ok(StoreChange {
+        version_dir: version_dir.to_path_buf(),
+        staging: staging.to_path_buf(),
+        latest: journal::latest_version(parent),
+        fresh: fs::symlink_metadata(version_dir).is_err(),
+        holder: None,
+        merged: None
+    })
+}
+
 /// [`place_version_dir`], which moves the directory of the previous build with
 /// `set_aside`.
 ///
@@ -2496,18 +2530,8 @@ fn place_with(
     set_aside: &dyn Fn(&Path, &Path) -> std::io::Result<()>
 ) -> Result<()> {
     selinux::label_store(staging, version_dir);
-    let parent = version_dir.parent().ok_or_else(|| {
-        anyhow!("Version directory has no parent: {}", version_dir.display())
-    })?;
-    let fresh = fs::symlink_metadata(version_dir).is_err();
-    let mut change = StoreChange {
-        version_dir: version_dir.to_path_buf(),
-        staging: staging.to_path_buf(),
-        latest: journal::latest_version(parent),
-        fresh,
-        holder: None,
-        merged: None
-    };
+    let mut change = store_change(staging, version_dir)?;
+    let fresh = change.fresh;
     if fresh && !split {
         changes.store(change)?;
         fs::rename(staging, version_dir)?;
@@ -2545,7 +2569,7 @@ fn place_with(
 
     let holder = Builder::new()
         .prefix(journal::HOLDER_PREFIX)
-        .tempdir_in(parent)?;
+        .tempdir_in(version_dir.parent().unwrap_or(version_dir))?;
     let previous = holder.path().join(journal::PREVIOUS);
     change.holder = Some(holder.path().to_path_buf());
     let mut holder = Some(holder);

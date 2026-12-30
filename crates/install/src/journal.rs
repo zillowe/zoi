@@ -14,6 +14,11 @@
 //! is read as one. [`recover`] also takes only journals of the user it runs
 //! as, and changes only what is in the places of the scope (`Bounds`).
 //!
+//! While [`keep_files`] is in use, the file of a package that is installed is
+//! used again for the next one: making one and syncing its directory takes
+//! longer than adding to it. Only the changes after the last [`Line::Done`]
+//! count then.
+//!
 //! The process that places the files writes it, so for a system package
 //! installed through sudo that is root's helper. It holds a lock on its
 //! journal, which tells one that is in use from one that was left.
@@ -23,6 +28,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
@@ -30,7 +36,7 @@ use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use zoi_core::types::Scope;
-use zoi_core::{project_trust, utils};
+use zoi_core::{project_trust, transaction_log, utils};
 use zoi_resolver::local;
 
 /// The directory of the journals in a store.
@@ -63,8 +69,8 @@ const SAVED: (&str, &str) = (".zoi-old-", ".tmp");
 enum Line {
     /// The install is about to change these.
     Changes(Changes),
-    /// The changes stay, or were all undone: only the copies are left to
-    /// remove.
+    /// The changes so far stay, or were all undone: only the copies are left
+    /// to remove. What follows is of another install.
     Done
 }
 
@@ -153,7 +159,7 @@ struct Changes {
 
 /// The files merged into a version directory that sub-packages share, relative
 /// to it.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Merged {
     /// Files and links that are put in place, from the staging directory or
     /// (the manifest) by the installer.
@@ -163,7 +169,7 @@ pub(crate) struct Merged {
 }
 
 /// How an install changes the package's directory in the store.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoreChange {
     /// The directory of the build that is installed.
     pub(crate) version_dir: PathBuf,
@@ -592,6 +598,8 @@ impl Bounds {
 pub struct Journal {
     /// Where it is written, from the first change on.
     place: Option<Place>,
+    /// Where its file goes afterwards, for the next install.
+    pool: Option<&'static KeptFiles>,
     /// Its file, locked, once there is one.
     file: Option<(PathBuf, File)>,
     /// The changes so far.
@@ -613,13 +621,16 @@ impl Journal {
         if let Err(e) = recover(scope) {
             eprintln!("{} {e:#}", "Warning:".yellow());
         }
-        Ok(Self::written_in(Place::of(scope)?))
+        let mut journal = Self::written_in(Place::of(scope)?);
+        journal.pool = Some(&KEPT);
+        Ok(journal)
     }
 
     /// A journal written in `place`.
     fn written_in(place: Place) -> Self {
         Self {
             place: Some(place),
+            pool: None,
             file: None,
             changes: Changes::default(),
             seen: HashSet::new(),
@@ -640,7 +651,25 @@ impl Journal {
         files: &[PathBuf],
         dirs: &[PathBuf]
     ) -> Result<()> {
-        let mut changes = Changes::default();
+        self.plan_with(files, dirs, None)
+    }
+
+    /// [`Self::plan`] and, with `store`, [`Self::store`] in one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be written. Nothing may be
+    /// changed then.
+    pub(crate) fn plan_with(
+        &mut self,
+        files: &[PathBuf],
+        dirs: &[PathBuf],
+        store: Option<StoreChange>
+    ) -> Result<()> {
+        let mut changes = Changes {
+            store: store.map(Box::new),
+            ..Changes::default()
+        };
         let above = files.iter().filter_map(|file| file.parent());
         for dir in dirs.iter().map(PathBuf::as_path).chain(above) {
             for dir in dir.ancestors() {
@@ -669,6 +698,7 @@ impl Journal {
         if changes.created.is_empty()
             && changes.replaced.is_empty()
             && changes.created_dirs.is_empty()
+            && changes.store.is_none()
         {
             return Ok(());
         }
@@ -735,6 +765,9 @@ impl Journal {
     ///
     /// Returns an error if the journal cannot be written.
     pub(crate) fn store(&mut self, change: StoreChange) -> Result<()> {
+        if self.changes.store.as_deref() == Some(&change) {
+            return Ok(());
+        }
         self.record(Changes {
             store: Some(Box::new(change)),
             ..Changes::default()
@@ -744,7 +777,10 @@ impl Journal {
     /// Keeps every change: the package is installed.
     pub fn commit(&mut self) {
         self.settled = true;
-        self.finish();
+        match self.pool.filter(|pool| pool.lock_kept().users > 0) {
+            Some(pool) => self.finish_and_keep(pool),
+            None => self.finish()
+        }
     }
 
     /// Undoes every change.
@@ -784,9 +820,18 @@ impl Journal {
             file.sync_data()?;
             return Ok(());
         }
-        let Some(Place { dir, prefix }) = &self.place else {
+        let Some(place) = &self.place else {
             return Ok(());
         };
+        if let Some((path, mut file)) =
+            self.pool.and_then(|pool| pool.take(place))
+        {
+            file.write_all(&data)?;
+            file.sync_data()?;
+            self.file = Some((path, file));
+            return Ok(());
+        }
+        let Place { dir, prefix } = place;
         fs::create_dir_all(dir)?;
         let mut temp = tempfile::Builder::new().prefix(NEW).tempfile_in(dir)?;
         // Locked before it gets the name `recover` looks for.
@@ -804,6 +849,40 @@ impl Journal {
         #[cfg(unix)]
         let _ = File::open(dir).and_then(|dir| dir.sync_all());
         self.file = Some((path, file));
+        Ok(())
+    }
+
+    /// Removes the copies, and leaves the file for the next install.
+    fn finish_and_keep(&mut self, pool: &KeptFiles) {
+        let is_marked = if self.changes.keeps_copies() {
+            // As in [`Self::finish`].
+            self.append(&Line::Done).is_ok()
+        } else {
+            // If a power loss takes it, this install is undone, as its whole
+            // transaction is. What the next one adds brings it to the disk.
+            self.note_done().is_ok()
+        };
+        if !is_marked {
+            self.finish();
+            return;
+        }
+        self.changes.remove_copies();
+        if let (Some(place), Some((path, file))) =
+            (&self.place, self.file.take())
+            && let Some((path, file)) = pool.put(place, path, file)
+        {
+            self.file = Some((path, file));
+            self.remove_file();
+        }
+    }
+
+    /// Adds [`Line::Done`] without waiting for the disk.
+    fn note_done(&mut self) -> Result<()> {
+        if let Some((_, file)) = &mut self.file {
+            let mut data = serde_json::to_vec(&Line::Done)?;
+            data.push(b'\n');
+            file.write_all(&data)?;
+        }
         Ok(())
     }
 
@@ -826,15 +905,113 @@ impl Journal {
 
     /// Removes the file, then releases its lock.
     fn remove_file(&mut self) {
-        let Some((path, file)) = self.file.take() else {
-            return;
-        };
-        if cfg!(windows) {
-            drop(file);
-            let _ = fs::remove_file(path);
-        } else {
-            let _ = fs::remove_file(path);
-            drop(file);
+        if let Some((path, file)) = self.file.take() {
+            remove_journal(&path, file);
+        }
+    }
+}
+
+/// Removes the journal `file` at `path`, then releases its lock.
+fn remove_journal(path: &Path, file: File) {
+    if cfg!(windows) {
+        drop(file);
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::remove_file(path);
+        drop(file);
+    }
+}
+
+/// The journals between two installs, whose changes are all settled.
+static KEPT: KeptFiles = KeptFiles::new();
+
+/// How long a journal gets before the next install begins a new one: all of it
+/// is read after a crash.
+const MAX_KEPT: u64 = 1024 * 1024;
+
+/// See [`KEPT`].
+struct KeptFiles(Mutex<Kept>);
+
+/// What is kept.
+struct Kept {
+    /// How many [`KeepFiles`] there are.
+    users: usize,
+    /// The journals: their path and locked file.
+    files: Vec<(PathBuf, File)>
+}
+
+impl KeptFiles {
+    /// Keeps nothing yet.
+    const fn new() -> Self {
+        Self(Mutex::new(Kept {
+            users: 0,
+            files: Vec::new()
+        }))
+    }
+
+    /// See [`keep_files`].
+    fn keep(&'static self) -> KeepFiles {
+        self.lock_kept().users += 1;
+        KeepFiles(self)
+    }
+
+    /// What is kept, for this thread.
+    fn lock_kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes a journal that is written in `place`.
+    fn take(&self, place: &Place) -> Option<(PathBuf, File)> {
+        let mut kept = self.lock_kept();
+        let index = kept
+            .files
+            .iter()
+            .position(|(path, _)| is_named(path, &place.dir, &place.prefix))?;
+        Some(kept.files.swap_remove(index))
+    }
+
+    /// Keeps the journal `file` at `path`, written in `place`. Returns it if it
+    /// is not to be kept.
+    fn put(
+        &self,
+        place: &Place,
+        path: PathBuf,
+        file: File
+    ) -> Option<(PathBuf, File)> {
+        let mut kept = self.lock_kept();
+        let is_short = file.metadata().is_ok_and(|meta| meta.len() < MAX_KEPT);
+        if kept.users == 0
+            || !is_short
+            || !is_named(&path, &place.dir, &place.prefix)
+        {
+            return Some((path, file));
+        }
+        kept.files.push((path, file));
+        None
+    }
+}
+
+/// While this is there, journals are used for one install after the other (see
+/// [`keep_files`]).
+#[must_use]
+pub struct KeepFiles(&'static KeptFiles);
+
+/// Uses the files of journals for one install after the other, until the last
+/// one this returned is dropped. That has to happen before the transaction the
+/// installs are in is finished: a journal that is still there is undone after a
+/// power loss.
+pub fn keep_files() -> KeepFiles {
+    KEPT.keep()
+}
+
+impl Drop for KeepFiles {
+    fn drop(&mut self) {
+        let mut kept = self.0.lock_kept();
+        kept.users = kept.users.saturating_sub(1);
+        if kept.users == 0 {
+            for (path, file) in kept.files.drain(..) {
+                remove_journal(&path, file);
+            }
         }
     }
 }
@@ -995,7 +1172,12 @@ fn recover_one(path: &Path, bounds: &Bounds) -> Result<()> {
     }
     let mut content = Vec::new();
     file.read_to_end(&mut content)?;
-    let (mut changes, done, length) = parse(&content)?;
+    let Parsed {
+        mut settled,
+        mut changes,
+        done,
+        length
+    } = parse(&content)?;
     file.set_len(length)?;
     file.seek(SeekFrom::End(0))?;
     let label = changes.label();
@@ -1007,9 +1189,15 @@ fn recover_one(path: &Path, bounds: &Bounds) -> Result<()> {
             left.display()
         );
     }
+    // Their copies were removed, but a power loss can bring them back.
+    for changes in &mut settled {
+        bounds.confine(changes);
+        changes.remove_copies();
+    }
     changes.remove_temporary();
     let mut journal = Journal {
         place: None,
+        pool: None,
         file: Some((path.to_path_buf(), file)),
         changes,
         seen: HashSet::new(),
@@ -1027,28 +1215,44 @@ fn recover_one(path: &Path, bounds: &Bounds) -> Result<()> {
     journal.undo()
 }
 
-/// The changes in the journal `content`, whether they are settled, and the
-/// length of its complete lines. A last line that was cut short is left out:
-/// what it lists was not begun.
+/// What a journal says.
+struct Parsed {
+    /// The changes of the installs before the last one, which are settled.
+    settled: Vec<Changes>,
+    /// Those of the last one.
+    changes: Changes,
+    /// Whether they are settled too.
+    done: bool,
+    /// The length of its complete lines.
+    length: u64
+}
+
+/// What the journal `content` says. A last line that was cut short is left
+/// out: what it lists was not begun.
 ///
 /// # Errors
 ///
 /// Returns an error if another line is damaged.
-fn parse(content: &[u8]) -> Result<(Changes, bool, u64)> {
-    let mut changes = Changes::default();
-    let mut done = false;
-    let mut length = 0;
+fn parse(content: &[u8]) -> Result<Parsed> {
+    let content = transaction_log::complete_lines(content);
+    let mut parsed = Parsed {
+        settled: Vec::new(),
+        changes: Changes::default(),
+        done: false,
+        length: content.len() as u64
+    };
     for line in content.split_inclusive(|byte| *byte == b'\n') {
-        if !line.ends_with(b"\n") {
-            break;
-        }
         match serde_json::from_slice(line)? {
-            Line::Changes(more) => changes.extend(more),
-            Line::Done => done = true
+            Line::Changes(more) => {
+                if std::mem::take(&mut parsed.done) {
+                    parsed.settled.push(std::mem::take(&mut parsed.changes));
+                }
+                parsed.changes.extend(more);
+            }
+            Line::Done => parsed.done = true
         }
-        length += line.len() as u64;
     }
-    Ok((changes, done, length))
+    Ok(parsed)
 }
 
 /// Undoing installs that failed or were killed.
@@ -1062,6 +1266,18 @@ mod tests {
             dir: root.join("journal"),
             prefix: String::new()
         })
+    }
+
+    /// A place for the journals of one test.
+    fn pool() -> &'static KeptFiles {
+        Box::leak(Box::new(KeptFiles::new()))
+    }
+
+    /// [`journal`], whose file goes to `pool`.
+    fn kept_journal(root: &Path, pool: &'static KeptFiles) -> Journal {
+        let mut journal = journal(root);
+        journal.pool = Some(pool);
+        journal
     }
 
     /// Everything below `root`, which is the store, too.
@@ -1206,6 +1422,73 @@ mod tests {
         assert_eq!(names(&etc), ["file"]);
     }
 
+    /// One file is used for several installs. A crash undoes only the one it
+    /// interrupted, and removes what a power loss brought back of the others.
+    #[test]
+    fn a_journal_that_is_used_again_undoes_only_the_last_install() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| root.path().join(name);
+        fs::write(path("config"), "old").expect("write");
+        let pool = pool();
+        let files = pool.keep();
+        let mut first = kept_journal(root.path(), pool);
+        first
+            .plan(&[path("one"), path("config")], &[])
+            .expect("written");
+        fs::write(path("one"), "1").expect("write");
+        fs::write(path("next"), "new").expect("write");
+        fs::rename(path("next"), path("config")).expect("replace");
+        let saved = first
+            .changes
+            .replaced
+            .first()
+            .expect("replaced")
+            .saved
+            .clone();
+        first.commit();
+        assert!(!saved.exists());
+
+        let mut second = kept_journal(root.path(), pool);
+        second.before_write(&path("two")).expect("written");
+        fs::write(path("two"), "2").expect("write");
+        assert_eq!(names(&path("journal")).len(), 1, "the same file");
+        second.commit();
+        let mut third = kept_journal(root.path(), pool);
+        third.before_write(&path("three")).expect("written");
+        fs::write(path("three"), "3").expect("write");
+        fs::write(&saved, "old").expect("brought back");
+        let left = crash(third);
+        drop(files);
+
+        recover_one(&left, &below(root.path())).expect("undone");
+        assert_eq!(read(&path("one")), "1");
+        assert_eq!(read(&path("config")), "new");
+        assert_eq!(read(&path("two")), "2");
+        assert!(!path("three").exists());
+        assert!(!saved.exists());
+        assert_eq!(names(&path("journal")), Vec::<String>::new());
+    }
+
+    /// The files go with the last one that keeps them.
+    #[test]
+    fn kept_journals_are_removed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let pool = pool();
+        let files = pool.keep();
+        let mut install = kept_journal(root.path(), pool);
+        install
+            .before_write(&root.path().join("one"))
+            .expect("written");
+        install.commit();
+        let dir = root.path().join("journal");
+        assert_eq!(names(&dir).len(), 1);
+        let left = fs::read(dir.join(names(&dir).first().expect("name")))
+            .expect("read");
+        assert!(parse(&left).expect("parsed").done);
+        drop(files);
+        assert_eq!(names(&dir), Vec::<String>::new());
+    }
+
     #[test]
     fn a_line_cut_short_is_ignored_and_damage_is_not() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1217,10 +1500,10 @@ mod tests {
         let whole = fs::read(&path).expect("read");
         let mut torn = whole.clone();
         torn.extend_from_slice(b"{\"Changes\":{\"crea");
-        let (changes, done, length) = parse(&torn).expect("parsed");
-        assert_eq!(changes.created, std::slice::from_ref(&file));
-        assert!(!done);
-        assert_eq!(length, whole.len() as u64);
+        let parsed = parse(&torn).expect("parsed");
+        assert_eq!(parsed.changes.created, std::slice::from_ref(&file));
+        assert!(!parsed.done);
+        assert_eq!(parsed.length, whole.len() as u64);
 
         let mut damaged = b"garbage\n".to_vec();
         damaged.extend_from_slice(&whole);

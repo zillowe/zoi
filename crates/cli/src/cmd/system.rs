@@ -1503,10 +1503,9 @@ pub(crate) fn remove_packages(
 /// committed).
 #[must_use]
 pub fn transaction_ids() -> std::collections::BTreeSet<String> {
-    zoi_transaction::list_transactions()
+    zoi_transaction::ids()
         .unwrap_or_default()
         .into_iter()
-        .map(|t| t.id)
         .collect()
 }
 

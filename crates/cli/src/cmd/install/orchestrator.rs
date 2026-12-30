@@ -3134,8 +3134,6 @@ impl<'a> Orchestrator<'a> {
             .transpose()?;
         // Ctrl+C from here on undoes what was installed.
         let _interrupts = crate::interrupt::start();
-        // Each package looks at what is installed, several times.
-        let _kept_manifests = local::keep_manifests();
         let transaction = Mutex::new(transaction::begin()?);
         let transaction_id = transaction
             .lock()
@@ -3334,10 +3332,8 @@ impl<'a> Orchestrator<'a> {
             changed.store(true, Ordering::Relaxed);
             // Written before the package is touched, so an interrupted
             // install is found and cleaned up.
-            transaction::record_pending(
-                &mut *transaction
-                    .lock()
-                    .map_err(|e| anyhow!("Transaction mutex poisoned: {e}"))?,
+            transaction::record_pending_of(
+                &transaction,
                 node.pending("install")?
             )?;
             let manifest = install_with_upgrade_hooks(
@@ -3375,6 +3371,7 @@ impl<'a> Orchestrator<'a> {
         let mut stage_error: Option<anyhow::Error> = None;
         // Written once, before the transaction is committed or rolled back.
         let records = crate::pkg::recorder::Batch::open();
+        let journals = zoi_install::journal::keep_files();
         let installed = pipeline::run(
             &tasks,
             gate,
@@ -3383,7 +3380,7 @@ impl<'a> Orchestrator<'a> {
             verify_all,
             install
         );
-        drop(records);
+        drop((records, journals));
         if installed.is_ok() {
             live.summarize("Installed", tasks.len());
         } else {
