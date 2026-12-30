@@ -2435,14 +2435,11 @@ impl OtherFiles {
     /// Returns an error if the installed packages cannot be read.
     fn of(manifest: &types::InstallManifest) -> anyhow::Result<Self> {
         let is_outside = |file: &&String| !file.starts_with("${pkgstore}");
-        let name = |file: &str| {
-            file.rsplit(['/', '\\']).next().map(ToString::to_string)
-        };
-        let names: HashSet<String> = manifest
+        let names: HashSet<&str> = manifest
             .installed_files
             .iter()
             .filter(is_outside)
-            .filter_map(|file| name(file))
+            .filter_map(|file| file_name(file))
             .collect();
         if names.is_empty() {
             return Ok(Self::default());
@@ -2454,7 +2451,7 @@ impl OtherFiles {
                 continue;
             }
             for file in other.installed_files.iter().filter(is_outside) {
-                if name(file).is_some_and(|name| names.contains(&name))
+                if file_name(file).is_some_and(|name| names.contains(name))
                     && let Ok(path) = core_utils::expand_placeholders(
                         file,
                         std::path::Path::new(""),
@@ -2474,6 +2471,11 @@ impl OtherFiles {
     fn have(&self, path: &std::path::Path) -> bool {
         !self.0.is_empty() && self.0.contains(&core_utils::real_location(path))
     }
+}
+
+/// The name of the recorded path `file`, without its directory.
+fn file_name(file: &str) -> Option<&str> {
+    file.rsplit(['/', '\\']).next()
 }
 
 /// Whether `manifest` is a sub-package that took the place of the package in

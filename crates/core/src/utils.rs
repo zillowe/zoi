@@ -317,11 +317,15 @@ pub fn command_exists(command: &str) -> bool {
 }
 
 /// How long before a cached read a file must have last changed for the
-/// cache to trust its timestamp. File systems store modification times at a
-/// coarse granularity (a few milliseconds, up to 2 s on FAT), so a file
-/// written twice within one tick keeps its timestamp; a value read from a
-/// file that changed this recently is not reused.
-const STAMP_SETTLE: Duration = Duration::from_secs(2);
+/// cache to trust its timestamp. File systems store modification times with
+/// the kernel's tick (at most 10 ms), so a file written twice within one tick
+/// keeps its timestamp; a value read from a file that changed this recently
+/// is not reused.
+const STAMP_SETTLE: Duration = Duration::from_millis(100);
+
+/// [`STAMP_SETTLE`] of a filesystem that stores whole seconds (or two of them,
+/// as FAT does).
+const COARSE_STAMP_SETTLE: Duration = Duration::from_secs(2);
 
 /// What a file looked like when a value was derived from it: its identity,
 /// size and modification time. A [`FileCache`] reuses the value only while
@@ -374,7 +378,12 @@ impl FileStamp {
             return false;
         };
         let read_ns = i128::try_from(read_ns.as_nanos()).unwrap_or(i128::MAX);
-        let settle = i128::try_from(STAMP_SETTLE.as_nanos()).unwrap_or(0);
+        let settle = if self.modified_ns % 1_000_000_000 == 0 {
+            COARSE_STAMP_SETTLE
+        } else {
+            STAMP_SETTLE
+        };
+        let settle = i128::try_from(settle.as_nanos()).unwrap_or(0);
         self.modified_ns.saturating_add(settle) <= read_ns
     }
 }
@@ -3139,6 +3148,25 @@ mod tests {
     /// Whoever looks at a package while it is updated finds one version of it
     /// or the other.
     #[cfg(unix)]
+    /// A stamp in whole seconds is from a filesystem with nothing finer.
+    #[test]
+    fn stamps_settle_by_what_the_filesystem_stores() {
+        let read_at = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let settled = |modified_ns| {
+            FileStamp {
+                len: 1,
+                modified_ns,
+                dev: 0,
+                ino: 1
+            }
+            .settled_before(read_at)
+        };
+        assert!(settled(99_500_000_000));
+        assert!(!settled(99_950_000_000));
+        assert!(!settled(99_000_000_000));
+        assert!(settled(98_000_000_000));
+    }
+
     #[test]
     fn a_package_has_a_latest_version_at_any_time() {
         let package = tempfile::tempdir().expect("package directory");

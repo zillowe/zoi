@@ -1836,6 +1836,8 @@ impl<'a> Orchestrator<'a> {
             return Err(anyhow!("--plan-json requires --dry-run"));
         }
         util::set_download_retry_attempts(options.retry);
+        // The resolution and each package look at what is installed.
+        let _kept_manifests = local::keep_manifests();
 
         // With no names, `zoi install` installs the project's packages from
         // its zoi.lua; without one, a plugin may handle the project (an npm

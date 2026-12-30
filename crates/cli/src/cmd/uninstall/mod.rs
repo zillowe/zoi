@@ -70,6 +70,8 @@ pub fn run(
         ));
     }
 
+    // The plan and each package look at what is installed.
+    let _kept_manifests = pkg::local::keep_manifests();
     let mut installed_packages = pkg::local::get_installed_packages()?;
     split::take_over_reasons(&mut installed_packages);
 
