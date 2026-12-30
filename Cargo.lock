@@ -11437,6 +11437,7 @@ dependencies = [
  "anyhow",
  "colored",
  "glob",
+ "nix",
  "serde",
  "serde_json",
  "yaml_serde",
