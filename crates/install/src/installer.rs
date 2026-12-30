@@ -2064,7 +2064,7 @@ fn install_prepared(
         if link_bins {
             cmd.arg("--link-bins");
         }
-        if crate::file_conflicts::take_settled(archive_path) {
+        if crate::file_conflicts::take_settled(archive_path).is_some() {
             cmd.arg("--files-checked");
         }
         // Files that move to other packages of this transaction, which the

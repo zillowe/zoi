@@ -23,6 +23,7 @@ use zoi_resolver::local;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::attributes;
+use crate::file_conflicts::Settled;
 use crate::journal::{self, Journal, Merged, StoreChange};
 
 /// Returns the root directory where binary shims should be created for a given
@@ -1760,7 +1761,7 @@ fn extract_pooled_zpa(
     link_bins: bool,
     step: Option<&Step>,
     yes: bool,
-    settled: bool,
+    settled: Option<Settled>,
     registry_handle: &str
 ) -> Result<Placed> {
     let version = metadata.version.as_ref().ok_or_else(|| {
@@ -1863,7 +1864,17 @@ fn extract_pooled_zpa(
         for replaced in replaced_manifests(metadata, sub_opt, scope) {
             owned_files.extend(replaced.installed_files);
         }
-        before.extend(predecessors(metadata, sub_opt, registry_handle, scope));
+        // The check of the transaction has looked at everything installed.
+        if settled.is_none_or(|settled| settled.can_replace)
+            || !zoi_resolver::moved::replaces_entries(metadata).is_empty()
+        {
+            before.extend(predecessors(
+                metadata,
+                sub_opt,
+                registry_handle,
+                scope
+            ));
+        }
 
         // On another distribution, the libraries the package's programs
         // load (the private ones first, then the system's) must provide
@@ -1961,7 +1972,7 @@ fn extract_pooled_zpa(
             scope
         }),
         yes,
-        settled
+        settled.is_some()
     )?;
     crate::stale_files::claim_files(
         crate::stale_files::claimant(
@@ -2091,7 +2102,7 @@ fn extract_pooled_zpa(
         // Those of the whole transaction are there already, unless this is
         // installed by itself.
         crate::accounts::create_expected()?;
-        if !settled || !has_owners(&mappings) {
+        if settled.is_none() || !has_owners(&mappings) {
             crate::accounts::create_or_warn(
                 crate::accounts::Source::of(
                     package_file,
@@ -2769,13 +2780,30 @@ pub(crate) fn predecessors(
     registry_handle: &str,
     scope: types::Scope
 ) -> Vec<types::InstallManifest> {
+    predecessors_among(
+        metadata,
+        sub,
+        registry_handle,
+        &local::installed_in_scope(scope).unwrap_or_default()
+    )
+    .into_iter()
+    .cloned()
+    .collect()
+}
+
+/// [`predecessors`] among `installed`, those of its scope.
+pub(crate) fn predecessors_among<'a>(
+    metadata: &types::Package,
+    sub: Option<&str>,
+    registry_handle: &str,
+    installed: &'a [Arc<types::InstallManifest>]
+) -> Vec<&'a types::InstallManifest> {
     let replaces = zoi_resolver::moved::replaces_entries(metadata);
     let version = metadata.version.as_deref().unwrap_or_default();
-    let mut found = local::installed_in_scope(scope).unwrap_or_default();
     let id = |m: &types::InstallManifest| {
         (m.registry_handle.clone(), m.repo.clone(), m.name.clone())
     };
-    let successors: HashSet<_> = found
+    let successors: HashSet<_> = installed
         .iter()
         .filter(|m| {
             m.replaces
@@ -2798,7 +2826,7 @@ pub(crate) fn predecessors(
         })
         .map(|m| id(m))
         .collect();
-    found.retain(|m| {
+    let is_before = |m: &types::InstallManifest| {
         replaces.iter().any(|entry| {
             entry.matcher.names(
                 &m.registry_handle,
@@ -2810,8 +2838,12 @@ pub(crate) fn predecessors(
                 entry.matcher.version_req.as_deref()
             )
         }) || successors.contains(&id(m))
-    });
-    found.into_iter().map(Arc::unwrap_or_clone).collect()
+    };
+    installed
+        .iter()
+        .map(|m| &**m)
+        .filter(|m| is_before(m))
+        .collect()
 }
 
 /// A configuration file as the packages before this one had it.

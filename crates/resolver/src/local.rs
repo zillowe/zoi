@@ -166,6 +166,13 @@ impl Listing {
     }
 }
 
+/// The name of the package whose directory in the store is called
+/// `file_name` (`<id>-<name>`).
+fn store_dir_name(file_name: &str) -> Option<&str> {
+    let (id, name) = file_name.split_once('-')?;
+    (id.len() == 32).then_some(name)
+}
+
 /// The package directories of a store, by the lower-case name of the package.
 type StoreNames = HashMap<String, Vec<PathBuf>>;
 
@@ -178,9 +185,7 @@ fn read_store_names(store_root: &Path) -> Result<StoreNames> {
     let mut names = StoreNames::new();
     for entry in fs::read_dir(store_root)? {
         let entry = entry?;
-        let file_name = entry.file_name();
-        if let Some((id, name)) = file_name.to_string_lossy().split_once('-')
-            && id.len() == 32
+        if let Some(name) = entry.file_name().to_str().and_then(store_dir_name)
         {
             names
                 .entry(name.to_ascii_lowercase())
@@ -617,17 +622,36 @@ fn package_dirs_named(scope: Scope, name: &str) -> Result<Vec<PathBuf>> {
     if !store_root.exists() {
         return Ok(Vec::new());
     }
-    let read = || read_store_names(&store_root);
-    let names = match kept() {
-        Some(kept) => kept
-            .stores
-            .get_or_load(&store_root, || read().map(Arc::new))?,
-        None => Arc::new(read()?)
+    // While packages are installed or removed, the names would be read for
+    // one lookup.
+    let is_settled = || {
+        FileStamp::of(&store_root).is_some_and(|stamp| {
+            stamp.settled_before(std::time::SystemTime::now())
+        })
     };
-    let mut dirs = names
-        .get(&name.to_ascii_lowercase())
-        .cloned()
-        .unwrap_or_default();
+    let mut dirs = if let Some(kept) = kept().filter(|_| is_settled()) {
+        kept.stores
+            .get_or_load(&store_root, || {
+                read_store_names(&store_root).map(Arc::new)
+            })?
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        let mut dirs = Vec::new();
+        for entry in fs::read_dir(&store_root)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(store_dir_name)
+                .is_some_and(|found| found.eq_ignore_ascii_case(name))
+            {
+                dirs.push(entry.path());
+            }
+        }
+        dirs
+    };
     dirs.retain(|dir| dir.is_dir());
     Ok(dirs)
 }

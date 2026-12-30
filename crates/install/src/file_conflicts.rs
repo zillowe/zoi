@@ -11,6 +11,7 @@
 //! `--yes` does not accept overwriting a file: only the user can, when
 //! asked, or `--overwrite` (see [`zoi_core::overwrite`]).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,37 +30,57 @@ use crate::installer::PreparedNode;
 use crate::pipeline::Gate;
 use crate::pkg_install::{
     IncomingFile, expand_pooled_path, narrow_backup_to_subs,
-    normalize_backup_entry, replaced_among, retained_module_marker
+    normalize_backup_entry, predecessors_among, replaced_among,
+    retained_module_marker
 };
 use crate::resolver::InstallNode;
 use crate::stale_files;
 
-/// The archives checked with their transaction, and how many installs of each
-/// are to come.
-static SETTLED: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+/// The archives checked with their transaction, and what is known of each
+/// install of them that is to come.
+static SETTLED: Mutex<BTreeMap<PathBuf, Vec<Settled>>> =
+    Mutex::new(BTreeMap::new());
+
+/// What the check of a transaction found out about an install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settled {
+    /// Whether it can take the place of another package.
+    pub(crate) can_replace: bool
+}
 
 /// Lets the next install of `archive` overwrite files without asking: its
 /// transaction was checked, or it puts back what was there before.
 pub fn settle(archive: &Path) {
-    *SETTLED
+    settle_as(archive, Settled { can_replace: true });
+}
+
+/// [`settle`] with what is known of the install.
+fn settle_as(archive: &Path, settled: Settled) {
+    SETTLED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .entry(archive.to_path_buf())
-        .or_default() += 1;
+        .or_default()
+        .push(settled);
 }
 
-/// Whether an install of `archive` was settled (see [`settle`]). This uses it
-/// up.
-pub(crate) fn take_settled(archive: &Path) -> bool {
+/// What is known of an install of `archive` if it was settled (see
+/// [`settle`]). This uses it up. The installs of one archive (sub-packages)
+/// can come in any order, so what is so for one of them counts for all.
+pub(crate) fn take_settled(archive: &Path) -> Option<Settled> {
     let mut settled = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(left) = settled.get_mut(archive) else {
-        return false;
-    };
-    *left = left.saturating_sub(1);
-    if *left == 0 {
+    let left = settled.get_mut(archive)?;
+    let can_replace = left.iter().any(|install| install.can_replace);
+    if can_replace {
+        for install in left.iter_mut() {
+            install.can_replace = true;
+        }
+    }
+    left.pop();
+    if left.is_empty() {
         settled.remove(archive);
     }
-    true
+    Some(Settled { can_replace })
 }
 
 /// When a transaction that installs `nodes` may start: not before all of it
@@ -169,9 +190,24 @@ pub fn check_prepared<'a>(
     packages: impl IntoIterator<Item = (&'a InstallNode, &'a PreparedNode)>,
     yes: bool
 ) -> Result<()> {
+    let mut installed = HashMap::new();
     for package in find_agreed(packages, yes)? {
-        settle(package.archive);
         let node = package.node;
+        let scope = node.pkg.scope;
+        let installed = match installed.entry(scope) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(local::installed_in_scope(scope)?)
+            }
+        };
+        let can_replace = !predecessors_among(
+            &node.pkg,
+            node.sub_package.as_deref(),
+            &node.registry_handle,
+            installed
+        )
+        .is_empty();
+        settle_as(package.archive, Settled { can_replace });
         if node.pkg.scope == types::Scope::System
             && let Some(source) = crate::accounts::Source::of(
                 package.archive,
@@ -620,12 +656,13 @@ mod tests {
     #[test]
     fn a_check_counts_for_one_install() {
         let archive = Path::new("/no/such/archive-of-this-test.zpa");
-        assert!(!take_settled(archive));
+        assert_eq!(take_settled(archive), None);
         settle(archive);
-        settle(archive);
-        assert!(take_settled(archive));
-        assert!(take_settled(archive));
-        assert!(!take_settled(archive));
+        settle_as(archive, Settled { can_replace: false });
+        let can_replace = Some(Settled { can_replace: true });
+        assert_eq!(take_settled(archive), can_replace);
+        assert_eq!(take_settled(archive), can_replace);
+        assert_eq!(take_settled(archive), None);
     }
 
     #[test]
