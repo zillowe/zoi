@@ -15,7 +15,8 @@ pub mod plan;
 /// Packages the system cannot do without.
 pub mod protected;
 
-use std::collections::{BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -2424,7 +2425,12 @@ fn remove_shims(
 /// Their manifests say so: the database may know the package that is removed
 /// and not the others.
 #[derive(Default)]
-struct OtherFiles(HashSet<PathBuf>);
+struct OtherFiles {
+    /// Where they are.
+    files: HashSet<PathBuf>,
+    /// Where the directories of the files asked for are, which are few.
+    locations: RefCell<core_utils::RealLocations>
+}
 
 impl OtherFiles {
     /// Those of the packages in the scope of `manifest` that can be files of
@@ -2445,31 +2451,57 @@ impl OtherFiles {
             return Ok(Self::default());
         }
         let installed = local::installed_in_scope(manifest.scope)?;
+        let others = Self::default();
         let mut files = HashSet::new();
+        // The recorded directories, which many files share.
+        let mut expanded: HashMap<&str, Option<PathBuf>> = HashMap::new();
         for other in &installed {
             if plan::same_package(other, manifest) {
                 continue;
             }
             for file in other.installed_files.iter().filter(is_outside) {
-                if file_name(file).is_some_and(|name| names.contains(name))
-                    && let Ok(path) = core_utils::expand_placeholders(
-                        file,
+                if !file_name(file).is_some_and(|name| names.contains(name)) {
+                    continue;
+                }
+                let expand = |path: &str| {
+                    core_utils::expand_placeholders(
+                        path,
                         std::path::Path::new(""),
                         other.scope
                     )
-                {
-                    let path = std::path::Path::new(&path);
-                    files.insert(core_utils::real_location(path));
-                }
+                    .ok()
+                    .map(PathBuf::from)
+                };
+                let path = match file.rsplit_once('/') {
+                    Some((dir, name))
+                        if !dir.is_empty()
+                            && !matches!(name, "" | "." | "..")
+                            && !name.contains("${") =>
+                    {
+                        expanded
+                            .entry(dir)
+                            .or_insert_with(|| expand(dir))
+                            .as_ref()
+                            .map(|dir| dir.join(name))
+                    }
+                    _ => expand(file)
+                };
+                files.extend(path.map(|path| others.location(&path)));
             }
         }
-        Ok(Self(files))
+        Ok(Self { files, ..others })
+    }
+
+    /// Where the file at `path` really is. Its directory is looked for once:
+    /// removing files does not move those of other packages.
+    fn location(&self, path: &std::path::Path) -> PathBuf {
+        self.locations.borrow_mut().of(path)
     }
 
     /// Whether another package has the file at `path`, whatever links lead
     /// to its directory.
     fn have(&self, path: &std::path::Path) -> bool {
-        !self.0.is_empty() && self.0.contains(&core_utils::real_location(path))
+        !self.files.is_empty() && self.files.contains(&self.location(path))
     }
 }
 

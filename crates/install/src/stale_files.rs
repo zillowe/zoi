@@ -203,12 +203,13 @@ pub fn remove_dropped(
             .ok()
             .map(PathBuf::from)
     };
+    let mut locations = utils::RealLocations::default();
     // Where the new build's files really are, to recognise aliases.
     let current_real: HashSet<PathBuf> = current
         .installed_files
         .iter()
         .filter_map(|tracked| expand(tracked))
-        .map(|path| real_location(&path))
+        .map(|path| locations.of(&path))
         .collect();
     let backups: HashSet<&str> = previous
         .backup
@@ -241,7 +242,7 @@ pub fn remove_dropped(
         let Some(path) = expand(tracked) else {
             continue;
         };
-        let real = real_location(&path);
+        let real = locations.of(&path);
         if in_package_store(tracked, &path, store.as_deref())
             || current_real.contains(&real)
             || claimed_by_other(&real)

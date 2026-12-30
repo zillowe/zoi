@@ -20,7 +20,7 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use rayon::prelude::*;
 use zoi_core::progress::{BlockedFile, Code, Details};
-use zoi_core::utils::real_location;
+use zoi_core::utils::RealLocations;
 use zoi_core::{types, utils};
 use zoi_db as db;
 use zoi_resolver::local;
@@ -121,7 +121,7 @@ struct Incoming<'a> {
     /// Its archive.
     archive: &'a Path,
     /// Its files and links, with the place each really has (see
-    /// [`real_location`]).
+    /// [`utils::real_location`]).
     files: Vec<(IncomingFile, PathBuf)>,
     /// Those of them that the builds it takes the place of have too.
     own: HashSet<PathBuf>
@@ -135,28 +135,6 @@ impl Incoming<'_> {
             && self.node.pkg.repo == other.node.pkg.repo
             && self.node.pkg.name == other.node.pkg.name
             && self.node.sub_package == other.node.sub_package
-    }
-}
-
-/// The real places of files, remembered by directory.
-#[derive(Default)]
-struct Locations(HashMap<PathBuf, PathBuf>);
-
-impl Locations {
-    /// [`real_location`] of `path`.
-    fn of(&mut self, path: &Path) -> PathBuf {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        else {
-            return path.to_path_buf();
-        };
-        if let Some(known) = self.0.get(parent) {
-            return known.join(name);
-        }
-        let real = real_location(path);
-        if let Some(dir) = real.parent() {
-            self.0.insert(parent.to_path_buf(), dir.to_path_buf());
-        }
-        real
     }
 }
 
@@ -369,7 +347,7 @@ fn find_conflicts(
     incoming: &mut [Incoming<'_>]
 ) -> Result<BTreeMap<PathBuf, Vec<String>>> {
     let mut conflicts = BTreeMap::new();
-    let mut locations = Locations::default();
+    let mut locations = RealLocations::default();
     let mut wanted: HashSet<PathBuf> = HashSet::new();
     for package in incoming.iter_mut() {
         for (file, real) in &mut package.files {

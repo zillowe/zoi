@@ -2888,6 +2888,28 @@ pub fn real_location(path: &Path) -> PathBuf {
     }
 }
 
+/// Where many files really are: each directory is looked for once.
+#[derive(Debug, Default)]
+pub struct RealLocations(HashMap<PathBuf, PathBuf>);
+
+impl RealLocations {
+    /// [`real_location`] of `path`, as it was when a file of the same
+    /// directory was asked for first.
+    pub fn of(&mut self, path: &Path) -> PathBuf {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return path.to_path_buf();
+        };
+        if let Some(real) = self.0.get(dir) {
+            return real.join(name);
+        }
+        let real = real_location(path);
+        if let Some(found) = real.parent() {
+            self.0.insert(dir.to_path_buf(), found.to_path_buf());
+        }
+        real
+    }
+}
+
 /// Expands standard Zoi path placeholders (e.g. `${pkgstore}`, `${usrhome}`)
 /// in a string.
 ///

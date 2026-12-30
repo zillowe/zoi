@@ -110,6 +110,8 @@ pub fn asked_for<'a>(
 pub struct Installed {
     /// Every installed package.
     manifests: Vec<InstallManifest>,
+    /// Their positions, by lower-case name.
+    by_name: HashMap<String, Vec<usize>>,
     /// For each package, the packages that need or recommend it.
     dependents: Vec<BTreeSet<usize>>,
     /// Of these, those that only recommend it, as `(dependent, package)`.
@@ -252,6 +254,7 @@ impl Installed {
         }
         Ok(Self {
             manifests,
+            by_name,
             dependents,
             weak: weak.difference(&strong).copied().collect(),
             protection: Protection::load()
@@ -266,9 +269,15 @@ impl Installed {
 
     /// The position of the installed (sub-)package `manifest` is.
     fn position(&self, manifest: &InstallManifest) -> Option<usize> {
-        self.manifests
+        self.by_name
+            .get(&manifest.name.to_lowercase())?
             .iter()
-            .position(|m| same_package(m, manifest))
+            .copied()
+            .find(|&index| {
+                self.manifests
+                    .get(index)
+                    .is_some_and(|m| same_package(m, manifest))
+            })
     }
 
     /// The positions of the installed packages among `manifests`.

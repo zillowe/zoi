@@ -372,8 +372,9 @@ fn check_alias_collisions(
 ) -> Result<()> {
     let mut seen: std::collections::HashMap<PathBuf, &str> =
         std::collections::HashMap::new();
+    let mut locations = utils::RealLocations::default();
     for entry in entries {
-        let real = real_location(&entry.path);
+        let real = locations.of(&entry.path);
         if let Some(first) = seen.insert(real.clone(), &entry.tracked)
             && first != entry.tracked
         {
