@@ -2227,13 +2227,32 @@ pub fn store_index_cache(
     entries: &[IndexCacheEntry]
 ) -> Result<()> {
     conn.execute("DELETE FROM index_cache", [])?;
+    let entries: Vec<&IndexCacheEntry> = entries.iter().collect();
+    update_index_cache(conn, &entries, &[])
+}
+
+/// Puts `changed` into the cached per-recipe index results, in place of
+/// earlier ones of the same recipes, and drops those of the recipes `gone`.
+///
+/// # Errors
+///
+/// Returns an error if the update fails.
+pub fn update_index_cache(
+    conn: &Connection,
+    changed: &[&IndexCacheEntry],
+    gone: &[&str]
+) -> Result<()> {
+    let mut remove = conn.prepare("DELETE FROM index_cache WHERE path = ?1")?;
+    for path in gone {
+        remove.execute([path])?;
+    }
     let mut stmt = conn.prepare(
-        "INSERT INTO index_cache (path, fingerprint, package_json, files, \
-         size_down, size_install, complete, fetched_at, sub_info, \
+        "INSERT OR REPLACE INTO index_cache (path, fingerprint, package_json, \
+         files, size_down, size_install, complete, fetched_at, sub_info, \
          archive_hash, archive_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
          ?9, ?10, ?11)"
     )?;
-    for e in entries {
+    for e in changed {
         let (down, install) = e
             .sizes
             .map(|(d, i)| {

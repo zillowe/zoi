@@ -10,6 +10,7 @@
 #[macro_use]
 extern crate zoi_core;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -218,7 +219,7 @@ fn refresh_registry_db(
         recorded
     };
 
-    let outcomes: Vec<Result<(db::IndexCacheEntry, bool)>> = pkg_files
+    let outcomes: Vec<Result<Indexed<'_>>> = pkg_files
         .par_iter()
         .map(|path| {
             if let Some(step) = step {
@@ -229,25 +230,13 @@ fn refresh_registry_db(
         })
         .collect();
     let mut unread_recipes: Vec<String> = Vec::new();
-    let mut indexed: Vec<(db::IndexCacheEntry, bool)> = Vec::new();
+    let mut indexed: Vec<Indexed<'_>> = Vec::new();
     for outcome in outcomes {
         match outcome {
             Ok(entry) => indexed.push(entry),
             Err(e) => unread_recipes.push(e.to_string())
         }
     }
-    let entries: Vec<db::IndexCacheEntry> =
-        indexed.iter().map(|(entry, _)| entry.clone()).collect();
-
-    let parsed_results: Vec<(types::Package, &db::IndexCacheEntry, bool)> =
-        indexed
-            .iter()
-            .filter_map(|(entry, reused)| {
-                serde_json::from_str::<types::Package>(&entry.package_json)
-                    .ok()
-                    .map(|pkg| (pkg, entry, *reused))
-            })
-            .collect();
 
     let advisories: Vec<Result<(types::Advisory, String)>> = sec_files
         .par_iter()
@@ -273,9 +262,9 @@ fn refresh_registry_db(
     let valid_until = if unread_recipes.is_empty()
         && unread_advisories.is_empty()
     {
-        entries
+        indexed
             .iter()
-            .map(|entry| {
+            .map(|Indexed { entry, .. }| {
                 if entry.complete {
                     entry.fetched_at.saturating_add(INDEX_CACHE_MAX_AGE_SECS)
                 } else {
@@ -295,6 +284,7 @@ fn refresh_registry_db(
     // their recipes: start over.
     if cache.is_empty() {
         db::clear_registry(&tx)?;
+        db::store_index_cache(&tx, &[])?;
     }
 
     // Only packages whose recipe changed (or that are new) are rewritten,
@@ -302,20 +292,39 @@ fn refresh_registry_db(
     // their rows, file lists and search entries as they are.
     let mut stale = db::list_indexed_packages(&tx).unwrap_or_default();
     let mut rewritten = false;
-    for (pkg, entry, reused) in &parsed_results {
-        let key = (pkg.name.clone(), pkg.repo.clone());
-        let present = stale.remove(&key);
+    for Indexed { entry, reused, id } in &indexed {
+        let Some(key) = id else { continue };
+        let present = stale.remove(key);
         if *reused && present {
             continue;
         }
+        let Ok(pkg) =
+            serde_json::from_str::<types::Package>(&entry.package_json)
+        else {
+            continue;
+        };
         rewritten = true;
         if present {
             db::delete_indexed_package(&tx, &pkg.name, &pkg.repo)?;
         }
-        db::write_indexed_package(&tx, pkg, registry_handle, entry)?;
+        db::write_indexed_package(&tx, &pkg, registry_handle, entry)?;
     }
 
-    let _ = db::store_index_cache(&tx, &entries);
+    let changed: Vec<&db::IndexCacheEntry> = indexed
+        .iter()
+        .filter(|recipe| !recipe.reused)
+        .map(|recipe| &*recipe.entry)
+        .collect();
+    let left: HashSet<&str> = indexed
+        .iter()
+        .map(|recipe| recipe.entry.path.as_str())
+        .collect();
+    let gone: Vec<&str> = cache
+        .keys()
+        .map(String::as_str)
+        .filter(|path| !left.contains(path))
+        .collect();
+    db::update_index_cache(&tx, &changed, &gone)?;
     // What can be installed while a newer build is not published yet.
     db::set_older_packages(
         &tx,
@@ -441,6 +450,36 @@ fn show(step: Option<&Step>, doing: &str, total: usize) {
 /// Cached index results older than this are fetched again.
 const INDEX_CACHE_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
+/// What [`index_recipe`] made of a recipe.
+struct Indexed<'a> {
+    /// What the index keeps about it.
+    entry: Cow<'a, db::IndexCacheEntry>,
+    /// Whether that is from an earlier sync, unchanged.
+    reused: bool,
+    /// The package's name and repository; `None` when its entry cannot be
+    /// read.
+    id: Option<(String, String)>
+}
+
+impl<'a> Indexed<'a> {
+    /// Reads the package's name and repository from `entry`.
+    fn new(entry: Cow<'a, db::IndexCacheEntry>, reused: bool) -> Self {
+        /// The part of a package that tells which one it is.
+        #[derive(serde::Deserialize)]
+        struct Id {
+            /// Its name.
+            name: String,
+            /// Its repository.
+            #[serde(default)]
+            repo: String
+        }
+        let id = serde_json::from_str::<Id>(&entry.package_json)
+            .ok()
+            .map(|id| (id.name, id.repo));
+        Self { entry, reused, id }
+    }
+}
+
 /// What [`index_recipe`] needs besides the recipe.
 struct IndexContext<'a> {
     /// Root of the registry checkout.
@@ -488,17 +527,17 @@ fn modules_digest(dir: &Path) -> String {
 /// Indexes one recipe: reuses the cached result when the recipe, the shared
 /// modules and the platform are unchanged and its remote lookups are complete
 /// and recent, else parses it (or reuses the parsed package) and fetches the
-/// archive's file list and sizes. The flag is `true` for a reused result.
+/// archive's file list and sizes.
 ///
 /// # Errors
 ///
 /// Returns an error when the recipe cannot be read or parsed.
-fn index_recipe(
+fn index_recipe<'a>(
     ctx: &IndexContext,
     path: &Path,
-    cache: &HashMap<String, db::IndexCacheEntry>,
+    cache: &'a HashMap<String, db::IndexCacheEntry>,
     now: i64
-) -> Result<(db::IndexCacheEntry, bool)> {
+) -> Result<Indexed<'a>> {
     let content = fs::read(path)?;
     let rel = zoi_core::utils::with_forward_slashes(
         &path
@@ -549,7 +588,7 @@ fn index_recipe(
         && entry.complete
         && now - entry.fetched_at < INDEX_CACHE_MAX_AGE_SECS
     {
-        return Ok((entry.clone(), true));
+        return Ok(Indexed::new(Cow::Borrowed(entry), true));
     }
 
     // The index's package stands in for evaluating the recipe when the
@@ -670,7 +709,7 @@ fn index_recipe(
         complete,
         fetched_at: if looked_up { now } else { i64::MAX }
     };
-    Ok((entry, false))
+    Ok(Indexed::new(Cow::Owned(entry), false))
 }
 
 /// What an index says about one archive.

@@ -274,6 +274,21 @@ fn index_cache_round_trips_and_drops_removed_recipes() {
         loaded.get("core/a/a.pkg.lua").and_then(|e| e.files.clone()),
         None
     );
+
+    // A sync only writes what changed.
+    let (b, c) = (entry("b", None), entry("c", None));
+    db::store_index_cache(&conn, &[entry("a", None), b.clone()])
+        .expect("store");
+    let changed = db::IndexCacheEntry {
+        fingerprint: "sha512-new".to_string(),
+        ..b
+    };
+    db::update_index_cache(&conn, &[&changed, &c], &["a", "never there"])
+        .expect("update");
+    let loaded = db::load_index_cache(&conn).expect("load");
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded.get("b"), Some(&changed));
+    assert_eq!(loaded.get("c"), Some(&c));
 }
 
 #[test]
