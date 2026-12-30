@@ -2361,12 +2361,21 @@ fn resolve_package_and_version_uncached(
     };
     let version_string = pin.version.clone();
 
-    let mut pkg = parse_recipe(
-        &resolved_source.path,
-        Some(&version_string),
-        scope,
-        quiet
-    )?;
+    // For its own version the recipe has just been read: it says the same
+    // when it is asked for that one, as the registry's index relies on too.
+    // One with channels may only know its version when it is told.
+    let mut pkg = if pkg_with_repo.versions.is_none()
+        && pkg_with_repo.version.as_ref() == Some(&version_string)
+    {
+        pkg_with_repo.clone()
+    } else {
+        parse_recipe(
+            &resolved_source.path,
+            Some(&version_string),
+            scope,
+            quiet
+        )?
+    };
     if let Some(repo_name) = resolved_source.repo_name.clone() {
         pkg.repo = repo_name;
     }
