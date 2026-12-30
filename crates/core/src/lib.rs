@@ -86,6 +86,8 @@ pub mod source;
 pub mod space;
 /// Sysroot and installation path management.
 pub mod sysroot;
+/// Entries in the systemd journal about what was changed.
+pub mod system_journal;
 /// The log file of a package transaction.
 pub mod transaction_log;
 /// Core types used across the codebase.

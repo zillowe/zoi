@@ -1508,6 +1508,8 @@ Before each package is installed, upgraded or removed, Zoi writes what it is abo
 
 This recovery downloads nothing and builds nothing. If a package can only come back that way, nothing is undone: Zoi warns, keeps the changes that were finished, as `zoi transaction commit <id>` does, and goes on. `zoi update --all` then completes an update that was interrupted, and `zoi transaction undo <id>` can still undo the changes; it does download. A dry run and a transaction of another project only give the warning. To keep an interrupted transaction's changes, run `zoi transaction commit <id>` before any other command that changes packages; `zoi transaction list` shows the ID.
 
+On a system with systemd, each package operation, the end of a transaction and an undo are also in the system's journal (since Zoi 1.44.0): `journalctl -t zoi` shows them. The entries have the fields `ZOI_TRANSACTION`, `ZOI_ACTION` (`install`, `upgrade`, `remove`, `finish` or `undo`), `ZOI_USER` and `ZOI_COMMAND`, and those about a package `ZOI_PACKAGE`, `ZOI_VERSION`, `ZOI_OLD_VERSION` and `ZOI_SCOPE`. So `journalctl ZOI_TRANSACTION=<id>` is one transaction, and `journalctl -t zoi ZOI_ACTION=remove -o json` every removal as JSON. Work on another root (`--root`) is not in it.
+
 ---
 
 ### `zoi doctor`

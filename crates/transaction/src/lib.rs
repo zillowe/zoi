@@ -344,6 +344,12 @@ pub fn record_operation(
         }
     };
     let manifest = manifest.clone();
+    let before = match &operation {
+        types::TransactionOperation::Upgrade { old_manifest, .. } => {
+            Some(old_manifest.store_version())
+        }
+        _ => None
+    };
 
     let mut pending = transaction.pending.clone();
     pending.retain(|p| !pending_matches(p, &manifest));
@@ -354,7 +360,68 @@ pub fn record_operation(
     }
     // Before the audit log: undoing needs this one.
     record(transaction, Event::Operation { operation, pending })?;
+    tell_journal(transaction, &action, &manifest, before.as_deref());
     audit::log_event(action, &manifest, Some(&transaction.id))
+}
+
+/// Tells the systemd journal, if there is one, that `transaction` did `action`
+/// to the package `manifest`, which was at version `before` if it was
+/// upgraded.
+fn tell_journal(
+    transaction: &types::Transaction,
+    action: &audit::AuditAction,
+    manifest: &types::InstallManifest,
+    before: Option<&str>
+) {
+    let package = zoi_core::progress::package_name(
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        manifest.sub_package.as_deref()
+    );
+    let version = manifest.store_version();
+    let (name, message) = match (action, before) {
+        (audit::AuditAction::Install, _) => {
+            ("install", format!("Installed {package} {version}"))
+        }
+        (audit::AuditAction::Uninstall, _) => {
+            ("remove", format!("Removed {package} {version}"))
+        }
+        (audit::AuditAction::Upgrade, before) => (
+            "upgrade",
+            format!(
+                "Updated {package} from {} to {version}",
+                before.unwrap_or("another version")
+            )
+        )
+    };
+    tell_journal_of(
+        transaction,
+        &message,
+        &[
+            ("ZOI_ACTION", name),
+            ("ZOI_PACKAGE", &package),
+            ("ZOI_VERSION", &version),
+            ("ZOI_OLD_VERSION", before.unwrap_or_default()),
+            ("ZOI_SCOPE", &manifest.scope.to_string())
+        ]
+    );
+}
+
+/// Sends `message` about `transaction` to the systemd journal, with `fields`
+/// and those that every entry has.
+fn tell_journal_of(
+    transaction: &types::Transaction,
+    message: &str,
+    fields: &[(&str, &str)]
+) {
+    let mut all = vec![("ZOI_TRANSACTION", transaction.id.as_str())];
+    if let Some(invocation) = &transaction.invocation {
+        all.push(("ZOI_USER", &invocation.user));
+        all.push(("ZOI_COMMAND", &invocation.command));
+    }
+    all.extend(fields);
+    zoi_core::system_journal::send(message, &all);
 }
 
 /// Records that every package operation of `transaction_id` is done, once the
@@ -409,6 +476,7 @@ pub fn commit(transaction_id: &str) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
+    let mut finished = None;
     if let Ok(mut transaction) = transaction_log::read(&path) {
         sync_changes(&transaction);
         // The packages are in place: a full disk does not make this fail.
@@ -419,6 +487,7 @@ pub fn commit(transaction_id: &str) -> Result<()> {
                 "Warning:".yellow()
             );
         }
+        finished = Some(transaction);
     }
 
     let history_dir = dir.join("history");
@@ -428,6 +497,15 @@ pub fn commit(transaction_id: &str) -> Result<()> {
     // Else a power loss soon after brings it back as an unfinished one.
     zoi_core::atomic::sync_renamed(&dest);
     zoi_core::atomic::sync_renamed(&dir);
+    if let Some(transaction) = finished {
+        let count = transaction.operations.len();
+        let what = if count == 1 { "change" } else { "changes" };
+        tell_journal_of(
+            &transaction,
+            &format!("Finished a transaction with {count} {what}"),
+            &[("ZOI_ACTION", "finish")]
+        );
+    }
     Ok(())
 }
 
@@ -814,6 +892,11 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
     sync_changes(&transaction);
     live.summarize("Undid the changes to", count);
     println!("{}", ":: Rollback Complete".bold().blue());
+    tell_journal_of(
+        &transaction,
+        &format!("Undid the changes to {count} packages"),
+        &[("ZOI_ACTION", "undo")]
+    );
     delete_log(transaction_id)?;
     Ok(())
 }
