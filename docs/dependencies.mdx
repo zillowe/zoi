@@ -219,7 +219,17 @@ A plan that needs another version (or a forbidden package) fails, and the error 
 
 ### When resolution fails
 
-A failed resolution explains the conflict, then tries again with one constraint relaxed at a time: a lock removed, another version of a requested package, the optional dependencies left out, another entry of an `options` group, a requested package skipped. The ones that work are listed with the command that applies each, for example:
+A failed resolution lists what you asked for and what the packages in the conflict need (since Zoi 1.44.0; before, it told how the solver found it). All of these cannot be true at once:
+
+```text
+Error: Dependency resolution failed: these do not go together:
+  - you asked for @core/new
+  - you asked for @core/old
+  - @core/new 1.0.0 needs @core/b >=2
+  - @core/old 1.0.0 needs @core/b <2
+```
+
+It then tries again with one constraint relaxed at a time: a lock removed, another version of a requested package, the optional dependencies left out, another entry of an `options` group, a requested package skipped. The ones that work are listed with the command that applies each, for example:
 
 ```text
 Possible solutions:

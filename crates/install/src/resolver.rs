@@ -1970,8 +1970,7 @@ fn explain_failure(
     provider: &ZoiDependencyProvider,
     tree: &pubgrub::NoSolutionError<ZoiDependencyProvider>
 ) -> String {
-    use pubgrub::Reporter;
-    let mut message = pubgrub::DefaultStringReporter::report(tree);
+    let mut message = crate::explain::conflict(tree);
     let hits = provider.lock_hits.borrow();
     let mut notes: Vec<String> = tree
         .packages()

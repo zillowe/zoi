@@ -20,6 +20,8 @@ pub mod create;
 pub mod delta_plan;
 /// Module for installing dependencies.
 pub mod dep_install;
+/// Why packages cannot be installed together, for people.
+mod explain;
 /// Files of other packages or the user that an install would overwrite.
 pub mod file_conflicts;
 /// Module for the main installer logic.

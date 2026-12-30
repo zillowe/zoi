@@ -222,6 +222,34 @@ fn requested_version_conflict_suggests_another_version() {
     assert!(err.contains("zoi install b@1.0.0"), "{err}");
 }
 
+/// A conflict names who needs what, once each, and not how it was found.
+#[test]
+fn a_conflict_lists_what_each_package_needs() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    two_versions(&reg);
+    for (name, needs) in [("old", "<2"), ("new", ">=2")] {
+        let deps = format!(r#"runtime = {{ "zoi:@core/b@{needs}" }}"#);
+        reg.add(name, r#"version = "1.0.0""#, &deps);
+    }
+    let conflict = || {
+        let err = resolve(&["old", "new"]).expect_err("conflicts");
+        format!("{err:#}")
+    };
+    let err = conflict();
+    for line in [
+        "\n  - you asked for @core/new",
+        "\n  - you asked for @core/old",
+        "\n  - @core/new 1.0.0 needs @core/b >=2\n",
+        "\n  - @core/old 1.0.0 needs @core/b <2\n"
+    ] {
+        assert_eq!(err.matches(line).count(), 1, "{line}: {err}");
+    }
+    assert!(!err.contains("Because"), "{err}");
+    // The same words every time.
+    assert_eq!(conflict(), err);
+}
+
 #[test]
 fn unsatisfiable_request_suggests_skipping_it() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -235,6 +263,13 @@ fn unsatisfiable_request_suggests_skipping_it() {
     );
 
     let err = format!("{:#}", resolve(&["ok", "bad"]).expect_err("conflicts"));
+    assert!(
+        err.contains(
+            "failed: these do not go together:\n  - you asked for @core/bad\n  \
+             - @core/bad 1.0.0 needs @core/c >=5\n  - there is no @core/c >=5\n"
+        ),
+        "{err}"
+    );
     assert!(err.contains("skip bad"), "{err}");
     assert!(err.contains("zoi install ok"), "{err}");
 }
