@@ -9,6 +9,7 @@ use crate::pkg::types;
 /// An installed package.
 #[must_use]
 pub fn installed(manifest: &types::InstallManifest) -> Value {
+    let archive = manifest.archive.clone().unwrap_or_default();
     json!({
         "name": manifest.name,
         "sub_package": manifest.sub_package,
@@ -23,6 +24,8 @@ pub fn installed(manifest: &types::InstallManifest) -> Value {
         },
         "description": manifest.description,
         "installed_size": manifest.installed_size,
+        "archive_digest": archive.digest,
+        "signers": archive.signers,
     })
 }
 

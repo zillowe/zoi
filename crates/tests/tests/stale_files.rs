@@ -45,6 +45,7 @@ fn manifest(version: &str, files: &[&str]) -> types::InstallManifest {
         installed_files: files.iter().map(ToString::to_string).collect(),
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

@@ -416,6 +416,7 @@ fn verify_release_signature(
         vec![cert],
         require_post_quantum
     )
+    .map(drop)
 }
 
 /// Performs a full upgrade by downloading the entire binary archive.

@@ -656,6 +656,7 @@ pub fn add(
         installed_files: vec![],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: pkg.installed_size,
         sandbox: None,
         completions: None

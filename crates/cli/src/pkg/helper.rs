@@ -237,7 +237,11 @@ pub fn elevate_install_node(
     )?;
 
     manifest.recommended.clone_from(&node.recommended);
-    manifest.signature_verified = cmd.signature_verified;
+    types::InstalledArchive {
+        digest: cmd.archive_digest.clone(),
+        signers: cmd.signers.clone()
+    }
+    .record_in(&mut manifest);
     local::write_manifest(&manifest)?;
     crate::pkg::install::installer::persist_package_source(
         &manifest,

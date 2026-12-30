@@ -388,12 +388,12 @@ pub fn check_package(
 }
 
 /// Verifies a detached signature over in-memory data against any of the
-/// trusted certificates.
+/// trusted certificates, and returns the fingerprints of those that signed.
 fn verify_bytes(
     data: &[u8],
     signature: &[u8],
     trusted_certs: Vec<pgp::sequoia_openpgp::Cert>
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Reuse the path-based multi-key verifier on temporary files so the exact
     // bytes that ship inside the archive are what gets verified.
     let temp_dir = tempfile::Builder::new()
@@ -424,10 +424,12 @@ pub fn verify_embedded_manifest_signature(
     trusted_certs: Vec<pgp::sequoia_openpgp::Cert>
 ) -> Result<bool> {
     verify_signed_manifest(archive_path, trusted_certs, |_| Ok(()))
+        .map(|signers| signers.is_some())
 }
 
 /// [`verify_embedded_manifest_signature`], with `check` run on the manifest
-/// once its signature is verified.
+/// once its signature is verified. Returns the fingerprints of the
+/// certificates that signed it, or `None` without a signature.
 ///
 /// # Errors
 ///
@@ -436,18 +438,18 @@ pub fn verify_signed_manifest(
     archive_path: &Path,
     trusted_certs: Vec<pgp::sequoia_openpgp::Cert>,
     check: impl FnOnce(&[u8]) -> Result<()>
-) -> Result<bool> {
+) -> Result<Option<Vec<String>>> {
     let entries = scan_archive(archive_path)?;
     let (Some(manifest), Some(sig)) =
         (&entries.manifest, &entries.manifest_sig)
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    verify_bytes(manifest, sig, trusted_certs)?;
+    let signers = verify_bytes(manifest, sig, trusted_certs)?;
     let pkg_lua = entries.single_pkg_lua()?.map(|(_, bytes)| bytes);
     check_pkg_lua_binding(manifest, pkg_lua)?;
     check(manifest)?;
-    Ok(true)
+    Ok(Some(signers))
 }
 
 /// Verifies the embedded `<name>.pkg.lua.sig` signatures of a `.zsa` source

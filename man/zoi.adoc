@@ -456,13 +456,16 @@ after it, flags included (even *-h*, *-v*, *-y*, *--bin*, *--offline* or
 *--registry*=_HANDLE_:: Filter by registry. *--repo*=_REPO_:: Filter by
 repository tier. *-t*, *--type*=_TYPE_:: Filter by package type.
 *-m*, *--foreign*:: Show packages not present in any registry.
+*--signed-by*=_KEY_:: Installed packages whose archive this key signed: a key
+name of *zoi pgp list* or a full fingerprint (since Zoi 1.44.0).
 *-s*, *--sub-packages*:: With *--all*, list each sub-package of a split
 package (as `name:sub`) instead of one row per package.
 *--json*:: Print the packages as JSON (schema *zoi.list.v1*).
 
 *show* _PACKAGE_ [_OPTIONS_]::
   Show detailed information about a package. Dependencies are only
-  counted; *zoi tree* lists them.
+  counted; *zoi tree* lists them. An installed package is shown with the
+  digest of its archive and the keys that signed it (since Zoi 1.44.0).
 +
 *--raw*:: Print the unformatted package definition. *--purl*:: Resolve
 using the PURL specification. *--versions*:: List the versions its registry

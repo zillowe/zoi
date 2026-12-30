@@ -2030,6 +2030,26 @@ pub struct CiConfig {
     pub timeout: Option<String>
 }
 
+/// The archive a package was installed from.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct InstalledArchive {
+    /// Its digest (`sha512-<hex>`): the published one, if the registry
+    /// publishes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// The fingerprints of the trusted keys whose signature on it was good.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<String>
+}
+
+impl InstalledArchive {
+    /// Records it in `manifest`, for a package that has files.
+    pub fn record_in(&self, manifest: &mut InstallManifest) {
+        manifest.signature_verified = !self.signers.is_empty();
+        manifest.archive = self.digest.is_some().then(|| self.clone());
+    }
+}
+
 /// The record of an actual package installation on disk.
 ///
 /// Unlike the `Package` blueprint, the `InstallManifest` is the "Source of
@@ -2137,6 +2157,9 @@ pub struct InstallManifest {
     /// `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signature_verified: bool,
+    /// The archive it was installed from. `None` for a package without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<InstalledArchive>,
     /// The total size of all installed files in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_size: Option<u64>,

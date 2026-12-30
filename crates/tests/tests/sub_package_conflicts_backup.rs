@@ -91,6 +91,7 @@ fn manifest(name: &str, sub: Option<&str>) -> types::InstallManifest {
         installed_files: vec![],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

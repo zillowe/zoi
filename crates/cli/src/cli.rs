@@ -965,6 +965,10 @@ struct ListArgs {
     /// List packages not found in any configured registry
     #[arg(short = 'm', long)]
     foreign: bool,
+    /// List installed packages whose archive this key signed: the name of a
+    /// key in the keyring, or a full fingerprint
+    #[arg(long, value_name = "KEY", conflicts_with_all = ["all", "outdated"])]
+    signed_by: Option<String>,
     /// List only package names (internal use for completions)
     #[arg(long, hide = true)]
     names: bool,
@@ -2191,6 +2195,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 repo,
                 package_type,
                 foreign,
+                signed_by,
                 sub_packages,
                 json: true,
                 ..
@@ -2201,6 +2206,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 repo.as_deref(),
                 package_type.as_deref(),
                 foreign,
+                signed_by.as_deref(),
                 sub_packages
             )?),
             Commands::List(ListArgs {
@@ -2210,6 +2216,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 repo,
                 package_type,
                 foreign,
+                signed_by,
                 names,
                 completion,
                 sub_packages,
@@ -2221,6 +2228,7 @@ fn run_command_line() -> anyhow::Result<()> {
                 repo.as_deref(),
                 package_type.as_deref(),
                 foreign,
+                signed_by.as_deref(),
                 names,
                 completion,
                 sub_packages

@@ -132,6 +132,7 @@ fn test_verify_installed_detects_modification() {
             Some(digests.clone())
         },
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

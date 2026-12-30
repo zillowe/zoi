@@ -537,6 +537,28 @@ fn sub_packages(pkg: &types::Package) -> Vec<SubPackage> {
         .collect()
 }
 
+/// Prints which archive `manifest` was installed from, and who signed it.
+fn print_archive(manifest: &types::InstallManifest) {
+    let Some(archive) = &manifest.archive else {
+        return;
+    };
+    if let Some(digest) = &archive.digest {
+        println!("{}: {digest}", "Archive".bold());
+    }
+    if archive.signers.is_empty() {
+        println!("{}: {}", "Signed by".bold(), "no trusted key".yellow());
+        return;
+    }
+    let keys = crate::pkg::pgp::get_all_local_keys_info().unwrap_or_default();
+    for signer in &archive.signers {
+        let name = keys
+            .iter()
+            .find(|key| key.cert.fingerprint().to_hex() == *signer)
+            .map_or_else(String::new, |key| format!(" ({})", key.name));
+        println!("{}: {signer}{name}", "Signed by".bold());
+    }
+}
+
 /// Prints the package information in a beautiful format.
 fn print_beautiful(
     pkg: &crate::pkg::types::Package,
@@ -624,6 +646,7 @@ fn print_beautiful(
             status_text.green(),
             installed_version_display
         );
+        print_archive(manifest);
     } else {
         println!("{}: {}", "Status".bold(), "Not Installed".red());
     }

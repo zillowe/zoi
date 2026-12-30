@@ -747,6 +747,7 @@ Lists installed or all available packages. The installed packages are read from 
 - `--registry <HANDLE>`: Filter by specific registry handle.
 - `--repo <REPO>`: Filter by repository.
 - `-t`, `--type <TYPE>`: Filter by package type (`package`, `app`, `collection`, `extension`).
+- `--signed-by <KEY>`: List the installed packages whose archive this key signed: the name of a key in `zoi pgp list`, or a full fingerprint, also of a key you no longer have (since Zoi 1.44.0). Use it when a key turns out to be stolen. Packages installed before Zoi 1.44.0 have no signer recorded and are not listed.
 - `--json`: Print the packages as one JSON document (since Zoi 1.44.0), see [below](#packages-as-json).
 
 #### Packages as JSON
@@ -767,6 +768,8 @@ Lists installed or all available packages. The installed packages are read from 
 | `scope`             | installed         | `user`, `system` or `project`.                                                |
 | `reason`            | installed         | `explicit` if you installed it, `dependency` if it came with another package. |
 | `installed_size`    | installed         | Its size in bytes, when it is known.                                          |
+| `archive_digest`    | installed         | The digest of the archive it was installed from, when it is known.            |
+| `signers`           | installed         | The fingerprints of the trusted keys that signed that archive.                |
 | `available_version` | `list --outdated` | The full version it can be updated to.                                        |
 | `license`, `tags`   | from a registry   | Its license and its tags.                                                     |
 | `installed`         | `list --all`      | Whether it, or without `--sub-packages` any part of it, is installed.         |
@@ -1221,6 +1224,7 @@ Shows detailed information about a package. Its dependencies are only counted (`
 - `--scope <user|system|project>`: Show the status of the package installed in this scope (since Zoi 1.40.0).
 - `--json`: Print the details as one [JSON document](#packages-as-json) (since Zoi 1.44.0). Not with `--raw`, `--purl` or `--versions`.
 
+For an installed package it also shows the digest of the archive it was installed from and the fingerprints of the keys that signed it, or `no trusted key` for a package you built or that was not signed (since Zoi 1.44.0). [`zoi list --signed-by`](#zoi-list) finds all packages of a key.
 If the package is installed more than once across scopes or registries, Zoi will prompt you to choose which installed package status to display.
 
 ---

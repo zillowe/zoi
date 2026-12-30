@@ -387,7 +387,7 @@ metadata({
         archive_path: archive.clone(),
         install_method: "pre-compiled".to_string(),
         is_build: false,
-        signature_verified: false
+        archive: zoi_core::types::InstalledArchive::default()
     };
     for (yes, expected) in
         [(false, "aborted by user"), (true, "--yes does not accept")]

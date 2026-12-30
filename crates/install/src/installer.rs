@@ -103,8 +103,8 @@ fn package_lock(package_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 /// partial download for this package is discarded and the archive is
 /// fetched fresh, and not made with deltas.
 ///
-/// Returns the archive path and whether its signature was checked against
-/// the registry's trusted keys and verified.
+/// Returns the archive path, and its digest with those of the registry's
+/// trusted keys whose signature on it verified: none if it was not checked.
 ///
 /// # Errors
 ///
@@ -121,7 +121,7 @@ pub fn download_and_cache_archive(
     step: Option<&Step>,
     verbose: bool,
     force_redownload: bool
-) -> Result<(PathBuf, bool)> {
+) -> Result<(PathBuf, types::InstalledArchive)> {
     let package = node.progress_name();
     let _working = progress::Working::on_package(&package);
     fetch_archive(node, details, step, verbose, force_redownload)
@@ -143,7 +143,7 @@ fn fetch_archive(
     step: Option<&Step>,
     verbose: bool,
     force_redownload: bool
-) -> Result<(PathBuf, bool)> {
+) -> Result<(PathBuf, types::InstalledArchive)> {
     let config = config::read_config()?;
     let signature_policy = config
         .policy
@@ -199,6 +199,8 @@ fn fetch_archive(
         .is_some_and(|keys| !keys.is_empty());
     let is_source_bundle =
         matches!(archive_filename.rsplit('.').next(), Some("zsa"));
+
+    let mut record = types::InstalledArchive::default();
 
     // Track whether the archive was rebuilt from a delta so we can skip
     // the whole-archive checksum (per-pool-entry integrity was already
@@ -510,6 +512,7 @@ fn fetch_archive(
                 ));
             }
         }
+        record.digest = zoi_core::hash::normalize_digest(&hash);
         // For later, when the registry has moved on to another version and
         // there is no connection to ask it for this one's checksum.
         if archive_path == cached_archive_path
@@ -549,12 +552,14 @@ fn fetch_archive(
                 &archive_path,
                 &trusted_certs
             )
-            .map(|verified| verified.is_some())
+            // A build of it is not what they signed.
+            .map(|verified| verified.map(|_| Vec::new()))
         } else {
             try_verify_embedded_signature(node, &archive_path, trusted_certs)
         };
         match result {
-            Ok(true) => {
+            Ok(Some(signers)) => {
+                record.signers = signers;
                 if !is_quiet() {
                     verified_line(format!(
                         "{} Signature verified: {} ({})",
@@ -570,7 +575,7 @@ fn fetch_archive(
                 embedded_verified = true;
                 signature_checked = true;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => {
                 if delta_applied {
                     // Never leave an unverifiable rebuild in the cache, where
@@ -598,6 +603,9 @@ fn fetch_archive(
             })
             .filter(|hash| !hash.is_empty())
             .or_else(synced_hash);
+        record.digest = published
+            .as_deref()
+            .and_then(zoi_core::hash::normalize_digest);
         if let Some(published) = published
             && let Err(e) = record_rebuild(&archive_path, &published)
             && verbose
@@ -685,14 +693,18 @@ fn fetch_archive(
             println!("Verifying signature...");
         }
         let trusted_certs = pgp::get_certs_by_name_or_fingerprint(identifiers)?;
-        pgp::verify_trusted_signature(&archive_path, &sig_path, trusted_certs)
-            .map_err(|e| {
-                anyhow!(
-                    "Signature verification failed for {archive_filename} \
-                     ({}): {e}",
-                    node.pkg.name
-                )
-            })?;
+        record.signers = pgp::verify_trusted_signature(
+            &archive_path,
+            &sig_path,
+            trusted_certs
+        )
+        .map_err(|e| {
+            anyhow!(
+                "Signature verification failed for {archive_filename} ({}): \
+                 {e}",
+                node.pkg.name
+            )
+        })?;
         signature_checked = true;
         if !is_quiet() {
             verified_line(format!(
@@ -748,7 +760,7 @@ fn fetch_archive(
         ));
     }
 
-    Ok((archive_path, signature_checked))
+    Ok((archive_path, record))
 }
 
 /// Shows how much of a delta is applied, as a large one takes minutes. The
@@ -1033,9 +1045,9 @@ fn make_from_deltas(
         && !identifiers.is_empty()
     {
         let trusted_certs = pgp::get_certs_by_name_or_fingerprint(identifiers)?;
-        let is_signed =
+        let signers =
             try_verify_embedded_signature(node, &rebuilt, trusted_certs)?;
-        if !is_signed {
+        if signers.is_none() {
             return Err(anyhow!("the archive it makes is not signed"));
         }
     }
@@ -1200,8 +1212,9 @@ fn is_rebuild_of(archive: &Path, published: &str) -> bool {
 /// installed from another. A signed archive must also be the package and
 /// build of `node`.
 ///
-/// Returns `Ok(false)` when the archive carries no embedded signature pair,
-/// letting the caller fall back to the detached sidecar flow.
+/// Returns the fingerprints of the keys that signed it, or `None` when the
+/// archive carries no embedded signature pair, letting the caller fall back
+/// to the detached sidecar flow.
 ///
 /// # Errors
 ///
@@ -1211,7 +1224,7 @@ fn try_verify_embedded_signature(
     node: &InstallNode,
     archive_path: &Path,
     trusted_certs: Vec<pgp::sequoia_openpgp::Cert>
-) -> Result<bool> {
+) -> Result<Option<Vec<String>>> {
     crate::archive_trust::verify_signed_manifest(
         archive_path,
         trusted_certs,
@@ -1382,9 +1395,9 @@ pub struct PreparedNode {
     pub install_method: String,
     /// Whether the archive was built from source.
     pub is_build: bool,
-    /// Whether the downloaded archive's signature verified against the
-    /// registry's trusted keys.
-    pub signature_verified: bool
+    /// The archive's digest, and the registry's trusted keys that signed it.
+    /// Without one, its signature did not verify or was not checked.
+    pub archive: types::InstalledArchive
 }
 
 /// Performs the non-destructive first phase of installation: "Preparation".
@@ -1473,25 +1486,25 @@ fn prepare(
 
     // Only registry downloads and local archives carrying a trusted embedded
     // signature are recorded as verified; source builds never are.
-    let mut signature_verified = false;
+    let mut archive = types::InstalledArchive::default();
     let enforcement_enabled = config::read_config()?
         .policy
         .signature_enforcement
         .is_some_and(|p| p.enable);
     if enforcement_enabled {
-        signature_verified = check_enforced_signature(node, action, build_type)
+        archive.signers = check_enforced_signature(node, action, build_type)
             .map_err(|e| Code::Verification.mark(e))?;
     }
     let (archive_path, install_method, is_build) = match action {
         plan::InstallAction::DownloadAndInstall(details) => {
-            let (archive_path, verified) = download_and_cache_archive(
+            let (archive_path, fetched) = download_and_cache_archive(
                 node,
                 details,
                 step.as_ref(),
                 verbose,
                 force_redownload
             )?;
-            signature_verified = verified;
+            archive = fetched;
             (archive_path, "pre-compiled".to_string(), false)
         }
         plan::InstallAction::InstallFromArchive(archive_path) => {
@@ -1522,7 +1535,7 @@ fn prepare(
                     anyhow!("Refusing to install '{}': {e}", pkg.name)
                 })?;
                 if !enforcement_enabled {
-                    signature_verified = check_local_archive_signature(
+                    archive.signers = check_local_archive_signature(
                         node,
                         archive_path,
                         step.as_ref()
@@ -1552,11 +1565,14 @@ fn prepare(
         }
     };
 
+    if archive.digest.is_none() && archive_path.is_file() {
+        archive.digest = Some(zoi_core::hash::file_digest(&archive_path)?);
+    }
     Ok(PreparedNode {
         archive_path,
         install_method,
         is_build,
-        signature_verified
+        archive
     })
 }
 
@@ -1566,7 +1582,7 @@ fn prepare(
 /// local archive must carry an embedded signature by a trusted key. A
 /// package with nothing to build (a collection) passes.
 ///
-/// Returns whether a local archive's signature verified.
+/// Returns the fingerprints of the keys that signed a local archive.
 ///
 /// # Errors
 ///
@@ -1576,10 +1592,10 @@ fn check_enforced_signature(
     node: &InstallNode,
     action: &plan::InstallAction,
     build_type: Option<&str>
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     let name = &node.pkg.name;
     match action {
-        plan::InstallAction::DownloadAndInstall(_) => Ok(false),
+        plan::InstallAction::DownloadAndInstall(_) => Ok(Vec::new()),
         plan::InstallAction::BuildAndInstall => {
             let builds = zoi_package::build::resolve_build_type(
                 build_type,
@@ -1595,7 +1611,7 @@ fn check_enforced_signature(
                      signature. Install a signed pre-built archive instead."
                 ));
             }
-            Ok(false)
+            Ok(Vec::new())
         }
         plan::InstallAction::InstallFromArchive(archive_path) => {
             let config = config::read_config()?;
@@ -1615,16 +1631,16 @@ fn check_enforced_signature(
                     archive_path,
                     &certs
                 )
-                .map(|signer| signer.is_some())
+                // A signed source bundle may be built: its recipe and
+                // sources are what the signature covers. What the build
+                // produces is still recorded as unverified.
+                .map(|signer| signer.map(|_| Vec::new()))
             } else {
                 try_verify_embedded_signature(node, archive_path, certs)
             };
             match verified {
-                // A signed source bundle may be built: its recipe and
-                // sources are what the signature covers. What the build
-                // produces is still recorded as unverified.
-                Ok(true) => Ok(!is_bundle),
-                Ok(false) => Err(anyhow!(
+                Ok(Some(signers)) => Ok(signers),
+                Ok(None) => Err(anyhow!(
                     "Refusing to install '{}' from {}: signature enforcement \
                      is enabled and the archive carries no embedded signature.",
                     name,
@@ -1651,8 +1667,7 @@ fn check_enforced_signature(
 /// present but does not verify is always an error: the archive was changed
 /// after it was signed.
 ///
-/// Returns whether the signature verified against the registry's trusted
-/// keys.
+/// Returns the fingerprints of the registry's trusted keys that signed it.
 ///
 /// # Errors
 ///
@@ -1662,7 +1677,7 @@ fn check_local_archive_signature(
     node: &InstallNode,
     archive_path: &Path,
     step: Option<&Step>
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     let config = config::read_config()?;
     let refuse = |reason: String| {
         anyhow!(
@@ -1678,8 +1693,8 @@ fn check_local_archive_signature(
     {
         let certs = pgp::get_certs_by_name_or_fingerprint(&identifiers)?;
         return match try_verify_embedded_signature(node, archive_path, certs) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
+            Ok(Some(signers)) => Ok(signers),
+            Ok(None) => {
                 let msg = format!(
                     "Warning: '{}' carries no embedded signature; installing \
                      it unverified.",
@@ -1690,7 +1705,7 @@ fn check_local_archive_signature(
                 } else {
                     eprintln!("{}", msg.yellow());
                 }
-                Ok(false)
+                Ok(Vec::new())
             }
             Err(e) => Err(refuse(e.to_string()))
         };
@@ -1703,7 +1718,7 @@ fn check_local_archive_signature(
         crate::archive_trust::EmbeddedSignature::Invalid(reason) => {
             Err(refuse(reason))
         }
-        _ => Ok(false)
+        _ => Ok(Vec::new())
     }
 }
 
@@ -2072,9 +2087,12 @@ fn install_prepared(
         }
 
         // It writes the manifest: hooks of the package run without a question
-        // only if that says so.
-        if prepared.signature_verified {
-            cmd.arg("--signature-verified");
+        // only if that names a signer.
+        if let Some(digest) = &prepared.archive.digest {
+            cmd.arg("--archive-digest").arg(digest);
+        }
+        for signer in &prepared.archive.signers {
+            cmd.arg("--signer").arg(signer);
         }
         let condensed = live.is_some_and(Live::is_condensed);
         if condensed {
@@ -2161,7 +2179,7 @@ fn install_prepared(
             file_digests
         )?;
         install_manifest.recommended.clone_from(&node.recommended);
-        install_manifest.signature_verified = prepared.signature_verified;
+        prepared.archive.record_in(&mut install_manifest);
         // An archive from no registry (a local `.zpa`, or one built here)
         // says itself what it provides and needs, so installed packages it
         // provides for are found and ABI-checked like registry ones.

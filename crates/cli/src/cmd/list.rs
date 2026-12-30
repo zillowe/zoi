@@ -63,6 +63,7 @@ pub fn report(
     repo_filter: Option<&str>,
     type_filter: Option<&str>,
     foreign: bool,
+    signed_by: Option<&str>,
     show_sub_packages: bool
 ) -> Result<serde_json::Value> {
     let package_type = parse_type(type_filter)?;
@@ -106,10 +107,16 @@ pub fn report(
         })
         .collect()
     } else {
-        find_installed(registry_filter, repo_filter, package_type, foreign)?
-            .iter()
-            .map(package_json::installed)
-            .collect()
+        find_installed(
+            registry_filter,
+            repo_filter,
+            package_type,
+            foreign,
+            signed_by
+        )?
+        .iter()
+        .map(package_json::installed)
+        .collect()
     };
     Ok(package_json::document("list", &packages))
 }
@@ -136,6 +143,7 @@ pub fn run(
     repo_filter: Option<&str>,
     type_filter: Option<&str>,
     foreign: bool,
+    signed_by: Option<&str>,
     names_only: bool,
     completion: bool,
     show_sub_packages: bool
@@ -171,7 +179,8 @@ pub fn run(
             registry_filter,
             repo_filter,
             package_type,
-            foreign
+            foreign,
+            signed_by
         )?;
     }
     Ok(())
@@ -327,7 +336,8 @@ fn find_outdated(
 }
 
 /// The installed packages that pass the filters; with `foreign`, only those
-/// from no configured registry.
+/// from no configured registry, and with `signed_by`, only those whose
+/// archive that key signed.
 ///
 /// What is installed is what the stores hold (the install manifests), not the
 /// `local` database's rows: those can be left behind by a removed store, or
@@ -341,8 +351,10 @@ fn find_installed(
     registry_filter: Option<&str>,
     repo_filter: Option<&str>,
     type_filter: Option<types::PackageType>,
-    foreign: bool
+    foreign: bool,
+    signed_by: Option<&str>
 ) -> Result<Vec<types::InstallManifest>> {
+    let signer = signed_by.map(key_fingerprint).transpose()?;
     let config = config::read_config()?;
     let registries: HashSet<&str> = config
         .default_registry
@@ -355,6 +367,11 @@ fn find_installed(
     packages.retain(|m| {
         !(foreign && registries.contains(m.registry_handle.as_str()))
             && is_wanted(m, registry_filter, repo_filter, type_filter)
+            && signer.as_ref().is_none_or(|signer| {
+                m.archive
+                    .as_ref()
+                    .is_some_and(|archive| archive.signers.contains(signer))
+            })
             && seen.insert((
                 m.registry_handle.clone(),
                 m.repo.clone(),
@@ -367,15 +384,44 @@ fn find_installed(
     Ok(packages)
 }
 
+/// The fingerprint of the key `key`: the name of one in the keyring, or a
+/// full fingerprint, also of a key that was removed since.
+///
+/// # Errors
+///
+/// Returns an error if there is no such key.
+pub fn key_fingerprint(key: &str) -> Result<String> {
+    if let Some(fingerprint) = crate::pkg::pgp::normalize_full_fingerprint(key)
+    {
+        return Ok(fingerprint);
+    }
+    crate::pkg::pgp::get_all_local_keys_info()?
+        .iter()
+        .find(|known| known.name == key)
+        .map(|known| known.cert.fingerprint().to_hex())
+        .ok_or_else(|| {
+            anyhow!(
+                "There is no key '{key}'. Give the name of a key in 'zoi pgp \
+                 list', or a full fingerprint."
+            )
+        })
+}
+
 /// Lists installed packages.
 fn run_list_installed(
     registry_filter: Option<&str>,
     repo_filter: Option<&str>,
     type_filter: Option<types::PackageType>,
-    foreign: bool
+    foreign: bool,
+    signed_by: Option<&str>
 ) -> Result<()> {
-    let packages =
-        find_installed(registry_filter, repo_filter, type_filter, foreign)?;
+    let packages = find_installed(
+        registry_filter,
+        repo_filter,
+        type_filter,
+        foreign,
+        signed_by
+    )?;
     if packages.is_empty() {
         if local::get_installed_packages()?.is_empty() {
             println!("No packages installed by Zoi.");

@@ -71,6 +71,19 @@ pub fn parse_digest(digest: &str) -> Option<(HashAlgorithm, &str)> {
         .then_some((algo, hex))
 }
 
+/// Writes a published checksum, which can be the hex digits alone, as
+/// `<algo>-<hex>`. `None` when it is none.
+#[must_use]
+pub fn normalize_digest(checksum: &str) -> Option<String> {
+    let checksum = checksum.trim().to_ascii_lowercase();
+    if parse_digest(&checksum).is_some() {
+        return Some(checksum);
+    }
+    let digest =
+        format_digest(HashAlgorithm::from_len(checksum.len())?, &checksum);
+    parse_digest(&digest).is_some().then_some(digest)
+}
+
 /// Writes a digest as `<algo>-<hex>`.
 #[must_use]
 pub fn format_digest(algo: HashAlgorithm, hex: &str) -> String {

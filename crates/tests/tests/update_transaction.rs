@@ -538,6 +538,37 @@ fn an_archive_with_a_bad_signature_stops_the_update_before_it_starts() {
     Fixture::publish_hash("second", &checksum(&archive));
     sign(&archive, &key);
     update_all().expect("both are signed");
+    // Who signed them is kept, and found by the name of the key too.
+    let signer = zoi::cmd::list::key_fingerprint("registry").expect("the key");
+    let installed = build_of("first", Scope::User).expect("installed");
+    let from = installed.archive.expect("its archive");
+    assert_eq!(from.signers, [signer.as_str()]);
+    let signed_by = |key: &str| {
+        cmd::list::report(
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+            Some(key),
+            false
+        )
+        .expect("list")
+    };
+    let listed = signed_by("registry");
+    let listed = at(&listed, "/packages").as_array().expect("a list");
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    for package in listed {
+        assert_eq!(*at(package, "/signers"), serde_json::json!([signer]));
+    }
+    let nobody = signed_by(&"0".repeat(signer.len()));
+    assert_eq!(*at(&nobody, "/packages"), serde_json::json!([]));
+    assert!(
+        from.digest
+            .is_some_and(|digest| digest.starts_with("sha512-"))
+    );
+    assert!(installed.signature_verified);
     assert_eq!(version_of("first").as_deref(), Some("2.0.0"));
     assert_eq!(version_of("second").as_deref(), Some("2.0.0"));
 }
@@ -854,10 +885,12 @@ fn packages_are_printed_as_json() {
         "scope": "user",
         "reason": "explicit",
         "description": "",
-        "installed_size": null
+        "installed_size": null,
+        "archive_digest": null,
+        "signers": []
     });
     let list = |all, outdated| {
-        cmd::list::report(all, outdated, None, None, None, false, false)
+        cmd::list::report(all, outdated, None, None, None, false, None, false)
             .expect("list")
     };
     assert_eq!(
@@ -1649,9 +1682,13 @@ fn an_older_archive_is_verified_by_its_own_signature() {
     assert!(error.contains("version 1.0.0-1 of 'dep'"), "{error}");
 
     sign(&archive, &key);
-    let (path, verified) = fetch().expect("its signature vouches for it");
+    let (path, record) = fetch().expect("its signature vouches for it");
     assert_eq!(path.file_name(), archive.file_name());
-    assert!(verified);
+    let trusted = config::read_user_config()
+        .expect("config")
+        .default_registry
+        .and_then(|registry| registry.authorities);
+    assert_eq!(Some(record.signers), trusted);
 
     write_archive(&archive, "dep", "1.0.1");
     let error = refused();

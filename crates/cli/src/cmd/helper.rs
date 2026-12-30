@@ -188,9 +188,13 @@ pub struct ElevateInstallNodeCommand {
     /// transaction
     #[arg(long)]
     pub files_checked: bool,
-    /// The signature of the archive was verified by the caller
+    /// The digest of the archive
     #[arg(long)]
-    pub signature_verified: bool,
+    pub archive_digest: Option<String>,
+    /// The fingerprint of a trusted key whose signature on the archive the
+    /// caller verified
+    #[arg(long = "signer")]
+    pub signers: Vec<String>,
     /// The caller shows one line for all packages: print only what is worth
     /// keeping
     #[arg(long)]

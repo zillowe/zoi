@@ -463,6 +463,7 @@ fn trust(path: &Path, manifest: &[u8], config: &Config) -> Result<Trust> {
             .flatten()
             .collect();
         verify_signed_manifest(path, certs, |_| Ok(()))
+            .map(|signers| signers.is_some())
     };
 
     let policy = config

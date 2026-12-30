@@ -2660,7 +2660,7 @@ fn a_package_from_a_git_repository_is_installed() {
                 archive_path: cache.join(archive),
                 install_method: "source".to_string(),
                 is_build: false,
-                signature_verified: false
+                archive: types::InstalledArchive::default()
             };
             zoi_install::installer::install_prepared_node(
                 &node, &prepared, None, true, true, true, false

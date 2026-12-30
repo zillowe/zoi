@@ -389,6 +389,7 @@ fn record_installed(name: &str, version: &str) {
         installed_files: Vec::new(),
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

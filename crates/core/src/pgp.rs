@@ -1034,7 +1034,21 @@ struct MultiCertHelper {
     /// The list of trusted certificates to use for verification.
     certs: Vec<Cert>,
     /// Whether only a signature made with a post-quantum key counts.
-    require_post_quantum: bool
+    require_post_quantum: bool,
+    /// The fingerprints of the certificates whose signature is good, once
+    /// the signature is verified.
+    signers: Vec<String>
+}
+
+impl MultiCertHelper {
+    /// The one that trusts `certs`.
+    fn new(certs: Vec<Cert>, require_post_quantum: bool) -> Self {
+        Self {
+            certs,
+            require_post_quantum,
+            signers: Vec::new()
+        }
+    }
 }
 
 impl VerificationHelper for MultiCertHelper {
@@ -1048,6 +1062,12 @@ impl VerificationHelper for MultiCertHelper {
                 MessageLayer::SignatureGroup { results } => {
                     let mut good =
                         results.iter().filter_map(|r| r.as_ref().ok());
+                    for signature in good.clone() {
+                        let signer = signature.ka.cert().fingerprint().to_hex();
+                        if !self.signers.contains(&signer) {
+                            self.signers.push(signer);
+                        }
+                    }
                     if self.require_post_quantum {
                         // Classical signatures are ignored here: accepting
                         // them would let an attacker who can forge them
@@ -1623,10 +1643,7 @@ pub fn verify_detached_signature_multi_key(
     let policy = &StandardPolicy::new();
     let signature = fs::read(signature_path)?;
 
-    let helper = MultiCertHelper {
-        certs: trusted_certs,
-        require_post_quantum: false
-    };
+    let helper = MultiCertHelper::new(trusted_certs, false);
 
     let mut verifier = DetachedVerifierBuilder::from_bytes(&signature)?
         .with_policy(policy, None, helper)?;
@@ -1645,6 +1662,8 @@ pub fn verify_detached_signature_multi_key(
 /// post-quantum signature counts. Signatures of upstream sources checked by
 /// package definitions do not go through here.
 ///
+/// Returns the fingerprints of the certificates that signed it.
+///
 /// # Errors
 ///
 /// Returns an error if a file cannot be read or no acceptable signature is
@@ -1653,19 +1672,16 @@ pub fn verify_trusted_signature(
     data_path: &Path,
     signature_path: &Path,
     trusted_certs: Vec<Cert>
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let policy = &StandardPolicy::new();
     let signature = fs::read(signature_path)?;
-    let helper = MultiCertHelper {
-        certs: trusted_certs,
-        require_post_quantum: post_quantum_required()?
-    };
+    let helper = MultiCertHelper::new(trusted_certs, post_quantum_required()?);
     let mut verifier = DetachedVerifierBuilder::from_bytes(&signature)?
         .with_policy(policy, None, helper)?;
     // Read piece by piece: an archive can be larger than the memory, and
     // several are checked at once.
     verifier.verify_reader(fs::File::open(data_path)?)?;
-    Ok(())
+    Ok(verifier.into_helper().signers)
 }
 
 /// Like [`verify_trusted_signature`], for data and a signature in memory.
@@ -1677,7 +1693,7 @@ pub fn verify_trusted_signature_bytes(
     data: &[u8],
     signature: &[u8],
     trusted_certs: Vec<Cert>
-) -> Result<()> {
+) -> Result<Vec<String>> {
     verify_signature_bytes_with_policy(
         data,
         signature,
@@ -1688,7 +1704,7 @@ pub fn verify_trusted_signature_bytes(
 
 /// Verifies a detached signature over `data` against `trusted_certs`,
 /// accepting only a post-quantum signature when `require_post_quantum` is
-/// set.
+/// set. Returns the fingerprints of the certificates that signed it.
 ///
 /// # Errors
 ///
@@ -1698,16 +1714,13 @@ pub fn verify_signature_bytes_with_policy(
     signature: &[u8],
     trusted_certs: Vec<Cert>,
     require_post_quantum: bool
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let policy = &StandardPolicy::new();
-    let helper = MultiCertHelper {
-        certs: trusted_certs,
-        require_post_quantum
-    };
+    let helper = MultiCertHelper::new(trusted_certs, require_post_quantum);
     let mut verifier = DetachedVerifierBuilder::from_bytes(signature)?
         .with_policy(policy, None, helper)?;
     verifier.verify_bytes(data)?;
-    Ok(())
+    Ok(verifier.into_helper().signers)
 }
 
 /// What [`check_detached`] found out about a signature.
@@ -1773,7 +1786,7 @@ fn check_detached_with(
         vec![cert.clone()],
         require_post_quantum
     ) {
-        Ok(()) => SignatureCheck::Good,
+        Ok(_) => SignatureCheck::Good,
         Err(e) => SignatureCheck::Wrong(format!("{e:#}"))
     }
 }
@@ -1823,10 +1836,7 @@ pub fn verify_detached_reader<R: std::io::Read + Send>(
     certs: &[Cert]
 ) -> Result<()> {
     let policy = &StandardPolicy::new();
-    let helper = MultiCertHelper {
-        certs: certs.to_vec(),
-        require_post_quantum: false
-    };
+    let helper = MultiCertHelper::new(certs.to_vec(), false);
     let result = DetachedVerifierBuilder::from_bytes(signature)
         .and_then(|builder| builder.with_policy(policy, None, helper))
         .and_then(|mut verifier| {

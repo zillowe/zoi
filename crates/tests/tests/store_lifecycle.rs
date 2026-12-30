@@ -918,7 +918,8 @@ fn the_install_helper_records_the_owner_of_files() {
     .expect("write");
     zoi::pkg::helper::elevate_install_node(
         &zoi::cmd::helper::ElevateInstallNodeCommand {
-            signature_verified: true,
+            archive_digest: None,
+            signers: vec!["A".repeat(40)],
             condensed: false,
             verbose: false,
             node_json: input.path().to_path_buf(),

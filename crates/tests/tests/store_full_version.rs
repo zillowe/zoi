@@ -37,6 +37,7 @@ fn manifest(version: &str, revision: &str) -> types::InstallManifest {
         installed_files: vec!["${pkgstore}/bin/tool".to_string()],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

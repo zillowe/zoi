@@ -340,6 +340,7 @@ fn manifest(name: &str, files: &[&str]) -> types::InstallManifest {
         installed_files: files.iter().map(|f| (*f).to_string()).collect(),
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

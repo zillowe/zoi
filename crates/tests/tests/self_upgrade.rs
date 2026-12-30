@@ -40,6 +40,7 @@ fn manifest(name: &str, files: Vec<String>) -> types::InstallManifest {
         installed_files: files,
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

@@ -89,6 +89,7 @@ fn verify(
         certs.iter().map(|k| k.cert.clone()).collect(),
         require_post_quantum
     )
+    .map(drop)
 }
 
 #[test]

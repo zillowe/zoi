@@ -784,7 +784,7 @@ fn install_graph(
             let prepared = crate::installer::prepare_node(
                 node, action, live, None, false, false
             )?;
-            if prepared.signature_verified {
+            if !prepared.archive.signers.is_empty() {
                 signed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Ok(Some(prepared))

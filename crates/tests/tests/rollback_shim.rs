@@ -65,6 +65,7 @@ fn test_rollback_restores_shims() {
         installed_files: vec![bin_path.to_string_lossy().to_string()],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

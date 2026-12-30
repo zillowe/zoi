@@ -83,6 +83,7 @@ fn test_package_outdated_on_revision_bump() {
         installed_files: vec![],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None

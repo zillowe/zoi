@@ -62,6 +62,7 @@ fn test_transaction_rollback_uninstall() {
         installed_files: vec![],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None
@@ -128,6 +129,7 @@ fn test_package_rollback_requires_explicit_source_for_ambiguous_name_matches() {
         installed_files: vec![],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None
@@ -186,6 +188,7 @@ fn test_store_manifest_json_roundtrip_with_yaml_fallback() {
         installed_files: vec![],
         file_digests: None,
         signature_verified: false,
+        archive: None,
         installed_size: None,
         sandbox: None,
         completions: None
