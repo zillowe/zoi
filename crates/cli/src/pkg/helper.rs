@@ -202,6 +202,7 @@ pub fn elevate_install_node(
     let Placed {
         files: installed_files,
         digests: file_digests,
+        size,
         attributes,
         mut journal
     } = if pkg.install_private {
@@ -238,6 +239,7 @@ pub fn elevate_install_node(
     )?;
 
     manifest.recommended.clone_from(&node.recommended);
+    manifest.installed_size = Some(size);
     types::InstalledArchive {
         digest: cmd.archive_digest.clone(),
         signers: cmd.signers.clone()

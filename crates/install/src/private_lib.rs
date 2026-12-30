@@ -171,6 +171,7 @@ pub fn install(
 
     let mut installed = Vec::new();
     let mut digests = BTreeMap::new();
+    let mut size = 0;
     let mut given = types::InstalledAttributes {
         owned: scope == types::Scope::System
             && zoi_core::utils::is_effective_root(),
@@ -204,6 +205,7 @@ pub fn install(
             // Replaced, never written through: it may be a link.
             let _ = fs::remove_file(&path);
             fs::write(&path, data)?;
+            size += data.len() as u64;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -254,6 +256,7 @@ pub fn install(
     Ok(Placed {
         files: installed,
         digests,
+        size,
         attributes: given,
         journal
     })

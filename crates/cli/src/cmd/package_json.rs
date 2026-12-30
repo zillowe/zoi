@@ -10,6 +10,11 @@ use crate::pkg::types;
 #[must_use]
 pub fn installed(manifest: &types::InstallManifest) -> Value {
     let archive = manifest.archive.clone().unwrap_or_default();
+    // A Zoi before 1.44 did not record it.
+    let size = manifest.installed_size.or_else(|| {
+        Some(super::uninstall::installed_size(manifest))
+            .filter(|&size| size > 0 || manifest.installed_files.is_empty())
+    });
     json!({
         "name": manifest.name,
         "sub_package": manifest.sub_package,
@@ -23,7 +28,7 @@ pub fn installed(manifest: &types::InstallManifest) -> Value {
             types::InstallReason::Dependency { .. } => "dependency"
         },
         "description": manifest.description,
-        "installed_size": manifest.installed_size,
+        "installed_size": size,
         "archive_digest": archive.digest,
         "signers": archive.signers,
     })

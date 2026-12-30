@@ -2136,6 +2136,7 @@ fn install_prepared(
         let Placed {
             files: installed_files,
             digests: file_digests,
+            size,
             attributes,
             mut journal
         } = if pkg.install_private {
@@ -2185,6 +2186,7 @@ fn install_prepared(
             file_digests
         )?;
         install_manifest.recommended.clone_from(&node.recommended);
+        install_manifest.installed_size = Some(size);
         prepared.archive.record_in(&mut install_manifest);
         install_manifest.attributes =
             (!install_manifest.installed_files.is_empty())

@@ -754,6 +754,8 @@ pub struct Placed {
     pub files: Vec<String>,
     /// The digests of their contents.
     pub digests: BTreeMap<String, String>,
+    /// How many bytes they take.
+    pub size: u64,
     /// The modes and owners they were given, and where links lead.
     pub attributes: types::InstalledAttributes,
     /// What was changed. To be committed once the manifest is written;
@@ -802,6 +804,7 @@ pub fn place(
         return Ok(Placed {
             files: Vec::new(),
             digests: BTreeMap::new(),
+            size: 0,
             attributes: types::InstalledAttributes::default(),
             journal: Journal::default()
         });
@@ -1762,6 +1765,7 @@ fn extract_pooled_zpa(
     // verify`). Keyed by the same tracked path that goes into
     // installed_files.
     let mut file_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut size = 0;
     // Each build gets its own directory: `[epoch_]version-revision`.
     let version_dir = package_dir.join(zoi_core::version::file_version(
         metadata.epoch,
@@ -2043,6 +2047,7 @@ fn extract_pooled_zpa(
                         || crate::accounts::is_database(&mapped_file.dest),
                     previous: previous.digests
                 });
+            size += pool_entry.size;
             file_digests.insert(tracked.clone(), mapped_file.hash.clone());
             installed_files.push(tracked);
         }
@@ -2257,6 +2262,7 @@ fn extract_pooled_zpa(
     Ok(Placed {
         files: installed_files,
         digests: file_digests,
+        size,
         attributes: given,
         journal: changes
     })

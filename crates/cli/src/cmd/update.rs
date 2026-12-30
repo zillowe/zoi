@@ -2975,8 +2975,7 @@ fn run_update_single_logic(
 
             let old_size = installed
                 .first()
-                .and_then(|m| m.installed_size)
-                .unwrap_or(0);
+                .map_or(0, crate::cmd::uninstall::installed_size);
             total_installed_size_diff += inst_size as i64 - old_size as i64;
 
             let mut package =
@@ -3467,7 +3466,7 @@ impl UpdateCandidate {
     /// By how many bytes the update grows the installed package.
     fn net_size(&self) -> i64 {
         self.new_installed_size as i64
-            - self.old_manifest.installed_size.unwrap_or(0) as i64
+            - crate::cmd::uninstall::installed_size(&self.old_manifest) as i64
     }
 }
 

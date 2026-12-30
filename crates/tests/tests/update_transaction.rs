@@ -885,7 +885,7 @@ fn packages_are_printed_as_json() {
         "scope": "user",
         "reason": "explicit",
         "description": "",
-        "installed_size": null,
+        "installed_size": 0,
         "archive_digest": null,
         "signers": []
     });
@@ -2857,4 +2857,29 @@ fn an_update_brings_the_protection_of_the_recipe() {
     update_all().expect("update");
     assert_eq!(version_of("first").as_deref(), Some("2.0.0"));
     assert!(is_protected());
+}
+
+/// How much room a package takes is recorded, and told of one of which an
+/// older Zoi did not record it.
+#[test]
+fn the_installed_size_is_known() {
+    let fixture = Fixture::new(true);
+    fixture.publish_files("first", "", &[("${pkgstore}/share/first", "12345")]);
+    fixture.installed("first", "1.0.0", Scope::User);
+    update_all().expect("update");
+    let mut manifest = local::get_installed_packages()
+        .expect("installed")
+        .into_iter()
+        .find(|manifest| manifest.name == "first")
+        .expect("it is installed");
+    let recorded = manifest.installed_size.expect("a size");
+    assert!(recorded >= 5, "{recorded}");
+    let told = |manifest: &zoi_core::types::InstallManifest| {
+        zoi::cmd::package_json::installed(manifest)
+            .get("installed_size")
+            .and_then(serde_json::Value::as_u64)
+    };
+    assert_eq!(told(&manifest), Some(recorded));
+    manifest.installed_size = None;
+    assert!(told(&manifest).is_some_and(|size| size >= 5));
 }

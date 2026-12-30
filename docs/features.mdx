@@ -774,7 +774,7 @@ Lists installed or all available packages. The installed packages are read from 
 | `description`       | all               | Its description.                                                              |
 | `scope`             | installed         | `user`, `system` or `project`.                                                |
 | `reason`            | installed         | `explicit` if you installed it, `dependency` if it came with another package. |
-| `installed_size`    | installed         | Its size in bytes, when it is known.                                          |
+| `installed_size`    | installed         | What its files take, in bytes.                                                |
 | `archive_digest`    | installed         | The digest of the archive it was installed from, when it is known.            |
 | `signers`           | installed         | The fingerprints of the trusted keys that signed that archive.                |
 | `available_version` | `list --outdated` | The full version it can be updated to.                                        |
