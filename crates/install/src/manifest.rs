@@ -139,6 +139,7 @@ pub fn create_manifest(
         // Set by the installer once the archive's signature has checked out.
         signature_verified: false,
         archive: None,
+        attributes: None,
         installed_size: pkg.installed_size,
         sandbox: pkg.sandbox.clone(),
         completions

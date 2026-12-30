@@ -245,6 +245,8 @@ Sets the ownership of a staged file or directory. Nothing is changed while build
 
 Files without a `zchown` record no owner, so they belong to whoever installs the package (root, for a system install); `zoi package build --fakeroot` records `root:root` for all of them. In user and project installs, recorded owners are ignored.
 
+Names are looked up in the system the package is installed into. A user or group of the package itself comes from a `sysusers.d` file it installs (`${usrroot}/usr/lib/sysusers.d/my-app.conf`): Zoi creates those accounts before it sets the owners (since Zoi 1.44.0). When there is no such user or group, the install reports the file and the command fails.
+
 ### `zsetcap(path, capabilities)`
 
 Gives a program file capabilities: single rights of root, instead of all of them as with setuid. Like the owner of `zchown`, they are recorded in the archive and set when the package is installed in the system scope, so no `setcap` in a hook is needed. Since Zoi 1.40.0.

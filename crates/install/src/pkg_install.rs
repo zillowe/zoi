@@ -10,7 +10,6 @@ use colored::Colorize;
 use tar::Archive;
 use tempfile::{Builder, TempPath};
 use walkdir::WalkDir;
-use zoi_core::capabilities::FileCapabilities;
 use zoi_core::hash::{
     HashAlgorithm, calculate_file_hash, calculate_reader_hash
 };
@@ -22,6 +21,7 @@ use zoi_package::installed_base::RecordWriter;
 use zoi_resolver::local;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
+use crate::attributes;
 use crate::journal::{self, Journal, Merged, StoreChange};
 
 /// Returns the root directory where binary shims should be created for a given
@@ -285,6 +285,57 @@ fn installed_mode(mode: u32, scope: types::Scope) -> u32 {
     } else {
         mode
     }
+}
+
+/// What the directory `dir` of an archive is given in `scope`, as the install
+/// manifest records it.
+fn directory_attributes(
+    dir: &types::MappedDir,
+    scope: types::Scope
+) -> types::FileAttributes {
+    let (owner, group) =
+        recorded_owner(dir.owner.as_deref(), dir.group.as_deref(), scope);
+    let not_root = |name: &&str| *name != "root";
+    types::FileAttributes {
+        mode: dir
+            .mode
+            .filter(|_| cfg!(unix))
+            .map(|mode| installed_mode(mode, scope)),
+        owner: owner.filter(not_root).map(str::to_string),
+        group: group.filter(not_root).map(str::to_string),
+        capabilities: None
+    }
+}
+
+/// Gives the directory at `path` the attributes `wanted` in `scope`, and
+/// returns what could not be done. A user's own directory stays the user's,
+/// also if that is root.
+///
+/// # Errors
+///
+/// Returns an error if the mode cannot be changed.
+fn apply_directory(
+    path: &Path,
+    wanted: &types::FileAttributes,
+    scope: types::Scope
+) -> Result<Vec<String>> {
+    attributes::give(path, wanted, scope == types::Scope::System)
+}
+
+/// Whether the owners `mappings` name are all there, in the system that is
+/// installed into.
+fn has_owners(mappings: &[&types::ScopeMapping]) -> bool {
+    let files = mappings.iter().flat_map(|m| &m.files);
+    let dirs = mappings.iter().flat_map(|m| &m.dirs);
+    let names: HashSet<(Option<&str>, Option<&str>)> = files
+        .map(|file| (file.owner.as_deref(), file.group.as_deref()))
+        .chain(dirs.map(|dir| (dir.owner.as_deref(), dir.group.as_deref())))
+        .collect();
+    names.into_iter().all(|(owner, group)| {
+        owner.is_none_or(|name| zoi_core::accounts::user_id(name).is_ok())
+            && group
+                .is_none_or(|name| zoi_core::accounts::group_id(name).is_ok())
+    })
 }
 
 /// The placeholder form of `file`'s real location, when a symlinked
@@ -676,7 +727,8 @@ pub fn run(
     let Placed {
         files,
         digests,
-        mut journal
+        mut journal,
+        ..
     } = place(
         package_file,
         None,
@@ -699,6 +751,8 @@ pub struct Placed {
     pub files: Vec<String>,
     /// The digests of their contents.
     pub digests: BTreeMap<String, String>,
+    /// The modes and owners they were given, and where links lead.
+    pub attributes: types::InstalledAttributes,
     /// What was changed. To be committed once the manifest is written;
     /// dropped before, all of it is undone.
     pub journal: Journal
@@ -745,6 +799,7 @@ pub fn place(
         return Ok(Placed {
             files: Vec::new(),
             digests: BTreeMap::new(),
+            attributes: types::InstalledAttributes::default(),
             journal: Journal::default()
         });
     }
@@ -1244,6 +1299,21 @@ struct Placement {
     previous: Vec<String>
 }
 
+impl Placement {
+    /// What it is given, as the install manifest records it: `root` is not
+    /// named.
+    fn attributes(&self) -> types::FileAttributes {
+        let (owner, group) = self.owner.clone().unzip();
+        let not_root = |name: &String| name != "root";
+        types::FileAttributes {
+            mode: cfg!(unix).then_some(self.mode),
+            owner: owner.filter(not_root),
+            group: group.filter(not_root),
+            capabilities: self.capabilities.clone()
+        }
+    }
+}
+
 /// A pool object and every destination it is installed at.
 struct PoolObject {
     /// The algorithm of its digest.
@@ -1254,6 +1324,51 @@ struct PoolObject {
     size: u64,
     /// Where it is installed, in mapping order.
     placements: Vec<Placement>
+}
+
+/// The files that did not get their owner, mode or capabilities, and why.
+#[derive(Default)]
+struct Unset(Vec<(String, String)>);
+
+impl Unset {
+    /// How many are named one by one.
+    const SHOWN: usize = 5;
+
+    /// Adds the file or directory `tracked`.
+    fn add(&mut self, tracked: &str, reason: String) {
+        self.0.push((tracked.to_string(), reason));
+    }
+
+    /// Says which they are, for the package `name`, and returns them.
+    fn tell(self, name: &str, step: Option<&Step>) -> Vec<String> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec![format!(
+            "{} {} file(s) of {name} did not get their owner, mode or \
+             capabilities:",
+            "Warning:".yellow(),
+            self.0.len()
+        )];
+        lines.extend(self.0.iter().take(Self::SHOWN).map(
+            |(tracked, reason)| {
+                format!("    {}: {reason}", tracked.replace("${usrroot}", ""))
+            }
+        ));
+        if self.0.len() > Self::SHOWN {
+            lines.push(format!("    and {} more", self.0.len() - Self::SHOWN));
+        }
+        let note = lines.join("\n");
+        match step {
+            Some(step) => step.note(note),
+            None => eprintln!("{note}")
+        }
+        let mut files: Vec<String> =
+            self.0.into_iter().map(|(tracked, _)| tracked).collect();
+        files.sort();
+        files.dedup();
+        files
+    }
 }
 
 /// What placing pool objects needs besides the objects themselves.
@@ -1267,7 +1382,9 @@ struct PlaceContext<'a> {
     /// archive records none for, and the latest any file is given.
     started: SystemTime,
     /// What is written outside the store, undone if the install fails.
-    changes: &'a mut Journal
+    changes: &'a mut Journal,
+    /// The files that did not get what they should have.
+    unset: &'a mut Unset
 }
 
 impl PlaceContext<'_> {
@@ -1356,65 +1473,26 @@ fn place_symlink(
     persist(temp, dest)
 }
 
-/// The mode to give `tracked`, meant to have `mode`, after changing its owner
-/// ended with `owned`. If that failed, a set-user-ID program written by root
-/// would run as root instead of as its owner: it loses the bit, with a
-/// warning. Without root (`root`) the owner is the user, as for every other
-/// file.
-#[cfg(unix)]
-fn mode_for_owner(
-    tracked: &str,
-    mode: u32,
-    owned: Result<()>,
-    root: bool
-) -> u32 {
-    /// The set-user-ID and set-group-ID bits.
-    const SET_ID: u32 = 0o6000;
-    let Err(e) = owned else {
-        return mode;
-    };
-    if mode & SET_ID == 0 || !root {
-        return mode;
-    }
-    eprintln!(
-        "{} {tracked} is installed without its set-user-ID/set-group-ID \
-         permission: {e}",
-        "Warning:".yellow()
-    );
-    mode & !SET_ID
-}
-
 /// Gives `path` the owner and file capabilities (system scope only) and the
-/// mode of `placement`.
-#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps, unused_variables))]
-fn apply_owner_and_mode(path: &Path, placement: &Placement) -> Result<()> {
+/// mode of `placement`, and adds it to `unset` if it did not get them.
+///
+/// # Errors
+///
+/// Returns an error if the mode cannot be changed.
+fn apply_owner_and_mode(
+    path: &Path,
+    placement: &Placement,
+    unset: &mut Unset
+) -> Result<()> {
     #[cfg(unix)]
-    {
+    if placement.owner.is_none() && placement.capabilities.is_none() {
+        // Nothing but the mode: the owner is who installs it.
         use std::os::unix::fs::PermissionsExt;
-        // Ownership first: changing it clears setuid/setgid.
-        let mode = match &placement.owner {
-            Some((owner, group)) => mode_for_owner(
-                &placement.tracked,
-                placement.mode,
-                utils::set_path_owner(path, owner, group),
-                utils::is_effective_root()
-            ),
-            None => placement.mode
-        };
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(placement.mode))?;
+        return Ok(());
     }
-    // Last: a change of owner takes them away. The program still starts
-    // without them, as in a filesystem that cannot hold them.
-    if let Some(capabilities) = &placement.capabilities
-        && let Err(e) = capabilities
-            .parse::<FileCapabilities>()
-            .and_then(|capabilities| Ok(capabilities.set_on(path)?))
-    {
-        eprintln!(
-            "{} {} is installed without its capabilities ({capabilities}): {e}",
-            "Warning:".yellow(),
-            placement.tracked
-        );
+    for reason in attributes::apply(path, &placement.attributes())? {
+        unset.add(&placement.tracked, reason);
     }
     Ok(())
 }
@@ -1422,17 +1500,13 @@ fn apply_owner_and_mode(path: &Path, placement: &Placement) -> Result<()> {
 /// Where the content of `placement` is written: its destination, or next to
 /// it as `<file>.zoinew` for a configuration file the administrator changed,
 /// which is kept (and merged by an upgrade when it can be).
-fn write_target(
-    placement: &Placement,
-    digest: &str,
-    ctx: &PlaceContext<'_>
-) -> Result<PathBuf> {
+fn write_target(placement: &Placement, digest: &str) -> Result<PathBuf> {
     if !placement.backup
         || !keep_modified_config(&placement.dest, digest, &placement.previous)?
     {
         return Ok(placement.dest.clone());
     }
-    Ok(kept_beside(&placement.dest, ctx.step))
+    Ok(utils::zoinew_path(&placement.dest))
 }
 
 /// Says that the changed configuration file `dest` is kept, and returns where
@@ -1475,7 +1549,7 @@ fn place_pool_object(
 ) -> Result<()> {
     let mut targets = Vec::with_capacity(object.placements.len());
     for placement in &object.placements {
-        targets.push(write_target(placement, key, ctx)?);
+        targets.push(write_target(placement, key)?);
     }
     let Some((first, first_target)) =
         object.placements.first().zip(targets.first())
@@ -1555,7 +1629,23 @@ fn place_pool_object(
         .zip(&targets)
         .zip(std::iter::once(primary).chain(others))
     {
-        apply_owner_and_mode(&temp, placement)?;
+        if *target != placement.dest {
+            // The accounts of a new system were made from this very file (see
+            // `accounts`): there is nothing in it that is missing.
+            if placement.previous.is_empty()
+                && crate::accounts::is_database(&placement.tracked)
+                && fs::read_to_string(&temp).is_ok_and(|incoming| {
+                    crate::accounts::has_all_accounts(
+                        &placement.dest,
+                        &incoming
+                    )
+                })
+            {
+                continue;
+            }
+            kept_beside(&placement.dest, ctx.step);
+        }
+        apply_owner_and_mode(&temp, placement, ctx.unset)?;
         if !placement.in_store {
             selinux::label_as(&temp, target);
             ctx.changes.before_write(target)?;
@@ -1566,7 +1656,7 @@ fn place_pool_object(
 }
 
 /// The pool key of an archive entry path (`pool/<key>`), if it is one.
-fn pool_entry_key(path: &Path) -> Option<String> {
+pub(crate) fn pool_entry_key(path: &Path) -> Option<String> {
     let mut parts = path.components().filter(|c| {
         !matches!(
             c,
@@ -1969,7 +2059,8 @@ fn extract_pooled_zpa(
                         .filter(|_| scope == types::Scope::System),
                     in_store,
                     backup: backup_dests.contains(&mapped_file.dest)
-                        || previous.backup,
+                        || previous.backup
+                        || crate::accounts::is_database(&mapped_file.dest),
                     previous: previous.digests
                 });
             file_digests.insert(tracked.clone(), mapped_file.hash.clone());
@@ -1985,6 +2076,27 @@ fn extract_pooled_zpa(
     // What the install changes, undone if it fails. Declared after the staging
     // directory, so it is dropped before it.
     let mut changes = Journal::open(scope)?;
+    let mut unset = Unset::default();
+    let mut given = types::InstalledAttributes {
+        owned: scope == types::Scope::System && utils::is_effective_root(),
+        ..types::InstalledAttributes::default()
+    };
+    if scope == types::Scope::System {
+        // Those of the whole transaction are there already, unless this is
+        // installed by itself.
+        crate::accounts::create_expected()?;
+        if !settled || !has_owners(&mappings) {
+            crate::accounts::create_or_warn(
+                crate::accounts::Source::of(
+                    package_file,
+                    incoming.iter().filter_map(|file| {
+                        Some((file.tracked.as_str(), file.digest.as_deref()?))
+                    })
+                )
+                .as_slice()
+            )?;
+        }
+    }
     let mut files: Vec<PathBuf> = objects
         .values()
         .flat_map(|object| &object.placements)
@@ -2011,46 +2123,63 @@ fn extract_pooled_zpa(
     changes.plan(&files, &dirs)?;
 
     // Step 1: Create directories
+    let ordinary_dir = types::FileAttributes {
+        mode: cfg!(unix).then_some(0o755),
+        ..types::FileAttributes::default()
+    };
     for mapped_dir in mappings.iter().flat_map(|m| &m.dirs) {
         let dest_path =
             expand_pooled_path(&mapped_dir.path, staging_dir.path(), scope)?;
         // A directory that already exists (`/usr/bin`, `~/.config`, or
         // one another package created) is shared: the archive's recorded
-        // mode and owner only apply to directories this install creates.
+        // mode and owner only apply to directories this install creates,
+        // and to those an earlier build of this package has for itself and
+        // that nobody changed since.
         // Older archives record every intermediate directory, so this must
         // not rely on the build having filtered them.
-        let existed = fs::symlink_metadata(&dest_path).is_ok();
+        let existing = fs::symlink_metadata(&dest_path).ok();
         fs::create_dir_all(&dest_path)?;
-        if !existed && !mapped_dir.path.starts_with("${pkgstore}") {
+        let in_store = mapped_dir.path.starts_with("${pkgstore}");
+        if existing.is_none() && !in_store {
             selinux::label(&dest_path);
         }
-
-        #[cfg(unix)]
-        {
-            if !existed {
-                // Ownership first: changing it clears setuid/setgid.
-                let mut owned = Ok(());
-                if let (Some(owner), Some(group)) = recorded_owner(
-                    mapped_dir.owner.as_deref(),
-                    mapped_dir.group.as_deref(),
-                    scope
-                ) {
-                    owned = utils::set_path_owner(&dest_path, owner, group);
+        let tracked = track_dest(&mapped_dir.path)?;
+        let wanted = directory_attributes(mapped_dir, scope);
+        if let Some(existing) = existing {
+            let is_as = |other: &types::FileAttributes| {
+                existing.is_dir()
+                    && attributes::differences(&dest_path, other, given.owned)
+                        .is_empty()
+            };
+            let earlier = before.iter().find_map(|build| {
+                build.attributes.as_ref()?.dirs.get(&tracked)
+            });
+            // One from before Zoi recorded them, which was made as it is to
+            // be. In a first install, it is somebody else's.
+            let is_unrecorded = !before.is_empty()
+                && before.iter().all(|build| build.attributes.is_none());
+            if is_unrecorded && is_as(&wanted) {
+                // It is recorded from now on.
+            } else if let Some(earlier) = earlier {
+                if is_as(earlier) {
+                    changes.before_chmod(&dest_path, &existing)?;
+                    for reason in apply_directory(&dest_path, &wanted, scope)? {
+                        unset.add(&tracked, reason);
+                    }
                 }
-                if let Some(mode) = mapped_dir.mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(
-                        &dest_path,
-                        fs::Permissions::from_mode(mode_for_owner(
-                            &mapped_dir.path,
-                            installed_mode(mode, scope),
-                            owned,
-                            utils::is_effective_root()
-                        ))
-                    )?;
-                }
+            } else {
+                continue;
+            }
+        } else {
+            for reason in apply_directory(&dest_path, &wanted, scope)? {
+                unset.add(&tracked, reason);
+            }
+            // The store is full of ordinary ones.
+            if in_store && wanted == ordinary_dir {
+                continue;
             }
         }
+        given.dirs.insert(tracked, wanted);
     }
 
     // Step 2: Install files, each pool object read once
@@ -2059,7 +2188,8 @@ fn extract_pooled_zpa(
             staging: staging_dir.path(),
             step,
             started: SystemTime::now(),
-            changes: &mut changes
+            changes: &mut changes,
+            unset: &mut unset
         };
         // Only a registry's archives have deltas, each of one package.
         let record = match own_subs {
@@ -2077,6 +2207,14 @@ fn extract_pooled_zpa(
             &mut ctx
         )?;
     }
+    let plain = types::FileAttributes::plain();
+    given.files = objects
+        .values()
+        .flat_map(|object| &object.placements)
+        .map(|placement| (placement.tracked.clone(), placement.attributes()))
+        .filter(|(_, wanted)| *wanted != plain)
+        .collect();
+    given.unset = unset.tell(&metadata.name, step);
 
     // Step 3: Create symlinks
     for mapped_link in mappings.iter().flat_map(|m| &m.symlinks) {
@@ -2099,6 +2237,9 @@ fn extract_pooled_zpa(
             in_store,
             &mut changes
         )?;
+        given
+            .links
+            .insert(track_dest(&mapped_link.link)?, mapped_link.target.clone());
     }
 
     // Finalize staging-to-store move
@@ -2128,6 +2269,7 @@ fn extract_pooled_zpa(
     Ok(Placed {
         files: installed_files,
         digests: file_digests,
+        attributes: given,
         journal: changes
     })
 }
@@ -2839,19 +2981,6 @@ mod tests {
         assert_eq!(narrowed(&["main", "docs"]), ["etc/main", "etc/shared"]);
     }
 
-    /// A set-user-ID program whose owner could not be set must not end up
-    /// running as root.
-    #[test]
-    #[cfg(unix)]
-    fn set_id_bits_need_the_right_owner() {
-        let failed = || Err(anyhow!("no such user"));
-        assert_eq!(mode_for_owner("f", 0o4755, Ok(()), true), 0o4755);
-        assert_eq!(mode_for_owner("f", 0o4755, failed(), true), 0o755);
-        assert_eq!(mode_for_owner("f", 0o2750, failed(), true), 0o750);
-        assert_eq!(mode_for_owner("f", 0o1777, failed(), true), 0o1777);
-        assert_eq!(mode_for_owner("f", 0o4755, failed(), false), 0o4755);
-    }
-
     /// An application the user installed is not replaced; the link of an
     /// earlier install is.
     #[test]
@@ -3075,7 +3204,8 @@ mod tests {
             staging,
             step: None,
             started: SystemTime::now(),
-            changes
+            changes,
+            unset: &mut Unset::default()
         };
         let mut reader: &[u8] = content;
         place_pool_object(&mut reader, "key", object, &mut ctx)

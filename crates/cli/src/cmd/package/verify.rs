@@ -1,7 +1,7 @@
 //! Implementation of the `package verify` command.
 //!
-//! Verifies the integrity of installed packages (rpm -V style, against the
-//! digests recorded at install time) or of a `.zpa` archive (against its
+//! Verifies the integrity of installed packages (rpm -V style, against what
+//! was recorded at install time) or of a `.zpa` archive (against its
 //! internal pooled manifest).
 
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use clap::ValueEnum;
 use colored::Colorize;
 use serde_json::json;
 
-use crate::pkg::install::verify;
+use crate::pkg::install::verify::{self, FileStatus, VerifyStatus};
 use crate::pkg::{local, types};
 
 /// What to verify.
@@ -63,7 +63,10 @@ pub fn run(cmd: &VerifyCommand) -> Result<()> {
             if bad > 0 {
                 // On stderr, so JSON output stays whole.
                 eprintln!(
-                    "{}: {bad} file(s) failed verification",
+                    "{}: {bad} file(s) failed verification. 'zoi package \
+                     restore' puts back modes, owners and links; for the \
+                     rest, install the package again with 'zoi install \
+                     --force'.",
                     "FAILED".red().bold()
                 );
                 std::process::exit(1);
@@ -124,18 +127,67 @@ fn run_archive(cmd: &VerifyCommand) -> Result<()> {
     Ok(())
 }
 
-/// Runs installed-package verification for matching packages, prints the
-/// result and returns the number of files that failed.
+/// The line that names a package above what is said about its files.
+pub(super) fn heading(manifest: &types::InstallManifest) -> String {
+    let name = match &manifest.sub_package {
+        Some(sub) => format!("{}:{sub}", manifest.name),
+        None => manifest.name.clone()
+    };
+    let scope = match manifest.scope {
+        types::Scope::User => "",
+        types::Scope::System => " [system]",
+        types::Scope::Project => " [project]"
+    };
+    format!(
+        "{} {} v{}{scope}",
+        "::".bold().blue(),
+        name.cyan(),
+        manifest.version.yellow()
+    )
+}
+
+/// Prints what is wrong with a file, if anything is.
+fn tell(file: &FileStatus) {
+    let nothing = matches!(file.status, VerifyStatus::Ok)
+        || (file.status == VerifyStatus::Unverified && file.details.is_empty());
+    if nothing {
+        return;
+    }
+    let tag = file.status.as_tag();
+    let tag = if file.is_damage() {
+        tag.red().bold()
+    } else {
+        tag.yellow()
+    };
+    let config = if file.config {
+        " (configuration file)"
+    } else {
+        ""
+    };
+    let mut line =
+        format!("  {tag}: {}{config}", file.path.replace("${usrroot}", ""));
+    if !file.details.is_empty() {
+        line.push_str(": ");
+        line.push_str(&file.details.join("; "));
+    }
+    println!("{line}");
+}
+
+/// The installed packages `packages` name, or all without any, of `scope`.
+/// Says which of them are not installed.
 ///
 /// # Errors
 ///
-/// Returns an error if reading manifests or hashing files fails.
-pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
+/// Returns an error if the manifests cannot be read.
+pub(super) fn installed_packages(
+    packages: &[String],
+    scope: Option<crate::cli::SetupScope>
+) -> Result<Vec<types::InstallManifest>> {
     let all = local::get_installed_packages()?;
-    let manifests: Vec<_> = if cmd.packages.is_empty() {
+    let manifests: Vec<_> = if packages.is_empty() {
         all
     } else {
-        let wanted = &cmd.packages;
+        let wanted = packages;
         let matches = |p: &String, manifest: &types::InstallManifest| {
             p.eq_ignore_ascii_case(&manifest.name)
                 || p.eq_ignore_ascii_case(&manifest.repo)
@@ -156,10 +208,10 @@ pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
             .collect()
     };
 
-    let manifests: Vec<_> = manifests
+    Ok(manifests
         .into_iter()
         .filter(|m| {
-            cmd.scope.is_none_or(|s| {
+            scope.is_none_or(|s| {
                 matches!(
                     (s, m.scope),
                     (crate::cli::SetupScope::User, types::Scope::User)
@@ -170,7 +222,17 @@ pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
                 )
             })
         })
-        .collect();
+        .collect())
+}
+
+/// Runs installed-package verification for matching packages, prints the
+/// result and returns the number of files that failed.
+///
+/// # Errors
+///
+/// Returns an error if reading manifests or hashing files fails.
+pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
+    let manifests = installed_packages(&cmd.packages, cmd.scope)?;
 
     if manifests.is_empty() {
         if !cmd.json {
@@ -184,15 +246,7 @@ pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
 
     for manifest in &manifests {
         let statuses = verify::verify_installed(manifest)?;
-        let bad: Vec<_> = statuses
-            .iter()
-            .filter(|s| {
-                !matches!(
-                    s.status,
-                    verify::VerifyStatus::Ok | verify::VerifyStatus::Unverified
-                )
-            })
-            .collect();
+        let bad = statuses.iter().filter(|s| s.is_damage()).count();
 
         if cmd.json {
             json_reports.push(json!({
@@ -201,54 +255,31 @@ pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
                 "sub_package": manifest.sub_package,
                 "scope": format!("{:?}", manifest.scope).to_lowercase(),
                 "files": statuses,
-                "ok": bad.is_empty()
+                "ok": bad == 0
             }));
         } else {
-            let display_name = match &manifest.sub_package {
-                Some(sub) => format!("{}:{sub}", manifest.name),
-                None => manifest.name.clone()
-            };
-            let scope_tag = match manifest.scope {
-                types::Scope::User => "",
-                types::Scope::System => " [system]",
-                types::Scope::Project => " [project]"
-            };
-            println!(
-                "{} {} v{}{scope_tag}",
-                "::".bold().blue(),
-                display_name.cyan(),
-                manifest.version.yellow()
-            );
+            println!("{}", heading(manifest));
 
             for status in &statuses {
-                if !matches!(
-                    status.status,
-                    verify::VerifyStatus::Ok | verify::VerifyStatus::Unverified
-                ) {
-                    println!(
-                        "  {}: {}",
-                        status.status.as_tag().red().bold(),
-                        status.path
-                    );
-                }
+                tell(status);
             }
 
-            if bad.is_empty() {
-                let unverified = statuses
-                    .iter()
-                    .filter(|s| s.status == verify::VerifyStatus::Unverified)
-                    .count();
-                if unverified > 0 {
-                    println!(
-                        "  {} ({unverified} file(s) unverified)",
-                        "no problems detected".green()
-                    );
-                } else {
-                    println!("{}", "all files verified".green());
-                }
+            let unverified = statuses
+                .iter()
+                .filter(|s| s.status == VerifyStatus::Unverified)
+                .count();
+            if bad > 0 {
+                // Told above.
+            } else if unverified > 0 {
+                println!(
+                    "  {} ({unverified} file(s) could not be checked)",
+                    "no problems detected".green()
+                );
+            } else {
+                println!("  {}", "all files verified".green());
             }
         }
-        total_bad += bad.len();
+        total_bad += bad;
     }
 
     if cmd.json {

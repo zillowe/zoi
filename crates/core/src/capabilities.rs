@@ -184,6 +184,55 @@ impl FileCapabilities {
         value
     }
 
+    /// Reads a value of the attribute `security.capability`. `None` when it
+    /// is none Zoi knows.
+    #[must_use]
+    pub fn from_xattr(value: &[u8]) -> Option<Self> {
+        let word = |index: usize| {
+            let bytes = value.get(index * 4..index * 4 + 4)?;
+            Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+        };
+        let head = word(0)?;
+        // Version 2, or 3, which has the user namespace behind it.
+        if !matches!(head >> 24, 2 | 3) {
+            return None;
+        }
+        Some(Self {
+            permitted: word(1)? | (word(3)? << 32),
+            inheritable: word(2)? | (word(4)? << 32),
+            effective: head & 1 != 0
+        })
+    }
+
+    /// Those of the file at `path`, if it has any.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[must_use]
+    pub fn of(path: &std::path::Path) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+            let mut value = [0_u8; 24];
+            // SAFETY: both strings end in a zero byte, and no more than the
+            // length of `value` is written to it.
+            let length = unsafe {
+                nix::libc::lgetxattr(
+                    path.as_ptr(),
+                    c"security.capability".as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len()
+                )
+            };
+            value
+                .get(..usize::try_from(length).ok()?)
+                .and_then(Self::from_xattr)
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     /// Gives them to the file at `path`. Changing its owner or content takes
     /// them away again.
     ///
@@ -267,6 +316,20 @@ mod tests {
         ] {
             assert!(text.parse::<FileCapabilities>().is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn the_attribute_is_read_as_it_is_written() {
+        for text in ["cap_net_raw=ep", "cap_perfmon,cap_kill=p", "cap_bpf=i"] {
+            let given = text.parse::<FileCapabilities>().expect("valid");
+            assert_eq!(
+                FileCapabilities::from_xattr(&given.to_xattr()),
+                Some(given),
+                "{text}"
+            );
+        }
+        assert_eq!(FileCapabilities::from_xattr(&[]), None);
+        assert_eq!(FileCapabilities::from_xattr(&[0; 20]), None);
     }
 
     #[test]

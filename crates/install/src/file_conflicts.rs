@@ -179,7 +179,9 @@ fn label(name: &str, sub: Option<&str>) -> String {
 ///
 /// The user is asked about the others; with `yes` they are an error, unless
 /// `--overwrite` names them. Afterwards the packages' installs do not ask
-/// again, and none removes a file that another one installs.
+/// again, and none removes a file that another one installs. The users and
+/// groups they bring are created before the first of them (see
+/// [`crate::accounts`]).
 ///
 /// # Errors
 ///
@@ -192,6 +194,16 @@ pub fn check_prepared<'a>(
     for package in find_agreed(packages, yes)? {
         settle(package.archive);
         let node = package.node;
+        if node.pkg.scope == types::Scope::System
+            && let Some(source) = crate::accounts::Source::of(
+                package.archive,
+                package.files.iter().filter_map(|(file, _)| {
+                    Some((file.tracked.as_str(), file.digest.as_deref()?))
+                })
+            )
+        {
+            crate::accounts::expect(source);
+        }
         stale_files::claim_real(
             stale_files::claimant(
                 &node.registry_handle,

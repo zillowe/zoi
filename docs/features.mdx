@@ -160,7 +160,8 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi package doctor`: Lint and validate `.pkg.lua` definitions before testing/building.
   - `zoi package info`: Say what a `.zpa` file is and who signed it before it is installed (supports JSON).
   - `zoi package inspect`: Parse a package definition and output resolved metadata (supports JSON).
-  - `zoi package verify`: Verify integrity. With no arguments it checks every installed package's files against the digests recorded at install time; with `verify archive --file <PATH>` it checks a `.zpa` against its internal pooled manifest.
+  - `zoi package verify`: Verify integrity. With no arguments it checks the content, mode, owner, group and capabilities of every installed package's files, and its links and directories; with `verify archive --file <PATH>` it checks a `.zpa` against its internal pooled manifest.
+  - `zoi package restore`: Give the files of installed packages their modes, owners, capabilities and links back (since Zoi 1.44.0).
   - `zoi package delta`: Write the delta (`.zbundle`) that makes a newer `.zpa` from an older one.
   - `zoi package init-lsp`: Initialize LSP support with EmmyLua type definitions and `.luarc.json`.
   - `zoi package migrate scoop`: Convert a Scoop manifest into a `.pkg.lua` package file.
@@ -659,6 +660,9 @@ This does not apply to a package that the new one `replaces`, nor to two package
 
 An install is one transaction. If a package fails to download, verify or install, nothing more is installed, and everything the transaction already installed is rolled back: a new package is removed, and one that was installed before gets its previous build back. Ctrl-C does the same since Zoi 1.40.0: the packages being installed at that moment are finished, then everything is rolled back (a second Ctrl-C ends Zoi at once). Before the first package is installed, Ctrl-C just ends Zoi. `SIGTERM` (a shutdown, `kill`) works like the first Ctrl-C, however often it is sent. Hooks and the tools that write the boot files are not ended by Ctrl-C or by closing the terminal; they finish first. On Linux with systemd, a change made as root also holds off a shutdown or suspend until it is done (since Zoi 1.40.0); `systemctl poweroff -i` ignores that. Steps that run after the packages are in place (global hooks, alternatives, the kernel pipeline) do not roll them back, but a failure there makes the command fail.
 
+**Owners and permissions.** Since Zoi 1.44.0, the users and groups that packages bring in `sysusers.d` are created before the first file is installed, also in a new system under `--root`, and the owner of a file is looked up in the system it is installed into. When a file cannot get its owner, group, mode or capabilities, the install goes on, the file is named, and the command fails at the end; a setuid or setgid program is then left without that right. `zoi package restore <package>` gives the file what it lacks once the cause is gone. What Zoi creates for the system has the same permissions whatever your umask is. When an update changes the mode or owner of a directory, the directory on disk gets it too, unless you changed it.
+
+
 If a requested package is already installed in the target scope at the same version and revision, Zoi skips it with an "already installed" message instead of reinstalling.
 If another version is installed, Zoi skips it and prints a hint pointing to `zoi update <package>`, unless you ask for a version the installed one is not (`zoi install abc@1.19`): then that one replaces it, an upgrade or a downgrade (since Zoi 1.44.0). A package installed from a local archive or recipe is in no registry, so `zoi update` cannot find its new version: installing a file with another version replaces the installed one, and `zoi install <package>@<version>` goes back to the registry's.
 A package is installed once in a scope, whichever registry it comes from. One from another registry, or from a file, takes the place of the installed one: its files, its configuration and the packages that need it.
@@ -892,10 +896,17 @@ Build, create, and manage Zoi packages.
   - `--platform <PLATFORM>`: Resolve metadata for a specific platform.
   - `--version-override <VERSION>`: Override package version while inspecting.
 - `init-lsp`: Initialize LSP support with EmmyLua type definitions and `.luarc.json`.
-- `verify [installed|archive] [PACKAGES]...`: Verify package integrity. Without arguments, checks every installed package's files against digests recorded at install time; `verify installed <PACKAGES>...` checks only those. With `archive --file <PATH>`, checks a `.zpa` archive against its internal pooled manifest.
+- `verify [installed|archive] [PACKAGES]...`: Verify package integrity. Without arguments, checks the files of every installed package against what was recorded at install time; `verify installed <PACKAGES>...` checks only those. With `archive --file <PATH>`, checks a `.zpa` archive against its internal pooled manifest.
+  - Each file, link and directory that differs has a line with what is wrong: `modified` (other content), `replaced` (a link or a directory where a file was, a file where a directory was, a link that leads elsewhere), `attributes` (another mode, owner, group or capabilities) or `missing`. Links, directories and attributes are checked since Zoi 1.44.0, for packages installed with it.
+  - A changed [configuration file](/docs/zds/zoi/creating-packages) is shown as `(configuration file)` and is no failure, a missing one is.
+  - A file that you may not read is counted as one that could not be checked. Run it with `sudo` to check all files of system packages.
   - `--scope <user|system>`: Scope to verify (installed mode).
   - `--file <PATH>`: Path to the `.zpa` archive to verify (required in archive mode).
-  - `--json`: Output results as JSON. The exit status is `1` when a file fails verification, with and without `--json`.
+  - `--json`: Output results as JSON. The exit status is `1` when a file fails verification, with and without `--json`. Each entry of `files` has `path`, `status` (`ok`, `modified`, `replaced`, `attributes`, `missing` or `unverified`), `config`, and `details` when something differs.
+- `restore <PACKAGES>...`: Give the files of installed packages the modes, owners, groups, capabilities and SELinux labels they were installed with, and make their missing directories and missing or changed links again, without installing anything (since Zoi 1.44.0). Zoi asks for `sudo` or `doas` for system packages.
+  - `--all`: Every installed package instead.
+  - `--scope <user|system>`: Only packages of this scope.
+  - The content of a file cannot be put back this way. Files with other content and missing files are listed, and the command fails and names the `zoi install --force` command that installs them again. A file that stands where a link belongs is kept; move it away first.
 - `delta <old_archive> <new_archive>`: Write the delta (`.zbundle`) that makes the newer `.zpa` archive from the older one, with its `.hash` and `.size`. Publish them next to the new archive: `zoi install` and `zoi update` use the delta when the build it is made from is installed or in the archive cache. See [Delta Patches](/docs/zds/zoi/repositories#delta-patches). Before Zoi 1.44.0 this wrote a `.zdelta`, which is no longer used.
   - `-o, --output <PATH>`: Where to write the delta. Defaults to the new archive's name with `.zpa` replaced by `.zbundle`, next to it, which is where Zoi looks for it.
   - `--sign <KEYS>`: Also write its `.sig`, signed with one or more secret key files (comma-separated, or `env:VAR`).
@@ -1225,6 +1236,7 @@ Shows detailed information about a package. Its dependencies are only counted (`
 - `--json`: Print the details as one [JSON document](#packages-as-json) (since Zoi 1.44.0). Not with `--raw`, `--purl` or `--versions`.
 
 For an installed package it also shows the digest of the archive it was installed from and the fingerprints of the keys that signed it, or `no trusted key` for a package you built or that was not signed (since Zoi 1.44.0). [`zoi list --signed-by`](#zoi-list) finds all packages of a key.
+
 If the package is installed more than once across scopes or registries, Zoi will prompt you to choose which installed package status to display.
 
 ---

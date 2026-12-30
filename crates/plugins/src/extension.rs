@@ -657,6 +657,7 @@ pub fn add(
         file_digests: None,
         signature_verified: false,
         archive: None,
+        attributes: None,
         installed_size: pkg.installed_size,
         sandbox: None,
         completions: None

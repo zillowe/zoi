@@ -43,6 +43,16 @@ pub enum HelperCommands {
     #[command(hide = true)]
     ElevateInstallNode(ElevateInstallNodeCommand),
 
+    /// Internal: Create the users and groups that packages about to be
+    /// installed bring, as root
+    #[command(hide = true)]
+    CreateAccounts(InputJsonCommand),
+
+    /// Internal: Put back the modes, owners and links of installed files,
+    /// as root
+    #[command(hide = true)]
+    RestoreFiles(InputJsonCommand),
+
     /// Internal: Perform escalated uninstallation of a package (requires root)
     #[command(hide = true)]
     ElevateUninstall(ElevateUninstallCommand),
@@ -337,6 +347,16 @@ fn run_command(args: HelperCommand) -> Result<()> {
         HelperCommands::HoldSystemLock => zoi_core::lock::hold_for_caller(),
         HelperCommands::ElevateInstallNode(cmd) => {
             crate::pkg::helper::elevate_install_node(&cmd)
+        }
+        HelperCommands::CreateAccounts(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            zoi_install::accounts::carry_out(&serde_json::from_str(&input)?)
+        }
+        HelperCommands::RestoreFiles(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            crate::cmd::package::restore::restore_all(&serde_json::from_str::<
+                Vec<crate::pkg::types::InstallManifest>
+            >(&input)?)
         }
         HelperCommands::ElevateUninstall(cmd) => {
             crate::pkg::helper::elevate_uninstall(&cmd)

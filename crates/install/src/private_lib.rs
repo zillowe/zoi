@@ -171,6 +171,11 @@ pub fn install(
 
     let mut installed = Vec::new();
     let mut digests = BTreeMap::new();
+    let mut given = types::InstalledAttributes {
+        owned: scope == types::Scope::System
+            && zoi_core::utils::is_effective_root(),
+        ..types::InstalledAttributes::default()
+    };
     for sub in subs_for(node, &manifest) {
         let Some(mapping) = manifest
             .mappings
@@ -203,6 +208,13 @@ pub fn install(
             {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+                given.files.insert(
+                    tracked_path(scope, &dir, name),
+                    types::FileAttributes {
+                        mode: Some(0o755),
+                        ..types::FileAttributes::default()
+                    }
+                );
             }
             if let Err(e) = zoi_package::relocate::set_runpath(&path, "$ORIGIN")
             {
@@ -225,8 +237,9 @@ pub fn install(
             let _ = fs::remove_file(&path);
             #[cfg(unix)]
             std::os::unix::fs::symlink(target, &path)?;
-            #[cfg(not(unix))]
-            let _ = target;
+            given
+                .links
+                .insert(tracked_path(scope, &dir, name), target.to_string());
             installed.push(tracked_path(scope, &dir, name));
         }
     }
@@ -241,6 +254,7 @@ pub fn install(
     Ok(Placed {
         files: installed,
         digests,
+        attributes: given,
         journal
     })
 }

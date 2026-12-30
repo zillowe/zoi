@@ -26,6 +26,8 @@ pub mod inspect;
 pub mod install;
 /// Lint command module.
 pub mod lint;
+/// Restore command module.
+pub mod restore;
 /// Test command module.
 pub mod test;
 /// Verify command module.
@@ -45,7 +47,7 @@ impl PackageCommand {
     /// dependencies: a long build must not block every installation.
     #[must_use]
     pub fn needs_lock(&self) -> bool {
-        matches!(self.command, Commands::Install(_))
+        matches!(self.command, Commands::Install(_) | Commands::Restore(_))
     }
 }
 
@@ -70,6 +72,9 @@ enum Commands {
     Lint(lint::LintCommand),
     /// Verify the integrity of installed packages or an archive
     Verify(verify::VerifyCommand),
+    /// Give the files of installed packages their modes, owners,
+    /// capabilities and links back
+    Restore(restore::RestoreCommand),
     /// Lint and validate a package definition for maintainers
     Doctor(doctor::DoctorCommand),
     /// Initialize LSP support for .pkg.lua files
@@ -98,6 +103,7 @@ pub fn run(args: PackageCommand) -> Result<()> {
         Commands::AbiDiff(cmd) => abi_diff::run(&cmd),
         Commands::Lint(cmd) => lint::run(&cmd),
         Commands::Verify(cmd) => verify::run(&cmd),
+        Commands::Restore(cmd) => restore::run(&cmd),
         Commands::Doctor(cmd) => doctor::run(&cmd),
         Commands::InitLsp(cmd) => init_lsp::run(&cmd),
         Commands::Info(cmd) => info::run(&cmd),

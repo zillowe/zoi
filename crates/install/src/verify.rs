@@ -3,33 +3,40 @@
 //! Powers `zoi package verify`. Two modes of operation:
 //! - Archive mode: streams a `.zpa` and checks every pooled file against the
 //!   content-addressed pool manifest (size + SHA-256).
-//! - Installed mode: re-computes SHA-256 digests of installed files against the
-//!   per-file digests that were recorded into the install manifest at install
-//!   time. Manifests created before digests were tracked are reported as
-//!   "unverified" rather than failing.
+//! - Installed mode: compares what is on disk with what the install manifest
+//!   recorded: the digest, mode, owner, group and capabilities of files, where
+//!   links lead, and the directories.
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 use tar::Archive;
 use zoi_core::hash::{HashAlgorithm, calculate_file_hash};
-use zoi_core::types::InstallManifest;
+use zoi_core::types::{FileAttributes, InstallManifest, InstalledAttributes};
 
-/// Verification status of a single installed file.
+use crate::attributes;
+
+/// Verification status of a single installed file, link or directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyStatus {
-    /// Content matches the recorded digest.
+    /// It is as it was installed.
     Ok,
-    /// Content differs from the recorded digest.
+    /// Its content differs from the recorded digest.
     Modified,
-    /// The file no longer exists on disk.
+    /// Something else is in its place: a link where a file was, a link to
+    /// another place, a file where a directory was.
+    Replaced,
+    /// Its mode, owner, group or capabilities differ from the recorded ones.
+    Attributes,
+    /// It no longer exists on disk.
     Missing,
-    /// No digest was recorded at install time (legacy manifest).
+    /// It could not be checked: nothing was recorded at install time, or it
+    /// cannot be read.
     Unverified
 }
 
@@ -40,19 +47,41 @@ impl VerifyStatus {
         match self {
             Self::Ok => "ok",
             Self::Modified => "modified",
+            Self::Replaced => "replaced",
+            Self::Attributes => "attributes",
             Self::Missing => "missing",
             Self::Unverified => "unverified"
         }
     }
 }
 
-/// The verification result for a single installed file.
+/// The verification result for a single installed file, link or directory.
 #[derive(Debug, Clone, Serialize)]
 pub struct FileStatus {
     /// The manifest path (placeholder form) of the file.
     pub path: String,
     /// The verification outcome.
-    pub status: VerifyStatus
+    pub status: VerifyStatus,
+    /// Whether it is a configuration file, which the user may change.
+    pub config: bool,
+    /// What differs, in words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>
+}
+
+impl FileStatus {
+    /// Whether the package is damaged by it. A changed configuration file is
+    /// no damage, a missing one is.
+    #[must_use]
+    pub fn is_damage(&self) -> bool {
+        match self.status {
+            VerifyStatus::Ok | VerifyStatus::Unverified => false,
+            VerifyStatus::Missing => true,
+            VerifyStatus::Modified
+            | VerifyStatus::Replaced
+            | VerifyStatus::Attributes => !self.config
+        }
+    }
 }
 
 /// Result of verifying a package archive against its pooled manifest.
@@ -218,74 +247,282 @@ pub fn verify_archive(archive_path: &Path) -> Result<ArchiveReport> {
     })
 }
 
-/// Verifies the files of an installed package against the digests recorded
-/// at install time.
+/// The places of the running system that are not on the disk, or not the
+/// package's any more: what is there changes at every start.
+const VOLATILE: &[&str] = &[
+    "${usrroot}/dev",
+    "${usrroot}/proc",
+    "${usrroot}/run",
+    "${usrroot}/sys"
+];
+
+/// Whether `tracked` is one of the [`VOLATILE`] places or in one.
+fn is_volatile(tracked: &str) -> bool {
+    VOLATILE.iter().any(|place| {
+        tracked
+            .strip_prefix(place)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// Whether another file system is mounted at the directory `path`: its mode
+/// and owner are those of that one.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn is_mount_point(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let device = |path: &Path| fs::metadata(path).ok().map(|m| m.dev());
+        path.parent()
+            .is_some_and(|parent| device(parent) != device(path))
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// What a path is, for a message.
+fn kind_of(meta: &fs::Metadata) -> &'static str {
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        "a link"
+    } else if kind.is_dir() {
+        "a directory"
+    } else if kind.is_file() {
+        "a file"
+    } else {
+        "a special file"
+    }
+}
+
+/// An installed package, and what was recorded about its files.
+pub(crate) struct Installed<'a> {
+    /// The manifest.
+    manifest: &'a InstallManifest,
+    /// Its version directory in the store.
+    version_dir: PathBuf,
+    /// The configuration files, on disk.
+    configs: HashSet<PathBuf>
+}
+
+impl<'a> Installed<'a> {
+    /// The one of `manifest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the package store cannot be determined.
+    pub(crate) fn of(manifest: &'a InstallManifest) -> Result<Self> {
+        let version_dir = zoi_resolver::local::get_package_version_dir(
+            manifest.scope,
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name,
+            &manifest.store_version()
+        )?;
+        let mut installed = Self {
+            manifest,
+            version_dir,
+            configs: HashSet::new()
+        };
+        for entry in manifest.backup.iter().flatten() {
+            let entry = crate::pkg_install::normalize_backup_entry(entry);
+            installed.configs.insert(installed.on_disk(&entry)?);
+        }
+        for database in crate::accounts::databases() {
+            installed.configs.insert(installed.on_disk(database)?);
+        }
+        Ok(installed)
+    }
+
+    /// What was recorded of its files besides their content.
+    pub(crate) fn given(&self) -> Option<&'a InstalledAttributes> {
+        self.manifest.attributes.as_ref()
+    }
+
+    /// Where the file `tracked` of the manifest is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a directory of the user cannot be determined.
+    pub(crate) fn on_disk(&self, tracked: &str) -> Result<PathBuf> {
+        zoi_core::utils::expand_placeholders(
+            tracked,
+            &self.version_dir,
+            self.manifest.scope
+        )
+        .map(PathBuf::from)
+    }
+
+    /// The files, links and directories to check: those that are tracked,
+    /// and the directories the package has for itself.
+    pub(crate) fn paths(&self) -> BTreeSet<&'a str> {
+        let given = self.manifest.attributes.as_ref();
+        self.manifest
+            .installed_files
+            .iter()
+            .chain(given.iter().flat_map(|given| given.dirs.keys()))
+            .chain(given.iter().flat_map(|given| given.links.keys()))
+            .map(String::as_str)
+            .filter(|tracked| !is_volatile(tracked))
+            .collect()
+    }
+
+    /// The mode, owners and capabilities the file or directory `tracked` was
+    /// given. `None` when they are not known, as of a shared directory.
+    pub(crate) fn attributes(&self, tracked: &str) -> Option<FileAttributes> {
+        let given = self.manifest.attributes.as_ref()?;
+        if let Some(dir) = given.dirs.get(tracked) {
+            return Some(dir.clone());
+        }
+        let is_file = self
+            .manifest
+            .file_digests
+            .as_ref()
+            .is_some_and(|digests| digests.contains_key(tracked));
+        is_file.then(|| {
+            given
+                .files
+                .get(tracked)
+                .cloned()
+                .unwrap_or_else(FileAttributes::plain)
+        })
+    }
+
+    /// Checks what is at `tracked`, with its content only if `contents`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if its place cannot be determined.
+    pub(crate) fn check(
+        &self,
+        tracked: &str,
+        contents: bool
+    ) -> Result<FileStatus> {
+        let path = self.on_disk(tracked)?;
+        let (status, details) = self.compare(tracked, &path, contents);
+        Ok(FileStatus {
+            path: tracked.to_string(),
+            status,
+            config: self.configs.contains(&path),
+            details
+        })
+    }
+
+    /// Compares what is at `path` with what was recorded for `tracked`.
+    fn compare(
+        &self,
+        tracked: &str,
+        path: &Path,
+        contents: bool
+    ) -> (VerifyStatus, Vec<String>) {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                ) =>
+            {
+                return (VerifyStatus::Missing, Vec::new());
+            }
+            Err(e) => return (VerifyStatus::Unverified, vec![e.to_string()])
+        };
+        let replaced = |should: &str| {
+            let is = match fs::read_link(path) {
+                Ok(target) => format!("a link to {}", target.display()),
+                Err(_) => kind_of(&meta).to_string()
+            };
+            (
+                VerifyStatus::Replaced,
+                vec![format!("is {is}, not {should}")]
+            )
+        };
+        let given = self.manifest.attributes.as_ref();
+        let differences = || {
+            self.attributes(tracked).map_or_else(Vec::new, |wanted| {
+                let owned = given.is_some_and(|given| given.owned);
+                attributes::differences(path, &wanted, owned)
+            })
+        };
+        let of_attributes = |details: Vec<String>| {
+            if details.is_empty() {
+                (VerifyStatus::Ok, details)
+            } else {
+                (VerifyStatus::Attributes, details)
+            }
+        };
+
+        if let Some(target) = given.and_then(|given| given.links.get(tracked)) {
+            return match fs::read_link(path) {
+                Ok(now) if now == Path::new(target) => {
+                    (VerifyStatus::Ok, Vec::new())
+                }
+                _ => replaced(&format!("a link to {target}"))
+            };
+        }
+        if given.is_some_and(|given| given.dirs.contains_key(tracked)) {
+            // The administrator may keep its content on another disk.
+            if !path.is_dir() {
+                return replaced("a directory");
+            }
+            if meta.is_symlink() || is_mount_point(path) {
+                return (VerifyStatus::Ok, Vec::new());
+            }
+            return of_attributes(differences());
+        }
+        let digest = self
+            .manifest
+            .file_digests
+            .as_ref()
+            .and_then(|digests| digests.get(tracked));
+        let Some(digest) = digest else {
+            // A shared directory, or a link Zoi made itself. That it is there
+            // is all that can be said.
+            return if given.is_some() {
+                (VerifyStatus::Ok, Vec::new())
+            } else {
+                (VerifyStatus::Unverified, Vec::new())
+            };
+        };
+        if !meta.is_file() {
+            return replaced("a file");
+        }
+        let mut details = differences();
+        if !contents {
+            return of_attributes(details);
+        }
+        // Digests are `sha512-<hex>`; older installs recorded `sha256-<hex>`
+        // (or a bare SHA-256 hex digest).
+        let (algo, expected) = zoi_core::hash::parse_digest(digest)
+            .unwrap_or((HashAlgorithm::Sha256, digest.as_str()));
+        match calculate_file_hash(path, algo) {
+            Ok(actual) if actual.eq_ignore_ascii_case(expected) => {
+                of_attributes(details)
+            }
+            Ok(_) => {
+                details.insert(0, "content differs".to_string());
+                (VerifyStatus::Modified, details)
+            }
+            // The other files can still be checked.
+            Err(e) if details.is_empty() => {
+                (VerifyStatus::Unverified, vec![format!("{e:#}")])
+            }
+            Err(_) => of_attributes(details)
+        }
+    }
+}
+
+/// Compares the files, links and directories of an installed package with
+/// what was recorded at install time: what is there, its content, mode,
+/// owner, group and capabilities.
 ///
 /// # Errors
 ///
-/// Returns an error if the package store location cannot be determined or a
-/// file cannot be hashed.
+/// Returns an error if the package store location cannot be determined.
 pub fn verify_installed(manifest: &InstallManifest) -> Result<Vec<FileStatus>> {
-    let version_dir = zoi_resolver::local::get_package_version_dir(
-        manifest.scope,
-        &manifest.registry_handle,
-        &manifest.repo,
-        &manifest.name,
-        &manifest.store_version()
-    )?;
-
-    let Some(digests) =
-        manifest.file_digests.as_ref().filter(|d| !d.is_empty())
-    else {
-        return Ok(manifest
-            .installed_files
-            .iter()
-            .map(|path| FileStatus {
-                path: path.clone(),
-                status: VerifyStatus::Unverified
-            })
-            .collect());
-    };
-
-    let mut statuses = Vec::new();
-    for path in &manifest.installed_files {
-        // Symlinks and directories are tracked in installed_files but carry
-        // no digest; only digest-tracked entries can be verified.
-        let Some(expected) = digests.get(path) else {
-            continue;
-        };
-
-        let expanded = zoi_core::utils::expand_placeholders(
-            path,
-            &version_dir,
-            manifest.scope
-        )?;
-        let fs_path = PathBuf::from(expanded);
-
-        if !fs_path.exists() && !fs_path.is_symlink() {
-            statuses.push(FileStatus {
-                path: path.clone(),
-                status: VerifyStatus::Missing
-            });
-            continue;
-        }
-        if fs_path.is_dir() || fs_path.is_symlink() {
-            continue;
-        }
-
-        // Digests are `sha512-<hex>`; older installs recorded `sha256-<hex>`
-        // (or a bare SHA-256 hex digest).
-        let (algo, expected_hex) = zoi_core::hash::parse_digest(expected)
-            .unwrap_or((HashAlgorithm::Sha256, expected.as_str()));
-        let actual = calculate_file_hash(&fs_path, algo)?;
-        statuses.push(FileStatus {
-            path: path.clone(),
-            status: if actual.eq_ignore_ascii_case(expected_hex) {
-                VerifyStatus::Ok
-            } else {
-                VerifyStatus::Modified
-            }
-        });
-    }
-    Ok(statuses)
+    let installed = Installed::of(manifest)?;
+    installed
+        .paths()
+        .into_iter()
+        .map(|tracked| installed.check(tracked, true))
+        .collect()
 }

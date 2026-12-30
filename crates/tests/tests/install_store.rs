@@ -390,6 +390,7 @@ fn record_installed(name: &str, version: &str) {
         file_digests: None,
         signature_verified: false,
         archive: None,
+        attributes: None,
         installed_size: None,
         sandbox: None,
         completions: None

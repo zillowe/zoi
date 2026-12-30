@@ -2037,6 +2037,60 @@ pub struct CiConfig {
     pub timeout: Option<String>
 }
 
+/// Who may do what with an installed file or directory.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct FileAttributes {
+    /// The permission bits, with set-user-ID and the like. `None` where
+    /// there are none (Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// The user it belongs to, `root` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// The group it belongs to, `root` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The file capabilities (see [`crate::capabilities`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<String>
+}
+
+impl FileAttributes {
+    /// Those of a file nothing is recorded for: most are like that.
+    #[must_use]
+    pub fn plain() -> Self {
+        Self {
+            mode: Some(0o644),
+            ..Self::default()
+        }
+    }
+}
+
+/// What an install gave its files besides their content, by the path
+/// [`InstallManifest::installed_files`] has. Compared by `zoi package
+/// verify` and put back by `zoi package restore`.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct InstalledAttributes {
+    /// Whether root gave the files to their owners. Otherwise they belong
+    /// to whoever installed them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned: bool,
+    /// Where each symbolic link leads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, String>,
+    /// The directories the package has for itself. Shared ones, such as
+    /// `/usr/bin`, are not here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dirs: BTreeMap<String, FileAttributes>,
+    /// The files that are not [`FileAttributes::plain`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, FileAttributes>,
+    /// The files and directories that did not get what they should have, as
+    /// their owner is not there or the file system cannot keep it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>
+}
+
 /// The archive a package was installed from.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct InstalledArchive {
@@ -2167,6 +2221,10 @@ pub struct InstallManifest {
     /// The archive it was installed from. `None` for a package without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<InstalledArchive>,
+    /// The modes, owners and links of the files. `None` for a package
+    /// without files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<InstalledAttributes>,
     /// The total size of all installed files in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_size: Option<u64>,

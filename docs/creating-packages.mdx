@@ -899,6 +899,9 @@ hooks({
 ```
 
 `network = true` is also needed to change settings of the network (`sysctl net.*`, `ip`, `nft`): without it, the hook changes those of its own empty network. Services a hook starts through `systemctl` are not affected. Hooks run with the umask `022` in the system scope. Where the system does not allow this separation (some containers), hooks run without it; `--verbose` says so. Older versions of Zoi ignore the two fields.
+
+Do not create the users and groups of a package in a hook: install a `sysusers.d` file, whose accounts exist before the package's files get their owners (since Zoi 1.44.0).
+
 ### Hook Definition
 
 Each hook can be defined as a simple list of command strings or as a platform-specific map. A map's keys are tried in order: the full platform (`linux-amd64`), then the OS alone (`linux`), then `default`.

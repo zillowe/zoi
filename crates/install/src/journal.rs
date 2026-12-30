@@ -78,6 +78,56 @@ struct Replaced {
     saved: PathBuf
 }
 
+/// A directory that gets another mode or owner.
+#[derive(Serialize, Deserialize)]
+struct Chmod {
+    /// The directory.
+    path: PathBuf,
+    /// Its mode before.
+    mode: u32,
+    /// The user it belonged to.
+    uid: u32,
+    /// The group it belonged to.
+    gid: u32
+}
+
+impl Chmod {
+    /// Gives the directory its former owner and mode. Nothing is done when
+    /// something else is there now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they cannot be changed.
+    #[cfg_attr(
+        not(unix),
+        allow(clippy::unnecessary_wraps, clippy::unused_self)
+    )]
+    fn undo(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let Ok(meta) = fs::symlink_metadata(&self.path) else {
+                return Ok(());
+            };
+            if !meta.is_dir() {
+                return Ok(());
+            }
+            if (meta.uid(), meta.gid()) != (self.uid, self.gid) {
+                std::os::unix::fs::lchown(
+                    &self.path,
+                    Some(self.uid),
+                    Some(self.gid)
+                )?;
+            }
+            fs::set_permissions(
+                &self.path,
+                fs::Permissions::from_mode(self.mode)
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// What an install changes.
 #[derive(Default, Serialize, Deserialize)]
 struct Changes {
@@ -93,6 +143,9 @@ struct Changes {
     /// Directories that did not exist before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     created_dirs: Vec<PathBuf>,
+    /// Directories that get another mode or owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chmods: Vec<Chmod>,
     /// The change to the package's directory in the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store: Option<Box<StoreChange>>
@@ -264,6 +317,7 @@ impl Changes {
         self.created.extend(more.created);
         self.replaced.extend(more.replaced);
         self.created_dirs.extend(more.created_dirs);
+        self.chmods.extend(more.chmods);
         self.store = more.store.or_else(|| self.store.take());
         self.pid = more.pid.or(self.pid);
     }
@@ -317,6 +371,9 @@ impl Changes {
             if exists(saved) {
                 note(path, fs::rename(saved, path));
             }
+        }
+        for chmod in self.chmods.iter().rev() {
+            note(&chmod.path, chmod.undo());
         }
         // The deepest first. One that is not empty is used by now.
         let mut dirs: Vec<&PathBuf> = self.created_dirs.iter().collect();
@@ -498,6 +555,12 @@ impl Bounds {
         for paths in [&mut changes.created, &mut changes.created_dirs] {
             outside.extend(paths.extract_if(.., |path| !self.has(path)));
         }
+        outside.extend(
+            changes
+                .chmods
+                .extract_if(.., |chmod| !self.has(&chmod.path))
+                .map(|chmod| chmod.path)
+        );
         let (start, end) = SAVED;
         outside.extend(
             changes
@@ -629,6 +692,41 @@ impl Journal {
             return Ok(());
         }
         self.plan(&[file.to_path_buf()], &[])
+    }
+
+    /// Writes that the directory `dir`, which is as `now` says, is about to
+    /// get another mode or owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be written.
+    #[cfg_attr(
+        not(unix),
+        allow(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            unused_variables
+        )
+    )]
+    pub(crate) fn before_chmod(
+        &mut self,
+        dir: &Path,
+        now: &fs::Metadata
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            self.record(Changes {
+                chmods: vec![Chmod {
+                    path: dir.to_path_buf(),
+                    mode: now.mode() & 0o7777,
+                    uid: now.uid(),
+                    gid: now.gid()
+                }],
+                ..Changes::default()
+            })?;
+        }
+        Ok(())
     }
 
     /// Writes how the package's directory in the store is about to change.
@@ -1271,6 +1369,12 @@ mod tests {
                     replaced(root.join("kept"), root.join("mine")),
                 ],
                 created_dirs: vec![home.join("dir/empty")],
+                chmods: vec![Chmod {
+                    path: home.clone(),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0
+                }],
                 store: None
             },
             &bounds

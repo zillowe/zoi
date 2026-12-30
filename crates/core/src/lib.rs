@@ -16,6 +16,8 @@ use openssl as _;
 #[macro_use]
 pub mod screen;
 
+/// The users and groups of the system that is installed into.
+pub mod accounts;
 /// The known security problems that are accepted.
 pub mod advisories;
 /// Built-in package definitions and resources.

@@ -65,13 +65,8 @@ const SHADOW_GROUP_GID: u32 = 42;
 /// reads.
 const ACCOUNTS_MODE: u32 = 0o644;
 
-/// The file whose lock `passwd`, `useradd` and `systemd-sysusers` hold while
-/// they change the account databases (`lckpwdf(3)`).
-#[cfg(unix)]
-const ACCOUNTS_LOCK: &str = ".pwd.lock";
-
-/// How long to wait for another program to release [`ACCOUNTS_LOCK`], as
-/// `lckpwdf` does.
+/// How long to wait for another program to release the lock on the account
+/// databases, as `lckpwdf` does.
 #[cfg(unix)]
 const ACCOUNTS_LOCK_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(15);
@@ -598,86 +593,6 @@ impl AccountDb {
         (start..u32::MAX)
             .find(|gid| !used.contains(gid))
             .unwrap_or(start)
-    }
-}
-
-/// Takes the lock on the account databases under `root` that `passwd`,
-/// `useradd` and `systemd-sysusers` take, so that none of them changes the
-/// files between Zoi's reading and writing them. It is held until the file
-/// is dropped.
-///
-/// `None` when the lock file cannot be created for want of permission: then
-/// the databases cannot be written either, and applying a configuration
-/// that changes nothing still works.
-///
-/// # Errors
-///
-/// Returns an error if another program still holds the lock after
-/// [`ACCOUNTS_LOCK_TIMEOUT`].
-#[cfg(unix)]
-fn lock_accounts(
-    root: &Path,
-    timeout: std::time::Duration
-) -> Result<Option<fs::File>> {
-    use std::io::ErrorKind;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    use nix::errno::Errno;
-    use nix::fcntl::{FcntlArg, fcntl};
-    use nix::libc;
-
-    let etc = root.join("etc");
-    fs::create_dir_all(&etc)
-        .with_context(|| format!("Failed to create {}", etc.display()))?;
-    let path = etc.join(ACCOUNTS_LOCK);
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("Failed to open {}", path.display()));
-        }
-    };
-    let whole_file = libc::flock {
-        l_type: libc::F_WRLCK as libc::c_short,
-        l_whence: libc::SEEK_SET as libc::c_short,
-        l_start: 0,
-        l_len: 0,
-        l_pid: 0
-    };
-    let start = std::time::Instant::now();
-    loop {
-        match fcntl(&file, FcntlArg::F_SETLK(&whole_file)) {
-            Ok(_) => return Ok(Some(file)),
-            Err(Errno::EACCES | Errno::EAGAIN | Errno::EINTR) => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("Failed to lock {}", path.display())
-                });
-            }
-        }
-        if start.elapsed() >= timeout {
-            bail!(
-                "Another program is changing the users and groups (it holds \
-                 {}). Wait for it to finish, then try again.",
-                path.display()
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -1833,7 +1748,7 @@ pub fn reconcile_accounts<S: std::hash::BuildHasher>(
     }
     // From reading to writing.
     #[cfg(unix)]
-    let _lock = lock_accounts(root, ACCOUNTS_LOCK_TIMEOUT)?;
+    let _lock = zoi_core::accounts::lock(root, ACCOUNTS_LOCK_TIMEOUT)?;
     let mut db = AccountDb::load(root)?;
     let mut report = AccountReport::default();
     reconcile_in(&mut db, root, groups, users, options, &mut report)?;
@@ -2325,7 +2240,7 @@ pub fn remove_accounts(
     let _lock = if dry_run {
         None
     } else {
-        lock_accounts(root, ACCOUNTS_LOCK_TIMEOUT)?
+        zoi_core::accounts::lock(root, ACCOUNTS_LOCK_TIMEOUT)?
     };
     let mut db = AccountDb::load(root)?;
     let mut report = AccountReport::default();
@@ -2448,7 +2363,7 @@ mod tests {
         use std::time::Duration;
 
         let root = temp_root();
-        let lock = lock_accounts(root.path(), Duration::ZERO)
+        let lock = zoi_core::accounts::lock(root.path(), Duration::ZERO)
             .expect("free")
             .expect("writable");
         drop(lock);
@@ -2475,12 +2390,12 @@ mod tests {
             .expect("stdout")
             .read_exact(&mut ready)
             .expect("locked");
-        let held = lock_accounts(root.path(), Duration::ZERO);
+        let held = zoi_core::accounts::lock(root.path(), Duration::ZERO);
         drop(other.stdin.take());
         other.wait().expect("exit");
         assert!(held.expect_err("held").to_string().contains(".pwd.lock"));
         assert!(
-            lock_accounts(root.path(), Duration::ZERO)
+            zoi_core::accounts::lock(root.path(), Duration::ZERO)
                 .expect("free again")
                 .is_some()
         );

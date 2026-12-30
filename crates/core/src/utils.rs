@@ -2661,7 +2661,8 @@ pub fn set_path_writable(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sets the owner and group for a file or directory (Unix only).
+/// Sets the owner and group for a file or directory (Unix only). Their names
+/// are those of the system that is installed into (see [`crate::accounts`]).
 ///
 /// # Errors
 ///
@@ -2673,31 +2674,15 @@ pub fn set_path_owner(
     owner: &str,
     group: &str
 ) -> anyhow::Result<()> {
-    use nix::unistd::{Gid, Group, Uid, User, chown};
-    let uid = if let Ok(u) = owner.parse::<u32>() {
-        Some(Uid::from_raw(u))
-    } else if !owner.is_empty() {
-        Some(
-            User::from_name(owner)
-                .map_err(|e| anyhow!("Error looking up user '{owner}': {e}"))?
-                .ok_or_else(|| anyhow!("User not found: {owner}"))?
-                .uid
-        )
-    } else {
-        None
-    };
-    let gid = if let Ok(g) = group.parse::<u32>() {
-        Some(Gid::from_raw(g))
-    } else if !group.is_empty() {
-        Some(
-            Group::from_name(group)
-                .map_err(|e| anyhow!("Error looking up group '{group}': {e}"))?
-                .ok_or_else(|| anyhow!("Group not found: {group}"))?
-                .gid
-        )
-    } else {
-        None
-    };
+    use nix::unistd::{Gid, Uid, chown};
+    let uid = (!owner.is_empty())
+        .then(|| crate::accounts::user_id(owner))
+        .transpose()?
+        .map(Uid::from_raw);
+    let gid = (!group.is_empty())
+        .then(|| crate::accounts::group_id(group))
+        .transpose()?
+        .map(Gid::from_raw);
     chown(path, uid, gid)
         .map_err(|e| anyhow!("Failed to chown '{}': {}", path.display(), e))?;
     Ok(())

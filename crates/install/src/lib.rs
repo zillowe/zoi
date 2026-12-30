@@ -8,8 +8,12 @@ extern crate zoi_core;
 
 /// Installed packages a plan would break by dropping their libraries.
 pub mod abi_check;
+/// The users and groups packages bring.
+pub mod accounts;
 /// Shared rules for the trust-relevant entries of package archives.
 pub mod archive_trust;
+/// The modes, owners and capabilities of installed files.
+pub(crate) mod attributes;
 /// What follows the installation of packages that a build needs.
 pub mod build_deps;
 /// Dependencies a host system provides itself.
@@ -58,6 +62,8 @@ pub mod requirements;
 pub mod resolution_case;
 /// Module for resolving dependencies.
 pub mod resolver;
+/// Putting back modes, owners, links and labels of installed files.
+pub mod restore;
 /// Module for managing services.
 pub mod service;
 /// Module for creating shims.

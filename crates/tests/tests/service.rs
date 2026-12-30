@@ -52,6 +52,7 @@ fn manifest(
         file_digests: None,
         signature_verified: false,
         archive: None,
+        attributes: None,
         installed_size: None,
         sandbox: None,
         completions: None

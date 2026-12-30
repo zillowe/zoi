@@ -84,6 +84,7 @@ fn test_package_outdated_on_revision_bump() {
         file_digests: None,
         signature_verified: false,
         archive: None,
+        attributes: None,
         installed_size: None,
         sandbox: None,
         completions: None

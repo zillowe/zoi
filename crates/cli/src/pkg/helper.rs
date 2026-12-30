@@ -202,6 +202,7 @@ pub fn elevate_install_node(
     let Placed {
         files: installed_files,
         digests: file_digests,
+        attributes,
         mut journal
     } = if pkg.install_private {
         crate::pkg::install::private_lib::install(&cmd.archive, &node)?
@@ -242,6 +243,8 @@ pub fn elevate_install_node(
         signers: cmd.signers.clone()
     }
     .record_in(&mut manifest);
+    manifest.attributes =
+        (!manifest.installed_files.is_empty()).then_some(attributes);
     local::write_manifest(&manifest)?;
     crate::pkg::install::installer::persist_package_source(
         &manifest,

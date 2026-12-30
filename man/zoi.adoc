@@ -932,6 +932,15 @@ checks, and whose versions and sources are checked too. *--ignore*=_CHECKS_:: Ch
 _TARGET_ is `installed` (default) or `archive`. For `installed`:
 _PACKAGES_... (default: all), *--scope*=_user|system_, *--json*. For
 `archive`: *--file*=_ZPA_ (required) and *--json*.
++
+Content, links, directories, modes, owners, groups and capabilities are
+checked. A changed configuration file is shown, but is no failure.
+
+*restore* _PACKAGES_... | *--all* [*--scope*=_SCOPE_]::
+  Give the files of installed packages the modes, owners, capabilities and
+  SELinux labels they were installed with, and make missing directories and
+  links again (since Zoi 1.44.0). Files whose content differs are listed:
+  they need *zoi install --force*.
 
 *doctor* _FILE_ [_OPTIONS_]::
   Lint and validate a package definition.

@@ -2031,6 +2031,10 @@ fn install_prepared(
     // helper runs them then, around its own install.
     let run_hooks_here =
         !needs_escalation && runs_install_hooks(pkg, !fresh_install);
+    if pkg.scope == types::Scope::System {
+        // Before the hooks, which can need them too.
+        crate::accounts::create_expected()?;
+    }
 
     if run_hooks_here && let Some(hooks) = &pkg.hooks {
         show("pre-install hook");
@@ -2131,6 +2135,7 @@ fn install_prepared(
         let Placed {
             files: installed_files,
             digests: file_digests,
+            attributes,
             mut journal
         } = if pkg.install_private {
             crate::private_lib::install(archive_path, node)?
@@ -2180,6 +2185,9 @@ fn install_prepared(
         )?;
         install_manifest.recommended.clone_from(&node.recommended);
         prepared.archive.record_in(&mut install_manifest);
+        install_manifest.attributes =
+            (!install_manifest.installed_files.is_empty())
+                .then_some(attributes);
         // An archive from no registry (a local `.zpa`, or one built here)
         // says itself what it provides and needs, so installed packages it
         // provides for are found and ABI-checked like registry ones.

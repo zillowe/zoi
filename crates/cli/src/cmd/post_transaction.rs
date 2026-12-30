@@ -264,6 +264,37 @@ pub fn transaction_targets(
     Ok(targets)
 }
 
+/// The packages of `transaction` with files that did not get their owner,
+/// mode or capabilities when they were installed, as problems.
+fn unset_problems(transaction: &types::Transaction) -> Vec<String> {
+    transaction
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            types::TransactionOperation::Install { manifest }
+            | types::TransactionOperation::Upgrade {
+                new_manifest: manifest,
+                ..
+            } => Some(manifest),
+            types::TransactionOperation::Uninstall { .. } => None
+        })
+        .filter_map(|manifest| {
+            let count = manifest.attributes.as_ref()?.unset.len();
+            (count > 0).then(|| {
+                format!(
+                    "{count} file(s) of {} did not get their owner, mode or \
+                     capabilities; 'zoi package restore {}' tries again",
+                    manifest.name, manifest.name
+                )
+            })
+        })
+        .collect()
+}
+
+/// What went wrong before the steps of transactions outside a [`Batch`]:
+/// hooks that failed before the next one that finishes.
+static EARLIER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Runs `PreTransaction` hooks for `manifests`, about to be changed by
 /// `operation` (`upgrade` or `remove`), while their files are still there:
 /// each triggered hook once. Inside a [`Batch`], a hook that already ran
@@ -345,6 +376,11 @@ pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
             return problems;
         }
     };
+    if let Ok(transaction) = transaction::read_transaction(transaction_id) {
+        for problem in unset_problems(&transaction) {
+            add(&mut problems, problem);
+        }
+    }
     if let Some(deferred) = BATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
