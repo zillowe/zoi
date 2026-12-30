@@ -148,6 +148,31 @@ impl LastPublished {
     }
 }
 
+/// Adds to the `bins` of `pkg` the commands that it is registered for in
+/// `alternatives`. A split package declares them for all its sub-packages:
+/// there, only those of the binaries of `pkg`.
+fn add_alternative_commands(pkg: &mut types::Package) {
+    let Some(alternatives) = &pkg.alternatives else {
+        return;
+    };
+    let is_split = pkg.sub_packages.as_ref().is_some_and(|s| !s.is_empty());
+    let mut bins = pkg.bins.clone().unwrap_or_default();
+    let name = |path: &str| path.rsplit('/').next().map(str::to_string);
+    for entry in alternatives {
+        let has_program = !is_split
+            || name(&entry.path).is_some_and(|program| bins.contains(&program));
+        if let Some(command) = name(&entry.link)
+            && has_program
+            && !bins.contains(&command)
+        {
+            bins.push(command);
+        }
+    }
+    if !bins.is_empty() {
+        pkg.bins = Some(bins);
+    }
+}
+
 /// Writes the rows of `pkg`, indexed as `entry`, for the registry
 /// `registry_handle`: one for the package itself and one for each of its
 /// sub-packages, with what is known about their archives. The caller removed
@@ -165,10 +190,12 @@ pub fn write_indexed_package(
 ) -> Result<()> {
     // Each row gets the binaries and provides of what it installs: a
     // sub-package can declare its own, and the package itself installs
-    // its default sub-package.
+    // its default sub-package. With a binary come the commands it is an
+    // alternative for (`cc` with `gcc`), so that a search finds them.
     let for_sub = |sub: Option<&str>| {
         let mut narrowed = pkg.clone();
         narrowed.apply_sub_package(sub);
+        add_alternative_commands(&mut narrowed);
         narrowed
     };
     let pkg_id = update_package(

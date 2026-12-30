@@ -566,6 +566,64 @@ fn an_index_of_somebody_else_can_be_read() {
     assert!(copy.is_file());
 }
 
+/// A package is found by the commands its programs are alternatives for, each
+/// sub-package by those of its own.
+#[test]
+fn alternatives_are_found_as_commands() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    let conn = db::open_connection("reg").expect("open db");
+    let mut llvm = pkg("llvm", Some(vec!["llvm-ar"]));
+    llvm.sub_packages = Some(vec!["main".to_string(), "clang".to_string()]);
+    llvm.sub_bins = Some(std::collections::HashMap::from([(
+        "clang".to_string(),
+        vec!["clang".to_string()]
+    )]));
+    llvm.alternatives = Some(vec![types::AlternativeEntry {
+        name: "cc".to_string(),
+        path: "${usrroot}/usr/bin/clang".to_string(),
+        link: "${usrroot}/usr/bin/cc".to_string(),
+        priority: 50
+    }]);
+    let entry = db::IndexCacheEntry {
+        path: "core/llvm/llvm.pkg.lua".to_string(),
+        fingerprint: String::new(),
+        package_json: "{}".to_string(),
+        files: None,
+        sizes: None,
+        hash: None,
+        name: None,
+        subs: Vec::new(),
+        complete: true,
+        fetched_at: 0
+    };
+    db::write_indexed_package(&conn, &llvm, "reg", &entry).expect("index");
+    // A program outside the directories for commands is in no `bins`.
+    let mut go = pkg("go", None);
+    go.alternatives = Some(vec![types::AlternativeEntry {
+        name: "go".to_string(),
+        path: "${usrroot}/usr/lib/go/bin/go".to_string(),
+        link: "${usrroot}/usr/bin/go".to_string(),
+        priority: 100
+    }]);
+    db::write_indexed_package(&conn, &go, "reg", &entry).expect("index");
+
+    let found = |command: &str| -> Vec<(String, Option<String>)> {
+        db::get_command_entries("reg")
+            .expect("commands")
+            .into_iter()
+            .filter(|package| package.bins.iter().any(|bin| bin == command))
+            .map(|package| (package.name, package.sub_package))
+            .collect()
+    };
+    assert_eq!(
+        found("cc"),
+        [("llvm".to_string(), Some("clang".to_string()))]
+    );
+    assert_eq!(found("go"), [("go".to_string(), None)]);
+}
+
 /// A database that is full ends the indexing of a package, also when only
 /// one of its sub-packages does not fit.
 #[test]
