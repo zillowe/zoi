@@ -1922,6 +1922,67 @@ pub fn get_default_version(
     ))
 }
 
+/// Whether `spec` is written like a channel (`stable`, `lts`, `nightly`), not
+/// like a version.
+#[must_use]
+pub fn is_channel_name(spec: &str) -> bool {
+    spec.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !(spec.starts_with('v')
+            && spec
+                .get(1..2)
+                .is_some_and(|c| c.starts_with(|c: char| c.is_ascii_digit())))
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Whether the channel `name` means the version a package has when none is
+/// asked for: every package has these, whether it lists them or not.
+#[must_use]
+pub fn is_default_channel(name: &str) -> bool {
+    matches!(name, "stable" | "latest")
+}
+
+/// The version the channel `name` of `pkg` stands for. A version can be
+/// written like one (`r42`).
+///
+/// # Errors
+///
+/// Returns an error if `pkg` has no such channel, or its version cannot be
+/// looked up.
+fn resolve_named_channel(
+    pkg: &types::Package,
+    name: &str,
+    registry_handle: Option<&str>
+) -> Result<String> {
+    if let Some(versions) = &pkg.versions
+        && versions.contains_key(name)
+    {
+        return resolve_channel(versions, name);
+    }
+    let own = get_default_version(pkg, registry_handle)?;
+    let full = zoi_core::version::file_version(pkg.epoch, &own, &pkg.revision);
+    if is_default_channel(name) || own == name || full == name {
+        return Ok(own);
+    }
+    let mut channels: Vec<&str> = pkg
+        .versions
+        .iter()
+        .flatten()
+        .map(|(c, _)| c.as_str())
+        .collect();
+    channels.sort_unstable();
+    Err(Code::NotFound.mark(anyhow!(
+        "No such version: {} {name} (the newest is {own}{}).",
+        pkg.name,
+        if channels.is_empty() {
+            String::new()
+        } else {
+            format!("; its channels are {}", channels.join(", "))
+        }
+    )))
+}
+
 /// The `name@channel` requests already reported as channels.
 static REPORTED_CHANNELS: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -1933,17 +1994,8 @@ fn get_version_for_install(
     registry_handle: Option<&str>
 ) -> Result<String> {
     if let Some(spec) = version_spec {
-        if spec.starts_with('@') {
-            let channel = spec.trim_start_matches('@');
-            let versions = pkg.versions.as_ref().ok_or_else(|| {
-                anyhow!(
-                    "Package '{}' has no 'versions' map to resolve channel \
-                     '@{}'.",
-                    pkg.name,
-                    channel
-                )
-            })?;
-            return resolve_channel(versions, channel);
+        if let Some(channel) = spec.strip_prefix('@') {
+            return resolve_named_channel(pkg, channel, registry_handle);
         }
 
         if let Some(versions) = &pkg.versions
@@ -1960,6 +2012,12 @@ fn get_version_for_install(
             return resolve_channel(versions, spec);
         }
 
+        // A recipe in a file may take any version it is given.
+        let is_published =
+            registry_handle.is_some_and(|handle| handle != "local");
+        if is_published && is_channel_name(spec) {
+            return resolve_named_channel(pkg, spec, registry_handle);
+        }
         return Ok(spec.clone());
     }
 
@@ -1995,7 +2053,8 @@ fn split_version_pin(
         revision: None,
         epoch: None
     };
-    let is_channel = spec.starts_with('@')
+    // Only a channel stands for something else than what was asked for.
+    let is_channel = resolved != spec
         || pkg.versions.as_ref().is_some_and(|v| v.contains_key(spec));
     if is_channel {
         return plain;

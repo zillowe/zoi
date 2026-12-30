@@ -637,3 +637,105 @@ fn a_delta_that_cannot_be_applied_is_not_downloaded() {
         update_takes(&registry, 0, 1);
     }
 }
+
+/// Runs `zoi uninstall -y --scope user name`.
+fn uninstall(name: &str) -> anyhow::Result<()> {
+    zoi::cmd::uninstall::run(
+        &[name.to_string()],
+        Some(zoi::cli::InstallScope::User),
+        false,
+        false,
+        false,
+        true,
+        false,
+        None,
+        false,
+        false,
+        false
+    )
+}
+
+/// The version `zoi show --json` gives for `source`.
+fn shown(source: &str) -> anyhow::Result<String> {
+    let report = zoi::cmd::show::report(source, None)?;
+    let version = report.pointer("/package/version").expect("a version");
+    Ok(version.as_str().expect("text").to_string())
+}
+
+#[test]
+fn a_version_there_is_none_of_is_an_error_with_another_installed() {
+    let _registry = three_versions();
+    install(&["abc@1.19"]).expect("install");
+    for source in [
+        "abc@999",
+        "abc@999-1",
+        "abc@1.17",
+        "abc@>=2",
+        "abc@nightly",
+        "abc@@nightly"
+    ] {
+        for (command, result) in [
+            ("install", install(&[source])),
+            ("dry run", plan_install(&[source])),
+            ("show", shown(source).map(|_| ()))
+        ] {
+            let (code, message) = told(result);
+            assert_eq!(code, Some(Code::NotFound), "{command}: {message}");
+            for offered in ["1.20", "1.19", "1.18"] {
+                assert!(message.contains(offered), "{command}: {message}");
+            }
+        }
+        // It says why itself, and goes on with the other packages.
+        update(&[source]).expect_err(source);
+        let (code, _) = told(uninstall(source));
+        assert_eq!(code, Some(Code::NotInstalled), "{source}");
+        assert_eq!(version_of("abc").as_deref(), Some("1.19"), "{source}");
+    }
+}
+
+#[test]
+fn another_version_that_is_asked_for_is_a_change() {
+    let _registry = three_versions();
+    install(&["abc@1.19"]).expect("install");
+    for (source, version) in [
+        ("abc@<1.19", "1.18"),
+        ("abc@latest", "1.18"),
+        ("abc@1.20", "1.20"),
+        ("abc@>=1.18, <1.20", "1.19")
+    ] {
+        install(&[source]).expect("install");
+        assert_eq!(version_of("abc").as_deref(), Some(version), "{source}");
+    }
+    for (source, version) in [
+        ("abc@<1.20", "1.19-1"),
+        ("abc@1.18-1", "1.18-1"),
+        ("abc@>1", "1.20-1"),
+        ("abc@stable", "1.20-1")
+    ] {
+        assert_eq!(shown(source).expect("shown"), version, "{source}");
+    }
+}
+
+#[test]
+fn the_default_channels_are_the_newest_version() {
+    for source in ["abc@stable", "abc@latest", "abc@@stable"] {
+        let _registry = three_versions();
+        install(&[source]).expect("install");
+        assert_eq!(version_of("abc").as_deref(), Some("1.20"), "{source}");
+        assert_eq!(shown(source).expect("shown"), "1.20-1", "{source}");
+    }
+}
+
+#[test]
+fn an_update_goes_to_the_version_asked_for() {
+    let _registry = three_versions();
+    install(&["abc@1.18"]).expect("install");
+    update(&["abc@<1.20"]).expect("update");
+    assert_eq!(version_of("abc").as_deref(), Some("1.19"));
+    // It never goes back.
+    update(&["abc@1.18"]).expect("nothing to do");
+    assert_eq!(version_of("abc").as_deref(), Some("1.19"));
+    update(&["abc@1.20"]).expect("update");
+    assert_eq!(version_of("abc").as_deref(), Some("1.20"));
+    uninstall("abc@>=1.20").expect("uninstall");
+}

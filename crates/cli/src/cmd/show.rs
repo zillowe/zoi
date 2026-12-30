@@ -51,6 +51,8 @@ struct Found {
     path: std::path::PathBuf,
     /// The version or channel asked for (`rust@nightly`), resolved.
     version: Option<String>,
+    /// The package, when a build was asked for that has a recipe of its own.
+    older: Option<types::Package>,
     /// The repository it is in.
     repo: Option<String>,
     /// The handle of the registry it is from.
@@ -73,12 +75,20 @@ fn find(
     let mut request = resolve::parse_source_string(source)?;
     match resolve::resolve_source(source, None, false, false) {
         Ok(resolved) => {
-            let version = if with_version {
-                resolve::resolve_requested_version_spec(
-                    source, None, true, false
-                )?
+            let requested = if with_version {
+                zoi_install::older::requested(source)?
             } else {
                 None
+            };
+            let (version, older) = match requested {
+                Some(build) => (Some(build.version), Some(build.pkg)),
+                None if with_version => {
+                    let version = resolve::resolve_requested_version_spec(
+                        source, None, true, false
+                    )?;
+                    (version, None)
+                }
+                None => (None, None)
             };
             // A moved package is shown under its new ID.
             if let Some(moved) = resolved.moved_source(&request) {
@@ -88,6 +98,7 @@ fn find(
                 request,
                 path: resolved.path,
                 version,
+                older,
                 repo: resolved.repo_name,
                 registry: resolved.registry_handle
             })
@@ -97,6 +108,7 @@ fn find(
                 request,
                 path,
                 version: None,
+                older: None,
                 repo: Some(manifest.repo),
                 registry: Some(manifest.registry_handle)
             }),
@@ -113,17 +125,20 @@ impl Found {
     /// Returns an error if the recipe cannot be read, or has no such
     /// sub-package.
     fn package(&self) -> Result<types::Package> {
-        let mut pkg = crate::pkg::lua::parser::parse_lua_package(
-            self.path.to_str().ok_or_else(|| {
-                anyhow!(
-                    "Path contains invalid UTF-8 characters: {}",
-                    self.path.display()
-                )
-            })?,
-            self.version.as_deref(),
-            None,
-            false
-        )?;
+        let mut pkg = match &self.older {
+            Some(older) => older.clone(),
+            None => crate::pkg::lua::parser::parse_lua_package(
+                self.path.to_str().ok_or_else(|| {
+                    anyhow!(
+                        "Path contains invalid UTF-8 characters: {}",
+                        self.path.display()
+                    )
+                })?,
+                self.version.as_deref(),
+                None,
+                false
+            )?
+        };
         if let Some(sub) = self.request.sub_package.as_deref() {
             zoi_install::resolver::check_sub_package(&pkg, sub)?;
         }

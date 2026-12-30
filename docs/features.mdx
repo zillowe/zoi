@@ -597,7 +597,9 @@ Installs one or more packages. For split packages, you can specify a sub-package
 
 A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-package. Since Zoi 1.43.0 an archive that its name or its `platforms` say is for another platform is refused. A package installed from a local archive or recipe is recorded as installed directly, like one from a registry.
 
-`name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache or the registry [still has it](#older-versions). A version the registry does not offer is an error that names those it does.
+`name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache or the registry [still has it](#older-versions). A version the registry does not offer, a range that none of its versions is in, and a channel the package does not have are errors that name those there are (since Zoi 1.44.0 also when another version is installed). `stable` and `latest` stand for the newest version of any package that has no such channel itself.
+
+A package name is made of plain parts. Since Zoi 1.44.0 one with an empty part, `.`, `..`, a backslash or a control character in its repository, name or sub-package (`@main/../core/bash`) is refused as an invalid name, wherever it comes from: the command line, a recipe, `zoi.lua`, `system.lua`, `home.lua` or a lockfile. The same goes for the `repo` of a recipe.
 
 Zoi resolves dependencies, checks for conflicts, and then downloads, verifies and installs the packages as a pipeline: each package is installed as soon as its archive is verified and the packages it depends on are installed, while the others are still downloading (`download_jobs` downloads and `jobs` installs at a time). A system-scope install, and one that may write files outside the package store, downloads and verifies every archive before it changes anything, then installs them in dependency order (since Zoi 1.44.0, new packages without hooks or services [need not wait](/docs/zds/zoi/config#jobs)).
 
@@ -1226,7 +1228,7 @@ Shows detailed information about a package. Its dependencies are only counted (`
 
 **Arguments:**
 
-- `<package_name>`: The name of the package to show.
+- `<package_name>`: The name of the package to show. With a version (`abc@1.19`), an older build is shown as its own recipe describes it, and with a range (`'abc@<1.20'`) the newest version in it (since Zoi 1.44.0).
 
 **Options:**
 
@@ -1388,7 +1390,7 @@ A package that another installed package needs is not removed: Zoi names what ne
 
 The removal is one transaction. Since Zoi 1.40.0, Ctrl-C lets the package being removed finish, then puts back the ones already removed; if it was the last one, the command just finishes. A second Ctrl-C ends Zoi at once. `zoi rollback` and `zoi transaction undo` are always finished after the first Ctrl-C.
 
-`foo@1.2.0` removes only that version: when it is the active one and an older version is still stored, that one becomes active again. Without a version the package goes completely. Directories inside `/usr/include`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/usr/share`, `/usr/src` and `/opt` that this leaves empty go too.
+`foo@1.2.0` removes only that version: when it is the active one and an older version is still stored, that one becomes active again. Since Zoi 1.44.0 a range (`'foo@<2'`) works too, and when another version is installed than the one you name, Zoi says which. Without a version the package goes completely. Directories inside `/usr/include`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/usr/share`, `/usr/src` and `/opt` that this leaves empty go too.
 
 If multiple installed packages match the same name, Zoi will prompt you to choose the exact installed package. For non-interactive use, pass an explicit source such as `#handle@repo/name[:sub]@version`.
 
@@ -1429,7 +1431,7 @@ Clears both halves of a `zoi pin`: the `pinned.json` entry and the `versions:` e
 
 (alias: `up`)
 
-Updates one or more packages to their latest versions. The command exits with a non-zero status if any package fails to update.
+Updates one or more packages to their latest versions, or to the one you name: `abc@1.19`, or the newest in a range (`'abc@<1.20'`, since Zoi 1.44.0). It never goes back to an older version than the installed one; `zoi install abc@1.18` does. The command exits with a non-zero status if any package fails to update.
 When using `--all`, Zoi also prints explicit pinned/skipped summaries and advisory deltas for each upgrade candidate.
 
 - **Split packages:** the installed sub-packages of a package are upgraded together, in one transaction, so all of them move to the new version (`zoi update foo:bin` upgrades the installed `foo:libs` as well).

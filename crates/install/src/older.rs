@@ -885,9 +885,9 @@ const MAX_NEEDED: usize = 64;
 ///
 /// # Errors
 ///
-/// Returns an error if the request names one build and neither the registry
-/// nor the archive cache has it, or if the recipe of the build cannot be read
-/// here.
+/// Returns an error if there is no such version: the registry does not have
+/// it, nor is it installed or in the archive cache. Also if the recipe of the
+/// build cannot be read here.
 fn asked_for(
     source: &str,
     dependency: bool,
@@ -930,11 +930,15 @@ fn asked_for(
         )
     };
     let channels = pkg.versions.iter().flatten();
+    let channel = spec.trim_start_matches('@');
     let newest = pkg.version.clone().or_else(|| {
         resolve::get_default_version(&pkg, Some(registry.as_str())).ok()
     });
-    if crate::pubgrub::is_channel_name(spec.trim_start_matches('@'))
-        || pkg.versions.as_ref().is_some_and(|v| v.contains_key(spec))
+    if resolve::is_default_channel(channel)
+        || pkg
+            .versions
+            .as_ref()
+            .is_some_and(|v| v.contains_key(channel))
         || newest.is_some_and(|version| of_recipe(&version))
         || channels.map(|(_, version)| version).any(|v| of_recipe(v))
     {
@@ -956,8 +960,8 @@ fn asked_for(
     };
     // The build that stands in for an unpublished one is in the index.
     let known = zoi_db::older_packages(registry).unwrap_or_default();
-    let is_cached = versions::names_build(spec)
-        && resolve::cached_build_exists(&pkg.name, spec);
+    let is_cached = resolve::cached_build_exists(&pkg.name, spec)
+        || is_in_pkg_dir(&pkg, spec, &key);
     let fetch = if is_cached {
         Fetch::Never
     } else {
@@ -973,8 +977,14 @@ fn asked_for(
             .cloned()
     });
     let Some(found) = found else {
-        if versions::names_build(spec) && !is_cached && listed.is_some() {
-            return Err(no_such_version(registry, repo, &pkg.name, spec));
+        // One that Zoi does not know may still be there if the registry has
+        // no list. What builds a package needs no archive of it.
+        if listed.is_some()
+            && !is_cached
+            && !pkg.is_zpa_disabled()
+            && !is_installed(&request, spec, scope)
+        {
+            return Err(no_such_version(registry, repo, &pkg, spec));
         }
         return Ok(None);
     };
@@ -993,17 +1003,126 @@ fn asked_for(
     Ok(Some(candidate))
 }
 
-/// The error that the registry has no version `spec` of a package.
+/// Whether an archive of `pkg` (of its sub-package `sub`, unless that is
+/// empty) at the version or full version `spec` is in a `--pkg-dir`.
+fn is_in_pkg_dir(pkg: &types::Package, spec: &str, sub: &str) -> bool {
+    let Ok(platform) = zoi_core::utils::get_platform() else {
+        return false;
+    };
+    let dot = if sub.is_empty() { "" } else { "." };
+    let own = zoi_core::version::file_version(pkg.epoch, spec, &pkg.revision);
+    [spec, &own].iter().any(|version| {
+        crate::plan::file_is_here(&format!(
+            "{}-{version}-{platform}{dot}{sub}.zpa",
+            pkg.name
+        ))
+    })
+}
+
+/// Whether a build that `spec` accepts of the package `request` names is
+/// installed, in `scope` or in any.
+fn is_installed(
+    request: &resolve::PackageRequest,
+    spec: &str,
+    scope: Option<types::Scope>
+) -> bool {
+    use types::Scope::{Project, System, User};
+
+    let request = resolve::PackageRequest {
+        version_spec: None,
+        ..request.clone()
+    };
+    let scopes = scope.map_or_else(|| vec![User, System, Project], |s| vec![s]);
+    scopes
+        .into_iter()
+        .filter_map(|scope| local::find_installed_meeting(&request, scope).ok())
+        .flatten()
+        .any(|manifest| versions::accepts(spec, &manifest.store_version()))
+}
+
+/// The error that the registry has no version `spec` of `pkg`.
 fn no_such_version(
     registry: &str,
     repo: &str,
-    name: &str,
+    pkg: &types::Package,
     spec: &str
 ) -> anyhow::Error {
+    let mut channels: Vec<&str> = pkg
+        .versions
+        .iter()
+        .flatten()
+        .map(|(c, _)| c.as_str())
+        .collect();
+    channels.sort_unstable();
+    let channels = if channels.is_empty() {
+        String::new()
+    } else {
+        format!(", and the channels {}", channels.join(", "))
+    };
     Code::NotFound.mark(anyhow!(
-        "No such version: {name} {spec} (the registry offers {}).",
-        versions::offered(registry, repo, name).join(", ")
+        "No such version: {} {spec} (the registry offers {}{channels}).",
+        pkg.name,
+        versions::offered(registry, repo, &pkg.name).join(", ")
     ))
+}
+
+/// A build that was asked for by its version.
+#[derive(Debug, Clone)]
+pub struct Requested {
+    /// The package, as the recipe of that build describes it.
+    pub pkg: types::Package,
+    /// Its version.
+    pub version: String,
+    /// The registry it is from.
+    pub registry: String
+}
+
+/// The build that the request `source` asks for, if it names an older version
+/// or a range, for commands that look at one package. `None` when the request
+/// itself says which it is: no version, the newest one or a channel.
+///
+/// # Errors
+///
+/// Returns an error if there is no such version, or if its recipe cannot be
+/// read here.
+pub fn requested(source: &str) -> Result<Option<Requested>> {
+    if zoi_core::utils::is_mini_mode() {
+        return Ok(None);
+    }
+    if let Some(older) = asked_for(source, false, None)? {
+        let build = FullVersion::parse(&older.older.build.version);
+        return Ok(Some(Requested {
+            version: build.version.to_string(),
+            registry: older.registry,
+            pkg: older.pkg
+        }));
+    }
+    let request = resolve::parse_source_string(source)?;
+    let Some(spec) = request.version_spec.filter(|s| versions::is_range(s))
+    else {
+        return Ok(None);
+    };
+    let Some(plain) = source
+        .strip_suffix(spec.as_str())
+        .and_then(|source| source.strip_suffix('@'))
+    else {
+        return Ok(None);
+    };
+    let (pkg, version, _, _, registry, ..) =
+        resolve::resolve_package_and_version(plain, None, true, true)?;
+    let Some(registry) = registry else {
+        return Ok(None);
+    };
+    let full =
+        zoi_core::version::file_version(pkg.epoch, &version, &pkg.revision);
+    if !versions::accepts(&spec, &full) {
+        return Err(no_such_version(&registry, &pkg.repo, &pkg, &spec));
+    }
+    Ok(Some(Requested {
+        pkg,
+        version,
+        registry
+    }))
 }
 
 /// The older builds that `inputs` asks for by their version.

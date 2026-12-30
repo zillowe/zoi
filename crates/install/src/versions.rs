@@ -16,6 +16,7 @@ use zoi_core::autodeps::Requirement;
 use zoi_core::published_file::Kind;
 use zoi_core::version::{FullVersion, display_version, split_revision};
 use zoi_db::{OlderPackage, VERSION_LIST_FORMAT, VersionList};
+use zoi_resolver::resolve::is_channel_name;
 
 use crate::pubgrub::{SemVersion, requirement_range_for};
 
@@ -193,10 +194,17 @@ pub(crate) fn provider(
 
 /// Whether a request for the version `spec` accepts the build with the full
 /// version `full`: `1.19` any build of 1.19, `1.19-2` that build, and a range
-/// (`<2`) the builds of the versions in it.
+/// (`<2`) the builds of the versions in it. Which build a channel is, only
+/// its recipe can tell.
 #[must_use]
 pub fn accepts(spec: &str, full: &str) -> bool {
     let build = FullVersion::parse(full);
+    if build.version == spec || full == spec {
+        return true;
+    }
+    if is_channel_name(spec.trim_start_matches('@')) {
+        return false;
+    }
     let in_range = |spec: &str| {
         SemVersion::parse(build.version).is_ok_and(|version| {
             requirement_range_for(spec, build.epoch)
@@ -215,10 +223,11 @@ pub fn accepts(spec: &str, full: &str) -> bool {
     }
 }
 
-/// Whether `spec` names one build, with its revision.
+/// Whether `spec` is a range (`>=1.19`, `<2`), not one version or a channel.
 #[must_use]
-pub fn names_build(spec: &str) -> bool {
-    SemVersion::parse(spec).is_ok() && split_revision(spec).1.is_some()
+pub fn is_range(spec: &str) -> bool {
+    SemVersion::parse(spec).is_err()
+        && !is_channel_name(spec.trim_start_matches('@'))
 }
 
 /// The full version `full` as it is shown to people.
@@ -259,12 +268,14 @@ mod tests {
             (">=1.18, <1.19", "1.19-1", false),
             ("1.19", "1_1.19-1", true),
             ("1_1.19-1", "1_1.19-1", true),
-            ("1_1.19-1", "1.19-1", false)
+            ("1_1.19-1", "1.19-1", false),
+            ("r42", "r42-1", true),
+            ("nightly", "1.19-1", false),
+            ("@nightly", "1.19-1", false)
         ] {
             assert_eq!(accepts(spec, full), accepted, "{spec} {full}");
         }
-        assert!(names_build("1.19-2"));
-        assert!(!names_build("1.19"));
-        assert!(!names_build(">=1.19-2"));
+        assert!(is_range(">=1.19") && is_range("<2 || >3"));
+        assert!(!is_range("1.19") && !is_range("latest"));
     }
 }

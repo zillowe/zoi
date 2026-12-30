@@ -248,7 +248,8 @@ impact and safety blocks. *--plan-json*:: Machine-readable plan (requires
 terminal.
 
 *update*, *up* (_PACKAGES_... | *--all*) [_OPTIONS_]::
-  Update one or more packages to their latest versions. Either one or more
+  Update one or more packages to their latest versions, or to the one named
+  (_PACKAGE_@_VERSION_, or a range), if that is newer. Either one or more
   packages or *--all* is required; running *update* with neither prints the
   help and exits. The command exits with a non-zero status if any package
   fails to update.
@@ -463,7 +464,8 @@ package (as `name:sub`) instead of one row per package.
 *--json*:: Print the packages as JSON (schema *zoi.list.v1*).
 
 *show* _PACKAGE_ [_OPTIONS_]::
-  Show detailed information about a package. Dependencies are only
+  Show detailed information about a package, or about the version of it that
+  is named (_PACKAGE_@_VERSION_). Dependencies are only
   counted; *zoi tree* lists them. An installed package is shown with the
   digest of its archive and the keys that signed it (since Zoi 1.44.0).
 +

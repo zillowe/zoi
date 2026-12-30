@@ -2678,21 +2678,29 @@ fn run_update_single_logic(
         );
     }
 
-    let (mut new_pkg, mut new_version, _, _, registry_handle, _, _) =
-        resolve::resolve_package_and_version(package_name, None, true, yes)
-            .map_err(|e| {
-                if installed_from_local_file(package_name) {
-                    anyhow!(
-                        "'{package_name}' was installed from a local archive \
-                         or recipe, which no registry updates. Install the \
-                         new file to upgrade it: zoi install <file>"
-                    )
-                } else {
-                    e
-                }
-            })?;
-
     let request = resolve::parse_source_string(package_name)?;
+    let (mut new_pkg, mut new_version, registry_handle) = if let Some(build) =
+        install::older::requested(package_name)?
+    {
+        (build.pkg, build.version, Some(build.registry))
+    } else {
+        let (pkg, version, _, _, registry_handle, _, _) =
+            resolve::resolve_package_and_version(package_name, None, true, yes)
+                .map_err(|e| {
+                    if installed_from_local_file(package_name) {
+                        anyhow!(
+                            "'{package_name}' was installed from a local \
+                             archive or recipe, which no registry updates. \
+                             Install the new file to upgrade it: zoi install \
+                             <file>"
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+        (pkg, version, registry_handle)
+    };
+
     let search_scopes: &[types::Scope] = match scope {
         Some(types::Scope::User) => &[types::Scope::User],
         Some(types::Scope::System) => &[types::Scope::System],
@@ -2746,20 +2754,32 @@ fn run_update_single_logic(
 
     // Only a newer build is an update: a registry that went back to an
     // older version or revision (or a lower epoch) is not one.
-    if !zoi_core::version::is_newer(
-        zoi_core::version::FullVersion::new(
-            old_manifest.epoch,
-            &old_manifest.version,
-            &old_manifest.revision
-        ),
-        zoi_core::version::FullVersion::new(
-            new_pkg.epoch,
-            &new_version,
-            &new_pkg.revision
-        )
-    ) {
+    let installed_version = zoi_core::version::FullVersion::new(
+        old_manifest.epoch,
+        &old_manifest.version,
+        &old_manifest.revision
+    );
+    let wanted_version = zoi_core::version::FullVersion::new(
+        new_pkg.epoch,
+        &new_version,
+        &new_pkg.revision
+    );
+    if !zoi_core::version::is_newer(installed_version, wanted_version) {
+        let goes_back = request.version_spec.is_some()
+            && zoi_core::version::is_newer(wanted_version, installed_version);
         if plan_json {
             plans.push(no_update_plan(package_name, dry_run, "up_to_date"));
+        } else if goes_back {
+            println!(
+                "\n{} {} is installed, which is newer. An update does not go \
+                 back; this does: zoi install '{package_name}'",
+                old_manifest.name,
+                zoi_core::version::display_version(
+                    old_manifest.epoch,
+                    &old_manifest.version,
+                    &old_manifest.revision
+                )
+            );
         } else {
             println!("\nPackage '{package_name}' is already up to date.");
         }

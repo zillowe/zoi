@@ -773,18 +773,43 @@ fn uninstall_source_str(
     source
 }
 
-/// The error for `name`, which is not installed in the scope looked at. Says
-/// so when it is installed in another one.
+/// The error for `name`, which is not installed in the scope looked at (any,
+/// without one). Says so when another version is, or when it is in another
+/// scope.
 fn not_installed(
     request: &pkg::resolve::PackageRequest,
     name: &str,
-    installed_packages: &[types::InstallManifest]
+    installed_packages: &[types::InstallManifest],
+    scope: Option<types::Scope>
 ) -> String {
-    let elsewhere = installed_packages.iter().find(|m| {
+    let named = |m: &&types::InstallManifest| {
         m.name.eq_ignore_ascii_case(&request.name)
             && (request.sub_package.is_none()
                 || m.sub_package == request.sub_package)
-    });
+    };
+    // It is there, but not that version.
+    if let Some(version) = &request.version_spec {
+        let builds: Vec<String> = installed_packages
+            .iter()
+            .filter(named)
+            .filter(|m| scope.is_none_or(|scope| m.scope == scope))
+            .map(|m| {
+                zoi_core::version::display_version(
+                    m.epoch,
+                    &m.version,
+                    &m.revision
+                )
+            })
+            .collect();
+        if !builds.is_empty() {
+            return format!(
+                "Error: Version {version} of '{}' is not installed, but {} is.",
+                request.name,
+                builds.join(" and ")
+            );
+        }
+    }
+    let elsewhere = installed_packages.iter().find(named);
     elsewhere.map_or_else(
         || format!("Error: Package '{name}' is not installed."),
         |m| {
@@ -833,7 +858,7 @@ fn resolve_and_add_manifest(
                 scope_override.is_none_or(|scope| m.scope == scope);
             let version_matches =
                 request.version_spec.as_ref().is_none_or(|version| {
-                    m.version == *version || m.store_version() == *version
+                    pkg::install::versions::accepts(version, &m.store_version())
                 });
             name_matches && sub_matches && scope_matches && version_matches
         })
@@ -860,7 +885,12 @@ fn resolve_and_add_manifest(
     }
 
     match candidates.len() {
-        0 => Err(not_installed(&request, name, installed_packages)),
+        0 => Err(not_installed(
+            &request,
+            name,
+            installed_packages,
+            scope_override
+        )),
         1 => {
             if let Some(first) = candidates.first() {
                 if request.version_spec.is_some() {

@@ -1118,19 +1118,6 @@ pub fn registry_supplements() -> Vec<(String, Vec<DepExpr>)> {
     out
 }
 
-/// Whether `req` names a channel (`stable`, `lts`, `latest`): those are
-/// mapped to versions elsewhere, so as a range they allow every version.
-pub(crate) fn is_channel_name(req: &str) -> bool {
-    req.starts_with(|c: char| c.is_ascii_alphabetic())
-        && !(req.starts_with('v')
-            && req
-                .get(1..2)
-                .is_some_and(|c| c.starts_with(|c: char| c.is_ascii_digit())))
-        && req
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
 /// The leading numeric components of `version` (`1.2.3p1` -> `[1, 2, 3]`),
 /// which semver's `^`, `~` and `.*` work on.
 fn numeric_components(version: &str) -> Vec<u64> {
@@ -1297,7 +1284,8 @@ pub fn requirement_range_for(
             ControlFlow::Break(decided) => decided
         });
     }
-    if is_channel_name(req) {
+    // Mapped to versions elsewhere, so as a range it allows every version.
+    if resolve::is_channel_name(req) {
         return Ok(Ranges::full());
     }
     // `>= 1.2` as `>=1.2`, so splitting on spaces keeps a comparison whole.
