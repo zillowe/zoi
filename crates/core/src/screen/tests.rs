@@ -584,3 +584,57 @@ fn the_summary_counts() {
     let many = clean(&summary("Removed", 322, took));
     assert_eq!(many, ":: Removed 322 packages in 1m 12s");
 }
+
+#[test]
+fn only_a_terminal_that_shows_progress_is_told() {
+    let shows = |vars: &[(&str, &str)]| {
+        shows_progress(|name| {
+            vars.iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, value)| (*value).to_string())
+        })
+    };
+    assert!(!shows(&[]));
+    assert!(!shows(&[("TERM", "xterm-256color")]));
+    assert!(!shows(&[("VTE_VERSION", "7800")]));
+    assert!(shows(&[("VTE_VERSION", "8001")]));
+    assert!(!shows(&[("VTE_VERSION", "8001"), ("TMUX", "/tmp/tmux")]));
+    assert!(shows(&[("TERM_PROGRAM", "ghostty")]));
+    assert!(shows(&[("WT_SESSION", "a")]));
+}
+
+/// A terminal that keeps the bytes it gets.
+#[derive(Clone, Default)]
+struct Raw(Arc<Mutex<String>>);
+
+impl Terminal for Raw {
+    fn size(&self) -> Size {
+        UNKNOWN_SIZE
+    }
+
+    fn draw(&mut self, text: &str, _shown: bool) {
+        lock(&self.0).push_str(text);
+    }
+
+    fn print(&mut self, _stream: Stream, text: &str) {
+        lock(&self.0).push_str(text);
+    }
+}
+
+#[test]
+fn the_terminal_is_told_how_far_it_is_until_the_end() {
+    for tells in [false, true] {
+        let raw = Raw::default();
+        let screen = Screen::new(Box::new(raw.clone()), false);
+        lock(&screen.0.state).tells = tells;
+        let live = packages(&screen, 4);
+        lock(&screen.0.state).draw(Instant::now());
+        live.advance();
+        lock(&screen.0.state).draw(Instant::now());
+        drop(live);
+        let written = lock(&raw.0).clone();
+        assert_eq!(written.contains("\x1b]9;4;1;0\x1b\\"), tells);
+        assert_eq!(written.contains("\x1b]9;4;1;25\x1b\\"), tells);
+        assert_eq!(written.ends_with(NO_PROGRESS), tells, "{written:?}");
+    }
+}

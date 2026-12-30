@@ -49,6 +49,9 @@ const INTERVAL: Duration = Duration::from_millis(100);
 /// the end of the screen.
 const ERASE: &str = "\r\x1b[J";
 
+/// Has the terminal show no progress any more.
+const NO_PROGRESS: &str = "\x1b]9;4;0\x1b\\";
+
 /// What the line begins with, one after the other.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -155,6 +158,9 @@ trait Terminal: Send {
 
 /// The terminal Zoi was started from.
 struct RealTerminal;
+
+/// Whether the terminal was told how far Zoi is, for [`tidy`].
+static TOLD: AtomicBool = AtomicBool::new(false);
 
 /// Whether live lines are in the terminal, for [`tidy`].
 static DRAWN: AtomicBool = AtomicBool::new(false);
@@ -283,6 +289,27 @@ fn is_usable() -> bool {
         && understands_escapes(term.is_some())
 }
 
+/// Whether the terminal shows how far a program is in its tab, title or the
+/// task bar when it is told so (`OSC 9;4`), by the variables `var` has. Only
+/// one that is known to: others show it as a notification.
+fn shows_progress(var: impl Fn(&str) -> Option<String>) -> bool {
+    // These do not pass it on, but the variables of the terminal they were
+    // started in stay.
+    if ["TMUX", "STY"].iter().any(|name| var(name).is_some()) {
+        return false;
+    }
+    let is = |name: &str, value: &str| var(name).is_some_and(|v| v == value);
+    var("WT_SESSION").is_some()
+        || is("ConEmuANSI", "ON")
+        || is("TERM_PROGRAM", "ghostty")
+        || is("TERM", "xterm-ghostty")
+        || is("TERM_PROGRAM", "WezTerm")
+        // GNOME's: 0.80 and later, as Ptyxis and Console use.
+        || var("VTE_VERSION")
+            .and_then(|version| version.parse::<u32>().ok())
+            .is_some_and(|version| version >= 8000)
+}
+
 /// Whether the terminal understands escape sequences: one with a name does.
 #[cfg(not(windows))]
 fn understands_escapes(named: bool) -> bool {
@@ -330,7 +357,9 @@ struct Phase {
     /// How many there are; 0 is unknown.
     total: u64,
     /// What runs now, the newest last.
-    steps: Vec<Weak<Mutex<Shown>>>
+    steps: Vec<Weak<Mutex<Shown>>>,
+    /// How far it was when it was last drawn, in percent, if that is known.
+    percent: Option<u64>
 }
 
 /// What a [`Step`] shows.
@@ -534,6 +563,7 @@ impl Phase {
             ),
             None => (0, 0, String::new())
         };
+        self.percent = done.min(total).saturating_mul(100).checked_div(total);
         if total > 0 && cells > 0 {
             row.add(&bar(done, total, cells), Paint::Bar);
         }
@@ -582,7 +612,9 @@ struct State {
     /// The thread that has the terminal for itself, and how often.
     holder: Option<(ThreadId, usize)>,
     /// What the others printed meanwhile.
-    waiting: Vec<(Stream, String)>
+    waiting: Vec<(Stream, String)>,
+    /// Whether the terminal is told how far it is (see [`shows_progress`]).
+    tells: bool
 }
 
 impl State {
@@ -618,6 +650,14 @@ impl State {
             let _ = write!(text, "\x1b[{}A", rows.len() - 1);
         }
         text.push_str("\r\x1b[?7h");
+        if self.tells {
+            // Each time: it forgets what is not repeated.
+            let _ = match phase.percent {
+                Some(percent) => write!(text, "\x1b]9;4;1;{percent}\x1b\\"),
+                None => write!(text, "\x1b]9;4;3\x1b\\")
+            };
+            TOLD.store(true, Ordering::SeqCst);
+        }
         self.terminal.draw(&text, true);
         self.shown = true;
         self.drawn = Some(now);
@@ -722,7 +762,8 @@ impl Screen {
                 frame: 0,
                 ticking: false,
                 holder: None,
-                waiting: Vec::new()
+                waiting: Vec::new(),
+                tells: real && shows_progress(|name| std::env::var(name).ok())
             }),
             free: Condvar::new(),
             active: AtomicBool::new(false),
@@ -748,7 +789,8 @@ impl Screen {
             stage: first,
             done: 0,
             total,
-            steps: Vec::new()
+            steps: Vec::new(),
+            percent: None
         });
         self.0.active.store(true, Ordering::SeqCst);
         state.draw_if_due();
@@ -781,6 +823,9 @@ impl Screen {
         state.phases.retain(|phase| phase.id != id);
         if state.phases.is_empty() {
             state.erase();
+            if state.tells && TOLD.swap(false, Ordering::SeqCst) {
+                state.terminal.draw(NO_PROGRESS, false);
+            }
             if self.0.real {
                 PARTIAL.store(state.partial, Ordering::SeqCst);
             }
@@ -1308,6 +1353,9 @@ pub fn tidy() {
     if DRAWN.swap(false, Ordering::SeqCst) {
         // Not through a lock, which the interrupted code may have.
         let _ = nix::unistd::write(std::io::stderr(), ERASE.as_bytes());
+    }
+    if TOLD.swap(false, Ordering::SeqCst) {
+        let _ = nix::unistd::write(std::io::stderr(), NO_PROGRESS.as_bytes());
     }
 }
 
