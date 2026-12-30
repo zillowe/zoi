@@ -103,7 +103,7 @@ pub fn build_archive(
                 Live::new("Installing build dependencies", all_build_deps.len())
             })
             .filter(Live::is_shown);
-        crate::build_deps::with_steps(pkg.scope, || {
+        crate::build_deps::with_steps(|| {
             for dep_str in &all_build_deps {
                 let dep = dependencies::parse_dependency_string(dep_str)?;
                 dep_install::install_dependency(

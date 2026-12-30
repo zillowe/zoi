@@ -1,5 +1,5 @@
-//! What runs after packages are installed, upgraded or removed: global
-//! `PostTransaction` hooks, the alternatives registry and, in system scope,
+//! What runs after packages are installed, upgraded or removed: the
+//! alternatives registry, global `PostTransaction` hooks and, in system scope,
 //! the kernel pipeline (module index, initramfs, boot entries).
 //!
 //! Each runs once per transaction, after all of its packages, with what the
@@ -356,8 +356,10 @@ pub fn run_pre_transaction_hooks(
 /// A system-scope transaction run without root (Zoi escalated each package
 /// through `sudo`/`doas`) runs them as root too, through
 /// `zoi helper post-transaction`: global hooks, `/etc/alternatives`,
-/// `/usr/bin` and the kernel pipeline all need it.
-pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
+/// `/usr/bin` and the kernel pipeline all need it. It counts as one when it
+/// changed any system package (see [`scope_of`]), whatever `scope` the command
+/// was given.
+pub fn run(transaction_id: &str, mut scope: Scope) -> Vec<String> {
     progress::keep_changes();
     let mut problems = std::mem::take(
         &mut *EARLIER.lock().unwrap_or_else(PoisonError::into_inner)
@@ -385,6 +387,9 @@ pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
     if let Ok(transaction) = transaction::read_transaction(transaction_id) {
         for problem in unset_problems(&transaction) {
             add(&mut problems, problem);
+        }
+        if scope_of(&transaction) == Scope::System {
+            scope = Scope::System;
         }
     }
     if let Some(deferred) = BATCH
@@ -707,18 +712,6 @@ pub fn run_from_helper(input_json: &std::path::Path) -> anyhow::Result<()> {
 fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
     let _umask = zoi_core::umask::SystemUmask::for_scope(scope);
     let mut problems = Vec::new();
-    match global_hooks::run_global_hooks(
-        HookWhen::PostTransaction,
-        targets,
-        scope
-    ) {
-        Ok(failed) => failed.into_iter().for_each(|e| add(&mut problems, e)),
-        Err(e) => add(
-            &mut problems,
-            format!("a post-transaction hook failed: {e:#}")
-        )
-    }
-
     let mut modified_files: Vec<String> = targets
         .iter()
         .flat_map(|t| t.files.iter().cloned())
@@ -733,7 +726,8 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
     modified_packages.dedup();
 
     // Reconciled rather than registered per package, so it converges on the
-    // right state whichever path changed the package.
+    // right state whichever path changed the package. Before the hooks: one
+    // that builds a kernel module needs `cc`.
     match zoi_core::alternatives::reconcile(&modified_packages) {
         Ok(changed) => crate::cmd::alt::announce_changes(&changed),
         Err(e) => {
@@ -742,6 +736,18 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
                 format!("could not update the alternatives: {e}")
             );
         }
+    }
+
+    match global_hooks::run_global_hooks(
+        HookWhen::PostTransaction,
+        targets,
+        scope
+    ) {
+        Ok(failed) => failed.into_iter().for_each(|e| add(&mut problems, e)),
+        Err(e) => add(
+            &mut problems,
+            format!("a post-transaction hook failed: {e:#}")
+        )
     }
 
     // Only now is it known which sub-packages ended up installed. A system

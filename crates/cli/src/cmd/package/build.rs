@@ -822,7 +822,7 @@ fn install_dependency_sets(
     } else {
         dep_sets
     };
-    crate::pkg::install::build_deps::with_steps(scope, || {
+    crate::pkg::install::build_deps::with_steps(|| {
         for dep_strings in sets {
             let strings: Vec<&str> = root
                 .into_iter()

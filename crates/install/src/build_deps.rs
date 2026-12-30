@@ -1,5 +1,5 @@
-//! What follows the installation of packages that a build needs: global hooks
-//! and the other steps after a transaction.
+//! What follows the installation of packages that a build needs: alternatives,
+//! global hooks and the other steps after a transaction.
 //!
 //! They are installed while a package is built, outside the transaction of
 //! that package, and stay when it fails. So they count as a transaction of
@@ -7,6 +7,7 @@
 //! such as compiled `GSettings` schemas.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -25,69 +26,97 @@ pub type Steps = fn(Vec<HookTargets>, Scope);
 static STEPS: OnceLock<Steps> = OnceLock::new();
 
 /// Sets what runs after build dependencies were installed. Without it, only
-/// the global hooks run.
+/// the alternatives are set up and the global hooks run.
 pub fn set_steps(steps: Steps) {
     let _ = STEPS.set(steps);
 }
+
+/// What was installed, by the scope it went into: a system package a build
+/// needs stays one when the build is for a user.
+type Changed = BTreeMap<Scope, Vec<HookTargets>>;
 
 thread_local! {
     /// What the running calls of [`with_steps`] on this thread installed,
     /// the outermost first: a build dependency can itself be built from
     /// source, with build dependencies of its own.
-    static CHANGED: RefCell<Vec<Vec<HookTargets>>> =
+    static CHANGED: RefCell<Vec<Changed>> =
         const { RefCell::new(Vec::new()) };
 }
 
-/// Runs `install`, which installs what a build needs into `scope`, and then
-/// the steps after it for all it installed, once. They also run when it
+/// Runs `install`, which installs what a build needs, and then the steps
+/// after it for all it installed, once for each scope. They also run when it
 /// fails, as what it installed until then stays.
 ///
-/// In the environment of a pure build only the hooks for it run
-/// ([`global_hooks::run_pure_hooks`]), and none when `install` fails: the
-/// environment is thrown away.
+/// In the environment of a pure build, the alternatives (`cc`) are set up and
+/// only the hooks for it run ([`global_hooks::run_pure_hooks`]), and nothing
+/// when `install` fails: the environment is thrown away.
 ///
 /// # Errors
 ///
 /// Returns the error of `install`. What fails after it is only reported.
-pub fn with_steps<T>(
-    scope: Scope,
-    install: impl FnOnce() -> Result<T>
-) -> Result<T> {
-    CHANGED.with_borrow_mut(|levels| levels.push(Vec::new()));
+pub fn with_steps<T>(install: impl FnOnce() -> Result<T>) -> Result<T> {
+    CHANGED.with_borrow_mut(|levels| levels.push(Changed::new()));
     let result = install();
-    let targets = CHANGED.with_borrow_mut(Vec::pop).unwrap_or_default();
-    if targets.is_empty() {
-        return result;
-    }
-    let ran = if zoi_core::sysroot::host_managers_denied() {
-        if result.is_ok() {
-            global_hooks::run_pure_hooks(&targets)
-        } else {
-            Ok(())
+    let changed = CHANGED.with_borrow_mut(Vec::pop).unwrap_or_default();
+    if !zoi_core::sysroot::host_managers_denied() {
+        for (scope, targets) in changed {
+            report(run_steps(targets, scope));
         }
-    } else if let Some(steps) = STEPS.get() {
+    } else if result.is_ok() && !changed.is_empty() {
+        let targets: Vec<HookTargets> =
+            changed.into_values().flatten().collect();
+        set_alternatives(&targets);
+        report(global_hooks::run_pure_hooks(&targets));
+    }
+    result
+}
+
+/// Runs the steps after a transaction for what changed in `scope`.
+///
+/// # Errors
+///
+/// Returns an error if a hook failed.
+fn run_steps(targets: Vec<HookTargets>, scope: Scope) -> Result<()> {
+    if let Some(steps) = STEPS.get() {
         steps(targets, scope);
-        Ok(())
-    } else {
-        global_hooks::run_global_hooks(
-            HookWhen::PostTransaction,
-            &targets,
-            scope
-        )
-        .and_then(|failed| {
-            if failed.is_empty() {
-                return Ok(());
-            }
-            Err(anyhow::anyhow!("{}", failed.join(", ")))
-        })
-    };
+        return Ok(());
+    }
+    set_alternatives(&targets);
+    let failed = global_hooks::run_global_hooks(
+        HookWhen::PostTransaction,
+        &targets,
+        scope
+    )?;
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow::anyhow!("{}", failed.join(", ")))
+}
+
+/// Says that the hooks for build dependencies failed, if they did.
+fn report(ran: Result<()>) {
     if let Err(e) = ran {
         eprintln!(
             "{}: the hooks for the installed build dependencies failed: {e:#}",
             "Warning".yellow().bold()
         );
     }
-    result
+}
+
+/// Registers the alternatives of the packages in `targets`. What fails is
+/// only reported.
+fn set_alternatives(targets: &[HookTargets]) {
+    let packages: Vec<String> = targets
+        .iter()
+        .flat_map(|target| target.packages.iter().cloned())
+        .collect();
+    if let Err(e) = zoi_core::alternatives::reconcile(&packages) {
+        eprintln!(
+            "{}: could not set up the alternatives of the installed build \
+             dependencies: {e:#}",
+            "Warning".yellow().bold()
+        );
+    }
 }
 
 /// Notes that `nodes` were installed, `before` being what was installed
@@ -118,7 +147,7 @@ pub(crate) fn installed<'a>(
             && m.name == node.pkg.name
             && m.sub_package == node.sub_package
     };
-    let mut targets: Vec<HookTargets> = Vec::new();
+    let mut changed = Changed::new();
     for node in nodes {
         let old = before.iter().find(|m| is_package(m, node));
         let operation = if old.is_some() { "upgrade" } else { "install" };
@@ -126,12 +155,15 @@ pub(crate) fn installed<'a>(
             is_package(m, node) && m.store_version() == node.store_version()
         });
         for manifest in old.into_iter().chain(new) {
-            add(&mut targets, operation, manifest);
+            let targets = changed.entry(manifest.scope).or_default();
+            add(targets, operation, manifest);
         }
     }
     CHANGED.with_borrow_mut(|levels| {
         if let Some(level) = levels.last_mut() {
-            level.extend(targets);
+            for (scope, targets) in changed {
+                level.entry(scope).or_default().extend(targets);
+            }
         }
     });
 }

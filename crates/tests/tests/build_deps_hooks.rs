@@ -146,9 +146,11 @@ fn fake_bwrap(ctx: &mut common::TestContextGuard, dir: &Path) -> PathBuf {
     fs::write(
         &program,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{0}'\ncat >> '{0}'\ncase \"$*\" in \
-             *fails*) exit 3 ;; esac\n",
-            log.display()
+            "#!/bin/sh\necho \"$*\" >> '{0}'\ncat >> '{0}'\necho \"cc is \
+             $(readlink '{1}')\" >> '{0}'\ncase \"$*\" in *fails*) exit 3 ;; \
+             esac\n",
+            log.display(),
+            dir.join("root/usr/bin/cc").display()
         )
     )
     .expect("bwrap");
@@ -249,6 +251,84 @@ fn a_pure_environment_runs_the_hooks_marked_for_it() {
         text.contains("/usr/share/schemas/one.xml\n/usr/share/schemas/two.xml"),
         "{text}"
     );
+}
+
+/// A command that is an alternative is there for the build and for the hooks
+/// before it in a pure build, which has no transaction.
+#[test]
+fn a_pure_environment_has_the_alternatives() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let log = fake_bwrap(&mut ctx, tmp.path());
+    ctx.set_current_dir(tmp.path());
+    let root = tmp.path().join("root");
+    common::TestContextGuard::set_sysroot(root.clone());
+    let recipe = recipe(tmp.path(), "gcc", "", "true");
+    let text = fs::read_to_string(&recipe)
+        .expect("recipe")
+        .replace(
+            "types =",
+            r#"alternatives = { { name = "cc", path = "${usrroot}/usr/bin/gcc",
+                link = "${usrroot}/usr/bin/cc", priority = 100 } }, types ="#
+        )
+        .replace(
+            "function package() end",
+            r#"function package()
+  cmd([[mkdir -p usr/share/icons/a && touch gcc usr/share/icons/a/index.theme]])
+  zcp("gcc", "${usrroot}/usr/bin/gcc")
+  zcp("usr/share/icons/a/index.theme",
+    "${usrroot}/usr/share/icons/a/index.theme")
+end"#
+        );
+    fs::write(&recipe, text).expect("recipe");
+    let dep = format!("zoi:{}", recipe.display());
+    let dep = zoi_deps::parse_dependency_string(&dep).expect("dependency");
+
+    sysroot::set_host_managers_denied(true);
+    let result = zoi_install::build_deps::with_steps(|| {
+        zoi_install::dep_install::install_zoi_dependencies(
+            &[dep],
+            "build",
+            Scope::System,
+            true,
+            false
+        )
+    });
+    sysroot::set_host_managers_denied(false);
+    result.expect("install");
+
+    let cc = fs::read_link(root.join("usr/bin/cc")).expect("cc");
+    assert_eq!(cc, Path::new("/etc/alternatives/cc"));
+    let text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(!text.contains("cc is \n"), "{text}");
+}
+
+/// The hooks after a transaction find the commands that are alternatives.
+#[test]
+fn hooks_run_after_the_alternatives_are_set() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let log = fake_bwrap(&mut ctx, tmp.path());
+    common::TestContextGuard::set_sysroot(tmp.path().join("root"));
+    let manifest: InstallManifest = serde_json::from_str(
+        r#"{ "name": "gcc", "version": "1.0.0", "revision": "1",
+            "repo": "core", "repo_type": "official", "registry_handle": "test",
+            "package_type": "package", "description": "test",
+            "reason": "Direct", "scope": "system", "installed_files": [],
+            "alternatives": [{ "name": "cc", "path": "/usr/bin/gcc",
+                "link": "/usr/bin/cc", "priority": 100 }] }"#
+    )
+    .expect("manifest");
+    local::write_manifest(&manifest).expect("manifest");
+
+    let batch = Batch::open();
+    let gcc = installed("gcc", &["/usr/share/icons/a/index.theme"]);
+    assert_eq!(batch.add(Scope::User, gcc), Vec::<String>::new());
+    assert_eq!(batch.finish(), Vec::<String>::new());
+
+    let text = fs::read_to_string(&log).expect("log");
+    assert!(text.contains("cc is /etc/alternatives/cc\n"), "{text}");
+    assert!(!text.contains("cc is \n"), "{text}");
 }
 
 /// Into another root, whose packages are built with the host's programs, the
