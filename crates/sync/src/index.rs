@@ -129,6 +129,10 @@ pub struct IndexEntry {
     /// whose list is empty is taken from the index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_keys: Option<Vec<String>>,
+    /// The shared modules (`lua-utils`) the recipe loaded meanwhile, with
+    /// their digests: the package is only for these. Since Zoi 1.44.0.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modules: BTreeMap<String, Option<String>>,
     /// The evaluated package.
     pub package: types::Package,
     /// The published archives, by sub-package (`""` for the package's own
@@ -798,6 +802,7 @@ pub(crate) fn generate_with(
             retries: &retries,
             repo_config: Some(&repo_config),
             platform,
+            modules: String::new(),
             published: None,
             recorded: None
         };
@@ -1081,9 +1086,19 @@ fn index_entry(
     let content = fs::read(path).ok()?;
     let recipe = zoi_core::hash::bytes_digest(&content);
 
+    // Another module can make another package of the same recipe. (Before
+    // Zoi 1.44.0 it was only noted that there are modules.)
+    let same_package = |entry: &IndexEntry| {
+        entry.recipe == recipe
+            && entry
+                .host_keys
+                .as_ref()
+                .is_some_and(|keys| keys.iter().all(|k| k != "REQUIRE"))
+            && zoi_lua::trace::same_modules(path, &entry.modules)
+    };
     if !force
         && let Some((entry, lists)) = before
-        && entry.recipe == recipe
+        && same_package(entry)
     {
         let built = builds_for(&entry.package, ctx.platform);
         // Offline, what an earlier run looked up is the best there is.
@@ -1097,6 +1112,24 @@ fn index_entry(
     let (pkg, trace) =
         crate::parse_recipe_traced(ctx.registry_path, path, ctx.platform)?;
     let host_keys = Some(trace.host_keys());
+    // The same builds as before: what is known about them holds.
+    if !force
+        && let Some((entry, lists)) = before
+        && entry.recipe == recipe
+        && full_version(&entry.package) == full_version(&pkg)
+        && archive_keys(&entry.package) == archive_keys(&pkg)
+        && (cannot_look_up(ctx)
+            || !builds_for(&pkg, ctx.platform)
+            || is_whole(ctx, entry, lists))
+    {
+        let entry = IndexEntry {
+            host_keys,
+            modules: trace.modules,
+            package: pkg,
+            ..entry.clone()
+        };
+        return Some((entry, lists.cloned(), true));
+    }
     let mut archives = BTreeMap::new();
     let mut files = BTreeMap::new();
     let built = builds_for(&pkg, ctx.platform);
@@ -1153,6 +1186,7 @@ fn index_entry(
         path: rel,
         recipe,
         host_keys,
+        modules: trace.modules,
         package: pkg,
         archives,
         previous: None
@@ -1182,6 +1216,7 @@ mod tests {
             path: format!("main/{name}/{name}.pkg.lua"),
             recipe: "sha512-00".into(),
             host_keys: Some(Vec::new()),
+            modules: BTreeMap::new(),
             package: types::Package {
                 name: name.into(),
                 repo: "main".into(),

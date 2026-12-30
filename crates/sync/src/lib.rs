@@ -29,6 +29,7 @@ use zoi_core::{
 };
 use zoi_db as db;
 use zoi_install::util as install_util;
+use zoi_lua::api::lifecycle::LUA_UTILS_DIR;
 use zoi_lua::parser as lua_parser;
 
 pub mod appstream;
@@ -212,6 +213,7 @@ fn refresh_registry_db(
         retries: &retries,
         repo_config: repo_config.as_ref(),
         platform: &platform,
+        modules: modules_digest(&registry_path.join(LUA_UTILS_DIR)),
         published: published.as_ref(),
         recorded
     };
@@ -452,6 +454,8 @@ struct IndexContext<'a> {
     repo_config: Option<&'a types::RepoConfig>,
     /// The platform archives are looked up for.
     platform: &'a str,
+    /// What the registry's shared modules are ([`modules_digest`]).
+    modules: String,
     /// The index the registry publishes for the platform, if any.
     published: Option<&'a index::PublishedIndex>,
     /// What another index of the same tree recorded about its archives
@@ -459,10 +463,32 @@ struct IndexContext<'a> {
     recorded: Option<&'a HashMap<String, db::IndexCacheEntry>>
 }
 
-/// Indexes one recipe: reuses the cached result when the recipe and
-/// platform are unchanged and its remote lookups are complete and recent,
-/// else parses it (or reuses the parsed package) and fetches the archive's
-/// file list and sizes. The flag is `true` for a reused result.
+/// The call that loads a shared module of the registry.
+const REQUIRE: &[u8] = b"REQUIRE";
+
+/// Stands for the content of every file in the directory `dir` of shared
+/// modules; empty when there is none.
+fn modules_digest(dir: &Path) -> String {
+    let mut names: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter_map(|path| {
+            let digest = zoi_core::hash::bytes_digest(&fs::read(path).ok()?);
+            Some(format!("{}\0{digest}\n", path.file_name()?.display()))
+        })
+        .collect()
+}
+
+/// Indexes one recipe: reuses the cached result when the recipe, the shared
+/// modules and the platform are unchanged and its remote lookups are complete
+/// and recent, else parses it (or reuses the parsed package) and fetches the
+/// archive's file list and sizes. The flag is `true` for a reused result.
 ///
 /// # Errors
 ///
@@ -486,6 +512,8 @@ fn index_recipe(
             .entry(&rel, &zoi_core::hash::bytes_digest(&content))
             .map(|entry| (index, entry))
     });
+    let loads_modules =
+        content.windows(REQUIRE.len()).any(|word| word == REQUIRE);
     let mut fingerprint_input = content;
     fingerprint_input.extend_from_slice(ctx.platform.as_bytes());
     // Another Zoi may know recipe fields this one does not, or the reverse.
@@ -495,11 +523,22 @@ fn index_recipe(
     if let Some(link) = main_link(ctx) {
         fingerprint_input.extend(serde_json::to_vec(link).unwrap_or_default());
     }
+    // The shared modules it may load are part of what it says.
+    if loads_modules {
+        fingerprint_input.extend(ctx.modules.as_bytes());
+        if let Some(own) = path.parent().map(|p| p.join(LUA_UTILS_DIR))
+            && own.is_dir()
+        {
+            fingerprint_input.extend(modules_digest(&own).as_bytes());
+        }
+    }
     // A changed index entry (an archive published since) is used at once.
     if let Some((index, entry)) = published {
         fingerprint_input.push(u8::from(index.packages_usable));
         fingerprint_input
             .extend(serde_json::to_vec(&entry.host_keys).unwrap_or_default());
+        fingerprint_input
+            .extend(serde_json::to_vec(&entry.modules).unwrap_or_default());
         fingerprint_input
             .extend(serde_json::to_vec(&entry.archives).unwrap_or_default());
     }
@@ -514,12 +553,13 @@ fn index_recipe(
     }
 
     // The index's package stands in for evaluating the recipe when the
-    // recipe reads nothing about the host and the index's Zoi knows every
-    // field this one does.
+    // recipe reads nothing about the host, its shared modules are the ones
+    // here and the index's Zoi knows every field this one does.
     let from_index = published
         .filter(|(index, entry)| {
             index.packages_usable
                 && entry.host_keys.as_ref().is_some_and(Vec::is_empty)
+                && zoi_lua::trace::same_modules(path, &entry.modules)
         })
         .map(|(_, entry)| entry.package.clone());
     let mut pkg = match from_index.or_else(|| {

@@ -431,6 +431,61 @@ fn the_index_package_is_used_without_evaluating_the_recipe() {
 }
 
 #[test]
+fn the_index_package_is_used_only_with_the_modules_it_was_made_with() {
+    let env = Env::new();
+    let utils = env.registry().join("lua-utils");
+    fs::create_dir_all(&utils).expect("lua-utils");
+    let module = utils.join("words.lua");
+    fs::write(&module, "return { kind = 'first' }").expect("module");
+    let recipe = env.registry().join("main/one/one.pkg.lua");
+    let text = fs::read_to_string(&recipe).expect("recipe");
+    fs::write(
+        &recipe,
+        format!(
+            "local words = REQUIRE('words')\n{}",
+            text.replace("'Test one'", "'Of the ' .. words.kind")
+        )
+    )
+    .expect("recipe with a module");
+    let description = || {
+        db::close_cached_connections();
+        db::get_indexed_package("idx", "main", "one")
+            .expect("query")
+            .expect("one is indexed")
+            .description
+    };
+
+    env.generate(index::IndexOptions::default());
+    env.server.take_hits();
+    let path = env.registry().join(index::index_rel_path(&env.platform));
+    let index_text = fs::read_to_string(&path).expect("index");
+    fs::write(&path, index_text.replace("Of the first", "From the index"))
+        .expect("edit index");
+    sync();
+    assert_eq!(description(), "From the index", "the module is the same");
+
+    // Neither the recipe nor its index entry changed, only the module.
+    fs::write(&module, "return { kind = 'second' }").expect("new module");
+    sync();
+    assert_eq!(description(), "Of the second");
+    assert_eq!(env.server.take_hits(), 0, "the archives are the same");
+
+    // The next index has the new package, without looking its archive up.
+    let again = env.generate(index::IndexOptions::default());
+    let report = again.first().expect("report");
+    assert_eq!((report.reused, report.looked_up), (3, 1), "only late");
+    let index_text = fs::read_to_string(&path).expect("index");
+    assert!(index_text.contains("Of the second"));
+
+    // Without the index too, a changed module is noticed.
+    fs::remove_file(&path).expect("remove the index");
+    sync();
+    fs::write(&module, "return { kind = 'third' }").expect("new module");
+    sync();
+    assert_eq!(description(), "Of the third");
+}
+
+#[test]
 fn recipes_the_index_does_not_cover_are_evaluated_and_looked_up() {
     let env = Env::new();
     env.generate(index::IndexOptions::default());

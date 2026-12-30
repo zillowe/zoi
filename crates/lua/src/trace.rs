@@ -27,14 +27,19 @@ pub struct EvalTrace {
     /// Calls whose result can differ between two runs without anything
     /// recorded changing (`UTILS.FETCH.url`, `UTILS.FS.exists`, `IMPORT`,
     /// `print`, `os.time`): an evaluation that made one is never reused.
-    pub volatile: BTreeSet<String>
+    pub volatile: BTreeSet<String>,
+    /// The shared modules loaded with `REQUIRE`, each with the digest of the
+    /// file it was loaded from (`None`: there was none).
+    /// [`lua_util_digest`] gives a module's digest now.
+    pub modules: BTreeMap<String, Option<String>>
 }
 
 impl EvalTrace {
-    /// Every input the evaluation read besides its recipe, platform and
-    /// version, sorted: the recorded host values and the volatile calls.
-    /// Empty for a recipe whose metadata depends on nothing else, which an
-    /// index built on another host can therefore serve as is.
+    /// Every input the evaluation read besides its recipe, platform, version
+    /// and shared modules, sorted: the recorded host values and the volatile
+    /// calls. Empty for a recipe whose metadata depends on nothing else,
+    /// which an index built on another host can therefore serve as is, where
+    /// its [`Self::modules`] are the same.
     #[must_use]
     pub fn host_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
@@ -53,6 +58,30 @@ impl EvalTrace {
     pub fn is_reusable(&self) -> bool {
         self.volatile.is_empty()
     }
+}
+
+/// Whether every module in `modules` ([`EvalTrace::modules`]) is still the one
+/// `REQUIRE` would load for the recipe at `package_file`.
+#[must_use]
+pub fn same_modules(
+    package_file: &std::path::Path,
+    modules: &BTreeMap<String, Option<String>>
+) -> bool {
+    modules
+        .iter()
+        .all(|(name, digest)| lua_util_digest(package_file, name) == *digest)
+}
+
+/// The digest of the shared module `name` that `REQUIRE` would load now for
+/// the recipe at `package_file`; `None` when there is none.
+#[must_use]
+pub fn lua_util_digest(
+    package_file: &std::path::Path,
+    name: &str
+) -> Option<String> {
+    let path = crate::api::lifecycle::resolve_lua_util(package_file, name)?;
+    let code = std::fs::read(path).ok()?;
+    Some(zoi_core::hash::bytes_digest(&code))
 }
 
 /// The trace of the evaluation running in a Lua state, shared with the
@@ -359,14 +388,14 @@ const VOLATILE_GLOBALS: &[&str] = &[
     "verifySignature",
     "IMPORT",
     "INCLUDE",
-    "REQUIRE",
     "print"
 ];
 
 /// Records every call that reads the host, the network or the clock as
 /// volatile: the `UTILS` helpers (except the pure parsers), the hash and
-/// signature checks, `IMPORT`/`INCLUDE`/`REQUIRE`, `print` (an evaluation that
-/// prints must print again) and `os`/`math.random`.
+/// signature checks, `IMPORT`/`INCLUDE`, `print` (an evaluation that prints
+/// must print again) and `os`/`math.random`. (`REQUIRE` records the modules it
+/// loads itself, see [`EvalTrace::modules`].)
 ///
 /// # Errors
 ///

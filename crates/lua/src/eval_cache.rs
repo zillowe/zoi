@@ -3,10 +3,10 @@
 //! Resolving an install evaluates the recipe of every package in the graph,
 //! several times over, and every run starts again. An evaluation's result
 //! only depends on the recipe's text, the platform and version it is
-//! evaluated for, the Zoi that evaluates it and the host values it read
-//! ([`crate::trace`]), so it is kept on disk with those and reused while
-//! each of them is still the same. An evaluation that made a volatile call
-//! (a fetch, a file check, `print`) is never kept.
+//! evaluated for, the Zoi that evaluates it, the shared modules it loaded and
+//! the host values it read ([`crate::trace`]), so it is kept on disk with
+//! those and reused while each of them is still the same. An evaluation that
+//! made a volatile call (a fetch, a file check, `print`) is never kept.
 //!
 //! One file per recipe path, platform and version, under
 //! `<cache>/recipe-evals/`, written by atomic rename: concurrent runs (a
@@ -22,11 +22,11 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use zoi_core::types;
 
-use crate::trace::{EvalTrace, HostContext, host_value};
+use crate::trace::{EvalTrace, HostContext, host_value, same_modules};
 
 /// Changed when the entry layout or the meaning of an evaluation changes
 /// in a way the binary's identity would not reveal.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// One kept evaluation.
 #[derive(Serialize, Deserialize)]
@@ -45,6 +45,8 @@ struct Entry {
     digest: String,
     /// The host values the evaluation read, with their values then.
     inputs: BTreeMap<String, Option<String>>,
+    /// The shared modules it loaded, with their digests then.
+    modules: BTreeMap<String, Option<String>>,
     /// The evaluated package.
     package: types::Package
 }
@@ -157,7 +159,7 @@ fn lookup_in(
     };
     let unchanged = entry.inputs.iter().all(|(key, value)| {
         host_value(key, &ctx).is_ok_and(|now| now == *value)
-    });
+    }) && same_modules(Path::new(path), &entry.modules);
     unchanged.then_some(entry.package)
 }
 
@@ -204,6 +206,7 @@ fn store_in(
         version: version.map(str::to_string),
         digest: zoi_core::hash::bytes_digest(code.as_bytes()),
         inputs: trace.inputs.clone(),
+        modules: trace.modules.clone(),
         package: package.clone()
     };
     let Ok(json) = serde_json::to_vec(&entry) else {
@@ -280,6 +283,49 @@ mod tests {
             lookup_in(&cache, &recipe, "linux-amd64", None, system, code)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_kept_evaluation_ends_with_the_modules_it_loaded() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let cache = dir.path().join("evals");
+        let recipe = dir.path().join("core/x/x.pkg.lua");
+        std::fs::create_dir_all(recipe.parent().expect("parent"))
+            .expect("package directory");
+        std::fs::create_dir_all(dir.path().join("lua-utils"))
+            .expect("module directory");
+        std::fs::write(dir.path().join("repo.yaml"), "name: r\n")
+            .expect("repo.yaml");
+        let module = dir.path().join("lua-utils/m.lua");
+        std::fs::write(&module, "return 1").expect("module");
+        let mut trace = EvalTrace::default();
+        trace.modules.insert(
+            "m".to_string(),
+            crate::trace::lua_util_digest(&recipe, "m")
+        );
+        trace.modules.insert("gone".to_string(), None);
+        let path = recipe.to_string_lossy().to_string();
+        let code = "metadata({ name = 'x' })";
+        store_in(
+            &cache,
+            &path,
+            "linux-amd64",
+            None,
+            code,
+            &trace,
+            &package("x")
+        );
+        let hit = || {
+            lookup_in(&cache, &path, "linux-amd64", None, None, code).is_some()
+        };
+        assert!(hit());
+        std::fs::write(&module, "return 2").expect("changed module");
+        assert!(!hit());
+        std::fs::write(&module, "return 1").expect("module as it was");
+        assert!(hit());
+        std::fs::write(dir.path().join("lua-utils/gone.lua"), "return 3")
+            .expect("new module");
+        assert!(!hit());
     }
 
     #[test]

@@ -236,7 +236,16 @@ pub fn add_require_util(
         {
             return Ok(loaded);
         }
+        // While metadata is read, the evaluation holds for as long as its
+        // modules are the same.
+        let record = |digest: Option<String>| {
+            if let Some(trace) = lua.app_data_ref::<crate::trace::SharedTrace>()
+            {
+                trace.borrow_mut().modules.insert(name.clone(), digest);
+            }
+        };
         let Some(path) = resolve_lua_util(&package_file, &name) else {
+            record(None);
             return lua
                 .load(MISSING_LUA_UTIL)
                 .set_name("=REQUIRE")
@@ -251,6 +260,7 @@ pub fn add_require_util(
                 path.display()
             ))
         })?;
+        record(Some(zoi_core::hash::bytes_digest(code.as_bytes())));
         let module = lua
             .load(&code)
             .set_name(format!("={LUA_UTILS_DIR}/{name}.lua"))

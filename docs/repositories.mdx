@@ -589,7 +589,7 @@ Offline (`zoi --offline`), `packages.json` and `advisories.json` are made as usu
 
 A client syncing a registry with an index for its platform:
 
-- takes a package from the index when its recipe is the one the entry was made from, it read nothing about the host while its metadata was evaluated (`host_keys` is empty), and the index was made by a Zoi at least as new as the client; otherwise it evaluates the recipe itself;
+- takes a package from the index when its recipe is the one the entry was made from, it read nothing about the host while its metadata was evaluated (`host_keys` is empty), the shared modules it loaded with [`REQUIRE`](/docs/zds/zoi/lua-api#requirename-zoi-1357) are the ones in the registry (`modules`, since Zoi 1.44.0; before, a recipe that loads any was always evaluated), and the index was made by a Zoi at least as new as the client; otherwise it evaluates the recipe itself;
 - takes the archives' hash and sizes from the index when they are for the same build, and makes no request for them; archives the index does not know are fetched as before;
 - installs the last published build of a package whose newest one is not published, when that fits (since Zoi 1.44.0);
 - installs an older version from the list of older builds when one is asked for (since Zoi 1.44.0);
