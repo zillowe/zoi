@@ -15,7 +15,7 @@ pub mod plan;
 /// Packages the system cannot do without.
 pub mod protected;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -214,7 +214,7 @@ pub fn rollback_install(
 fn has_counterpart(manifest: &types::InstallManifest) -> anyhow::Result<bool> {
     use zoi_resolver::moved::is_replaced_by;
 
-    Ok(local::get_installed_manifests_in_scope(manifest.scope)?
+    Ok(local::installed_in_scope(manifest.scope)?
         .iter()
         .any(|other| {
             local::is_from_another_registry(other, manifest)
@@ -2447,8 +2447,7 @@ impl OtherFiles {
         if names.is_empty() {
             return Ok(Self::default());
         }
-        let installed =
-            local::get_installed_manifests_in_scope(manifest.scope)?;
+        let installed = local::installed_in_scope(manifest.scope)?;
         let mut files = HashSet::new();
         for other in &installed {
             if plan::same_package(other, manifest) {
@@ -2593,6 +2592,9 @@ fn remove_active_version(
         .chain(replaced_whole.then(|| id_of(None)).flatten())
         .collect();
 
+    // Tried once each, when their files are gone: reading a large directory
+    // to see that it is not empty takes longer than removing a file.
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for file_path_str in &manifest.installed_files {
         let expanded = core_utils::expand_placeholders(
             file_path_str,
@@ -2639,7 +2641,11 @@ fn remove_active_version(
         } else {
             let _ = fs::remove_file(&file_path);
         }
-        core_utils::remove_empty_package_dirs(&file_path);
+        dirs.extend(file_path.parent().map(std::path::Path::to_path_buf));
+    }
+    // The deepest first.
+    for dir in dirs.iter().rev() {
+        core_utils::remove_empty_package_dirs(&dir.join("file"));
     }
 
     let manifest_path = version_dir.join(local::manifest_filename(sub_package));
