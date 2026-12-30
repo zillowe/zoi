@@ -39,18 +39,51 @@ pub fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// How many files wait at most for [`start_writing`]: each is kept open.
+#[cfg(target_os = "linux")]
+const MOST_TO_WRITE: usize = 64;
+
 /// Has the kernel begin to write what `file` has so far to the disk, without
 /// waiting for it. Else it keeps that in memory for up to half a minute, and
 /// [`sync_filesystems`] at the end of an install has to wait for all of it.
-/// Does nothing where the kernel cannot.
+///
+/// Another thread asks for it: while the disk has enough to do, the kernel
+/// makes whoever asks wait. When many files are to be written already,
+/// nothing is done. Nor where the kernel cannot.
 pub fn start_writing(file: &fs::File) {
     #[cfg(target_os = "linux")]
     {
+        use std::sync::LazyLock;
+        use std::sync::mpsc::{SyncSender, sync_channel};
+
         use nix::fcntl::{PosixFadviseAdvice, posix_fadvise};
-        // What is not on the disk yet cannot be dropped from memory, so all
-        // this does is to start writing it.
-        let _ =
-            posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED);
+
+        static WRITER: LazyLock<Option<SyncSender<fs::File>>> =
+            LazyLock::new(|| {
+                let (sender, files) = sync_channel::<fs::File>(MOST_TO_WRITE);
+                std::thread::Builder::new()
+                    .name("write-out".to_string())
+                    .spawn(move || {
+                        for file in files {
+                            // What is not on the disk yet cannot be dropped
+                            // from memory, so all this does is to start
+                            // writing it.
+                            let _ = posix_fadvise(
+                                &file,
+                                0,
+                                0,
+                                PosixFadviseAdvice::POSIX_FADV_DONTNEED
+                            );
+                        }
+                    })
+                    .ok()?;
+                Some(sender)
+            });
+        if let Some(writer) = &*WRITER
+            && let Ok(file) = file.try_clone()
+        {
+            let _ = writer.try_send(file);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = file;

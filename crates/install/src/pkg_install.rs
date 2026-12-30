@@ -2126,18 +2126,17 @@ fn extract_pooled_zpa(
             }
         }
     }
-    // Of a new package, how it gets into the store is known by now: then all
+    // Of a new build, how it gets into the store is known by now: then all
     // of it is one write to the disk.
     let is_split = metadata
         .sub_packages
         .as_ref()
         .is_some_and(|s| !s.is_empty());
-    let store = if is_split {
-        None
-    } else {
-        Some(store_change(staging_dir.path(), &version_dir)?)
-            .filter(|change| change.fresh)
-    };
+    let store = Some(store_change(staging_dir.path(), &version_dir)?)
+        .filter(|change| change.fresh);
+    if is_split {
+        changes.others_follow();
+    }
     changes.plan_with(&files, &dirs, store)?;
 
     // Step 1: Create directories
@@ -2463,6 +2462,8 @@ pub fn hand_back_store_configs(
 /// directory holds another sub-package's manifest). Instead this install's
 /// own previously recorded store files are moved aside and the new tree is
 /// merged in, setting aside what is in the way: also what no manifest lists.
+/// Only the first of them finds no directory, and one package is installed at
+/// a time (`package_lock` in the installer), so that one is moved as a whole.
 ///
 /// So is a directory that cannot be moved, with all of its files set aside:
 /// overlayfs, the filesystem of containers and live systems, refuses to
@@ -2532,8 +2533,7 @@ fn place_with(
 ) -> Result<()> {
     selinux::label_store(staging, version_dir);
     let mut change = store_change(staging, version_dir)?;
-    let fresh = change.fresh;
-    if fresh && !split {
+    if change.fresh {
         changes.store(change)?;
         fs::rename(staging, version_dir)?;
         return Ok(());
@@ -2546,25 +2546,23 @@ fn place_with(
 
     let mut carried = Vec::new();
     let mut shared = split;
-    if !fresh {
-        // A reinstall of the same build: configuration the user changed in
-        // the store must survive it.
-        preserve_store_backups(version_dir, staging, backups)?;
-        for entry in fs::read_dir(version_dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if local::is_store_manifest(Path::new(&name)) {
-                if own_manifests.contains(&name) {
-                    carried.push(name);
-                } else {
-                    shared = true;
-                }
-            } else if name == "package.pkg.lua" {
+    // A reinstall of the same build: configuration the user changed in
+    // the store must survive it.
+    preserve_store_backups(version_dir, staging, backups)?;
+    for entry in fs::read_dir(version_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if local::is_store_manifest(Path::new(&name)) {
+            if own_manifests.contains(&name) {
                 carried.push(name);
+            } else {
+                shared = true;
             }
+        } else if name == "package.pkg.lua" {
+            carried.push(name);
         }
     }
 

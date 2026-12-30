@@ -607,7 +607,9 @@ pub struct Journal {
     /// Every path in them: only the state before the install counts.
     seen: HashSet<PathBuf>,
     /// Whether they stay, or an undo was tried.
-    settled: bool
+    settled: bool,
+    /// See [`Self::others_follow`].
+    are_others_to_follow: bool
 }
 
 impl Journal {
@@ -634,8 +636,16 @@ impl Journal {
             file: None,
             changes: Changes::default(),
             seen: HashSet::new(),
-            settled: false
+            settled: false,
+            are_others_to_follow: false
         }
+    }
+
+    /// Notes that other sub-packages may put their files into the same
+    /// directory of the store once this one is installed. Undoing this one
+    /// after that would remove theirs, so its end has to be on the disk.
+    pub(crate) fn others_follow(&mut self) {
+        self.are_others_to_follow = true;
     }
 
     /// Writes that the install is about to write `files` and create `dirs`,
@@ -854,7 +864,9 @@ impl Journal {
 
     /// Removes the copies, and leaves the file for the next install.
     fn finish_and_keep(&mut self, pool: &KeptFiles) {
-        let is_marked = if self.changes.keeps_copies() {
+        let is_marked = if self.changes.keeps_copies()
+            || self.are_others_to_follow
+        {
             // As in [`Self::finish`].
             self.append(&Line::Done).is_ok()
         } else {
@@ -891,7 +903,10 @@ impl Journal {
         // Without this line, a crash in here would undo changes whose copies
         // are gone. (Windows cannot remove a file that is open, so the lock
         // is gone a moment before the file.)
-        let marked = if cfg!(windows) || self.changes.keeps_copies() {
+        let marked = if cfg!(windows)
+            || self.changes.keeps_copies()
+            || self.are_others_to_follow
+        {
             self.append(&Line::Done).is_ok()
         } else {
             true
@@ -1201,7 +1216,8 @@ fn recover_one(path: &Path, bounds: &Bounds) -> Result<()> {
         file: Some((path.to_path_buf(), file)),
         changes,
         seen: HashSet::new(),
-        settled: false
+        settled: false,
+        are_others_to_follow: false
     };
     if done {
         journal.commit();
