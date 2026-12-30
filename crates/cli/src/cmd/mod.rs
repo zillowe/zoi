@@ -79,6 +79,8 @@ pub mod offline_set;
 pub mod owner;
 /// The `package` command.
 pub mod package;
+/// Packages as JSON.
+pub mod package_json;
 /// The `pgp` command.
 pub mod pgp;
 /// The `pin` command.

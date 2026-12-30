@@ -974,7 +974,11 @@ struct ListArgs {
     /// With --all, list each sub-package of a split package (shown as
     /// `name:sub`) instead of one row per package
     #[arg(short = 's', long)]
-    sub_packages: bool
+    sub_packages: bool,
+
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool
 }
 
 /// What `zoi show` can be given.
@@ -995,7 +999,11 @@ struct ShowArgs {
     versions: bool,
     /// Show the installed copy of this scope
     #[arg(long, value_enum)]
-    scope: Option<InstallScope>
+    scope: Option<InstallScope>,
+
+    /// Print the result as JSON
+    #[arg(long, conflicts_with_all = ["raw", "purl", "versions"])]
+    json: bool
 }
 
 /// What `zoi pin` can be given.
@@ -1247,7 +1255,11 @@ struct SearchArgs {
     /// List each sub-package of a split package (shown as `name:sub`)
     /// instead of one result per package
     #[arg(short = 's', long)]
-    sub_packages: bool
+    sub_packages: bool,
+
+    /// Print the result as JSON
+    #[arg(long, conflicts_with = "interactive")]
+    json: bool
 }
 
 /// What `zoi shell` can be given.
@@ -2159,9 +2171,29 @@ fn run_command_line() -> anyhow::Result<()> {
                 repo,
                 package_type,
                 foreign,
+                sub_packages,
+                json: true,
+                ..
+            }) => print_json(&cmd::list::report(
+                all,
+                outdated,
+                registry.as_deref(),
+                repo.as_deref(),
+                package_type.as_deref(),
+                foreign,
+                sub_packages
+            )?),
+            Commands::List(ListArgs {
+                all,
+                outdated,
+                registry,
+                repo,
+                package_type,
+                foreign,
                 names,
                 completion,
-                sub_packages
+                sub_packages,
+                ..
             }) => cmd::list::run(
                 all,
                 outdated,
@@ -2175,10 +2207,20 @@ fn run_command_line() -> anyhow::Result<()> {
             ),
             Commands::Show(ShowArgs {
                 package_name,
+                scope,
+                json: true,
+                ..
+            }) => print_json(&cmd::show::report(
+                &package_name,
+                scope.map(Into::into)
+            )?),
+            Commands::Show(ShowArgs {
+                package_name,
                 raw,
                 purl,
                 versions,
-                scope
+                scope,
+                ..
             }) => cmd::show::run(
                 &package_name,
                 raw,
@@ -2390,8 +2432,32 @@ fn run_command_line() -> anyhow::Result<()> {
                 sort,
                 files,
                 refresh,
-                interactive,
+                sub_packages,
+                json: true,
+                ..
+            }) => print_json(&cmd::search::report(
+                &search_term,
+                registry.as_deref(),
+                repo.as_deref(),
+                package_type.as_deref(),
+                tags,
+                &sort,
+                files,
+                refresh,
                 sub_packages
+            )?),
+            Commands::Search(SearchArgs {
+                search_term,
+                registry,
+                repo,
+                package_type,
+                tags,
+                sort,
+                files,
+                refresh,
+                interactive,
+                sub_packages,
+                ..
             }) => cmd::search::run(
                 &search_term,
                 registry.as_deref(),

@@ -12,7 +12,112 @@ use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table};
 use rayon::prelude::*;
 use zoi_core::version::FullVersion;
 
+use crate::cmd::package_json;
+use crate::cmd::search::of_registry;
 use crate::pkg::{config, local, types};
+
+/// The package type that `--type` names.
+///
+/// # Errors
+///
+/// Returns an error if there is no such type.
+fn parse_type(name: Option<&str>) -> Result<Option<types::PackageType>> {
+    match name {
+        Some("package") => Ok(Some(types::PackageType::Package)),
+        Some("collection") => Ok(Some(types::PackageType::Collection)),
+        Some("app") => Ok(Some(types::PackageType::App)),
+        Some("extension") => Ok(Some(types::PackageType::Extension)),
+        Some(other) => Err(anyhow!("Invalid package type: {other}")),
+        None => Ok(None)
+    }
+}
+
+/// Whether the installed package `manifest` passes the filters.
+fn is_wanted(
+    manifest: &types::InstallManifest,
+    registry_filter: Option<&str>,
+    repo_filter: Option<&str>,
+    type_filter: Option<types::PackageType>
+) -> bool {
+    registry_filter.is_none_or(|wanted| manifest.registry_handle == wanted)
+        && repo_filter.is_none_or(|wanted| {
+            if wanted.contains('/') {
+                manifest.repo == wanted
+            } else {
+                manifest.repo.split('/').any(|part| part == wanted)
+            }
+        })
+        && type_filter.is_none_or(|wanted| manifest.package_type == wanted)
+}
+
+/// What `zoi list --json` prints for these filters and options (see
+/// [`run`]).
+///
+/// # Errors
+///
+/// Returns an error if a filter is not valid, or the packages cannot be read.
+pub fn report(
+    all: bool,
+    outdated: bool,
+    registry_filter: Option<&str>,
+    repo_filter: Option<&str>,
+    type_filter: Option<&str>,
+    foreign: bool,
+    show_sub_packages: bool
+) -> Result<serde_json::Value> {
+    let package_type = parse_type(type_filter)?;
+    let packages: Vec<_> = if outdated {
+        find_outdated(registry_filter, repo_filter, package_type)?
+            .iter()
+            .map(|(manifest, latest)| {
+                let mut package = package_json::installed(manifest);
+                if let Some(fields) = package.as_object_mut() {
+                    fields.insert(
+                        "available_version".to_string(),
+                        latest.clone().into()
+                    );
+                }
+                package
+            })
+            .collect()
+    } else if all {
+        if foreign {
+            return Err(foreign_with_all());
+        }
+        find_all(
+            registry_filter,
+            repo_filter,
+            package_type,
+            show_sub_packages
+        )?
+        .iter()
+        .map(|listed| {
+            let version =
+                Some(&listed.version).filter(|v| *v != UNKNOWN_VERSION);
+            let mut package = package_json::available(
+                &listed.pkg,
+                version.map(String::as_str),
+                None
+            );
+            if let Some(fields) = package.as_object_mut() {
+                fields.insert("installed".to_string(), listed.installed.into());
+            }
+            package
+        })
+        .collect()
+    } else {
+        find_installed(registry_filter, repo_filter, package_type, foreign)?
+            .iter()
+            .map(package_json::installed)
+            .collect()
+    };
+    Ok(package_json::document("list", &packages))
+}
+
+/// `--foreign` is about installed packages.
+fn foreign_with_all() -> anyhow::Error {
+    anyhow!("The --foreign flag cannot be used with --all.")
+}
 
 /// Runs the list command with the provided filters and options.
 ///
@@ -24,11 +129,6 @@ use crate::pkg::{config, local, types};
 /// - There is an error reading the configuration or interacting with the
 ///   database.
 /// - There is an error fetching installed or available packages.
-///
-/// # Panics
-///
-/// Panics if the `type_filter` is missing despite being set, which should not
-/// happen.
 pub fn run(
     all: bool,
     outdated: bool,
@@ -40,14 +140,7 @@ pub fn run(
     completion: bool,
     show_sub_packages: bool
 ) -> Result<()> {
-    let package_type = match type_filter {
-        Some("package") => Some(types::PackageType::Package),
-        Some("collection") => Some(types::PackageType::Collection),
-        Some("app") => Some(types::PackageType::App),
-        Some("extension") => Some(types::PackageType::Extension),
-        Some(other) => return Err(anyhow!("Invalid package type: {other}")),
-        None => None
-    };
+    let package_type = parse_type(type_filter)?;
 
     if outdated {
         return run_list_outdated(registry_filter, repo_filter, package_type);
@@ -65,9 +158,7 @@ pub fn run(
 
     if all {
         if foreign {
-            return Err(anyhow!(
-                "The --foreign flag cannot be used with --all."
-            ));
+            return Err(foreign_with_all());
         }
         run_list_all(
             registry_filter,
@@ -131,7 +222,10 @@ fn outdated_table(
     repo_filter: Option<&str>,
     type_filter: Option<types::PackageType>
 ) -> Result<Option<(Table, usize)>> {
-    let installed_packages = local::get_installed_packages()?;
+    let outdated = find_outdated(registry_filter, repo_filter, type_filter)?;
+    if outdated.is_empty() {
+        return Ok(None);
+    }
 
     let mut table = Table::new();
     table
@@ -146,33 +240,47 @@ fn outdated_table(
             Cell::new("Scope").add_attribute(Attribute::Bold),
         ]);
 
-    let mut found_outdated = 0;
+    for (manifest, latest) in &outdated {
+        let latest = FullVersion::parse(latest);
+        let latest_display = if latest.revision == "1" {
+            latest.version.to_string()
+        } else {
+            format!("{}-{}", latest.version, latest.revision)
+        };
+        let current_display = if manifest.revision == "1" {
+            manifest.version.clone()
+        } else {
+            format!("{}-{}", manifest.version, manifest.revision)
+        };
+        table.add_row(vec![
+            Cell::new(manifest.name.clone()).fg(Color::Cyan),
+            Cell::new(current_display).fg(Color::Yellow),
+            Cell::new(latest_display).fg(Color::Green),
+            Cell::new(manifest.repo.clone()).fg(Color::DarkGrey),
+            Cell::new(manifest.registry_handle.clone()).fg(Color::DarkGrey),
+            Cell::new(manifest.scope.to_string()).fg(Color::DarkGrey),
+        ]);
+    }
+    Ok(Some((table, outdated.len())))
+}
 
+/// The installed packages that have a newer version in their registry, each
+/// with that version in full.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn find_outdated(
+    registry_filter: Option<&str>,
+    repo_filter: Option<&str>,
+    type_filter: Option<types::PackageType>
+) -> Result<Vec<(types::InstallManifest, String)>> {
+    let mut outdated = Vec::new();
     let mut published = zoi_db::LastPublished::default();
-    for manifest in installed_packages {
-        if let Some(registry_f) = registry_filter
-            && manifest.registry_handle != registry_f
-        {
+    for manifest in local::get_installed_packages()? {
+        if !is_wanted(&manifest, registry_filter, repo_filter, type_filter) {
             continue;
         }
-
-        if let Some(repo_f) = repo_filter {
-            let repo_matches = if repo_f.contains('/') {
-                manifest.repo == repo_f
-            } else {
-                manifest.repo.split('/').any(|part| part == repo_f)
-            };
-            if !repo_matches {
-                continue;
-            }
-        }
-
-        if let Some(type_f) = type_filter
-            && manifest.package_type != type_f
-        {
-            continue;
-        }
-
         let source = if let Some(sub) = &manifest.sub_package {
             format!(
                 "#{}@{}/{}:{}",
@@ -192,48 +300,71 @@ fn outdated_table(
         else {
             continue;
         };
-        let instead = published.instead_of_newest(
-            &manifest.registry_handle,
-            &manifest.repo,
-            &manifest.name,
-            manifest.sub_package.as_deref()
-        );
-        let latest = instead.as_deref().map_or_else(
-            || FullVersion::new(pkg.epoch, &version, &pkg.revision),
-            FullVersion::parse
-        );
+        let latest = published
+            .instead_of_newest(
+                &manifest.registry_handle,
+                &manifest.repo,
+                &manifest.name,
+                manifest.sub_package.as_deref()
+            )
+            .unwrap_or_else(|| {
+                zoi_core::version::file_version(
+                    pkg.epoch,
+                    &version,
+                    &pkg.revision
+                )
+            });
         let current = FullVersion::new(
             manifest.epoch,
             &manifest.version,
             &manifest.revision
         );
-        if zoi_core::version::is_newer(current, latest) {
-            let current_display = if manifest.revision == "1" {
-                manifest.version.clone()
-            } else {
-                format!("{}-{}", manifest.version, manifest.revision)
-            };
-
-            let latest_display = if latest.revision == "1" {
-                latest.version.to_string()
-            } else {
-                format!("{}-{}", latest.version, latest.revision)
-            };
-
-            table.add_row(vec![
-                Cell::new(manifest.name.clone()).fg(Color::Cyan),
-                Cell::new(current_display).fg(Color::Yellow),
-                Cell::new(latest_display).fg(Color::Green),
-                Cell::new(manifest.repo.clone()).fg(Color::DarkGrey),
-                Cell::new(manifest.registry_handle.clone()).fg(Color::DarkGrey),
-                Cell::new(format!("{:?}", manifest.scope).to_lowercase())
-                    .fg(Color::DarkGrey),
-            ]);
-            found_outdated += 1;
+        if zoi_core::version::is_newer(current, FullVersion::parse(&latest)) {
+            outdated.push((manifest, latest));
         }
     }
+    Ok(outdated)
+}
 
-    Ok((found_outdated > 0).then_some((table, found_outdated)))
+/// The installed packages that pass the filters; with `foreign`, only those
+/// from no configured registry.
+///
+/// What is installed is what the stores hold (the install manifests), not the
+/// `local` database's rows: those can be left behind by a removed store, or
+/// be missing for a package that is installed. The project scope's store is
+/// the current project's.
+///
+/// # Errors
+///
+/// Returns an error if the configuration or the packages cannot be read.
+fn find_installed(
+    registry_filter: Option<&str>,
+    repo_filter: Option<&str>,
+    type_filter: Option<types::PackageType>,
+    foreign: bool
+) -> Result<Vec<types::InstallManifest>> {
+    let config = config::read_config()?;
+    let registries: HashSet<&str> = config
+        .default_registry
+        .iter()
+        .chain(&config.added_registries)
+        .map(|registry| registry.handle.as_str())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut packages = local::get_installed_packages()?;
+    packages.retain(|m| {
+        !(foreign && registries.contains(m.registry_handle.as_str()))
+            && is_wanted(m, registry_filter, repo_filter, type_filter)
+            && seen.insert((
+                m.registry_handle.clone(),
+                m.repo.clone(),
+                m.name.clone(),
+                m.sub_package.clone(),
+                m.scope,
+                m.store_version()
+            ))
+    });
+    Ok(packages)
 }
 
 /// Lists installed packages.
@@ -243,13 +374,15 @@ fn run_list_installed(
     type_filter: Option<types::PackageType>,
     foreign: bool
 ) -> Result<()> {
-    let config = config::read_config()?;
-    let mut active_registries = HashSet::new();
-    if let Some(default) = &config.default_registry {
-        active_registries.insert(default.handle.clone());
-    }
-    for reg in &config.added_registries {
-        active_registries.insert(reg.handle.clone());
+    let packages =
+        find_installed(registry_filter, repo_filter, type_filter, foreign)?;
+    if packages.is_empty() {
+        if local::get_installed_packages()?.is_empty() {
+            println!("No packages installed by Zoi.");
+        } else {
+            println!("No installed packages match your criteria.");
+        }
+        return Ok(());
     }
 
     let mut table = Table::new();
@@ -264,86 +397,26 @@ fn run_list_installed(
             Cell::new("Type").add_attribute(Attribute::Bold),
             Cell::new("Scope").add_attribute(Attribute::Bold),
         ]);
-
-    // What is installed is what the stores hold (the install manifests),
-    // not the `local` database's rows: those can be left behind by a
-    // removed store, or be missing for a package that is installed. The
-    // project scope's store is the current project's.
-    let packages = local::get_installed_packages()?;
-    if packages.is_empty() {
-        println!("No packages installed by Zoi.");
-        return Ok(());
-    }
-
-    let mut found_packages = false;
-    let mut seen_rows = HashSet::new();
     for m in packages {
-        if foreign && active_registries.contains(&m.registry_handle) {
-            continue;
-        }
-        if let Some(reg_f) = registry_filter
-            && m.registry_handle != reg_f
-        {
-            continue;
-        }
-        if let Some(repo_f) = repo_filter {
-            let repo_matches = if repo_f.contains('/') {
-                m.repo == repo_f
-            } else {
-                m.repo.split('/').any(|part| part == repo_f)
-            };
-            if !repo_matches {
-                continue;
-            }
-        }
-        if let Some(wanted) = type_filter
-            && m.package_type != wanted
-        {
-            continue;
-        }
-
-        let version_display = zoi_core::version::display_version(
+        let version = zoi_core::version::display_version(
             m.epoch,
             &m.version,
             &m.revision
         );
-        let scope_display = format!("{:?}", m.scope).to_lowercase();
-        let row_key = format!(
-            "{}/{}/{}/{}/{}/{}",
-            m.registry_handle,
-            m.repo,
-            m.name,
-            m.sub_package.as_deref().unwrap_or(""),
-            scope_display,
-            version_display
-        );
-        if !seen_rows.insert(row_key) {
-            continue;
-        }
-
-        let package_display = if let Some(sub) = &m.sub_package {
-            format!("{}:{}", m.name, sub)
-        } else {
-            m.name.clone()
+        let package = match &m.sub_package {
+            Some(sub) => format!("{}:{sub}", m.name),
+            None => m.name
         };
-
         table.add_row(vec![
-            Cell::new(package_display).fg(Color::Cyan),
-            Cell::new(version_display).fg(Color::Yellow),
-            Cell::new(m.repo.clone()).fg(Color::Green),
-            Cell::new(m.registry_handle.clone()).fg(Color::DarkGrey),
+            Cell::new(package).fg(Color::Cyan),
+            Cell::new(version).fg(Color::Yellow),
+            Cell::new(m.repo).fg(Color::Green),
+            Cell::new(m.registry_handle).fg(Color::DarkGrey),
             Cell::new(format!("{:?}", m.package_type)).fg(Color::DarkGrey),
-            Cell::new(scope_display).fg(Color::DarkGrey),
+            Cell::new(m.scope.to_string()).fg(Color::DarkGrey),
         ]);
-        found_packages = true;
     }
-
-    if found_packages {
-        println!("{table}");
-    } else {
-        println!("No installed packages match your criteria.");
-    }
-
+    println!("{table}");
     Ok(())
 }
 
@@ -465,13 +538,31 @@ fn run_list_names(
     Ok(())
 }
 
-/// Lists all available packages from all active registries.
-fn run_list_all(
+/// What is listed for a package whose version is not known.
+const UNKNOWN_VERSION: &str = "N/A";
+
+/// A package of a registry, as `zoi list --all` lists it.
+struct Listed {
+    /// The package. Its `sub_package` is the listed one.
+    pkg: types::Package,
+    /// Its version, without epoch and revision.
+    version: String,
+    /// Whether it is installed.
+    installed: bool
+}
+
+/// The packages of all active registries that pass the filters, with
+/// `show_sub_packages` each sub-package on its own.
+///
+/// # Errors
+///
+/// Returns an error if the configuration or the packages cannot be read.
+fn find_all(
     registry_filter: Option<&str>,
     repo_filter: Option<&str>,
     type_filter: Option<types::PackageType>,
     show_sub_packages: bool
-) -> Result<()> {
+) -> Result<Vec<Listed>> {
     let installed_pkgs = local::get_installed_packages()?
         .into_iter()
         .map(|p| {
@@ -490,7 +581,7 @@ fn run_list_all(
 
     if let Some(reg_handle) = registry_filter {
         match crate::pkg::db::list_all_packages(reg_handle) {
-            Ok(pkgs) => all_available.extend(pkgs),
+            Ok(pkgs) => all_available.extend(of_registry(pkgs, reg_handle)),
             Err(_) => db_failed = true
         }
     } else {
@@ -505,7 +596,10 @@ fn run_list_all(
         let results: Vec<Result<Vec<types::Package>>> = registries
             .into_par_iter()
             .filter(|h| !h.is_empty())
-            .map(|handle| crate::pkg::db::list_all_packages(&handle))
+            .map(|handle| {
+                crate::pkg::db::list_all_packages(&handle)
+                    .map(|pkgs| of_registry(pkgs, &handle))
+            })
             .collect();
 
         for res in results {
@@ -587,27 +681,10 @@ fn run_list_all(
         .as_ref()
         .map(|reg| reg.handle.as_str()));
 
-    if available_pkgs.is_empty() {
-        if let Some(repo) = repo_filter {
-            println!("No packages found in repo '{repo}'.");
-        } else {
-            println!("No packages found in active repositories.");
-        }
-        return Ok(());
-    }
-
     let available_pkgs = crate::cmd::search::collapse_sub_packages(
         available_pkgs,
         show_sub_packages
     );
-    // Repos are shown whole (`core/python`); recipes read from a registry's
-    // checkout may carry its handle in front (`zoidberg/core`), which goes.
-    let handles: Vec<String> = config
-        .default_registry
-        .iter()
-        .chain(config.added_registries.iter())
-        .map(|r| format!("{}/", r.handle))
-        .collect();
     // A split package counts as installed when any of its sub-packages is.
     let installed_any = |name: &str| {
         installed_pkgs.contains(name)
@@ -615,6 +692,76 @@ fn run_list_all(
                 .iter()
                 .any(|p| p.split_once(':').is_some_and(|(n, _)| n == name))
     };
+
+    let mut listed = Vec::new();
+    for pkg in available_pkgs {
+        if type_filter.is_some_and(|wanted| pkg.package_type != wanted) {
+            continue;
+        }
+        let version =
+            crate::pkg::resolve::get_default_version(&pkg, handle_for_version)
+                .unwrap_or_else(|_| UNKNOWN_VERSION.to_string());
+        if show_sub_packages && let Some(subs) = &pkg.sub_packages {
+            listed.extend(subs.iter().map(|sub| Listed {
+                pkg: types::Package {
+                    sub_package: Some(sub.clone()),
+                    ..pkg.clone()
+                },
+                version: version.clone(),
+                installed:
+                    installed_pkgs.contains(&format!("{}:{sub}", pkg.name))
+            }));
+            continue;
+        }
+        let name = full_name(&pkg);
+        let installed = if show_sub_packages {
+            installed_pkgs.contains(&name)
+        } else {
+            installed_any(&name)
+        };
+        listed.push(Listed {
+            pkg,
+            version,
+            installed
+        });
+    }
+    Ok(listed)
+}
+
+/// `name[:sub]` of `pkg`.
+fn full_name(pkg: &types::Package) -> String {
+    match &pkg.sub_package {
+        Some(sub) => format!("{}:{sub}", pkg.name),
+        None => pkg.name.clone()
+    }
+}
+
+/// Lists all available packages from all active registries.
+fn run_list_all(
+    registry_filter: Option<&str>,
+    repo_filter: Option<&str>,
+    type_filter: Option<types::PackageType>,
+    show_sub_packages: bool
+) -> Result<()> {
+    let listed =
+        find_all(registry_filter, repo_filter, type_filter, show_sub_packages)?;
+    if listed.is_empty() {
+        if let Some(repo) = repo_filter {
+            println!("No packages found in repo '{repo}'.");
+        } else {
+            println!("No packages found in active repositories.");
+        }
+        return Ok(());
+    }
+    // Repos are shown whole (`core/python`); recipes read from a registry's
+    // checkout may carry its handle in front (`zoidberg/core`), which goes.
+    let config = config::read_config()?;
+    let handles: Vec<String> = config
+        .default_registry
+        .iter()
+        .chain(config.added_registries.iter())
+        .map(|r| format!("{}/", r.handle))
+        .collect();
 
     let mut table = Table::new();
     table
@@ -627,76 +774,33 @@ fn run_list_all(
             Cell::new("Repo").add_attribute(Attribute::Bold),
             Cell::new("Type").add_attribute(Attribute::Bold),
         ]);
-
-    for pkg in available_pkgs {
-        if type_filter.is_some()
-            && pkg.package_type
-                != type_filter.ok_or_else(|| {
-                    anyhow!("type_filter missing despite being set")
-                })?
-        {
-            continue;
-        }
-
-        let version =
-            crate::pkg::resolve::get_default_version(&pkg, handle_for_version)
-                .unwrap_or_else(|_| "N/A".to_string());
-
-        let version_display = if pkg.revision == "1" {
-            version.clone()
+    for Listed {
+        pkg,
+        version,
+        installed
+    } in listed
+    {
+        let version = if pkg.revision == "1" {
+            version
         } else {
-            format!("{}-{}", version, pkg.revision)
+            format!("{version}-{}", pkg.revision)
         };
-
-        let repo_display = handles
+        let repo = handles
             .iter()
             .find_map(|h| pkg.repo.strip_prefix(h.as_str()))
             .unwrap_or(pkg.repo.as_str());
-
-        let full_name = if let Some(sub) = &pkg.sub_package {
-            format!("{}:{}", pkg.name, sub)
+        let (status, color) = if installed {
+            ("✓", Color::Green)
         } else {
-            pkg.name.clone()
+            ("", Color::Reset)
         };
-
-        if show_sub_packages && let Some(subs) = &pkg.sub_packages {
-            for sub in subs {
-                let full_name_sub = format!("{}:{}", pkg.name, sub);
-                let (status_str, status_color) =
-                    if installed_pkgs.contains(&full_name_sub) {
-                        ("✓", Color::Green)
-                    } else {
-                        ("", Color::Reset)
-                    };
-                table.add_row(vec![
-                    Cell::new(status_str).fg(status_color),
-                    Cell::new(full_name_sub).fg(Color::Cyan),
-                    Cell::new(version_display.clone()).fg(Color::Yellow),
-                    Cell::new(repo_display.to_string()).fg(Color::Green),
-                    Cell::new(format!("{:?}", pkg.package_type))
-                        .fg(Color::DarkGrey),
-                ]);
-            }
-        } else {
-            let installed = if show_sub_packages {
-                installed_pkgs.contains(&full_name)
-            } else {
-                installed_any(&full_name)
-            };
-            let (status_str, status_color) = if installed {
-                ("✓", Color::Green)
-            } else {
-                ("", Color::Reset)
-            };
-            table.add_row(vec![
-                Cell::new(status_str).fg(status_color),
-                Cell::new(full_name).fg(Color::Cyan),
-                Cell::new(version_display).fg(Color::Yellow),
-                Cell::new(repo_display.to_string()).fg(Color::Green),
-                Cell::new(format!("{:?}", pkg.package_type))
-                    .fg(Color::DarkGrey),
-            ]);
-        }
+        table.add_row(vec![
+            Cell::new(status).fg(color),
+            Cell::new(full_name(&pkg)).fg(Color::Cyan),
+            Cell::new(version).fg(Color::Yellow),
+            Cell::new(repo).fg(Color::Green),
+            Cell::new(format!("{:?}", pkg.package_type)).fg(Color::DarkGrey),
+        ]);
     }
 
     println!("{table}");

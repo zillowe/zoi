@@ -29,6 +29,7 @@ use ratatui::widgets::{
 };
 use rayon::prelude::*;
 
+use crate::cmd::package_json;
 use crate::pkg::types::{Config, Package, PackageType};
 use crate::pkg::{config, local};
 
@@ -60,12 +61,7 @@ pub fn run(
     interactive: bool,
     show_sub_packages: bool
 ) -> Result<()> {
-    if !SORT_FIELDS.contains(&sort_by) {
-        return Err(anyhow!(
-            "Invalid sort field '{sort_by}'. Use one of: {}.",
-            SORT_FIELDS.join(", ")
-        ));
-    }
+    check_sort(sort_by)?;
     if !interactive {
         let mode = if files { "files" } else { "packages" };
         println!(
@@ -92,184 +88,287 @@ pub fn run(
     }
 
     let config = config::read_config()?;
+    let matches = matching(
+        &config,
+        search_term,
+        registry_filter,
+        repo,
+        package_type,
+        tags,
+        sort_by,
+        show_sub_packages
+    )?;
+    if matches.is_empty() {
+        if !interactive {
+            println!(
+                "\n{} No packages found matching your query.",
+                "::".bold().yellow()
+            );
+        }
+        return Ok(());
+    }
+    let handle_for_version = version_handle(&config, registry_filter);
+    if interactive {
+        return run_tui(&matches, handle_for_version);
+    }
 
-    let packages = find_packages(&config, search_term, registry_filter, repo);
+    let mut table = Table::new();
+    table
+        .load_style(UTF8_FULL)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(vec![
+            Cell::new("Package").add_attribute(Attribute::Bold),
+            Cell::new("Version").add_attribute(Attribute::Bold),
+            Cell::new("Repo").add_attribute(Attribute::Bold),
+            Cell::new("License").add_attribute(Attribute::Bold),
+            Cell::new("Tags").add_attribute(Attribute::Bold),
+            Cell::new("Description").add_attribute(Attribute::Bold),
+        ]);
 
-    let handle_for_version = registry_filter.or(config
-        .default_registry
-        .as_ref()
-        .map(|reg| reg.handle.as_str()));
+    for pkg in matches {
+        let desc = shorten(&pkg.description.replace('\n', " "));
 
-    match packages.map(|p| collapse_sub_packages(p, show_sub_packages)) {
-        Ok(all_packages) => {
-            let search_term_lower = search_term.to_lowercase();
-
-            let type_filter =
-                package_type.and_then(|s| match s.to_lowercase().as_str() {
-                    "package" => Some(PackageType::Package),
-                    "collection" => Some(PackageType::Collection),
-                    "app" => Some(PackageType::App),
-                    "extension" => Some(PackageType::Extension),
-                    _ => None
-                });
-
-            let wanted_tags: Vec<String> = tags
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| t.to_lowercase())
-                .collect();
-
-            let mut matches: Vec<_> = all_packages
-                .into_iter()
-                .filter(|pkg| {
-                    if let Some(ptype) = type_filter
-                        && pkg.package_type != ptype
-                    {
-                        return false;
-                    }
-                    if let Some(wanted) = repo
-                        && !repo_matches(&pkg.repo, wanted)
-                    {
-                        return false;
-                    }
-
-                    if !wanted_tags.is_empty() {
-                        if pkg.tags.is_empty() {
-                            return false;
-                        }
-                        let pkg_tags_lower: Vec<String> =
-                            pkg.tags.iter().map(|t| t.to_lowercase()).collect();
-                        let has_any = wanted_tags.iter().any(|wanted| {
-                            pkg_tags_lower.iter().any(|pt| pt == wanted)
-                        });
-                        if !has_any {
-                            return false;
-                        }
-                    }
-
-                    let name_match =
-                        pkg.name.to_lowercase().contains(&search_term_lower);
-                    let description_match = pkg
-                        .description
-                        .to_lowercase()
-                        .contains(&search_term_lower);
-                    let tags_match = if pkg.tags.is_empty() {
-                        false
-                    } else {
-                        pkg.tags.iter().any(|t| {
-                            t.to_lowercase().contains(&search_term_lower)
-                        })
-                    };
-                    name_match || description_match || tags_match
-                })
-                .collect();
-
-            if matches.is_empty() {
-                if !interactive {
-                    println!(
-                        "\n{} No packages found matching your query.",
-                        "::".bold().yellow()
-                    );
-                }
-                return Ok(());
-            }
-
-            match sort_by {
-                "repo" => matches.sort_by(|a, b| a.repo.cmp(&b.repo)),
-                "type" => matches.sort_by(|a, b| {
-                    format!("{:?}", a.package_type)
-                        .cmp(&format!("{:?}", b.package_type))
-                }),
-                // Newest first, compared as versions (`1.10` after `1.9`).
-                "version" => {
-                    let version = |pkg: &Package| {
-                        crate::pkg::resolve::get_default_version(
-                            pkg,
-                            handle_for_version
-                        )
-                        .unwrap_or_default()
-                    };
-                    let mut keyed: Vec<(String, Package)> = matches
-                        .into_iter()
-                        .map(|pkg| (version(&pkg), pkg))
-                        .collect();
-                    keyed.sort_by(|(va, a), (vb, b)| {
-                        zoi_core::version::vercmp(vb, va)
-                            .then_with(|| a.name.cmp(&b.name))
-                    });
-                    matches = keyed.into_iter().map(|(_, pkg)| pkg).collect();
-                }
-                _ => matches.sort_by(|a, b| a.name.cmp(&b.name))
-            }
-
-            if interactive {
-                return run_tui(&matches, handle_for_version);
-            }
-
-            let mut table = Table::new();
-            table
-                .load_style(UTF8_FULL)
-                .set_content_arrangement(ContentArrangement::Dynamic)
-                .set_header(vec![
-                    Cell::new("Package").add_attribute(Attribute::Bold),
-                    Cell::new("Version").add_attribute(Attribute::Bold),
-                    Cell::new("Repo").add_attribute(Attribute::Bold),
-                    Cell::new("License").add_attribute(Attribute::Bold),
-                    Cell::new("Tags").add_attribute(Attribute::Bold),
-                    Cell::new("Description").add_attribute(Attribute::Bold),
-                ]);
-
-            for pkg in matches {
-                let desc = shorten(&pkg.description.replace('\n', " "));
-
-                let version = crate::pkg::resolve::get_default_version(
-                    &pkg,
-                    handle_for_version
-                )
+        let version =
+            crate::pkg::resolve::get_default_version(&pkg, handle_for_version)
                 .unwrap_or_else(|_| "N/A".to_string());
 
-                let version_display = if pkg.revision == "1" {
-                    version.clone()
-                } else {
-                    format!("{}-{}", version, pkg.revision)
-                };
+        let version_display = if pkg.revision == "1" {
+            version.clone()
+        } else {
+            format!("{}-{}", version, pkg.revision)
+        };
 
-                let repo_display = &pkg.repo;
+        let repo_display = &pkg.repo;
 
-                let tags_display = if pkg.tags.is_empty() {
-                    String::new()
-                } else {
-                    let mut tags = pkg.tags.clone();
-                    tags.sort();
-                    if tags.len() > 4 {
-                        let first_four: Vec<_> = tags
-                            .iter()
-                            .take(4)
-                            .map(std::string::String::as_str)
-                            .collect();
-                        format!("{}…", first_four.join(", "))
-                    } else {
-                        tags.join(", ")
-                    }
-                };
+        let tags_display = if pkg.tags.is_empty() {
+            String::new()
+        } else {
+            let mut tags = pkg.tags.clone();
+            tags.sort();
+            if tags.len() > 4 {
+                let first_four: Vec<_> = tags
+                    .iter()
+                    .take(4)
+                    .map(std::string::String::as_str)
+                    .collect();
+                format!("{}…", first_four.join(", "))
+            } else {
+                tags.join(", ")
+            }
+        };
 
-                table.add_row(vec![
-                    Cell::new(display_name(&pkg)).fg(comfy_table::Color::Cyan),
-                    Cell::new(version_display).fg(comfy_table::Color::Yellow),
-                    Cell::new(repo_display).fg(comfy_table::Color::Green),
-                    Cell::new(pkg.license),
-                    Cell::new(tags_display).fg(comfy_table::Color::DarkGrey),
-                    Cell::new(desc),
-                ]);
+        table.add_row(vec![
+            Cell::new(display_name(&pkg)).fg(comfy_table::Color::Cyan),
+            Cell::new(version_display).fg(comfy_table::Color::Yellow),
+            Cell::new(repo_display).fg(comfy_table::Color::Green),
+            Cell::new(pkg.license),
+            Cell::new(tags_display).fg(comfy_table::Color::DarkGrey),
+            Cell::new(desc),
+        ]);
+    }
+
+    println!("{table}");
+    Ok(())
+}
+
+/// The registry that versions of packages that do not name theirs are looked
+/// up in.
+fn version_handle<'a>(
+    config: &'a Config,
+    registry_filter: Option<&'a str>
+) -> Option<&'a str> {
+    registry_filter.or(config
+        .default_registry
+        .as_ref()
+        .map(|reg| reg.handle.as_str()))
+}
+
+/// Refuses a field that results cannot be sorted by.
+///
+/// # Errors
+///
+/// Returns an error if `sort_by` is none of [`SORT_FIELDS`].
+fn check_sort(sort_by: &str) -> Result<()> {
+    if SORT_FIELDS.contains(&sort_by) {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "Invalid sort field '{sort_by}'. Use one of: {}.",
+        SORT_FIELDS.join(", ")
+    ))
+}
+
+/// What `zoi search --json` prints for these filters and options (see
+/// [`run`]).
+///
+/// # Errors
+///
+/// Returns an error if a filter is not valid or the search fails.
+pub fn report(
+    search_term: &str,
+    registry_filter: Option<&str>,
+    repo: Option<&str>,
+    package_type: Option<&str>,
+    tags: Option<Vec<String>>,
+    sort_by: &str,
+    files: bool,
+    refresh: bool,
+    show_sub_packages: bool
+) -> Result<serde_json::Value> {
+    check_sort(sort_by)?;
+    let config = config::read_config()?;
+    let handle = version_handle(&config, registry_filter);
+    let shown = |pkg: &Package| {
+        let version =
+            crate::pkg::resolve::get_default_version(pkg, handle).ok();
+        package_json::available(pkg, version.as_deref(), None)
+    };
+    if files {
+        let found = matching_files(
+            &config,
+            search_term,
+            registry_filter,
+            repo,
+            package_type,
+            refresh
+        );
+        let files: Vec<_> = found
+            .results
+            .iter()
+            .map(|(pkg, path)| {
+                serde_json::json!({
+                    "path": crate::pkg::db::display_file_path(path),
+                    "package": shown(pkg),
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({
+            "schema": "zoi.search-files.v1",
+            "partial": found.partial,
+            "files": files,
+        }));
+    }
+    let matches = matching(
+        &config,
+        search_term,
+        registry_filter,
+        repo,
+        package_type,
+        tags,
+        sort_by,
+        show_sub_packages
+    )?;
+    let packages: Vec<_> = matches.iter().map(shown).collect();
+    Ok(package_json::document("search", &packages))
+}
+
+/// The packages that match `search_term` and the filters, sorted by
+/// `sort_by`.
+///
+/// # Errors
+///
+/// Returns an error if the packages cannot be read.
+fn matching(
+    config: &Config,
+    search_term: &str,
+    registry_filter: Option<&str>,
+    repo: Option<&str>,
+    package_type: Option<&str>,
+    tags: Option<Vec<String>>,
+    sort_by: &str,
+    show_sub_packages: bool
+) -> Result<Vec<Package>> {
+    let packages = find_packages(config, search_term, registry_filter, repo)?;
+    let all_packages = collapse_sub_packages(packages, show_sub_packages);
+    let handle_for_version = version_handle(config, registry_filter);
+    let search_term_lower = search_term.to_lowercase();
+
+    let type_filter =
+        package_type.and_then(|s| match s.to_lowercase().as_str() {
+            "package" => Some(PackageType::Package),
+            "collection" => Some(PackageType::Collection),
+            "app" => Some(PackageType::App),
+            "extension" => Some(PackageType::Extension),
+            _ => None
+        });
+
+    let wanted_tags: Vec<String> = tags
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.to_lowercase())
+        .collect();
+
+    let mut matches: Vec<_> = all_packages
+        .into_iter()
+        .filter(|pkg| {
+            if let Some(ptype) = type_filter
+                && pkg.package_type != ptype
+            {
+                return false;
+            }
+            if let Some(wanted) = repo
+                && !repo_matches(&pkg.repo, wanted)
+            {
+                return false;
             }
 
-            println!("{table}");
+            if !wanted_tags.is_empty() {
+                if pkg.tags.is_empty() {
+                    return false;
+                }
+                let pkg_tags_lower: Vec<String> =
+                    pkg.tags.iter().map(|t| t.to_lowercase()).collect();
+                let has_any = wanted_tags
+                    .iter()
+                    .any(|wanted| pkg_tags_lower.iter().any(|pt| pt == wanted));
+                if !has_any {
+                    return false;
+                }
+            }
+
+            let name_match =
+                pkg.name.to_lowercase().contains(&search_term_lower);
+            let description_match =
+                pkg.description.to_lowercase().contains(&search_term_lower);
+            let tags_match = if pkg.tags.is_empty() {
+                false
+            } else {
+                pkg.tags
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&search_term_lower))
+            };
+            name_match || description_match || tags_match
+        })
+        .collect();
+
+    match sort_by {
+        "repo" => matches.sort_by(|a, b| a.repo.cmp(&b.repo)),
+        "type" => matches.sort_by(|a, b| {
+            format!("{:?}", a.package_type)
+                .cmp(&format!("{:?}", b.package_type))
+        }),
+        // Newest first, compared as versions (`1.10` after `1.9`).
+        "version" => {
+            let version = |pkg: &Package| {
+                crate::pkg::resolve::get_default_version(
+                    pkg,
+                    handle_for_version
+                )
+                .unwrap_or_default()
+            };
+            let mut keyed: Vec<(String, Package)> = matches
+                .into_iter()
+                .map(|pkg| (version(&pkg), pkg))
+                .collect();
+            keyed.sort_by(|(va, a), (vb, b)| {
+                zoi_core::version::vercmp(vb, va)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            matches = keyed.into_iter().map(|(_, pkg)| pkg).collect();
         }
-        Err(e) => {
-            return Err(e);
-        }
+        _ => matches.sort_by(|a, b| a.name.cmp(&b.name))
     }
-    Ok(())
+    Ok(matches)
 }
 
 /// The packages that may match `term`, for the filters of [`run`]: what the
@@ -292,6 +391,7 @@ pub fn find_packages(
 ) -> Result<Vec<Package>> {
     if let Some(handle) = registry_filter {
         return crate::pkg::db::search_packages(handle, term)
+            .map(|pkgs| of_registry(pkgs, handle))
             .or_else(|_| packages_of_repos(handle, repo));
     }
 
@@ -320,7 +420,7 @@ pub fn find_packages(
         if repo.is_none() && is_default {
             pkgs.retain(|pkg| repo_is_active(&pkg.repo, &config.repos));
         }
-        found.extend(pkgs);
+        found.extend(of_registry(pkgs, handle));
     }
 
     let answered = !found.is_empty()
@@ -341,6 +441,16 @@ pub fn find_packages(
         local::get_all_available_packages()?
     });
     Ok(found)
+}
+
+/// `pkgs` as packages of the registry `handle`.
+pub(crate) fn of_registry(pkgs: Vec<Package>, handle: &str) -> Vec<Package> {
+    pkgs.into_iter()
+        .map(|pkg| Package {
+            registry_handle: Some(handle.to_string()),
+            ..pkg
+        })
+        .collect()
 }
 
 /// The packages of registry `handle`'s recipes, in the repositories `repo`
@@ -445,14 +555,14 @@ fn display_name(pkg: &Package) -> String {
 /// Searches for files matching the given term: in the file lists the
 /// registries' databases have, and only when they match nothing (or with
 /// `refresh`) in the full file lists the registries publish.
-fn run_file_search(
+fn matching_files(
+    config: &Config,
     term: &str,
     registry_filter: Option<&str>,
     repo: Option<&str>,
     package_type: Option<&str>,
     refresh: bool
-) -> Result<()> {
-    let config = config::read_config()?;
+) -> crate::pkg::sync::index::FileSearch<(Package, String)> {
     let mut registries = Vec::new();
     if let Some(reg) = registry_filter {
         registries.push(reg.to_string());
@@ -480,13 +590,30 @@ fn run_file_search(
 
     // Filtered per registry, so matches the filters drop do not count as
     // an answer and the published file lists are still searched.
-    let found =
-        crate::pkg::sync::index::search_file_lists(&registries, refresh, |h| {
-            let mut res =
-                crate::pkg::db::search_files(h, term).unwrap_or_default();
-            res.retain(|(pkg, _)| wanted(pkg));
-            res
-        });
+    crate::pkg::sync::index::search_file_lists(&registries, refresh, |h| {
+        let mut res = crate::pkg::db::search_files(h, term).unwrap_or_default();
+        res.retain(|(pkg, _)| wanted(pkg));
+        res
+    })
+}
+
+/// Prints the files that match (see [`matching_files`]).
+fn run_file_search(
+    term: &str,
+    registry_filter: Option<&str>,
+    repo: Option<&str>,
+    package_type: Option<&str>,
+    refresh: bool
+) -> Result<()> {
+    let config = config::read_config()?;
+    let found = matching_files(
+        &config,
+        term,
+        registry_filter,
+        repo,
+        package_type,
+        refresh
+    );
     let partial = found.partial;
     let results = found.results;
 

@@ -458,6 +458,7 @@ repository tier. *-t*, *--type*=_TYPE_:: Filter by package type.
 *-m*, *--foreign*:: Show packages not present in any registry.
 *-s*, *--sub-packages*:: With *--all*, list each sub-package of a split
 package (as `name:sub`) instead of one row per package.
+*--json*:: Print the packages as JSON (schema *zoi.list.v1*).
 
 *show* _PACKAGE_ [_OPTIONS_]::
   Show detailed information about a package. Dependencies are only
@@ -467,6 +468,7 @@ package (as `name:sub`) instead of one row per package.
 using the PURL specification. *--versions*:: List the versions its registry
 has: the newest and the older ones it still keeps, with their download sizes.
 *--scope*=_SCOPE_:: Show the status of the package installed in _SCOPE_.
+*--json*:: Print the details as JSON (schema *zoi.show.v1*).
 
 *search*, *s* _TERM_ [_OPTIONS_]::
   Search for packages by name or description.
@@ -482,6 +484,8 @@ the databases already match.
 *-i*, *--interactive*:: Interactive TUI picker.
 *-s*, *--sub-packages*:: List each sub-package of a split package (as
 `name:sub`) instead of one result per package.
+*--json*:: Print the results as JSON (schema *zoi.search.v1*, or
+*zoi.search-files.v1* with *--files*).
 
 *info*::
   Display detected operating system and architecture information, and the

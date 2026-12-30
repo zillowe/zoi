@@ -7,6 +7,7 @@ use std::fs;
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 
+use crate::cmd::package_json;
 use crate::pkg::{local, resolve, types};
 use crate::utils;
 
@@ -42,6 +43,162 @@ pub(crate) fn installed_definition(
     })
 }
 
+/// A package `zoi show` was asked about.
+struct Found {
+    /// What was asked for; the new ID of a package that was moved.
+    request: resolve::PackageRequest,
+    /// Its recipe.
+    path: std::path::PathBuf,
+    /// The version or channel asked for (`rust@nightly`), resolved.
+    version: Option<String>,
+    /// The repository it is in.
+    repo: Option<String>,
+    /// The handle of the registry it is from.
+    registry: Option<String>
+}
+
+/// Finds the package `source`: in a registry, or among the installed ones in
+/// the scope `only`. One installed from a local recipe or archive is in no
+/// registry; its definition is kept in the store. With `with_version`, the
+/// version it asks for is looked up.
+///
+/// # Errors
+///
+/// Returns an error if there is no such package.
+fn find(
+    source: &str,
+    only: Option<types::Scope>,
+    with_version: bool
+) -> Result<Found> {
+    let mut request = resolve::parse_source_string(source)?;
+    match resolve::resolve_source(source, None, false, false) {
+        Ok(resolved) => {
+            let version = if with_version {
+                resolve::resolve_requested_version_spec(
+                    source, None, true, false
+                )?
+            } else {
+                None
+            };
+            // A moved package is shown under its new ID.
+            if let Some(moved) = resolved.moved_source(&request) {
+                request = resolve::parse_source_string(&moved)?;
+            }
+            Ok(Found {
+                request,
+                path: resolved.path,
+                version,
+                repo: resolved.repo_name,
+                registry: resolved.registry_handle
+            })
+        }
+        Err(e) => match installed_definition(source, only) {
+            Some((manifest, path)) => Ok(Found {
+                request,
+                path,
+                version: None,
+                repo: Some(manifest.repo),
+                registry: Some(manifest.registry_handle)
+            }),
+            None => Err(e)
+        }
+    }
+}
+
+impl Found {
+    /// Reads its recipe. The version is `None` when it has no default one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the recipe cannot be read, or has no such
+    /// sub-package.
+    fn package(&self) -> Result<types::Package> {
+        let mut pkg = crate::pkg::lua::parser::parse_lua_package(
+            self.path.to_str().ok_or_else(|| {
+                anyhow!(
+                    "Path contains invalid UTF-8 characters: {}",
+                    self.path.display()
+                )
+            })?,
+            self.version.as_deref(),
+            None,
+            false
+        )?;
+        if let Some(sub) = self.request.sub_package.as_deref() {
+            zoi_install::resolver::check_sub_package(&pkg, sub)?;
+        }
+        if let Some(repo) = &self.repo {
+            pkg.repo.clone_from(repo);
+        }
+        pkg.version = self.version.clone().or_else(|| {
+            resolve::get_default_version(&pkg, self.registry.as_deref()).ok()
+        });
+        Ok(pkg)
+    }
+}
+
+/// What `zoi show --json` prints about the package `source`. `installed` has
+/// every copy of it, in the scope `only` or in any.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be found or read.
+pub fn report(
+    source: &str,
+    only: Option<types::Scope>
+) -> Result<serde_json::Value> {
+    let found = find(source.trim(), only, true)?;
+    let pkg = found.package()?;
+    let mut package = package_json::available(
+        &pkg,
+        pkg.version.as_deref(),
+        found.registry.as_deref()
+    );
+    let (runtime, build, test) = declared_dependencies(&pkg);
+    let subs: Vec<_> = sub_packages(&pkg)
+        .into_iter()
+        .map(|sub| {
+            serde_json::json!({
+                "name": sub.name,
+                "default": sub.default,
+                "bins": sub.bins,
+            })
+        })
+        .collect();
+    let more = serde_json::json!({
+        "sub_package": found.request.sub_package,
+        "website": pkg.website,
+        "git": Some(&pkg.git).filter(|url| !url.is_empty()),
+        "maintainer": pkg.maintainer,
+        "author": pkg.author,
+        "bins": pkg.bins.clone().unwrap_or_default(),
+        "sub_packages": subs,
+        "conflicts": pkg.conflicts.clone().unwrap_or_default(),
+        "provides": pkg.provides.clone().unwrap_or_default(),
+        "replaces": pkg.replaces.clone().unwrap_or_default(),
+        "dependencies": {
+            "runtime": runtime,
+            "build": build,
+            "test": test,
+        },
+    });
+    if let (Some(fields), serde_json::Value::Object(more)) =
+        (package.as_object_mut(), more)
+    {
+        fields.extend(more);
+    }
+    let installed: Vec<_> =
+        crate::cmd::installed_select::candidates(&found.request, only)?
+            .iter()
+            .map(package_json::installed)
+            .collect();
+    Ok(serde_json::json!({
+        "schema": "zoi.show.v1",
+        "package": package,
+        "installed": installed,
+    }))
+}
+
 /// Displays detailed information about a package.
 ///
 /// This command fetches and parses the package definition (possibly from a
@@ -74,59 +231,19 @@ pub fn run(
             crate::pkg::purl::fetch_and_store_purl_package(&source_str)?;
     }
     let source = source_str.as_str();
-    // A package installed from a local recipe or archive is in no registry;
-    // its definition is kept in the store.
-    let mut request = resolve::parse_source_string(source)?;
-    // The version or channel asked for (`rust@nightly`).
-    let mut version = None;
-    let (path, repo_name, registry_handle) =
-        match resolve::resolve_source(source, None, false, false) {
-            Ok(resolved) => {
-                if !raw {
-                    version = resolve::resolve_requested_version_spec(
-                        source, None, true, false
-                    )?;
-                }
-                // A moved package is shown under its new ID.
-                if let Some(moved) = resolved.moved_source(&request) {
-                    request = resolve::parse_source_string(&moved)?;
-                }
-                (resolved.path, resolved.repo_name, resolved.registry_handle)
-            }
-            Err(e) => match installed_definition(source, only) {
-                Some((manifest, path)) => {
-                    (path, Some(manifest.repo), Some(manifest.registry_handle))
-                }
-                None => return Err(e)
-            }
-        };
-
+    let found = find(source, only, !raw)?;
     if raw {
-        let content = fs::read_to_string(&path)?;
+        let content = fs::read_to_string(&found.path)?;
         println!("{content}");
         return Ok(());
     }
-    let mut pkg: types::Package = crate::pkg::lua::parser::parse_lua_package(
-        path.to_str().ok_or_else(|| {
-            anyhow!(
-                "Path contains invalid UTF-8 characters: {}",
-                path.display()
-            )
-        })?,
-        version.as_deref(),
-        None,
-        false
-    )?;
-    if let Some(sub) = request.sub_package.as_deref() {
-        zoi_install::resolver::check_sub_package(&pkg, sub)?;
-    }
-    if let Some(repo_name) = repo_name {
-        pkg.repo = repo_name;
-    }
-    pkg.version = Some(version.unwrap_or_else(|| {
-        resolve::get_default_version(&pkg, registry_handle.as_deref())
-            .unwrap_or_else(|_| "N/A".to_string())
-    }));
+    let mut pkg = found.package()?;
+    pkg.version.get_or_insert_with(|| "N/A".to_string());
+    let Found {
+        request,
+        registry: registry_handle,
+        ..
+    } = found;
 
     let installed_manifest = match find_installed_manifest(&request, only) {
         Ok(manifest) => manifest,
@@ -289,20 +406,20 @@ fn collect_group(group: &types::DependencyGroup, out: &mut BTreeSet<String>) {
     }
 }
 
-/// How many different packages `pkg` declares as runtime, build (any
-/// build type) and test dependencies.
-fn dependency_counts(pkg: &types::Package) -> (usize, usize, usize) {
-    let Some(deps) = &pkg.dependencies else {
-        return (0, 0, 0);
-    };
-    let count = |group: Option<&types::DependencyGroup>| {
-        let mut out = BTreeSet::new();
-        if let Some(group) = group {
-            collect_group(group, &mut out);
-        }
-        out.len()
-    };
+/// The different packages `pkg` declares as runtime, build (any build type)
+/// and test dependencies.
+fn declared_dependencies(
+    pkg: &types::Package
+) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
+    let mut runtime = BTreeSet::new();
     let mut build = BTreeSet::new();
+    let mut test = BTreeSet::new();
+    let Some(deps) = &pkg.dependencies else {
+        return (runtime, build, test);
+    };
+    if let Some(group) = &deps.runtime {
+        collect_group(group, &mut runtime);
+    }
     match &deps.build {
         Some(types::BuildDependencies::Group(group)) => {
             collect_group(group, &mut build);
@@ -319,11 +436,17 @@ fn dependency_counts(pkg: &types::Package) -> (usize, usize, usize) {
         }
         None => {}
     }
-    (
-        count(deps.runtime.as_ref()),
-        build.len(),
-        count(deps.test.as_ref())
-    )
+    if let Some(group) = &deps.test {
+        collect_group(group, &mut test);
+    }
+    (runtime, build, test)
+}
+
+/// How many different packages `pkg` declares (see
+/// [`declared_dependencies`]).
+fn dependency_counts(pkg: &types::Package) -> (usize, usize, usize) {
+    let (runtime, build, test) = declared_dependencies(pkg);
+    (runtime.len(), build.len(), test.len())
 }
 
 /// The `Dependencies:` line of `zoi show`: how many of each kind `pkg`

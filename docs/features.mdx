@@ -745,6 +745,35 @@ Lists installed or all available packages. The installed packages are read from 
 - `--registry <HANDLE>`: Filter by specific registry handle.
 - `--repo <REPO>`: Filter by repository.
 - `-t`, `--type <TYPE>`: Filter by package type (`package`, `app`, `collection`, `extension`).
+- `--json`: Print the packages as one JSON document (since Zoi 1.44.0), see [below](#packages-as-json).
+
+#### Packages as JSON
+
+`zoi list --json`, `zoi search --json` and `zoi show --json` print one JSON document to standard output and nothing else; warnings and errors go to standard error. `schema` names the format. Fields may be added to a format, but the ones listed here stay as they are. A field without a value is `null` or an empty list.
+
+`list` (`zoi.list.v1`) and `search` (`zoi.search.v1`) have a list of `packages`. Without a match it is empty, which is not an error.
+
+| Field               | Where             | What it is                                                                    |
+| ------------------- | ----------------- | ----------------------------------------------------------------------------- |
+| `name`              | all               | The package's name.                                                           |
+| `sub_package`       | all               | The sub-package.                                                              |
+| `version`           | all               | The full version, `[epoch_]version-revision`.                                 |
+| `registry`          | all               | The handle of its registry.                                                   |
+| `repo`              | all               | Its repository, such as `core`.                                               |
+| `type`              | all               | `package`, `app`, `collection` or `extension`.                                |
+| `description`       | all               | Its description.                                                              |
+| `scope`             | installed         | `user`, `system` or `project`.                                                |
+| `reason`            | installed         | `explicit` if you installed it, `dependency` if it came with another package. |
+| `installed_size`    | installed         | Its size in bytes, when it is known.                                          |
+| `available_version` | `list --outdated` | The full version it can be updated to.                                        |
+| `license`, `tags`   | from a registry   | Its license and its tags.                                                     |
+| `installed`         | `list --all`      | Whether it, or without `--sub-packages` any part of it, is installed.         |
+
+"Installed" are the packages of `zoi list` with and without `--outdated`, and the `installed` ones of `zoi show`; "from a registry" those of `zoi list --all`, `zoi search` and `zoi show`.
+
+`zoi search --files --json` is `zoi.search-files.v1`: `files`, each with its `path` and the `package` it is in, and `partial`, which is `true` when `--refresh` may find more.
+
+`zoi show --json` is `zoi.show.v1`: `package` is what the registry has and `installed` every installed copy of it, in all scopes (or the one of `--scope`), without asking. In addition to the fields above, `package` has `website`, `git`, `maintainer`, `author`, `bins`, `sub_packages` (each with `name`, whether it is a `default` one, and `bins`), `conflicts`, `provides`, `replaces` and `dependencies` (`runtime`, `build` and `test`, as the recipe writes them).
 
 ---
 
@@ -1075,6 +1104,7 @@ Searches for packages by name or description. Without `--repo`, the default regi
 - `--refresh`: With `--files`, also search the registries' published file lists when the local databases already match.
 - `-i`, `--interactive`: Open results in an interactive TUI.
 - `-s`, `--sub-packages`: List each sub-package of a split package as its own result (`systemd:libs`). By default a split package is one result.
+- `--json`: Print the results as one [JSON document](#packages-as-json) (since Zoi 1.44.0).
 
 ---
 
@@ -1187,6 +1217,7 @@ Shows detailed information about a package. Its dependencies are only counted (`
 - `--purl`: Treat `<package_name>` as a Package URL (PURL) spec and resolve the package from it, e.g. `zoi show --purl pkg:zoi/zoidberg/core/curl`.
 - `--versions`: List the versions its registry has instead: the newest and the [older ones](#older-versions) it still keeps, with their download sizes (since Zoi 1.44.0).
 - `--scope <user|system|project>`: Show the status of the package installed in this scope (since Zoi 1.40.0).
+- `--json`: Print the details as one [JSON document](#packages-as-json) (since Zoi 1.44.0). Not with `--raw`, `--purl` or `--versions`.
 
 If the package is installed more than once across scopes or registries, Zoi will prompt you to choose which installed package status to display.
 
