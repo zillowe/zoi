@@ -422,6 +422,7 @@ fn run_upgrade_hooks(
 
 /// An installed package that is updated before an install, because of what
 /// is installed.
+#[derive(Clone)]
 struct FirstUpdate {
     /// The build that is installed now.
     installed: types::InstallManifest,
@@ -632,6 +633,151 @@ fn resolve_first_updates(
         updates.push(waiting.remove(next).0);
     }
     Ok(all)
+}
+
+/// What `graph` installs and the `updates` made before it, to look at. `None`
+/// when there are no updates.
+fn with_updates(
+    graph: &resolver::DependencyGraph,
+    updates: &resolver::DependencyGraph
+) -> Option<resolver::DependencyGraph> {
+    if updates.nodes.is_empty() {
+        return None;
+    }
+    let mut all = resolver::DependencyGraph::new();
+    for (id, node) in graph.nodes.iter().chain(&updates.nodes) {
+        all.nodes.insert(id.clone(), node.clone());
+    }
+    Some(all)
+}
+
+/// What an install breaks of what is installed.
+struct Broken {
+    /// The libraries installed packages were linked against that are gone.
+    libraries: Vec<zoi_install::abi_check::PlannedBreak>,
+    /// The builds that a package does not accept.
+    requirements: Vec<zoi_install::requirements::BrokenRequirement>
+}
+
+impl Broken {
+    /// What installing `graph` after `updates` breaks of `installed`.
+    fn by(
+        graph: &resolver::DependencyGraph,
+        updates: &resolver::DependencyGraph,
+        installed: &[types::InstallManifest]
+    ) -> Self {
+        let all = with_updates(graph, updates);
+        let checked = all.as_ref().unwrap_or(graph);
+        let mut requirements = zoi_install::requirements::broken_requirements(
+            &checked.nodes,
+            installed
+        );
+        // The updates and the install were resolved apart from each other.
+        if all.is_some() {
+            requirements.extend(zoi_install::requirements::unmet_together(
+                &checked.nodes,
+                installed
+            ));
+        }
+        Self {
+            libraries: zoi_install::abi_check::planned_breaks(
+                checked, installed
+            ),
+            requirements
+        }
+    }
+
+    /// The packages of `installed` that stop working.
+    fn packages<'a>(
+        &self,
+        installed: &'a [types::InstallManifest]
+    ) -> Vec<(&'a types::InstallManifest, String)> {
+        zoi_install::requirements::in_the_way(
+            &self.requirements,
+            &self.libraries,
+            installed
+        )
+    }
+}
+
+/// Adds to `first` the updates of the installed packages that would not work
+/// with what is installed or updated, but whose newest builds do, and theirs.
+/// Lists them. Returns what is updated with them, or `None`, with nothing
+/// added, when that does not help: what is broken is reported as it is.
+///
+/// Nothing is ever downgraded or removed for it, and a package that is locked
+/// (`zoi pin`) or in no registry stays.
+fn update_what_is_in_the_way(
+    first: &mut Vec<FirstUpdate>,
+    graph: &resolver::DependencyGraph,
+    updates: &resolver::DependencyGraph,
+    installed: &[types::InstallManifest],
+    yes: bool
+) -> Option<resolver::DependencyGraph> {
+    let mut broken = Broken::by(graph, updates, installed);
+    let before = broken.packages(installed).len();
+    if before == 0 {
+        return None;
+    }
+    let mut trial = first.clone();
+    let mut lines = Vec::new();
+    let mut result = None;
+    loop {
+        let mut is_changed = false;
+        for (manifest, needs) in broken.packages(installed) {
+            if manifest.registry_handle == "local"
+                || trial.iter().any(|update| update.is_of(manifest))
+            {
+                continue;
+            }
+            let Ok(Some(upgrade)) =
+                crate::cmd::update::upgrade_of(manifest, yes)
+            else {
+                continue;
+            };
+            let Some(build) =
+                crate::cmd::update::new_build(&upgrade.graph, manifest)
+            else {
+                continue;
+            };
+            let reason = format!(
+                "'{}' {} needs {needs}",
+                installed_label(manifest),
+                manifest.store_version()
+            );
+            lines.push(format!(
+                "{} {} -> {} (now needs {needs})",
+                zoi_install::compat::display_name(build),
+                manifest.store_version(),
+                build.store_version()
+            ));
+            trial.push(FirstUpdate {
+                installed: manifest.clone(),
+                scope: manifest.scope,
+                needed: Some((reason, build.version.clone()))
+            });
+            is_changed = true;
+        }
+        if !is_changed {
+            break;
+        }
+        let all = resolve_first_updates(&mut trial, graph, yes).ok()?;
+        broken = Broken::by(graph, &all, installed);
+        result = Some(all);
+    }
+    let helps = broken.requirements.is_empty()
+        && broken.packages(installed).len() < before;
+    let result = result.filter(|_| helps)?;
+    println!(
+        "{} These installed packages do not work with the new versions and \
+         are updated too:",
+        "::".bold().blue()
+    );
+    for line in lines {
+        println!("  {line}");
+    }
+    *first = trial;
+    Some(result)
 }
 
 /// Downloads and verifies the archives of an install and of the updates made
@@ -2375,10 +2521,30 @@ impl<'a> Orchestrator<'a> {
             }
         }
         // The checks below are about what will be there after them.
-        let updates = resolve_first_updates(&mut first, &graph, options.yes)?;
+        let mut updates =
+            resolve_first_updates(&mut first, &graph, options.yes)?;
+        // `--force`, a lockfile and a plan are about exactly these builds.
+        let mut is_joined = false;
+        if !options.force && !options.frozen && !options.plan_json {
+            let _kept_manifests = local::keep_manifests();
+            let joined = update_what_is_in_the_way(
+                &mut first,
+                &graph,
+                &updates,
+                &local::get_installed_packages()?,
+                options.yes
+            );
+            if let Some(joined) = joined {
+                updates = joined;
+                is_joined = true;
+            }
+        }
         // They change the system, so they wait for the checks and the
-        // question below. A dry run only shows them.
-        if options.dry_run {
+        // question below. A dry run only shows them; those that only work
+        // together are listed above.
+        if options.dry_run && is_joined {
+            first.clear();
+        } else if options.dry_run {
             for update in first.drain(..) {
                 update.run(options)?;
             }
@@ -2403,21 +2569,17 @@ impl<'a> Orchestrator<'a> {
             }
         }
         // Everything that is installed or updated.
-        let with_updates = (!updates.nodes.is_empty()).then(|| {
-            let mut all = resolver::DependencyGraph::new();
-            for (id, node) in graph.nodes.iter().chain(&updates.nodes) {
-                all.nodes.insert(id.clone(), node.clone());
-            }
-            all
-        });
+        let with_updates = with_updates(&graph, &updates);
         let checked = with_updates.as_ref().unwrap_or(&graph);
         // The checks from here to the download each list what is installed.
         let kept_manifests = local::keep_manifests();
         // New builds that drop a library installed packages were linked
         // against would leave those unable to start: say so now.
         let installed = local::get_installed_packages()?;
-        let breaks =
-            zoi_install::abi_check::planned_breaks(checked, &installed);
+        let Broken {
+            libraries: breaks,
+            requirements: broken
+        } = Broken::by(&graph, &updates, &installed);
         if !breaks.is_empty() {
             eprintln!(
                 "{} These changes break installed packages:\n{}",
@@ -2427,24 +2589,13 @@ impl<'a> Orchestrator<'a> {
         }
         // Neither may a new build be one that an installed package does not
         // accept. `--force` and a lockfile ask for exactly these builds.
-        let mut broken = zoi_install::requirements::broken_requirements(
-            &checked.nodes,
-            &installed
-        );
-        // The updates and the install were resolved apart from each other.
-        if with_updates.is_some() {
-            broken.extend(zoi_install::requirements::unmet_together(
-                &checked.nodes,
-                &installed
-            ));
-        }
         if !broken.is_empty() {
             let reasons = zoi_install::requirements::describe(&broken);
             if !options.force && !options.frozen {
                 return Err(Code::Dependencies.mark(anyhow!(
-                    "{reasons}.\nUpdate or remove the packages that need \
-                     something else first, or use --force to install this \
-                     anyway."
+                    "{reasons}.\nNo update of these packages alone helps. Try \
+                     'zoi update --all' first, remove the ones that need \
+                     something else, or use --force to install this anyway."
                 )));
             }
             eprintln!(

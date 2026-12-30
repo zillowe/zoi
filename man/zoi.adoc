@@ -155,8 +155,9 @@ Running hooks are not ended by either, nor by closing the terminal. As root,
 a shutdown or suspend is held off meanwhile (*systemd-inhibit*(1)).
 +
 An installed dependency that is too old for a new package, by its version or
-by the libraries it has, is updated first. A build that an installed package
-does not accept is refused; *--force* and *--frozen* install it with a
+by the libraries it has, is updated first, and so are installed packages that
+only work with its old build. A build that an installed package still does not
+accept is refused; *--force* and *--frozen* install it with a
 warning. Packages that need each other are installed together.
 +
 With no sources, an installed package is not replaced: when its version is not

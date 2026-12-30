@@ -12,6 +12,7 @@ use zoi_core::types::{InstallManifest, Scope};
 use zoi_deps::DepExpr;
 use zoi_resolver::resolve::{self, PackageRequest};
 
+use crate::abi_check::PlannedBreak;
 use crate::pubgrub::{build_in_range, condition_holds, entry_expr};
 use crate::resolver::InstallNode;
 
@@ -45,6 +46,39 @@ impl fmt::Display for BrokenRequirement {
 pub fn describe(broken: &[BrokenRequirement]) -> String {
     let lines: Vec<String> = broken.iter().map(ToString::to_string).collect();
     lines.join(";\n")
+}
+
+/// The packages of `installed` that `broken` and `breaks` are about, each with
+/// the first thing it needs that would be gone, in the order of their names.
+#[must_use]
+pub fn in_the_way<'a>(
+    broken: &[BrokenRequirement],
+    breaks: &[PlannedBreak],
+    installed: &'a [InstallManifest]
+) -> Vec<(&'a InstallManifest, String)> {
+    let mut found: Vec<(&InstallManifest, String)> = installed
+        .iter()
+        .filter_map(|manifest| {
+            let name = crate::abi_check::manifest_name(manifest);
+            if let Some(broken) = broken.iter().find(|b| b.needed_by == name) {
+                return Some((manifest, broken.needs.clone()));
+            }
+            let build = format!("{name} {}", manifest.store_version());
+            breaks
+                .iter()
+                .flat_map(|planned| &planned.dependents)
+                .find(|(dependent, _)| *dependent == build)
+                .map(|(_, capability)| (manifest, capability.clone()))
+        })
+        .collect();
+    found.sort_by(|(a, _), (b, _)| {
+        (&a.repo, &a.name, &a.sub_package).cmp(&(
+            &b.repo,
+            &b.name,
+            &b.sub_package
+        ))
+    });
+    found
 }
 
 /// A package on the system, before or after the transaction.

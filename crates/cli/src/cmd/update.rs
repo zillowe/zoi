@@ -2232,7 +2232,7 @@ fn resolve_upgrade(
 
 /// The build of `graph` that `old` is updated to, if there is a newer one in
 /// it.
-fn new_build<'a>(
+pub(crate) fn new_build<'a>(
     graph: &'a install::resolver::DependencyGraph,
     old: &types::InstallManifest
 ) -> Option<&'a install::resolver::InstallNode> {
