@@ -13,7 +13,6 @@ use zoi_core::types::{self, InstallReason, Scope, ScopeMapping};
 use zoi_core::types::{
     MappedDir, MappedFile, PoolFileEntry, PooledZpaManifest, SubPackageMapping
 };
-#[cfg(unix)]
 use zoi_resolver::local;
 
 mod common;
