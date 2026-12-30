@@ -156,6 +156,8 @@ pub enum Code {
     Busy,
     /// Packages have known security problems nobody accepted.
     Vulnerable,
+    /// The system cannot do without the package.
+    Protected,
     /// Anything else.
     #[serde(other)]
     Failed

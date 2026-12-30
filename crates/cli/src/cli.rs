@@ -1546,7 +1546,11 @@ pub enum TransactionCommands {
         id: Option<String>,
         /// Do not actually undo it, just show what would be done
         #[arg(long)]
-        dry_run: bool
+        dry_run: bool,
+        /// Also remove packages the system may not work without, if the
+        /// transaction installed them
+        #[arg(long)]
+        remove_protected: bool
     }
 }
 
@@ -2501,7 +2505,14 @@ fn run_command_line() -> anyhow::Result<()> {
                 TransactionCommands::Commit { id } => {
                     cmd::transaction::commit(&id)
                 }
-                TransactionCommands::Undo { id, dry_run } => {
+                TransactionCommands::Undo {
+                    id,
+                    dry_run,
+                    remove_protected
+                } => {
+                    crate::pkg::uninstall::protected::set_allowed(
+                        remove_protected
+                    );
                     cmd::transaction::undo(id.as_deref(), dry_run, cli.yes)
                 }
             },

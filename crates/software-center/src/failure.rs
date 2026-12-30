@@ -313,6 +313,7 @@ impl Failure {
                 "This has known security problems, and the rules of this \
                  computer do not allow that."
             }
+            Code::Protected => "This computer may not start without it.",
             Code::Cancelled | Code::Failed => return None
         })
     }
@@ -470,6 +471,8 @@ impl Failure {
             }
             Some(Code::NoSpace) => vec![Step::Space, Step::Again],
             Some(Code::NotInstalled) => vec![Step::Installed],
+            // Trying again changes nothing.
+            Some(Code::Protected) => Vec::new(),
             None | Some(Code::Cancelled | Code::Failed) => {
                 if tried.is_the_check() {
                     vec![Step::Again]

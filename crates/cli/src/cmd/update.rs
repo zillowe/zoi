@@ -256,13 +256,16 @@ fn apply_moves_and_obsoletes(
                     .unwrap_or_default(),
                 obsolete.reason
             );
-            let dependents: Vec<String> =
-                Installed::new(local::get_installed_packages()?)?
-                    .needed_by(&m, &[])
-                    .iter()
-                    .map(local::installed_manifest_source)
-                    .collect();
-            if !dependents.is_empty() {
+            let installed = Installed::new(local::get_installed_packages()?)?;
+            let dependents: Vec<String> = installed
+                .needed_by(&m, &[])
+                .iter()
+                .map(local::installed_manifest_source)
+                .collect();
+            if let Some(why) = installed.protection().why(&m) {
+                println!("   Kept: {why}.");
+                done.kept.push(m);
+            } else if !dependents.is_empty() {
                 println!(
                     "   Kept, as other packages depend on it: {}",
                     dependents.join(", ")

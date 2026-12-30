@@ -217,6 +217,8 @@ pub const SETTINGS: &[Setting] = &[
 
     setting(Group::Packages, "clean_requirements_on_remove", "Remove what is no longer needed", Kind::Switch, None,
         "Removing or updating a package also removes what was only installed for it and nothing needs any more."),
+    setting(Group::Packages, "protected_packages", "Protected packages", Kind::List, None,
+        "Packages of the system that are only removed when you insist, besides the base system, Zoi and the running kernel."),
     setting(Group::Packages, "rollback_enabled", "Keep the previous version", Kind::Switch, Some("rollback_enabled_unoverridable"),
         "An updated package can be taken back to the version before."),
     setting(Group::Packages, "jobs", "Work done at once", Kind::Number(1024), Some("jobs_unoverridable"),

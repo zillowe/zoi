@@ -42,6 +42,11 @@ pub struct UninstallArgs {
     #[arg(long, alias = "noautoremove", conflicts_with = "recursive")]
     pub keep_deps: bool,
 
+    /// Also remove packages the system may not work without (the base system,
+    /// Zoi itself, the running kernel, `protected_packages`)
+    #[arg(long)]
+    pub remove_protected: bool,
+
     /// Do not actually uninstall, just show what would be done
     #[arg(long)]
     pub dry_run: bool,
@@ -103,6 +108,7 @@ impl UninstallArgs {
         if self.verbose {
             zoi_core::screen::show_details();
         }
+        crate::pkg::uninstall::protected::set_allowed(self.remove_protected);
         super::run(
             &self.packages,
             self.scope,

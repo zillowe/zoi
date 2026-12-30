@@ -286,7 +286,9 @@ pub fn undo(id: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
     }
 
     let transaction_id = id.map_or_else(last, |id| Ok(id.to_string()))?;
-    refuse_in_snapshot(&transaction::read_transaction(&transaction_id)?)?;
+    let tx = transaction::read_transaction(&transaction_id)?;
+    refuse_in_snapshot(&tx)?;
+    refuse_protected(&tx)?;
     warn_of_problems(&transaction_id);
 
     if !utils::confirm_command(
@@ -320,6 +322,25 @@ fn refuse_in_snapshot(tx: &types::Transaction) -> Result<()> {
         zoi_system::snapshot::refuse_in_snapshot()?;
     }
     Ok(())
+}
+
+/// Fails if undoing `tx` removes a package it installed that the system
+/// cannot do without.
+///
+/// # Errors
+///
+/// Returns an error that names it, or if the installed packages cannot be
+/// read.
+pub fn refuse_protected(tx: &types::Transaction) -> Result<()> {
+    let new = zoi_core::transaction_log::new_packages(tx);
+    let installed = local::get_installed_packages()?;
+    crate::pkg::uninstall::protected::Protection::load().check(
+        installed.iter().filter(|manifest| {
+            new.iter().any(|new| {
+                crate::pkg::uninstall::plan::same_package(new, manifest)
+            })
+        })
+    )
 }
 
 /// The known security problems that undoing `tx` brings back: those of the

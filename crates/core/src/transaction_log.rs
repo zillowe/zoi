@@ -211,10 +211,9 @@ fn parse(content: &[u8]) -> Result<Transaction> {
     Ok(transaction)
 }
 
-/// The builds that undoing `transaction` brings back: those it replaced or
-/// removed first of each package.
-#[must_use]
-pub fn brought_back(transaction: &Transaction) -> Vec<&InstallManifest> {
+/// The first change of each package in `transaction`, which tells what was
+/// there before, and whether something was.
+fn first_changes(transaction: &Transaction) -> Vec<(&InstallManifest, bool)> {
     let is_same = |a: &InstallManifest, b: &InstallManifest| {
         a.scope == b.scope
             && a.registry_handle == b.registry_handle
@@ -222,11 +221,9 @@ pub fn brought_back(transaction: &Transaction) -> Vec<&InstallManifest> {
             && a.name == b.name
             && a.sub_package == b.sub_package
     };
-    // The first change of a package tells what was there before.
-    let mut changed: Vec<&InstallManifest> = Vec::new();
-    let mut back = Vec::new();
+    let mut changed: Vec<(&InstallManifest, bool)> = Vec::new();
     for operation in &transaction.operations {
-        let (manifest, returns) = match operation {
+        let (manifest, was_there) = match operation {
             TransactionOperation::Install { manifest } => (manifest, false),
             TransactionOperation::Uninstall { manifest }
             | TransactionOperation::Upgrade {
@@ -234,15 +231,31 @@ pub fn brought_back(transaction: &Transaction) -> Vec<&InstallManifest> {
                 ..
             } => (manifest, true)
         };
-        if changed.iter().any(|known| is_same(known, manifest)) {
-            continue;
-        }
-        changed.push(manifest);
-        if returns {
-            back.push(&**manifest);
+        if !changed.iter().any(|(known, _)| is_same(known, manifest)) {
+            changed.push((manifest, was_there));
         }
     }
-    back
+    changed
+}
+
+/// The builds that undoing `transaction` brings back: those it replaced or
+/// removed first of each package.
+#[must_use]
+pub fn brought_back(transaction: &Transaction) -> Vec<&InstallManifest> {
+    first_changes(transaction)
+        .into_iter()
+        .filter_map(|(manifest, was_there)| was_there.then_some(manifest))
+        .collect()
+}
+
+/// The packages that were not there before `transaction`: undoing it removes
+/// them.
+#[must_use]
+pub fn new_packages(transaction: &Transaction) -> Vec<&InstallManifest> {
+    first_changes(transaction)
+        .into_iter()
+        .filter_map(|(manifest, was_there)| (!was_there).then_some(manifest))
+        .collect()
 }
 
 /// Writing, reading and repairing a log.
@@ -396,5 +409,10 @@ mod tests {
             .map(|m| (m.name.as_str(), m.version.as_str()))
             .collect();
         assert_eq!(back, [("a", "1"), ("c", "1")]);
+        let new: Vec<_> = new_packages(&transaction)
+            .into_iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(new, ["b"]);
     }
 }

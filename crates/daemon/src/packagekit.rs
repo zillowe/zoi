@@ -347,6 +347,8 @@ mod error_code {
     pub(super) const TRANSACTION_ERROR: u32 = 16;
     /// The transaction was cancelled before it changed anything.
     pub(super) const TRANSACTION_CANCELLED: u32 = 17;
+    /// The package is part of the system, which needs it.
+    pub(super) const CANNOT_REMOVE_SYSTEM_PACKAGE: u32 = 20;
     /// The transaction is past the point where it can be cancelled.
     pub(super) const CANNOT_CANCEL: u32 = 25;
     /// Another program holds the lock.
@@ -2020,6 +2022,7 @@ fn failure_code(code: Code) -> Option<u32> {
         Code::Permission => error_code::NOT_AUTHORIZED,
         Code::Busy => error_code::CANNOT_GET_LOCK,
         Code::Vulnerable => error_code::PACKAGE_INSTALL_BLOCKED,
+        Code::Protected => error_code::CANNOT_REMOVE_SYSTEM_PACKAGE,
         Code::Failed => return None
     })
 }
@@ -2503,6 +2506,13 @@ fn removal_plan(
         }
         targets.extend(dependents);
     }
+    installed
+        .protection()
+        .check(&targets)
+        .map_err(|e| PkError {
+            code: error_code::CANNOT_REMOVE_SYSTEM_PACKAGE,
+            message: format!("{e:#}")
+        })?;
     Ok(targets)
 }
 

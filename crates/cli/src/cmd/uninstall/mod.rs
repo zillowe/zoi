@@ -263,6 +263,8 @@ pub fn run(
         return Ok(());
     }
 
+    installed.protection().check(&removing)?;
+
     // Refused before anything changes: removing them would leave the
     // packages that need them broken.
     if !dangerous.is_empty() {

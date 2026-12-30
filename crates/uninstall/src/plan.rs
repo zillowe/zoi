@@ -13,6 +13,8 @@ use std::collections::{BTreeSet, HashMap};
 use zoi_core::types::{InstallManifest, InstallReason};
 use zoi_resolver::{local, moved, resolve};
 
+use crate::protected::Protection;
+
 /// Whether `a` and `b` are the same installed (sub-)package, whatever their
 /// versions.
 #[must_use]
@@ -107,7 +109,9 @@ pub struct Installed {
     /// Every installed package.
     manifests: Vec<InstallManifest>,
     /// For each package, the packages that need it.
-    dependents: Vec<BTreeSet<usize>>
+    dependents: Vec<BTreeSet<usize>>,
+    /// Which packages the system cannot do without.
+    protection: Protection
 }
 
 impl Installed {
@@ -236,8 +240,15 @@ impl Installed {
         }
         Ok(Self {
             manifests,
-            dependents
+            dependents,
+            protection: Protection::load()
         })
+    }
+
+    /// Which packages the system cannot do without.
+    #[must_use]
+    pub fn protection(&self) -> &Protection {
+        &self.protection
     }
 
     /// The position of the installed (sub-)package `manifest` is.
@@ -307,10 +318,12 @@ impl Installed {
         }
     }
 
-    /// Whether the package at `index` was installed as a dependency.
+    /// Whether the package at `index` was installed as a dependency and may
+    /// go once nothing needs it. A protected one stays, and what it needs.
     fn is_dependency(&self, index: usize) -> bool {
         self.manifests.get(index).is_some_and(|m| {
             matches!(m.reason, InstallReason::Dependency { .. })
+                && self.protection.why(m).is_none()
         })
     }
 

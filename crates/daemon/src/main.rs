@@ -726,6 +726,20 @@ fn rollback_generation(
             }
         };
 
+    for tid in gens_to_rollback
+        .iter()
+        .flat_map(zoi_system::generation::Generation::transactions)
+    {
+        // One that cannot be read is told of when it is its turn.
+        if let Ok(tx) = zoi_transaction::read_transaction(&tid)
+            && let Err(e) = zoi::cmd::transaction::refuse_protected(&tx)
+        {
+            return Ok(Response::Error(format!(
+                "Transaction {tid} cannot be undone. {e:#}"
+            )));
+        }
+    }
+
     // A snapshot of `/` before the transactions are undone (on btrfs, as
     // the `snapshots` setting asks), held until the rollback ends.
     let _snapshot = zoi::cmd::snapshot::PreSnapshot::take(

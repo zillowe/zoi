@@ -19,7 +19,7 @@ use zoi_uninstall::plan::Installed;
 use zoi_uninstall::unversioned_manifest_source;
 
 use crate::cmd::system::{
-    compare_build, installed_for, keep_needed, system_project,
+    compare_build, installed_for, keep_needed, keep_protected, system_project,
     undeclared_system_packages
 };
 
@@ -352,6 +352,7 @@ fn removed(
     };
     let (needed, mut going): (Vec<_>, Vec<_>) =
         gone.into_iter().partition(needed_anew);
+    let protected = keep_protected(installed, &mut going);
     let kept = keep_needed(installed, &mut going);
 
     let mut changes: Vec<Change> = going
@@ -382,6 +383,12 @@ fn removed(
     changes.extend(needed.iter().map(|manifest| {
         Change::update(&format!(
             "{} stays as a dependency of a new package",
+            unversioned_manifest_source(manifest)
+        ))
+    }));
+    changes.extend(protected.iter().map(|(manifest, why)| {
+        Change::update(&format!(
+            "{} stays: {why}",
             unversioned_manifest_source(manifest)
         ))
     }));

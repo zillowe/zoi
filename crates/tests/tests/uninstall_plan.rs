@@ -151,11 +151,36 @@ fn uninstall(packages: &[&str], keep_deps: bool) -> anyhow::Result<()> {
         save: false,
         recursive: false,
         keep_deps,
+        remove_protected: false,
         dry_run: false,
         explain: false,
         plan_json: false
     }
     .run_with_plugins(true, None)
+}
+
+/// Runs `zoi uninstall --yes --scope system <package>`.
+fn uninstall_from_system(
+    package: &str,
+    remove_protected: bool
+) -> anyhow::Result<()> {
+    let result = cmd::uninstall::args::UninstallArgs {
+        packages: vec![package.to_string()],
+        scope: Some(InstallScope::System),
+        local: false,
+        global: false,
+        verbose: false,
+        save: false,
+        recursive: true,
+        keep_deps: false,
+        remove_protected,
+        dry_run: false,
+        explain: false,
+        plan_json: false
+    }
+    .run_with_plugins(true, None);
+    zoi_uninstall::protected::set_allowed(false);
+    result
 }
 
 /// Runs `test` in an empty root of its own.
@@ -399,5 +424,58 @@ fn directories_left_empty_go_with_the_files() {
         assert!(root.join("usr/share/shared/other").exists());
         // An empty directory in /etc may be there on purpose.
         assert!(root.join("etc/app.d").is_dir());
+    });
+}
+
+/// The base system and what the configuration names is not removed by `-y`,
+/// not on the side either, and what it needs stays with it.
+#[test]
+fn a_protected_package_only_goes_when_someone_insists() {
+    use zoi_core::progress::Code;
+
+    in_root(|root| {
+        let write = |file: &str, content: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().expect("a directory"))
+                .expect("mkdir");
+            fs::write(path, content).expect("write");
+        };
+        write("etc/os-release", "ID=zoios\n");
+        let system = |id: &str, explicit: bool, deps: &[&str]| {
+            stage(&manifest(id, Scope::System, explicit, deps), root);
+        };
+        system("shell", false, &[]);
+        system("base:main", false, &["shell"]);
+        system("tool", false, &[]);
+        system("app", true, &["base:main", "tool"]);
+        system("mine", true, &[]);
+
+        uninstall_from_system("app", false).expect("nothing protects it");
+        assert_eq!(installed(Scope::System), ["base:main", "mine", "shell"]);
+        cmd::autoremove::run(true, false).expect("autoremove");
+        assert_eq!(installed(Scope::System), ["base:main", "mine", "shell"]);
+
+        let error = uninstall_from_system("base", false).expect_err("no");
+        assert_eq!(Code::of(&error), Some(Code::Protected));
+        let error = format!("{error:#}");
+        assert!(error.contains("#local@core/base:main"), "{error}");
+        assert!(error.contains("--remove-protected"), "{error}");
+
+        write(
+            "etc/zoi/config.yaml",
+            "protected_packages: ['@core/mine']\n"
+        );
+        uninstall_from_system("mine", false).expect_err("it is named");
+        write(
+            "etc/zoi/config.yaml",
+            "protected_packages: ['@core/mine']\npolicy: \
+             {protected_packages_unoverridable: true}\n"
+        );
+        uninstall_from_system("mine", true).expect_err("the policy says no");
+        assert_eq!(installed(Scope::System), ["base:main", "mine", "shell"]);
+
+        write("etc/zoi/config.yaml", "{}\n");
+        uninstall_from_system("base", true).expect("someone insists");
+        assert_eq!(installed(Scope::System), ["mine"]);
     });
 }

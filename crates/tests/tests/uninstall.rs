@@ -573,6 +573,7 @@ fn uninstall_pkg2_beside_pkg1(keep_deps: bool) {
         save: false,
         recursive: false,
         keep_deps,
+        remove_protected: false,
         dry_run: false,
         explain: false,
         plan_json: false

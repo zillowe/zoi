@@ -845,6 +845,15 @@ fn read_config_uncached() -> Result<Config> {
     merged_cfg.versions.extend(user_cfg.versions);
     merged_cfg.versions.extend(project_cfg.versions);
 
+    // A user can only protect more. A checkout has no say in what stays on
+    // the system.
+    merged_cfg.protected_packages = system_cfg.protected_packages;
+    merged_cfg
+        .protected_packages
+        .extend(user_cfg.protected_packages);
+    merged_cfg.protected_packages.sort();
+    merged_cfg.protected_packages.dedup();
+
     merged_cfg.pkg_dirs = system_cfg.pkg_dirs;
     if !system_policy.pkg_dirs_unoverridable {
         merged_cfg.pkg_dirs.extend(user_cfg.pkg_dirs);
@@ -2004,6 +2013,9 @@ fn merge_policies(
     }
     if remote.signature_enforcement_unoverridable {
         base.signature_enforcement_unoverridable = true;
+    }
+    if remote.protected_packages_unoverridable {
+        base.protected_packages_unoverridable = true;
     }
     if remote.protect_db_unoverridable {
         base.protect_db_unoverridable = true;

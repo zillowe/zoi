@@ -238,6 +238,9 @@ removed unless that one is named too.
   _clean_requirements_on_remove_ is off in the configuration.
 *--keep-deps*, *--noautoremove*:: Keep them; *autoremove* removes them
   later.
+*--remove-protected*:: Also remove protected packages: the base system, Zoi
+  itself, the running kernel and those in *protected_packages*. Without it
+  they are refused, also with *-y*. The system may not start without them.
 *--dry-run*:: Show what would be done. *--explain*:: Explain dependency
 impact and safety blocks. *--plan-json*:: Machine-readable plan (requires
 *--dry-run*). *--verbose*:: Print what is done to each package, also on a

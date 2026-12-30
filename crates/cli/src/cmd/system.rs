@@ -1420,6 +1420,24 @@ pub(crate) fn keep_needed(
     kept
 }
 
+/// Takes the packages out of `going` that the system cannot do without.
+/// Returns each with the reason.
+pub(crate) fn keep_protected(
+    installed: &Installed,
+    going: &mut Vec<zoi_core::types::InstallManifest>
+) -> Vec<(
+    zoi_core::types::InstallManifest,
+    zoi_uninstall::protected::Why
+)> {
+    let mut kept = Vec::new();
+    going.retain(|manifest| {
+        let why = installed.protection().why(manifest);
+        kept.extend(why.map(|why| (manifest.clone(), why)));
+        why.is_none()
+    });
+    kept
+}
+
 /// Removes `packages`, which a configuration no longer lists, as
 /// [`remove_undeclared_packages`] describes. Returns the source and error
 /// of each that failed.
@@ -1436,6 +1454,9 @@ pub(crate) fn remove_packages(
         Err(e) => return vec![("packages".to_string(), e)]
     };
     let mut failed = Vec::new();
+    for (manifest, why) in keep_protected(&installed, &mut packages) {
+        println!("Keeping {}: {why}.", unversioned_manifest_source(&manifest));
+    }
     for (manifest, needed_by) in keep_needed(&installed, &mut packages) {
         let source = unversioned_manifest_source(&manifest);
         let parent = zoi_resolver::local::installed_manifest_source(&needed_by);

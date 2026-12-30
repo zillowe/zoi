@@ -12,6 +12,8 @@ pub mod database;
 pub mod leftovers;
 /// Decides what a removal takes along and in which order.
 pub mod plan;
+/// Packages the system cannot do without.
+pub mod protected;
 
 use std::collections::HashSet;
 use std::fs;
@@ -1729,8 +1731,10 @@ fn run_with_options(
     // Checked before anything is removed, so a refused uninstall leaves
     // everything as it was.
     let mut unneeded = Vec::new();
+    let mut protection = None;
     if !opts.planned {
         let installed = plan::Installed::new(local::get_installed_packages()?)?;
+        protection = Some(installed.protection().check([&manifest]));
         let dependents = installed.needed_by(&manifest, &[]);
         if !dependents.is_empty() {
             return Err(needed_error(&manifest, &dependents));
@@ -1753,6 +1757,10 @@ fn run_with_options(
         request.version_spec.is_some()
     )?;
     let activate = activation.as_ref().map(|(v, _)| v.as_str());
+    // Going back to an older build does not remove it.
+    if activate.is_none() {
+        protection.unwrap_or(Ok(()))?;
+    }
 
     if core_utils::system_scope_needs_escalation(scope) {
         remove_escalated(&manifest, activate, opts.removal, yes, quiet)?;

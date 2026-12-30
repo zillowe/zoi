@@ -2383,6 +2383,10 @@ pub struct Config {
     /// them this time, and `zoi autoremove` removes them later.
     #[serde(default = "default_clean_requirements_on_remove")]
     pub clean_requirements_on_remove: bool,
+    /// System packages that are only removed with `--remove-protected`,
+    /// besides those that always are (see `zoi_uninstall::protected`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_packages: Vec<String>,
     /// The list of directories where packages are stored.
     #[serde(default)]
     pub pkg_dirs: Vec<String>,
@@ -2514,6 +2518,7 @@ impl Default for Config {
             offline_mode: false,
             strict_auto_deps: false,
             clean_requirements_on_remove: true,
+            protected_packages: Vec::new(),
             pkg_dirs: Vec::new(),
             cache_mirrors: Vec::new(),
             versions: HashMap::new(),
@@ -2570,6 +2575,9 @@ pub struct Policy {
     /// Whether the setting to delete old archives is unoverridable.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clean_old_archives_unoverridable: bool,
+    /// Whether protected packages stay even with `--remove-protected`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protected_packages_unoverridable: bool,
     /// Whether kernel retention settings can be overridden.
     #[serde(default, skip_serializing_if = "is_false")]
     pub kernel_retention_unoverridable: bool,
