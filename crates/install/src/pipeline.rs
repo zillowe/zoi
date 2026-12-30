@@ -9,13 +9,17 @@
 //! With [`Gate::VerifyFirst`] (system scope) nothing is installed before
 //! every archive is downloaded and verified and a final check over all of
 //! them passed; the installs then still follow the dependency order without
-//! barriers.
+//! barriers. The check can say which packages need not wait for others (see
+//! [`crate::order`]).
+//!
+//! Of the packages that can be installed, the one is taken that most work
+//! waits for.
 //!
 //! The first failure stops the pipeline: nothing new is prepared or
 //! installed, the installs already running finish, and the caller rolls back
 //! what was installed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -78,8 +82,13 @@ pub struct Task {
     /// pipeline (already installed packages) order nothing.
     pub deps: Vec<String>,
     /// Where it is prepared.
-    pub lane: Lane
+    pub lane: Lane,
+    /// How much there is to install, in bytes (0 when that is not known).
+    pub size: u64
 }
+
+/// What packages are installed after, by their ids.
+pub type Order = BTreeMap<String, BTreeSet<String>>;
 
 /// A package that failed (`id`), or a failure of the pipeline itself
 /// (`id` is `None`: the final verification, or packages that can never be
@@ -125,26 +134,29 @@ pub struct Workers {
     /// Threads downloading ([`Lane::Download`]).
     pub downloads: usize,
     /// Threads building and installing; the calling thread is one of them.
-    pub jobs: usize
+    pub jobs: usize,
+    /// How many packages are installed at once, on these threads and on
+    /// others that only install.
+    pub installs: usize
 }
 
 impl Workers {
-    /// The `download_jobs` and `jobs` settings (3 jobs by default; `jobs: 0`
-    /// means one per CPU).
+    /// The `download_jobs` and `jobs` settings (`jobs: 0` means one per
+    /// CPU). Without a setting there are 3 jobs, and one package per CPU is
+    /// installed at once: that takes far less memory than a build.
     #[must_use]
     pub fn from_config() -> Self {
-        let jobs = zoi_core::config::read_config()
+        let cpus =
+            || std::thread::available_parallelism().map_or(1, usize::from);
+        let set = zoi_core::config::read_config()
             .ok()
             .and_then(|config| config.jobs)
-            .unwrap_or(3);
-        let jobs = if jobs == 0 {
-            std::thread::available_parallelism().map_or(1, usize::from)
-        } else {
-            jobs
-        };
+            .map(|jobs| if jobs == 0 { cpus() } else { jobs });
+        let jobs = set.unwrap_or(3);
         Self {
             downloads: crate::util::download_jobs().max(1),
-            jobs: jobs.max(1)
+            jobs,
+            installs: set.unwrap_or_else(|| cpus().clamp(jobs, 16))
         }
     }
 }
@@ -173,6 +185,10 @@ struct State<P> {
     active: usize,
     /// Whether installing may start (see [`Gate`]).
     gate_open: bool,
+    /// Each task's dependencies that are tasks too, as indices.
+    deps: Vec<Vec<usize>>,
+    /// How much work waits for each task, its own included.
+    urgency: Vec<u64>,
     /// What failed; the first failure stops the pipeline.
     failures: Vec<Failure>
 }
@@ -199,17 +215,19 @@ enum Worker {
     Download,
     /// Installs, and prepares [`Lane::Jobs`] tasks.
     Jobs,
+    /// Only installs.
+    Install,
     /// The calling thread: a jobs worker that also runs [`Lane::Caller`]
     /// tasks.
     Caller
 }
 
-/// The tasks with their dependencies as indices.
+/// The tasks, which do not change.
 struct Plan<'t> {
     /// The tasks.
     tasks: &'t [Task],
-    /// Each task's dependencies that are tasks too, as indices.
-    deps: Vec<Vec<usize>>
+    /// Their indices, by id.
+    index_of: HashMap<&'t str, usize>
 }
 
 impl Plan<'_> {
@@ -223,9 +241,64 @@ impl Plan<'_> {
         self.tasks.get(index).map_or("", |task| task.id.as_str())
     }
 
+    /// The indices of the tasks among `ids`.
+    fn indices<'i>(
+        &self,
+        ids: impl IntoIterator<Item = &'i String>
+    ) -> Vec<usize> {
+        ids.into_iter()
+            .filter_map(|id| self.index_of.get(id.as_str()).copied())
+            .collect()
+    }
+
+    /// For each task, how much there is to install one after the other from
+    /// it on, along the longest way through the tasks that wait for it.
+    fn urgency(&self, deps: &[Vec<usize>]) -> Vec<u64> {
+        let mut dependents = vec![Vec::new(); deps.len()];
+        // How many tasks that wait for it have no result yet.
+        let mut open = vec![0_usize; deps.len()];
+        for (index, deps) in deps.iter().enumerate() {
+            for dep in deps {
+                if let Some(of) = dependents.get_mut(*dep) {
+                    of.push(index);
+                }
+            }
+        }
+        for (open, dependents) in open.iter_mut().zip(&dependents) {
+            *open = dependents.len();
+        }
+        let mut urgency: Vec<u64> = vec![0; deps.len()];
+        let mut ready: Vec<usize> = (0..deps.len())
+            .filter(|index| open.get(*index) == Some(&0))
+            .collect();
+        while let Some(index) = ready.pop() {
+            let after = dependents
+                .get(index)
+                .into_iter()
+                .flatten()
+                .filter_map(|dependent| urgency.get(*dependent).copied())
+                .max()
+                .unwrap_or(0);
+            // Each package takes some time, however small it is.
+            let own = self.tasks.get(index).map_or(0, |task| task.size);
+            if let Some(slot) = urgency.get_mut(index) {
+                *slot = after.saturating_add(own).saturating_add(1 << 20);
+            }
+            for dep in deps.get(index).into_iter().flatten() {
+                if let Some(open) = open.get_mut(*dep) {
+                    *open -= 1;
+                    if *open == 0 {
+                        ready.push(*dep);
+                    }
+                }
+            }
+        }
+        urgency
+    }
+
     /// Whether every dependency of the task at `index` is installed.
-    fn deps_installed<P>(&self, state: &State<P>, index: usize) -> bool {
-        self.deps.get(index).is_none_or(|deps| {
+    fn deps_installed<P>(state: &State<P>, index: usize) -> bool {
+        state.deps.get(index).is_none_or(|deps| {
             deps.iter().all(|dep| {
                 matches!(state.status.get(*dep), Some(Status::Installed))
             })
@@ -240,15 +313,20 @@ impl Plan<'_> {
         })
     }
 
-    /// The first prepared task whose dependencies are installed.
-    fn ready_to_install<P>(&self, state: &State<P>) -> Option<usize> {
+    /// The prepared task whose dependencies are installed and that most work
+    /// waits for; the first of several.
+    fn ready_to_install<P>(state: &State<P>) -> Option<usize> {
         if !state.gate_open {
             return None;
         }
-        (0..state.status.len()).find(|&index| {
-            matches!(state.status.get(index), Some(Status::Prepared(_)))
-                && self.deps_installed(state, index)
-        })
+        (0..state.status.len())
+            .filter(|&index| {
+                matches!(state.status.get(index), Some(Status::Prepared(_)))
+                    && Self::deps_installed(state, index)
+            })
+            .max_by_key(|&index| {
+                (state.urgency.get(index).copied(), std::cmp::Reverse(index))
+            })
     }
 
     /// The first [`Lane::Caller`] task whose dependencies are installed.
@@ -259,7 +337,7 @@ impl Plan<'_> {
         (0..state.status.len()).find(|&index| {
             matches!(state.status.get(index), Some(Status::Pending))
                 && self.lane(index) == Some(Lane::Caller)
-                && self.deps_installed(state, index)
+                && Self::deps_installed(state, index)
         })
     }
 
@@ -282,7 +360,7 @@ impl Plan<'_> {
                 None => Work::Exit
             };
         }
-        if let Some(index) = self.ready_to_install(state)
+        if let Some(index) = Self::ready_to_install(state)
             && let Some(slot) = state.status.get_mut(index)
             && let Status::Prepared(prepared) =
                 std::mem::replace(slot, Status::Installing)
@@ -295,10 +373,14 @@ impl Plan<'_> {
         {
             return start(state, index, Work::PrepareAndInstall(index));
         }
-        if let Some(index) = self.pending_in(state, Lane::Jobs) {
+        let pending = self.pending_in(state, Lane::Jobs);
+        if worker != Worker::Install
+            && let Some(index) = pending
+        {
             return start(state, index, Work::Prepare(index));
         }
         if state.active == 0
+            && pending.is_none()
             && self.pending_in(state, Lane::Download).is_none()
             && self.ready_on_caller(state).is_none()
         {
@@ -356,7 +438,9 @@ fn caught<T>(step: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
 /// - `prepare` downloads and verifies (or builds) a package, on the thread its
 ///   [`Lane`] says.
 /// - `verify` runs once, over every prepared package, before the first install
-///   with [`Gate::VerifyFirst`] (never with [`Gate::Overlap`]).
+///   with [`Gate::VerifyFirst`] (never with [`Gate::Overlap`]). The packages it
+///   returns are installed after those named there, not after all of their
+///   [`Task::deps`].
 /// - `install` installs a prepared package once its dependencies are installed,
 ///   on a `jobs` thread (on the calling thread for [`Lane::Caller`]).
 ///
@@ -378,30 +462,25 @@ pub fn run<P, Prep, Verify, Install>(
 where
     P: Send,
     Prep: Fn(&str) -> anyhow::Result<P> + Sync,
-    Verify: Fn(&[(&str, &P)]) -> anyhow::Result<()> + Sync,
+    Verify: Fn(&[(&str, &P)]) -> anyhow::Result<Order> + Sync,
     Install: Fn(&str, P) -> anyhow::Result<()> + Sync
 {
-    let index_of: HashMap<&str, usize> = tasks
-        .iter()
-        .enumerate()
-        .map(|(index, task)| (task.id.as_str(), index))
-        .collect();
     let plan = Plan {
         tasks,
-        deps: tasks
+        index_of: tasks
             .iter()
-            .map(|task| {
-                task.deps
-                    .iter()
-                    .filter_map(|dep| index_of.get(dep.as_str()).copied())
-                    .collect()
-            })
+            .enumerate()
+            .map(|(index, task)| (task.id.as_str(), index))
             .collect()
     };
+    let deps: Vec<Vec<usize>> =
+        tasks.iter().map(|task| plan.indices(&task.deps)).collect();
     let state = Mutex::new(State {
         status: tasks.iter().map(|_| Status::Pending).collect(),
         active: 0,
         gate_open: gate != Gate::VerifyFirst,
+        urgency: plan.urgency(&deps),
+        deps,
         failures: Vec::new()
     });
     let changed = Condvar::new();
@@ -496,6 +575,9 @@ where
         for _ in 1..workers.jobs.max(1) {
             scope.spawn(|| run_worker(Worker::Jobs));
         }
+        for _ in workers.jobs.max(1)..workers.installs.min(tasks.len()) {
+            scope.spawn(|| run_worker(Worker::Install));
+        }
         run_worker(Worker::Caller);
     });
 
@@ -534,7 +616,7 @@ fn open_gate_when_prepared<P, Verify>(
     state: &mut State<P>,
     verify: &Verify
 ) where
-    Verify: Fn(&[(&str, &P)]) -> anyhow::Result<()>
+    Verify: Fn(&[(&str, &P)]) -> anyhow::Result<Order>
 {
     if state.gate_open || !state.failures.is_empty() {
         return;
@@ -548,7 +630,19 @@ fn open_gate_when_prepared<P, Verify>(
         }
     }
     match caught(|| verify(&prepared)) {
-        Ok(()) => state.gate_open = true,
+        Ok(order) => {
+            for (id, after) in &order {
+                if let Some(index) = plan.index_of.get(id.as_str())
+                    && let Some(deps) = state.deps.get_mut(*index)
+                {
+                    *deps = plan.indices(after);
+                }
+            }
+            if !order.is_empty() {
+                state.urgency = plan.urgency(&state.deps);
+            }
+            state.gate_open = true;
+        }
         Err(error) => state.failures.push(Failure { id: None, error })
     }
 }
@@ -565,14 +659,16 @@ mod tests {
         Task {
             id: id.to_string(),
             deps: deps.iter().map(ToString::to_string).collect(),
-            lane
+            lane,
+            size: 0
         }
     }
 
     /// Two download threads and two jobs threads.
     const WORKERS: Workers = Workers {
         downloads: 2,
-        jobs: 2
+        jobs: 2,
+        installs: 3
     };
 
     /// A package whose install panics fails like any other; the others do
@@ -588,7 +684,7 @@ mod tests {
             Gate::Overlap,
             WORKERS,
             |id| Ok(id.to_string()),
-            |_| Ok(()),
+            |_| Ok(Order::new()),
             |id, _| {
                 assert_ne!(id, "a", "broken package");
                 Ok(())
@@ -627,7 +723,7 @@ mod tests {
             },
             |prepared| {
                 push(format!("verified {}", prepared.len()));
-                Ok(())
+                Ok(Order::new())
             },
             |id, prepared| {
                 assert_eq!(id, prepared);
@@ -775,7 +871,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |_| Ok(()),
+            |_| Ok(Order::new()),
             |id, ()| {
                 installed.lock().expect("log").push(id.to_string());
                 Ok(())
@@ -785,6 +881,76 @@ mod tests {
         assert_eq!(
             installed.into_inner().expect("log"),
             vec!["dep".to_string(), "built".to_string()]
+        );
+    }
+
+    /// What the check says about the order replaces what the tasks say.
+    #[test]
+    fn the_check_can_let_a_package_go_first() {
+        let tasks = [
+            task("base", &[], Lane::Download),
+            task("free", &["base"], Lane::Download),
+            task("after", &["base"], Lane::Download)
+        ];
+        let log = Mutex::new(Vec::new());
+        let result = run(
+            &tasks,
+            Gate::VerifyFirst,
+            WORKERS,
+            |_| Ok(()),
+            |_| Ok(Order::from([("free".to_string(), BTreeSet::new())])),
+            |id, ()| {
+                if id == "base" {
+                    // It ends once the one that does not wait is there.
+                    while !log
+                        .lock()
+                        .expect("log")
+                        .contains(&"free".to_string())
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                log.lock().expect("log").push(id.to_string());
+                Ok(())
+            }
+        );
+        assert_eq!(result.expect("pipeline"), 3);
+        assert_eq!(log.into_inner().expect("log"), ["free", "base", "after"]);
+    }
+
+    /// The one is installed first that the longest chain waits for.
+    #[test]
+    fn the_longest_chain_goes_first() {
+        let mut tasks = [
+            task("a-alone", &[], Lane::Jobs),
+            task("base", &[], Lane::Jobs),
+            task("middle", &["base"], Lane::Jobs),
+            task("top", &["middle"], Lane::Jobs),
+            task("z-large", &[], Lane::Jobs)
+        ];
+        if let Some(large) = tasks.last_mut() {
+            large.size = 100 << 20;
+        }
+        let log = Mutex::new(Vec::new());
+        let result = run(
+            &tasks,
+            Gate::VerifyFirst,
+            Workers {
+                downloads: 1,
+                jobs: 1,
+                installs: 1
+            },
+            |_| Ok(()),
+            |_| Ok(Order::new()),
+            |id, ()| {
+                log.lock().expect("log").push(id.to_string());
+                Ok(())
+            }
+        );
+        assert_eq!(result.expect("pipeline"), 5);
+        assert_eq!(
+            log.into_inner().expect("log"),
+            ["z-large", "base", "middle", "a-alone", "top"]
         );
     }
 

@@ -1,7 +1,7 @@
 //! High-level installation orchestration.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -3183,6 +3183,28 @@ impl<'a> Orchestrator<'a> {
         // With --deps-only the direct packages are neither downloaded nor
         // installed.
         let order = graph.install_order();
+        // Those that need not wait for their dependencies, when all are
+        // checked before the first is installed.
+        let free: BTreeSet<String> = {
+            let installed = local::get_installed_packages()?;
+            let names: HashSet<String> =
+                installed.iter().map(|m| m.name.to_lowercase()).collect();
+            graph
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    zoi_install::order::only_adds_files(
+                        node,
+                        names
+                            .contains(&node.pkg.name.to_lowercase())
+                            .then_some(&installed)
+                            .into_iter()
+                            .flatten()
+                    )
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
         let mut tasks: Vec<pipeline::Task> = graph
             .nodes
             .iter()
@@ -3203,7 +3225,8 @@ impl<'a> Orchestrator<'a> {
                     pipeline::Lane::Download
                 } else {
                     pipeline::Lane::Jobs
-                }
+                },
+                size: install_plan.get(id).map_or(0, plan::InstallAction::size)
             })
             .collect();
         tasks.sort_by(|a, b| a.id.cmp(&b.id));
@@ -3281,10 +3304,11 @@ impl<'a> Orchestrator<'a> {
         // must define every symbol version the downloaded packages need, and
         // no file of somebody else may be in the way.
         let verify_all =
-            |prepared: &[(&str, &installer::PreparedNode)]| -> Result<()> {
+            |prepared: &[(&str, &installer::PreparedNode)]|
+             -> Result<pipeline::Order> {
                 progress::phase(Phase::Verify);
                 live.enter(Stage::Check);
-                zoi_install::file_conflicts::check_prepared(
+                let mut layouts = zoi_install::file_conflicts::check_prepared(
                     prepared.iter().filter_map(|(id, prepared)| {
                         Some((graph.nodes.get(*id)?, *prepared))
                     }),
@@ -3312,7 +3336,18 @@ impl<'a> Orchestrator<'a> {
                     &graph.nodes,
                     &prepared,
                     &host_provided
-                )
+                )?;
+                let layouts: HashMap<_, _> = graph
+                    .nodes
+                    .iter()
+                    .filter_map(|(id, node)| {
+                        Some((
+                            id.clone(),
+                            layouts.remove(&node.progress_name())?
+                        ))
+                    })
+                    .collect();
+                Ok(zoi_install::order::relaxed(&order, &free, &layouts))
             };
         let install = |pkg_id: &str,
                        prepared: installer::PreparedNode|
@@ -3380,6 +3415,19 @@ impl<'a> Orchestrator<'a> {
             verify_all,
             install
         );
+        // A package that went first did not find what it depends on.
+        let installed = installed.and_then(|count| {
+            tasks
+                .iter()
+                .filter(|task| {
+                    gate == pipeline::Gate::VerifyFirst
+                        && free.contains(&task.id)
+                })
+                .filter_map(|task| graph.nodes.get(&task.id))
+                .try_for_each(installer::link_dependents)
+                .map(|()| count)
+                .map_err(|error| vec![pipeline::Failure { id: None, error }])
+        });
         drop((records, journals));
         if installed.is_ok() {
             live.summarize("Installed", tasks.len());

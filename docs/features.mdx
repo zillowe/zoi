@@ -599,7 +599,7 @@ A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-p
 
 `name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache or the registry [still has it](#older-versions). A version the registry does not offer is an error that names those it does.
 
-Zoi resolves dependencies, checks for conflicts, and then downloads, verifies and installs the packages as a pipeline: each package is installed as soon as its archive is verified and the packages it depends on are installed, while the others are still downloading (`download_jobs` downloads and `jobs` installs at a time). A system-scope install, and one that may write files outside the package store, downloads and verifies every archive before it changes anything, then installs them in dependency order.
+Zoi resolves dependencies, checks for conflicts, and then downloads, verifies and installs the packages as a pipeline: each package is installed as soon as its archive is verified and the packages it depends on are installed, while the others are still downloading (`download_jobs` downloads and `jobs` installs at a time). A system-scope install, and one that may write files outside the package store, downloads and verifies every archive before it changes anything, then installs them in dependency order (since Zoi 1.44.0, new packages without hooks or services [need not wait](/docs/zds/zoi/config#jobs)).
 
 #### File conflicts
 

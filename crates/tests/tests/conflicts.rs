@@ -395,7 +395,8 @@ metadata({
         let checked = zoi_install::file_conflicts::check_prepared(
             [(&node, &prepared)],
             yes
-        );
+        )
+        .map(|_| ());
         let placed = zoi_install::pkg_install::run(
             &archive,
             Some(Scope::User),

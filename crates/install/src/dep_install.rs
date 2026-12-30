@@ -759,7 +759,8 @@ fn install_graph(
                 crate::pipeline::Lane::Download
             } else {
                 crate::pipeline::Lane::Caller
-            }
+            },
+            size: action.size()
         })
         .collect();
     tasks.sort_by(|a, b| a.id.cmp(&b.id));
@@ -797,7 +798,8 @@ fn install_graph(
                 let (node, _) = resolved.get(*id)?;
                 Some((node, prepared.as_ref()?))
             });
-            crate::file_conflicts::check_prepared(prepared, yes)
+            crate::file_conflicts::check_prepared(prepared, yes)?;
+            Ok(crate::pipeline::Order::new())
         },
         |id, prepared| {
             let (node, action) = entry(id)?;

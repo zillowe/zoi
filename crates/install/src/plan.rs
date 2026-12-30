@@ -46,6 +46,22 @@ pub enum InstallAction {
     BuildAndInstall
 }
 
+impl InstallAction {
+    /// How much there is to install, in bytes; 0 when that is not known.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::DownloadAndInstall(details) => {
+                details.installed_size.max(details.download_size)
+            }
+            Self::InstallFromArchive(path) => {
+                std::fs::metadata(path).map_or(0, |archive| archive.len())
+            }
+            Self::BuildAndInstall => 0
+        }
+    }
+}
+
 /// The packages `items` installs as [`zoi_core::progress`] names them, with
 /// the bytes to download for each. An archive several of them are installed
 /// from counts once. With `fresh` (`--force`) no deltas are used.

@@ -40,6 +40,8 @@ pub mod lockfile;
 pub mod manifest;
 /// The last published build of packages whose newest is not published yet.
 pub mod older;
+/// Which packages of a transaction need not wait for their dependencies.
+pub mod order;
 /// Downloading, verifying and installing packages as one pipeline.
 pub mod pipeline;
 /// Module for package installation logic.

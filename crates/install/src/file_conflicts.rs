@@ -27,6 +27,7 @@ use zoi_db as db;
 use zoi_resolver::local;
 
 use crate::installer::PreparedNode;
+use crate::order::Layout;
 use crate::pipeline::Gate;
 use crate::pkg_install::{
     IncomingFile, expand_pooled_path, narrow_backup_to_subs,
@@ -145,7 +146,9 @@ struct Incoming<'a> {
     /// [`utils::real_location`]).
     files: Vec<(IncomingFile, PathBuf)>,
     /// Those of them that the builds it takes the place of have too.
-    own: HashSet<PathBuf>
+    own: HashSet<PathBuf>,
+    /// The directories they are in, and what it brings that others are in.
+    layout: Layout
 }
 
 impl Incoming<'_> {
@@ -182,6 +185,9 @@ fn label(name: &str, sub: Option<&str>) -> String {
 /// groups they bring are created before the first of them (see
 /// [`crate::accounts`]).
 ///
+/// Returns where each package puts its files, by its
+/// [`InstallNode::progress_name`].
+///
 /// # Errors
 ///
 /// Returns an error that lists the files and their owners if they may not be
@@ -189,7 +195,8 @@ fn label(name: &str, sub: Option<&str>) -> String {
 pub fn check_prepared<'a>(
     packages: impl IntoIterator<Item = (&'a InstallNode, &'a PreparedNode)>,
     yes: bool
-) -> Result<()> {
+) -> Result<HashMap<String, Layout>> {
+    let mut layouts = HashMap::new();
     let mut installed = HashMap::new();
     for package in find_agreed(packages, yes)? {
         let node = package.node;
@@ -208,6 +215,7 @@ pub fn check_prepared<'a>(
         )
         .is_empty();
         settle_as(package.archive, Settled { can_replace });
+        layouts.insert(node.progress_name(), package.layout);
         if node.pkg.scope == types::Scope::System
             && let Some(source) = crate::accounts::Source::of(
                 package.archive,
@@ -229,7 +237,7 @@ pub fn check_prepared<'a>(
             package.files.into_iter().map(|(_, real)| real).collect()
         );
     }
-    Ok(())
+    Ok(layouts)
 }
 
 /// The files the user agreed to overwrite in a [`check_ahead`].
@@ -326,7 +334,7 @@ fn find_agreed<'a>(
         .par_iter()
         .map(|&(node, archive)| {
             let label = label(&node.pkg.name, node.sub_package.as_deref());
-            let files = incoming_files(node, archive)
+            let (files, layout) = incoming_files(node, archive)
                 .map_err(|e| anyhow!("{label}: {e:#}"))?;
             Ok::<_, anyhow::Error>(Incoming {
                 node,
@@ -336,7 +344,8 @@ fn find_agreed<'a>(
                     .into_iter()
                     .map(|file| (file, PathBuf::new()))
                     .collect(),
-                own: HashSet::new()
+                own: HashSet::new(),
+                layout
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -592,7 +601,7 @@ pub(crate) fn refusal(
 }
 
 /// The files and links the archive at `archive`, a build of `node`, installs
-/// outside the package store.
+/// outside the package store, and their [`Layout`].
 ///
 /// # Errors
 ///
@@ -601,7 +610,7 @@ pub(crate) fn refusal(
 fn incoming_files(
     node: &InstallNode,
     archive: &Path
-) -> Result<Vec<IncomingFile>> {
+) -> Result<(Vec<IncomingFile>, Layout)> {
     let scope = node.pkg.scope;
     let manifest = zoi_package::delta::read_manifest(archive)?;
     let mut pkg = node.pkg.clone();
@@ -613,6 +622,7 @@ fn incoming_files(
         .map(|entry| normalize_backup_entry(entry))
         .collect();
     let mut incoming = Vec::new();
+    let mut layout = Layout::default();
     for sub in crate::private_lib::subs_for(node, &manifest) {
         let Some(mapping) = manifest
             .mappings
@@ -621,6 +631,7 @@ fn incoming_files(
         else {
             continue;
         };
+        layout.add(mapping);
         for file in &mapping.files {
             if file.dest.starts_with("${pkgstore}") {
                 continue;
@@ -646,7 +657,7 @@ fn incoming_files(
             });
         }
     }
-    Ok(incoming)
+    Ok((incoming, layout))
 }
 
 #[cfg(test)]

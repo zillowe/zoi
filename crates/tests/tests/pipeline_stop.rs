@@ -15,12 +15,14 @@ fn a_stop_lets_the_running_install_finish() {
     let task = |id: &str, deps: &[&str]| Task {
         id: id.to_string(),
         deps: deps.iter().map(ToString::to_string).collect(),
-        lane: Lane::Download
+        lane: Lane::Download,
+        size: 0
     };
     let tasks = [task("a", &[]), task("b", &["a"])];
     let workers = || Workers {
         downloads: 2,
-        jobs: 2
+        jobs: 2,
+        installs: 2
     };
     let installed = Mutex::new(Vec::new());
     let run = |stop: bool| {
@@ -29,7 +31,7 @@ fn a_stop_lets_the_running_install_finish() {
             Gate::Overlap,
             workers(),
             |id| Ok(id.to_string()),
-            |_| Ok(()),
+            |_| Ok(pipeline::Order::new()),
             |id, _| {
                 if stop {
                     assert!(install_started());

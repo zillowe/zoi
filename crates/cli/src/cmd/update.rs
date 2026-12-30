@@ -1457,7 +1457,10 @@ fn install_upgrade_graph(
                     .get(id)
                     .map(|deps| deps.iter().cloned().collect())
                     .unwrap_or_default(),
-                lane
+                lane,
+                size: install_plan
+                    .get(id)
+                    .map_or(0, install::plan::InstallAction::size)
             })
         })
         .collect();
@@ -1493,7 +1496,7 @@ fn install_upgrade_graph(
                 false
             )
         },
-        |_| Ok(()),
+        |_| Ok(pipeline::Order::new()),
         |pkg_id, prepared| {
             let node = node(pkg_id)?;
             let target = target_of(node, &graph.nodes, targets);
@@ -5231,7 +5234,8 @@ pub(crate) fn prepare_upgrades(
             tasks.push(pipeline::Task {
                 id: task.clone(),
                 deps: Vec::new(),
-                lane: lane_of(action)
+                lane: lane_of(action),
+                size: action.size()
             });
             items.insert(task, (index, id, node, action));
         }
@@ -5271,7 +5275,7 @@ pub(crate) fn prepare_upgrades(
                     false
                 )
             },
-            |_| Ok(()),
+            |_| Ok(pipeline::Order::new()),
             |task, node| {
                 let (index, id, ..) = item(task)?;
                 if let Some(group) = prepared
@@ -5338,6 +5342,7 @@ fn check_files(
             }),
         yes
     )
+    .map(|_| ())
 }
 
 /// The command whose snapshots [`apply_upgrades`] takes for all updates.
