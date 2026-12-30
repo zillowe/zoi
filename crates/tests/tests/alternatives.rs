@@ -735,6 +735,46 @@ fn a_command_goes_to_the_others_when_its_owner_is_removed() {
     assert_eq!(read_link(root, "/etc/alternatives/cc"), "/usr/bin/clang");
 }
 
+/// On another distribution, a command the host has stays the host's, also
+/// when its own alternatives use the same layout.
+#[cfg(unix)]
+#[test]
+fn a_link_of_the_host_is_left_alone() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    make_binary(root, "/usr/bin/clang");
+    fs::create_dir_all(root.join("etc/alternatives")).expect("mkdir");
+    fs::write(root.join("etc/os-release"), "ID=debian\n").expect("write");
+    symlink("/etc/alternatives/cc", root.join("usr/bin/cc")).expect("cc");
+    symlink("/usr/bin/gcc", root.join("etc/alternatives/cc")).expect("cc");
+    install_into_store(root, &clang());
+
+    let changed = reconcile_in(root, &["clang".to_string()]);
+    assert_eq!(changed, Vec::<String>::new());
+    assert_eq!(read_link(root, "/etc/alternatives/cc"), "/usr/bin/gcc");
+    remove_from_store(root, "clang");
+    reconcile_in(root, &["clang".to_string()]);
+    assert_eq!(read_link(root, "/usr/bin/cc"), "/etc/alternatives/cc");
+    assert_eq!(read_link(root, "/etc/alternatives/cc"), "/usr/bin/gcc");
+
+    // The same for a program that is no link.
+    fs::remove_file(root.join("usr/bin/cc")).expect("remove");
+    make_binary(root, "/usr/bin/cc");
+    install_into_store(root, &clang());
+    reconcile_in(root, &["clang".to_string()]);
+    assert!(!root.join("usr/bin/cc").is_symlink());
+
+    // A command the host lacks is registered, and stays so.
+    fs::remove_file(root.join("usr/bin/cc")).expect("remove");
+    fs::remove_file(root.join("etc/alternatives/cc")).expect("remove");
+    install_into_store(root, &clang());
+    for _ in 0..2 {
+        reconcile_in(root, &["clang".to_string()]);
+        assert_eq!(read_link(root, "/etc/alternatives/cc"), "/usr/bin/clang");
+    }
+}
+
 /// Installing one sub-package registers what it has, not what its recipe
 /// declares for another one.
 #[test]

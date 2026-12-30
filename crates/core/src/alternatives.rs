@@ -281,6 +281,17 @@ pub fn is_canonical_link(path: &Path) -> bool {
     })
 }
 
+/// Whether the command of a group that Zoi does not have yet is the host's: on
+/// a distribution other than `ZoiOS`, whose own packages have the command
+/// (Debian's `update-alternatives` even with the same layout).
+fn is_host_link(root: &Path, group: &AlternativeGroup) -> Result<bool> {
+    let other = crate::utils::os_release_in(root)
+        .is_some_and(|info| !crate::utils::names_zoios(&info));
+    Ok(other
+        && (fs::symlink_metadata(in_root(root, &group.link)).is_ok()
+            || in_root(root, &etc_path(&group.name)?).is_symlink()))
+}
+
 /// Fails when a package has a file of its own at the canonical path of
 /// `group`: a choice would change nothing.
 fn ensure_unowned(root: &Path, group: &AlternativeGroup) -> Result<()> {
@@ -479,12 +490,22 @@ pub fn register_in(
             continue;
         };
 
-        let mut group = get_in(root, name)?.unwrap_or(AlternativeGroup {
+        let known = get_in(root, name)?;
+        let is_new = known.is_none();
+        let mut group = known.unwrap_or(AlternativeGroup {
             name: name.to_string(),
             link: first_entry.link.clone(),
             alternatives: Vec::new(),
             link_set: None
         });
+        if is_new && is_host_link(root, &group)? {
+            eprintln!(
+                "Note: {} belongs to the host system and is left alone, so \
+                 '{package}' is no alternative for it.",
+                group.link
+            );
+            continue;
+        }
 
         // A group's link is a property of the group, not of one registration.
         // If two packages disagree, the first registration wins and the

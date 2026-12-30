@@ -1489,19 +1489,17 @@ pub fn get_linux_distribution() -> Option<String> {
 /// Returns true if the current system is a ZoiOS-based distribution: its
 /// `os-release` has `zoios` as `ID` or in `ID_LIKE` (as Parlex Linux's).
 pub fn is_zoios() -> bool {
-    if let Some(info) = get_linux_distribution_info() {
-        if let Some(id) = info.get("ID")
-            && id == "zoios"
-        {
-            return true;
-        }
-        if let Some(id_like) = info.get("ID_LIKE")
-            && id_like.split_whitespace().any(|s| s == "zoios")
-        {
-            return true;
-        }
-    }
-    false
+    get_linux_distribution_info().is_some_and(|info| names_zoios(&info))
+}
+
+/// Whether the fields of an `os-release` are those of a ZoiOS-based
+/// distribution (see [`is_zoios`]).
+#[must_use]
+pub(crate) fn names_zoios(info: &HashMap<String, String>) -> bool {
+    info.get("ID").is_some_and(|id| id == "zoios")
+        || info
+            .get("ID_LIKE")
+            .is_some_and(|like| like.split_whitespace().any(|s| s == "zoios"))
 }
 
 /// Resolves the default installation scope based on the current environment.

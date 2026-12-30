@@ -73,7 +73,8 @@ registered: installing `llvm:libs` does not make `clang` a choice for `cc`.
 
 Don't list the command itself (`awk`) in `bins`: no file of that name is in the
 package. `zoi provides` and the shell's command-not-found handler find the
-package by it all the same when `bins` has the implementation (`mawk`).
+package by it all the same. In a split package, they need the implementation
+(`mawk`) in the `bins` or `sub_bins` of its sub-package for that.
 
 <Callout title="Use `alternatives` only for genuine contention">
   For a package's own commands, use `bins`. Alternatives add indirection and are
@@ -133,8 +134,12 @@ and Zoi names that package. The other implementations are registered, but take
 effect only once that package is removed, or an update of it registers its
 implementation too. Until then `zoi alt set` and `zoi alt auto` refuse.
 
-For everything else, Zoi replaces links only. When a real file or directory is at the canonical path,
-it is left alone, and Zoi warns that the alternative could not be set up. Move
+On a distribution other than ZoiOS, a command that the host has already, also
+through its own `/etc/alternatives`, stays the host's, and the package is not
+registered for it.
+
+For everything else, Zoi replaces links only. When a real file or directory is at
+the canonical path, it is left alone, and Zoi warns that the alternative could not be set up. Move
 the file away and reinstall the package. In the same way, a real file that took
 the place of the link is kept when the alternative goes.
 
