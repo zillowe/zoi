@@ -303,9 +303,13 @@ pub fn run(args: HelperCommand) -> Result<()> {
         return run_command(args);
     }
     // Services are not packages: starting one does not wait for an update.
-    let _lock = (!matches!(args.command, HelperCommands::ControlServices(_)))
+    let lock = (!matches!(args.command, HelperCommands::ControlServices(_)))
         .then(|| zoi_core::lock::join(args.lock.as_deref()))
         .transpose()?;
+    // Root's own, which the Zoi that started this one cannot write.
+    if lock.is_some() {
+        crate::cmd::database::repair_installed();
+    }
     // Ctrl+C reaches this process too, sometimes only this one: it finishes
     // its work and tells the Zoi that started it, which undoes the rest.
     let _interrupts = crate::interrupt::start_change();

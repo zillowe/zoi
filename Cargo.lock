@@ -11664,6 +11664,7 @@ version = "1.43.0"
 dependencies = [
  "anyhow",
  "colored",
+ "rusqlite",
  "tempfile",
  "zoi-cli",
  "zoi-core",

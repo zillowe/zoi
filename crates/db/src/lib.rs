@@ -22,10 +22,12 @@ use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 use zoi_resolver::sqlite;
 
+mod condition;
 mod excerpt;
 mod older;
 mod versions;
 
+pub use condition::{Condition, condition, is_corrupt, is_whole, set_aside};
 pub use excerpt::{Excerpt, words};
 pub use older::{
     ArchiveInfo, LastPublished, OlderPackage, PublishedBuild, older_packages,
@@ -1979,20 +1981,6 @@ pub fn clear_registry(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Whether `error` says that a database file is damaged, is none, or is too
-/// old to be used.
-fn is_damaged(error: &anyhow::Error) -> bool {
-    use rusqlite::ErrorCode;
-
-    error.is::<TooOld>()
-        || matches!(
-            error
-                .downcast_ref::<rusqlite::Error>()
-                .and_then(rusqlite::Error::sqlite_error_code),
-            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-        )
-}
-
 /// [`open_connection`], for a caller that writes the content anew: a damaged
 /// database is renamed to `<name>.db.old`, whose path is returned too, and a
 /// new one takes its place.
@@ -2012,22 +2000,10 @@ pub fn open_or_replace(
     match checked {
         Ok(Some(conn)) => return Ok((conn, None)),
         Ok(None) => {}
-        Err(e) if is_damaged(&e) => {}
+        Err(e) if condition::is_unusable(&e) => {}
         Err(e) => return Err(e)
     }
-    let path = get_db_path(registry_handle)?;
-    close_cached_connections();
-    // Before the database is renamed: a new one would read them as its own.
-    for suffix in ["-wal", "-shm"] {
-        let mut side = path.as_os_str().to_owned();
-        side.push(suffix);
-        if let Err(e) = std::fs::remove_file(&side)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
-        }
-    }
-    let kept = zoi_core::atomic::set_aside(&path)?;
+    let kept = set_aside(&get_db_path(registry_handle)?)?;
     Ok((open_connection(registry_handle)?, kept))
 }
 

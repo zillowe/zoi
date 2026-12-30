@@ -37,6 +37,7 @@ zoi-package.workspace = true
 zoi-plugins.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [package.metadata.deb]

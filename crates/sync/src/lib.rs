@@ -2734,6 +2734,10 @@ fn fetch_and_index(
     }
 
     let target_dir = db_root.join(&reg.handle);
+    let index = db_root.join(format!("{}.db", reg.handle));
+    if db::condition(&index) == db::Condition::Damaged {
+        set_index_aside(&reg.handle, &index)?;
+    }
 
     let source = fetch_registry_content(
         &reg,
@@ -2752,7 +2756,7 @@ fn fetch_and_index(
     // exactly as it is, only building its index if it has none (removed, or
     // never written).
     if matches!(source, RegistrySource::Cached) {
-        if !db_root.join(format!("{}.db", reg.handle)).exists() {
+        if db::condition(&index) == db::Condition::Empty {
             refresh_registry_db(
                 &reg.handle,
                 &target_dir,
@@ -2915,7 +2919,14 @@ fn fetch_and_index(
                 refresh(&IndexSource::Scratch)
             })?
         } else {
-            refresh(&IndexSource::Cache)?
+            // What is damaged further in is only found on the way.
+            refresh(&IndexSource::Cache).or_else(|e| {
+                if !db::is_corrupt(&e) {
+                    return Err(e);
+                }
+                set_index_aside(&reg.handle, &index)?;
+                refresh(&IndexSource::Scratch)
+            })?
         };
 
         // Record which tree the index now reflects, so the next sync can
@@ -2968,6 +2979,96 @@ fn fetch_and_index(
         changed: reg_changed,
         news
     })
+}
+
+/// Renames the damaged index of registry `handle` at `path`, so that a new one
+/// takes its place, and says so. Nothing is lost with it: it is made from the
+/// registry's tree.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be renamed.
+fn set_index_aside(handle: &str, path: &Path) -> Result<()> {
+    if let Some(kept) = db::set_aside(path)? {
+        eprintln!(
+            "{} The index of registry '{handle}' was damaged and is made \
+             again. The old one is kept as {}.",
+            "Warning:".yellow(),
+            kept.display()
+        );
+    }
+    Ok(())
+}
+
+/// The synced registries in the global database directory, each with the
+/// file of its index, which need not be there.
+#[must_use]
+pub fn synced_indexes() -> Vec<(String, PathBuf)> {
+    let Ok(db_root) = global_db_root(None) else {
+        return Vec::new();
+    };
+    let mut indexes: Vec<(String, PathBuf)> = fs::read_dir(&db_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join("repo.yaml").is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|handle| core_utils::validate_registry_handle(handle).is_ok())
+        .map(|handle| {
+            let index = db_root.join(format!("{handle}.db"));
+            (handle, index)
+        })
+        .collect();
+    indexes.sort();
+    indexes
+}
+
+/// Makes the index of each synced registry again that is damaged or empty,
+/// from the registry's tree on the disk. With `thoroughly`, all of each index
+/// is looked at, which takes seconds for a large one.
+///
+/// # Errors
+///
+/// Returns an error if one of them cannot be replaced or written.
+pub fn repair_indexes(thoroughly: bool) -> Result<()> {
+    let is_damaged = |index: &Path| match db::condition(index) {
+        db::Condition::Good => thoroughly && !db::is_whole(index),
+        db::Condition::Damaged | db::Condition::Empty => true
+    };
+    let mut broken = synced_indexes();
+    broken.retain(|(_, index)| is_damaged(index));
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let db_root = global_db_root(None)?;
+    let _lock = guard::lock_db(&db_root)?;
+    let _caches = RunCacheReset::new();
+    let is_protected = config::read_config()?.protect_db;
+    if is_protected {
+        core_utils::set_path_writable(&db_root)?;
+    }
+    let _read_only = ReadOnlyGuard {
+        db_root: is_protected.then(|| db_root.clone()),
+        verbose: false
+    };
+    for (handle, index) in broken {
+        // A sync that had the lock may have done it.
+        if !is_damaged(&index) {
+            continue;
+        }
+        if db::condition(&index) != db::Condition::Empty {
+            set_index_aside(&handle, &index)?;
+        }
+        refresh_registry_db(
+            &handle,
+            &db_root.join(&handle),
+            &db_root,
+            &IndexSource::Cache,
+            false,
+            None
+        )?;
+    }
+    Ok(())
 }
 
 /// The URL `source` came from, when it is not the one registry `reg`, whose

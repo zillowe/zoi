@@ -19,6 +19,8 @@ pub mod complete;
 pub mod config;
 /// The `create` command.
 pub mod create;
+/// Damaged databases.
+pub(crate) mod database;
 /// The `debuginfo` command.
 pub mod debuginfo;
 /// Changing `system.lua` and `home.lua`, for `zoi system` and `zoi home`.

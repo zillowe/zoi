@@ -9,6 +9,11 @@ use anyhow::Context as _;
 use zoi_db as db;
 use zoi_resolver::local;
 
+/// What a damaged database takes with it, for people: the manifests of other
+/// projects' packages are not where they are looked for.
+pub const LOST: &str = "Packages of projects other than this one are recorded \
+                        again when Zoi changes them there.";
+
 /// What [`rebuild`] did.
 #[derive(Debug)]
 pub struct Rebuilt {
@@ -16,6 +21,27 @@ pub struct Rebuilt {
     pub packages: usize,
     /// Where the previous database is, if it was damaged.
     pub damaged: Option<PathBuf>
+}
+
+/// Makes this user's database of installed packages again if it is damaged,
+/// or has none of the packages that are installed. `None` when it is fine.
+/// Only meaningful while holding Zoi's lock.
+///
+/// # Errors
+///
+/// Returns an error in the cases of [`rebuild`]; a database that is only
+/// empty then stays so, as Zoi works without it.
+pub fn repair() -> anyhow::Result<Option<Rebuilt>> {
+    match db::condition(&db::get_db_path("local")?) {
+        db::Condition::Good => Ok(None),
+        db::Condition::Damaged => rebuild().map(Some),
+        db::Condition::Empty => {
+            if local::get_installed_packages()?.is_empty() {
+                return Ok(None);
+            }
+            Ok(rebuild().ok())
+        }
+    }
 }
 
 /// Writes this user's database of installed packages anew, from the package

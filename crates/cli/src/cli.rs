@@ -2087,6 +2087,20 @@ fn run_command_line() -> anyhow::Result<()> {
             }
         }
 
+        // `doctor` and `sync` see to them on their own.
+        if !lock::is_skipped()
+            && !matches!(
+                command,
+                Commands::Doctor(_) | Commands::Sync(_) | Commands::Helper(_)
+            )
+        {
+            if needs_lock && !is_dry_run(&command) {
+                cmd::database::repair();
+            } else {
+                cmd::database::warn_damaged();
+            }
+        }
+
         // What root installs is for everybody. A program the user starts
         // gets their own umask.
         let _umask = (crate::pkg::utils::is_effective_root()
