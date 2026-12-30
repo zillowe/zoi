@@ -641,6 +641,7 @@ pub fn run_from_helper(input_json: &std::path::Path) -> anyhow::Result<()> {
 
 /// The post-transaction steps themselves (see [`run`]).
 fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
+    let _umask = zoi_core::umask::SystemUmask::for_scope(scope);
     let mut problems = Vec::new();
     if let Err(e) = global_hooks::run_global_hooks(
         HookWhen::PostTransaction,

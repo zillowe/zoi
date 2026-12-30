@@ -1745,6 +1745,20 @@ fn runs_in_a_hook(command: &Commands) -> bool {
     )
 }
 
+/// Whether `command` starts a program or shell of the user's, which gets the
+/// umask the user has.
+fn starts_programs(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Run { .. }
+            | Commands::Exec(_)
+            | Commands::Shell(_)
+            | Commands::Dev(_)
+            | Commands::Env(_)
+            | Commands::External(_)
+    )
+}
+
 /// Runs `command` if it is one of those [`runs_in_a_hook`] knows, and returns
 /// `None` for the others.
 ///
@@ -2068,6 +2082,12 @@ fn run_command_line() -> anyhow::Result<()> {
                 cmd::transaction::recover_interrupted();
             }
         }
+
+        // What root installs is for everybody. A program the user starts
+        // gets their own umask.
+        let _umask = (crate::pkg::utils::is_effective_root()
+            && !starts_programs(&command))
+        .then(zoi_core::umask::SystemUmask::hold);
 
         // A closed terminal or window must not end these halfway.
         let unattended = (needs_lock

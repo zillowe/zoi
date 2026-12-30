@@ -662,6 +662,8 @@ fn attempt(
 }
 
 fn main() -> ExitCode {
+    // The new system is for all its users, whatever the live system's umask.
+    let _umask = zoi_core::umask::SystemUmask::hold();
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

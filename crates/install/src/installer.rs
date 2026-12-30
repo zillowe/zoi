@@ -1976,6 +1976,7 @@ fn install_prepared(
 
     let needs_escalation =
         zoi_core::utils::system_scope_needs_escalation(pkg.scope);
+    let _umask = zoi_core::umask::SystemUmask::for_scope(pkg.scope);
 
     // The build being replaced, read before its manifest is: what it
     // installed and the new build does not is removed afterwards, and so are

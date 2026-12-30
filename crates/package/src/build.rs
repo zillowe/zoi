@@ -2010,6 +2010,8 @@ pub fn run(
     install_deps: bool,
     test: bool
 ) -> Result<()> {
+    // The modes in a package do not depend on who builds it.
+    let _umask = zoi_core::umask::SystemUmask::hold();
     let mut _temp_zsa_dir = None;
     let mut actual_package_file = package_file.to_path_buf();
     let mut default_output_dir = None;

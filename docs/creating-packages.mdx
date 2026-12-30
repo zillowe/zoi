@@ -857,7 +857,7 @@ The date is that of the newest file of the sources, as their release archive rec
 SOURCE_DATE_EPOCH=1767225600 zoi package build ./my-package.pkg.lua
 ```
 
-The archive's `manifest.json` records the date as `source_date_epoch`, so set it to that value to repeat a build. Use the same Zoi, the same versions of the build dependencies (`--pure`) and the same umask, and do not run two builds of one package at a time: the second then gets a directory with another name. Signatures differ each time, so compare unsigned archives, or the `manifest.json` of signed ones.
+The archive's `manifest.json` records the date as `source_date_epoch`, so set it to that value to repeat a build. Use the same Zoi, the same versions of the build dependencies (`--pure`), and do not run two builds of one package at a time: the second then gets a directory with another name. Signatures differ each time, so compare unsigned archives, or the `manifest.json` of signed ones.
 
 ---
 

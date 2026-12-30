@@ -725,6 +725,7 @@ pub fn place(
     step: Option<&Step>
 ) -> Result<Placed> {
     let scope = scope_override.unwrap_or(types::Scope::User);
+    let _umask = zoi_core::umask::SystemUmask::for_scope(scope);
     // The sub-packages whose install manifests this run produces: the
     // installer records one manifest per requested sub-package, or the main
     // manifest when none was requested.

@@ -92,6 +92,8 @@ pub mod system_journal;
 pub mod transaction_log;
 /// Core types used across the codebase.
 pub mod types;
+/// The umask while the system is changed.
+pub mod umask;
 /// Package upgrade logic.
 pub mod upgrade;
 /// General utility functions.

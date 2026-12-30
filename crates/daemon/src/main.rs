@@ -74,6 +74,9 @@ enum Commands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // What it and the `zoi` it runs create is for everybody.
+    let _umask = zoi_core::umask::SystemUmask::hold();
+
     // The daemon serves the whole system: neither it nor the `zoi` it runs
     // may take the directory it was started in for a project.
     std::env::set_current_dir("/")?;
