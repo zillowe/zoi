@@ -4,6 +4,9 @@
 // Without a console window beside it on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::process::ExitCode;
 
 use clap::Parser as _;

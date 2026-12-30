@@ -1,4 +1,3 @@
-use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::builder::styling;
@@ -2053,6 +2052,7 @@ fn run_command_line() -> anyhow::Result<()> {
             || matches!(&command, Commands::System(system)
                 if !system.is_interactive()))
         .then(crate::unattended::start);
+        zoi_core::screen::end_when_unread(unattended.is_none());
 
         let result = match command {
             Commands::GenerateCompletions { shell } => {
@@ -2065,7 +2065,7 @@ fn run_command_line() -> anyhow::Result<()> {
                     shell,
                     String::from_utf8_lossy(&script).into_owned()
                 );
-                io::stdout().write_all(script.as_bytes())?;
+                print!("{script}");
                 Ok(())
             }
             // Already run above.
@@ -2695,7 +2695,21 @@ fn run_command_line() -> anyhow::Result<()> {
         };
 
         // `process::exit` below would lose the last messages.
+        let changes = unattended.is_some();
         drop(unattended);
+        // Without its output, only what changes something did its work.
+        let result = match zoi_core::screen::lost_output() {
+            Some(e) if !changes => result.and(Err(anyhow::Error::new(e)
+                .context("The output could not be written"))),
+            Some(e) => {
+                eprintln!(
+                    "{} Some of the output could not be written: {e}",
+                    "Warning:".yellow().bold()
+                );
+                result
+            }
+            None => result
+        };
 
         // SAFETY: Paired with the `set_var` above; no telemetry worker reads
         // this after dispatch completes.

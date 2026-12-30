@@ -9,6 +9,9 @@
 //! (`zoios-installer`): the configuration, its checks, the review and the
 //! installation itself, which runs in-process on a thread of its own.
 
+#[macro_use]
+extern crate zoi_core;
+
 pub mod app;
 pub mod facts;
 pub mod lang;

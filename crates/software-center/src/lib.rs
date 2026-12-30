@@ -7,6 +7,9 @@
 //! distribution gives it its name, its logo and what it features in a
 //! configuration file (see [`config`]).
 
+#[macro_use]
+extern crate zoi_core;
+
 pub mod app;
 pub mod appstream;
 pub mod archive;

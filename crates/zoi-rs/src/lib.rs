@@ -65,6 +65,9 @@
 //! }
 //! ```
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;

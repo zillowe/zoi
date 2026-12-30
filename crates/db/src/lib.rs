@@ -4,6 +4,9 @@
 //! metadata, including package information, file indexing, and security
 //! advisories.
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

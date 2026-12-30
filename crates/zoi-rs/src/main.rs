@@ -1,5 +1,8 @@
 //! The primary executable for the Zoi package manager.
 
+#[macro_use]
+extern crate zoi_core;
+
 use colored::Colorize;
 
 /// The primary entry point for the Zoi CLI and its intelligent shims.

@@ -9,6 +9,9 @@
 //!
 //! The modules are usable on their own, to script an installation.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Finding the answers on a USB stick or the kernel command line.
 pub mod answers;
 /// Logging a user in when the computer starts.

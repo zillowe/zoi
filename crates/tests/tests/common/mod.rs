@@ -216,6 +216,7 @@ impl TestContextGuard {
         };
 
         guard.set_env_var("ZOI_TEST", "1");
+        zoi_core::screen::capture();
         // macOS reaches it through a link, and the current directory never
         // has one in its path.
         if cfg!(target_os = "macos")

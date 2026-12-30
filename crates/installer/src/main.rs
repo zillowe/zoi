@@ -1,6 +1,9 @@
 //! `zoios-installer`: install a `ZoiOS` distribution from its live
 //! system.
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};

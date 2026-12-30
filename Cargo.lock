@@ -11663,6 +11663,7 @@ version = "1.43.0"
 dependencies = [
  "anyhow",
  "colored",
+ "tempfile",
  "zoi-cli",
  "zoi-core",
  "zoi-deps",

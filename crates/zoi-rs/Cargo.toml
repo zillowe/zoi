@@ -36,6 +36,9 @@ zoi-resolver.workspace = true
 zoi-package.workspace = true
 zoi-plugins.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [package.metadata.deb]
 name = "zoi"
 maintainer = "Zillowe Foundation <contact@zillowe.qzz.io>"

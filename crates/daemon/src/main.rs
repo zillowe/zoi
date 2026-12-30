@@ -11,6 +11,9 @@
 //! authentication (running as root, behind a 0600 socket) and lifetime (a
 //! single process that desktop tools can talk to).
 
+#[macro_use]
+extern crate zoi_core;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::io::AsRawFd;

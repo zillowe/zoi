@@ -1,7 +1,7 @@
 //! Showing the end of plain log files, for the managers without a journal.
 
 use std::fs::{File, Metadata};
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -195,9 +195,8 @@ fn shown(line: &str, json: bool) -> String {
 }
 
 /// Prints one line, as JSON if asked for.
-fn print_line(line: &str, json: bool) -> Result<()> {
-    writeln!(std::io::stdout().lock(), "{}", shown(line, json))?;
-    Ok(())
+fn print_line(line: &str, json: bool) {
+    println!("{}", shown(line, json));
 }
 
 /// Prints the end of `files`, only the lines from `tag` if one is given,
@@ -221,7 +220,7 @@ pub(super) fn show(
             println!("==> {} <==", path.display());
         }
         for line in &file.last(count, tag)? {
-            print_line(line, query.json)?;
+            print_line(line, query.json);
         }
         followed.push(file);
     }
@@ -233,7 +232,7 @@ pub(super) fn show(
         for file in &mut followed {
             for line in file.new_lines()? {
                 if tag.is_none_or(|tag| is_from(&line, tag)) {
-                    print_line(&line, query.json)?;
+                    print_line(&line, query.json);
                 }
             }
         }
@@ -243,6 +242,8 @@ pub(super) fn show(
 /// The end of a log file.
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
 
     #[test]

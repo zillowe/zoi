@@ -23,8 +23,14 @@
 //! shorter than the terminal is wide, so none of them ever wraps, and the
 //! cursor is never hidden.
 //!
-//! Without a terminal (or with `NO_COLOR` or `TERM=dumb`) nothing is drawn, and
-//! the macros are those of the standard library.
+//! Without a terminal (or with `NO_COLOR` or `TERM=dumb`) nothing is drawn.
+//!
+//! A terminal that can show progress in its tab, its title or the task bar is
+//! told how far the live line is ([`shows_progress`]).
+//!
+//! What cannot be written (a full disk, a closed terminal) is lost and does
+//! not stop Zoi: the macros of the standard library panic then, which ended
+//! transactions halfway. [`lost_output`] tells of it at the end.
 
 use std::fmt::{Arguments, Write as _};
 use std::io::{IsTerminal as _, Write as _};
@@ -160,6 +166,77 @@ static PARTIAL: AtomicBool = AtomicBool::new(false);
 /// Whether Zoi is being ended by a signal: nothing is drawn any more.
 static ENDING: AtomicBool = AtomicBool::new(false);
 
+/// Why something printed was lost, the first time.
+static LOST: Mutex<Option<std::io::Error>> = Mutex::new(None);
+
+/// Whether Zoi ends when nobody reads what it prints (see
+/// [`end_when_unread`]).
+static END_WHEN_UNREAD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the printing is done by the standard library's macros (see
+/// [`capture`]).
+static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// The exit status after the reader of the output left: that of a process
+/// killed by `SIGPIPE` (128 + 13), as a shell reports it.
+const UNREAD_EXIT_CODE: i32 = 141;
+
+/// Has Zoi end quietly, like other programs, when the reader of its output
+/// leaves (`zoi list | head`). Only for a command that changes nothing: the
+/// others finish what they began.
+pub fn end_when_unread(end: bool) {
+    END_WHEN_UNREAD.store(end, Ordering::SeqCst);
+}
+
+/// Prints with the macros of the standard library from now on. A test's output
+/// is only captured from those.
+#[doc(hidden)]
+pub fn capture() {
+    CAPTURED.store(true, Ordering::SeqCst);
+}
+
+/// Writes `text` to `stream`. If that fails, it is lost, which is noted.
+fn write_out(stream: Stream, text: &str) {
+    if CAPTURED.load(Ordering::SeqCst) {
+        match stream {
+            Stream::Out => std::print!("{text}"),
+            Stream::Err => std::eprint!("{text}")
+        }
+        return;
+    }
+    // A line reaches the standard output at its end, and the rest with it.
+    let written = match stream {
+        Stream::Out => std::io::stdout().lock().write_all(text.as_bytes()),
+        Stream::Err => std::io::stderr().lock().write_all(text.as_bytes())
+    };
+    if let Err(e) = written {
+        note_lost(e);
+    }
+}
+
+/// Notes that something printed was lost because of `error`, or ends Zoi if
+/// it is to end when nobody reads.
+fn note_lost(error: std::io::Error) {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        if END_WHEN_UNREAD.load(Ordering::SeqCst) {
+            std::process::exit(UNREAD_EXIT_CODE);
+        }
+        return;
+    }
+    LOST.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert(error);
+}
+
+/// Why a part of the output could not be written, if one could not. A reader
+/// that left is no reason. What is still buffered is written first.
+pub fn lost_output() -> Option<std::io::Error> {
+    if let Err(e) = std::io::stdout().flush() {
+        note_lost(e);
+    }
+    LOST.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 impl Terminal for RealTerminal {
     fn size(&self) -> Size {
         // Closed meanwhile: crossterm would start `tput` to ask.
@@ -186,13 +263,10 @@ impl Terminal for RealTerminal {
     fn print(&mut self, stream: Stream, text: &str) {
         match stream {
             Stream::Out => {
-                let mut stdout = std::io::stdout().lock();
-                let _ = stdout.write_all(text.as_bytes());
-                let _ = stdout.flush();
+                write_out(stream, text);
+                let _ = std::io::stdout().flush();
             }
-            Stream::Err => {
-                let _ = std::io::stderr().lock().write_all(text.as_bytes());
-            }
+            Stream::Err => write_out(stream, text)
         }
     }
 }
@@ -808,37 +882,22 @@ impl Drop for Held<'_> {
 }
 
 /// Prints `text`, with a line break after it if it is a `line`: what `print!`
-/// and the other macros do.
-///
-/// # Panics
-///
-/// Like [`std::print!`], when nothing is shown and it cannot be written.
+/// and the other macros do. What cannot be written is lost (see
+/// [`lost_output`]).
 pub fn print(stream: Stream, line: bool, text: Arguments<'_>) {
+    let mut text = text.to_string();
+    if line {
+        text.push('\n');
+    }
     if SCREEN.0.active.load(Ordering::SeqCst) {
-        let mut text = text.to_string();
-        if line {
-            text.push('\n');
-        }
         SCREEN.print(stream, text);
         return;
     }
     give_way();
-    if !line {
-        let text = text.to_string();
-        if !text.is_empty() {
-            PARTIAL.store(!text.ends_with('\n'), Ordering::SeqCst);
-        }
-        match stream {
-            Stream::Out => std::print!("{text}"),
-            Stream::Err => std::eprint!("{text}")
-        }
-        return;
+    if !text.is_empty() {
+        PARTIAL.store(!text.ends_with('\n'), Ordering::SeqCst);
     }
-    PARTIAL.store(false, Ordering::SeqCst);
-    match stream {
-        Stream::Out => std::println!("{text}"),
-        Stream::Err => std::eprintln!("{text}")
-    }
+    write_out(stream, &text);
 }
 
 /// Whether a line for each package is wanted although there is a live line.

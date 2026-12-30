@@ -1,5 +1,8 @@
 //! Zoi Mini: A lightweight, zero-sync package manager.
 
+#[macro_use]
+extern crate zoi_core;
+
 /// Internal module for resolving package metadata from the Zoidberg registry in
 /// mini mode.
 mod mini_resolve;

@@ -1290,7 +1290,7 @@ pub fn interactive_add_repo() -> Result<()> {
         "\n{}",
         "Select a repository to add (or 'q' to quit): ".yellow()
     );
-    io::stdout().flush()?;
+    let _ = io::stdout().flush();
 
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
