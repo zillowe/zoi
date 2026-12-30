@@ -25,3 +25,4 @@ packages/js/dist
 
 # Added by cargo
 /target
+__pycache__/
