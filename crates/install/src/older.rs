@@ -985,13 +985,21 @@ fn asked_for(
     });
     let Some(found) = found else {
         // One that Zoi does not know may still be there if the registry has
-        // no list. What builds a package needs no archive of it.
-        if listed.is_some()
+        // no list. Offline there is only what is known. What builds a
+        // package needs no archive of it.
+        if (listed.is_some() || zoi_core::offline::is_offline())
             && !is_cached
             && !pkg.is_zpa_disabled()
             && !is_installed(&request, spec, scope)
         {
-            return Err(no_such_version(registry, repo, &pkg, spec));
+            let is_complete = listed.is_some();
+            return Err(no_such_version(
+                registry,
+                repo,
+                &pkg,
+                spec,
+                is_complete
+            ));
         }
         return Ok(None);
     };
@@ -1047,12 +1055,14 @@ fn is_installed(
         .any(|manifest| versions::accepts(spec, &manifest.store_version()))
 }
 
-/// The error that the registry has no version `spec` of `pkg`.
+/// The error that the registry has no version `spec` of `pkg`, or only that
+/// none is known unless the list of its versions `is_complete`.
 fn no_such_version(
     registry: &str,
     repo: &str,
     pkg: &types::Package,
-    spec: &str
+    spec: &str,
+    is_complete: bool
 ) -> anyhow::Error {
     let mut channels: Vec<&str> = pkg
         .versions
@@ -1066,8 +1076,14 @@ fn no_such_version(
     } else {
         format!(", and the channels {}", channels.join(", "))
     };
+    let note = if is_complete {
+        ""
+    } else {
+        " Zoi is offline: it only knows what the registry had when it was last \
+         synced, or put into the package set."
+    };
     Code::NotFound.mark(anyhow!(
-        "No such version: {} {spec} (the registry offers {}{channels}).",
+        "No such version: {} {spec} (the registry offers {}{channels}).{note}",
         pkg.name,
         versions::offered(registry, repo, &pkg.name).join(", ")
     ))
@@ -1123,7 +1139,7 @@ pub fn requested(source: &str) -> Result<Option<Requested>> {
     let full =
         zoi_core::version::file_version(pkg.epoch, &version, &pkg.revision);
     if !versions::accepts(&spec, &full) {
-        return Err(no_such_version(&registry, &pkg.repo, &pkg, &spec));
+        return Err(no_such_version(&registry, &pkg.repo, &pkg, &spec, true));
     }
     Ok(Some(Requested {
         pkg,

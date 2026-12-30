@@ -697,6 +697,19 @@ fn a_version_there_is_none_of_is_an_error_with_another_installed() {
 }
 
 #[test]
+fn offline_a_version_nobody_knows_is_not_said_to_be_missing_here() {
+    let registry = Registry::new();
+    registry.release("abc", "1.18", Build::default());
+    registry.index();
+    common::TestContextGuard::set_offline(true);
+    let (code, message) = told(install(&["abc@999"]));
+    assert_eq!(code, Some(Code::NotFound), "{message}");
+    assert!(message.contains("No such version: abc 999"), "{message}");
+    assert!(message.contains("1.18"), "{message}");
+    assert!(message.contains("offline"), "{message}");
+}
+
+#[test]
 fn another_version_that_is_asked_for_is_a_change() {
     let _registry = three_versions();
     install(&["abc@1.19"]).expect("install");
