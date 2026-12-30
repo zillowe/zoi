@@ -730,9 +730,14 @@ instead of a delta patch.
   suggestions. On ZoiOS, as root, this includes whether the boot menu starts
   what it lists.
 +
+It also names installed packages of which files are missing; *package verify*
+checks what is in the files.
++
 *--rebuild-db*:: Instead, write your database of installed packages and
-their files anew from the package store. A damaged one is kept as
-*local.db.old*. Run it as root for the one used for system packages.
+their files anew from the package store, and those of registries that are
+damaged. A damaged one is kept as *local.db.old*. Run it as root for the one
+used for system packages. Commands that change packages do this by themselves
+when a database is damaged.
 Nothing is changed if an installed package's manifest cannot be read.
 *--json*:: Print what the checks find as JSON, with the arguments of the
 command that does something about it where there is one.

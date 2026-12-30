@@ -121,6 +121,17 @@ const PRUNE: Fix = Fix {
     ])
 };
 
+/// `zoi doctor --rebuild-db`.
+const REBUILD: Fix = Fix {
+    id: "rebuild-db",
+    scope: "user",
+    about: "Make the databases again",
+    command: Cow::Borrowed(&[
+        Cow::Borrowed("doctor"),
+        Cow::Borrowed("--rebuild-db")
+    ])
+};
+
 /// `zoi system boot regenerate`.
 const BOOT: Fix = Fix {
     id: "boot-files",
@@ -300,6 +311,23 @@ const CHECKS: &[Check] = &[
         heading: "Packages without something they need",
         advice: "",
         run: unmet_dependencies
+    },
+    Check {
+        doing: "Checking for missing files",
+        good: "No file of an installed package is missing. 'zoi package \
+               verify' checks what is in them.",
+        heading: "Packages without some of their files",
+        advice: "'zoi package verify' lists all of them, and also checks what \
+                 is in the others.",
+        run: missing_files
+    },
+    Check {
+        doing: "Checking Zoi's databases",
+        good: "The databases can be used.",
+        heading: "Damaged databases",
+        advice: "Zoi works without them, but slower. No package is lost: they \
+                 are made from the package store and the registries.",
+        run: || Ok(damaged_databases())
     },
     Check {
         doing: "Checking for ghost dependents",
@@ -526,6 +554,97 @@ fn unmet_dependencies() -> Result<Vec<Finding>> {
         .collect())
 }
 
+/// The installed packages of which files are not there any more. Whether the
+/// others have what they should is for `zoi package verify`: that reads them
+/// all.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn missing_files() -> Result<Vec<Finding>> {
+    use rayon::prelude::*;
+
+    let installed = pkg::local::installed_manifests()?;
+    let mut found = installed
+        .par_iter()
+        .map(|manifest| {
+            let missing = pkg::install::verify::missing(manifest)?;
+            Ok((manifest, missing))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    found.retain(|(_, missing)| !missing.is_empty());
+    Ok(found
+        .into_iter()
+        .map(|(manifest, missing)| {
+            let source = pkg::uninstall::unversioned_manifest_source(manifest);
+            let count = missing.len();
+            let first = missing.first().map(|path| path.display().to_string());
+            let title = format!(
+                "{source} lacks {count} of its files, such as {}.",
+                first.unwrap_or_default()
+            );
+            let finding = Finding::warning("missing-files", title.clone())
+                .level(Level::Error);
+            // No registry has it.
+            if manifest.registry_handle == "local" {
+                let how = "Install its file again to bring them back.";
+                return finding
+                    .detail(how)
+                    .line(format!("{title}\n      {how}"));
+            }
+            let mut args = vec!["install", "--force", "--scope"];
+            args.push(match manifest.scope {
+                pkg::types::Scope::User => "user",
+                pkg::types::Scope::System => "system",
+                pkg::types::Scope::Project => "project"
+            });
+            args.push(&source);
+            let command: Vec<Cow<'static, str>> = args
+                .into_iter()
+                .map(|arg| Cow::Owned(arg.to_string()))
+                .collect();
+            let typed = typed(&command);
+            finding
+                .detail(format!("This brings them back: zoi {typed}"))
+                .fix(Fix {
+                    id: "reinstall",
+                    scope: if manifest.scope == pkg::types::Scope::System {
+                        "system"
+                    } else {
+                        "user"
+                    },
+                    about: "Install the package again",
+                    command: Cow::Owned(command)
+                })
+                .line(format!("{title}\n      zoi {typed}"))
+        })
+        .collect())
+}
+
+/// Zoi's own databases that cannot be used.
+fn damaged_databases() -> Vec<Finding> {
+    crate::cmd::database::damaged(true)
+        .into_iter()
+        .map(|path| {
+            let needs_root = crate::cmd::database::needs_root(&path);
+            let fix = Fix {
+                scope: if needs_root { "system" } else { "user" },
+                ..REBUILD
+            };
+            let title = format!("The database {} is damaged.", path.display());
+            let sudo = if needs_root { "sudo " } else { "" };
+            let command = format!("{sudo}zoi {}", typed(&fix.command));
+            Finding::warning("damaged-database", title.clone())
+                .detail(format!(
+                    "Zoi works without it, but slower. This makes it again: \
+                     {command}"
+                ))
+                .fix(fix)
+                .line(format!("{title}\n      {command}"))
+        })
+        .collect()
+}
+
 /// The tools that are not installed.
 fn missing_tools() -> Vec<Finding> {
     let tools = pkg::doctor::check_external_tools();
@@ -728,11 +847,12 @@ pub fn report() -> serde_json::Value {
 }
 
 /// Writes this user's database of installed packages anew, from the package
-/// store (`zoi doctor --rebuild-db`).
+/// store, and those indexes of registries that are damaged (`zoi doctor
+/// --rebuild-db`).
 ///
 /// # Errors
 ///
-/// Returns an error if the installed packages cannot be read or the database
+/// Returns an error if the installed packages cannot be read or a database
 /// cannot be written.
 pub fn rebuild_db() -> Result<()> {
     println!(
@@ -741,13 +861,18 @@ pub fn rebuild_db() -> Result<()> {
     );
     let rebuilt = pkg::uninstall::database::rebuild()?;
     if let Some(path) = rebuilt.damaged {
-        println!("The old one was damaged. It is kept as {}.", path.display());
+        println!(
+            "The old one was damaged. It is kept as {}. {}",
+            path.display(),
+            pkg::uninstall::database::LOST
+        );
     }
     println!(
         "{}",
         format!("{} installed package(s) recorded.", rebuilt.packages).green()
     );
-    Ok(())
+    println!("{} Checking the registries' indexes...", "::".bold().blue());
+    pkg::sync::repair_indexes(true)
 }
 
 /// Forgets the packages that others are kept for but that are not installed

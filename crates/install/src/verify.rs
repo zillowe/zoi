@@ -511,6 +511,48 @@ impl<'a> Installed<'a> {
     }
 }
 
+/// The files, links and directories of an installed package that are not on
+/// the disk any more, but for configuration files, which the administrator
+/// may have deleted. Nothing is read, so that all packages can be looked at
+/// within moments.
+///
+/// # Errors
+///
+/// Returns an error if the package store location cannot be determined.
+pub fn missing(manifest: &InstallManifest) -> Result<Vec<PathBuf>> {
+    let installed = Installed::of(manifest)?;
+    // Most paths begin with one of a few placeholders.
+    let mut roots: Vec<(&str, String)> = Vec::new();
+    let mut missing = Vec::new();
+    for tracked in installed.paths() {
+        let path = match tracked.split_once('}') {
+            Some((root, rest))
+                if root.starts_with("${") && !rest.contains("${") =>
+            {
+                let known = roots.iter().find(|(name, _)| *name == root);
+                let place = if let Some((_, place)) = known {
+                    place.clone()
+                } else {
+                    let place = installed.on_disk(&format!("{root}}}"))?;
+                    let place = place.to_string_lossy();
+                    let place = place.trim_end_matches('/').to_string();
+                    roots.push((root, place.clone()));
+                    place
+                };
+                PathBuf::from(place + rest)
+            }
+            _ => installed.on_disk(tracked)?
+        };
+        let is_gone = fs::symlink_metadata(&path).is_err_and(|e| {
+            matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+        });
+        if is_gone && !installed.configs.contains(&path) {
+            missing.push(path);
+        }
+    }
+    Ok(missing)
+}
+
 /// Compares the files, links and directories of an installed package with
 /// what was recorded at install time: what is there, its content, mode,
 /// owner, group and capabilities.
