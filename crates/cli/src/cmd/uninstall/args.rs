@@ -42,8 +42,8 @@ pub struct UninstallArgs {
     #[arg(long, alias = "noautoremove", conflicts_with = "recursive")]
     pub keep_deps: bool,
 
-    /// Also remove packages the system may not work without (the base system,
-    /// Zoi itself, the running kernel, `protected_packages`)
+    /// Also remove packages the system may not work without (see `zoi
+    /// protect list`)
     #[arg(long)]
     pub remove_protected: bool,
 

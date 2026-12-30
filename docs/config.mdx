@@ -236,7 +236,7 @@ Whether `zoi uninstall`, and `zoi update` since Zoi 1.44.0, also remove the pack
 
 ### `protected_packages`
 
-System packages that `zoi uninstall` only removes with `--remove-protected` (since Zoi 1.44.0). These are always protected and need no entry:
+System packages that `zoi uninstall` only removes with `--remove-protected` (since Zoi 1.44.0). [`zoi protect`](/docs/zds/zoi/features#zoi-protect-packages) edits the list. These are protected without an entry:
 
 - packages whose [recipe says so](/docs/zds/zoi/creating-packages) (`protected = true`), such as the base system of a ZoiOS distribution, unless [`unprotected_packages`](#unprotected_packages) names them,
 - Zoi itself and the kernel that runs now.

@@ -89,6 +89,8 @@ pub mod pgp;
 pub mod pin;
 /// Steps after a transaction: global hooks, alternatives, kernel pipeline.
 pub mod post_transaction;
+/// The `protect` and `unprotect` commands.
+pub mod protect;
 /// The `provides` command.
 pub mod provides;
 /// The `registry` command.

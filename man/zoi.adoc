@@ -239,8 +239,7 @@ removed unless that one is named too.
   _clean_requirements_on_remove_ is off in the configuration.
 *--keep-deps*, *--noautoremove*:: Keep them; *autoremove* removes them
   later.
-*--remove-protected*:: Also remove protected packages: the base system, Zoi
-  itself, the running kernel and those in *protected_packages*. Without it
+*--remove-protected*:: Also remove protected packages (see *protect*). Without it
   they are refused, also with *-y*. The system may not start without them.
 *--dry-run*:: Show what would be done. *--explain*:: Explain dependency
 impact and safety blocks. *--plan-json*:: Machine-readable plan (requires
@@ -378,6 +377,20 @@ distribution (os-release's *VERSION_ID*, last seen in
 *unpin* _PACKAGE_::
   Remove a package's lock. For a lock that kept a version, also clears the
   shim version preference.
+
+*protect* [_PACKAGES_... | *list*] [*--json*]::
+  Keep packages of the system from being removed: *uninstall* refuses then,
+  also with *-y*, unless *--remove-protected* is given. They are still
+  updated; to keep a version, use *pin*. *protect list* (or *protect* alone)
+  shows what is protected, why, and how many packages it keeps; *--json*
+  prints that as JSON (schema *zoi.protect.v1*). Zoi, the running kernel and
+  packages whose recipe says so are protected without this. Edits
+  *protected_packages* in the system's configuration, as root.
+
+*unprotect* _PACKAGES_...::
+  Let protected packages be removed again, also those their recipe protects,
+  and warn what needs them. Not for Zoi and the running kernel, nor when the
+  policy *protected_packages_unoverridable* is on.
 
 *mark*, *m* _PACKAGES_... (*--as-dependency* | *--as-explicit*) [*--scope*=_SCOPE_]::
   Change the installation reason of a package. *--as-dependency*

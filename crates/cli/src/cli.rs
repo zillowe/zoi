@@ -56,6 +56,9 @@ const MAIN_HELP_TEMPLATE: &str = "\
   \x1b[32mpin\x1b[0m                 Lock a package's version, hold it to a \
                                   range, or forbid it
   \x1b[32munpin\x1b[0m               Unpin a package, allowing it to be updated
+  \x1b[32mprotect\x1b[0m             Keep packages of the system from being \
+                                  removed, or list those that are
+  \x1b[32munprotect\x1b[0m           Let protected packages be removed again
 
 \x1b[1;33mQuery & Inspection:\x1b[0m
   \x1b[32msearch, s\x1b[0m           Searches for packages by name, \
@@ -430,6 +433,26 @@ enum Commands {
                             `zoi pin`) shows the locks; `zoi unpin foo` \
                             removes one.")]
     Pin(PinArgs),
+
+    /// Keep packages of the system from being removed, or list those that
+    /// are protected
+    #[command(long_about = "Protects packages of the system: `zoi uninstall` \
+                            then refuses to remove them, also with -y, \
+                            unless --remove-protected is given. They are \
+                            still updated; to keep a version, use `zoi pin`. \
+                            `zoi protect list` (or `zoi protect`) shows what \
+                            is protected and why. Zoi, the running kernel \
+                            and packages whose recipe says so are protected \
+                            without this.")]
+    Protect(ProtectArgs),
+
+    /// Let protected packages be removed again, also those their recipe
+    /// protects
+    Unprotect {
+        /// The package identifiers.
+        #[arg(value_name = "INST_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
+        packages: Vec<String>
+    },
 
     /// Find which package provides a specific command or file
     Provides(ProvidesArgs),
@@ -1027,6 +1050,17 @@ struct PinArgs {
     /// Keep the version installed in this scope, when both have one
     #[arg(long, value_enum, conflicts_with_all = ["version", "max", "forbid"])]
     scope: Option<InstallScope>
+}
+
+/// What `zoi protect` can be given.
+#[derive(clap::Args)]
+struct ProtectArgs {
+    /// The packages, or `list` to show what is protected.
+    #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
+    packages: Vec<String>,
+    /// Print what is protected as JSON
+    #[arg(long)]
+    json: bool
 }
 
 /// What `zoi provides` can be given.
@@ -1688,6 +1722,8 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::List(_) => "list",
         Commands::Show(_) => "show",
         Commands::Pin(_) => "pin",
+        Commands::Protect(_) => "protect",
+        Commands::Unprotect { .. } => "unprotect",
         Commands::Provides(_) => "provides",
         Commands::CommandNotFound(_) => "command-not-found",
         Commands::Debuginfo(_) => "debuginfo",
@@ -2297,6 +2333,20 @@ fn run_command_line() -> anyhow::Result<()> {
                 ),
                 None => Err(anyhow::anyhow!("Name a package to pin."))
             },
+            Commands::Protect(ProtectArgs { packages, json }) => {
+                let is_list = packages.is_empty() || packages == ["list"];
+                match (is_list, json) {
+                    (true, true) => print_json(&cmd::protect::report()?),
+                    (true, false) => cmd::protect::list(),
+                    (false, true) => {
+                        Err(anyhow::anyhow!("--json is for 'zoi protect list'"))
+                    }
+                    (false, false) => cmd::protect::protect(&packages)
+                }
+            }
+            Commands::Unprotect { packages } => {
+                cmd::protect::unprotect(&packages)
+            }
             Commands::Provides(ProvidesArgs {
                 term,
                 refresh,

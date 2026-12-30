@@ -31,6 +31,8 @@ const INSTALLED_COMMANDS: &[&str] = &[
     "files",
     "pin",
     "unpin",
+    "protect",
+    "unprotect",
     "downgrade",
     "dg",
     "rollback"

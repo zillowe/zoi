@@ -481,3 +481,128 @@ fn a_protected_package_only_goes_when_someone_insists() {
         assert_eq!(installed(Scope::System), ["mine"]);
     });
 }
+
+/// `zoi protect` and `zoi unprotect` with what recipes, the system and the
+/// user say.
+#[test]
+fn whoever_runs_the_system_decides_what_is_protected() {
+    use zoi::cmd::protect::{protect, report, unprotect};
+
+    /// The list `key` of what `zoi protect list --json` prints.
+    fn listed(key: &str) -> serde_json::Value {
+        let report = report().expect("a report");
+        report.get(key).cloned().expect("the report has it")
+    }
+    /// Which packages are protected, by what, and how many they keep.
+    fn protected() -> Vec<String> {
+        let text = |package: &serde_json::Value, key: &str| {
+            package
+                .get(key)
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        };
+        listed("packages")
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|package| {
+                format!(
+                    "{} {} {}",
+                    text(package, "name"),
+                    text(package, "protected_by"),
+                    text(package, "keeps")
+                )
+                .replace('"', "")
+            })
+            .collect()
+    }
+    let names = |list: &[&str]| -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    };
+
+    in_root(|root| {
+        let system = |id: &str, protected: bool, deps: &[&str]| {
+            let mut manifest = manifest(id, Scope::System, true, deps);
+            manifest.protected = protected;
+            stage(&manifest, root);
+        };
+        system("libc", false, &[]);
+        system("shell", false, &["libc"]);
+        system("base:main", true, &["shell"]);
+        system("app", false, &["base:main"]);
+        system("ssh", false, &[]);
+        let mut own = manifest("own", Scope::User, true, &[]);
+        own.protected = true;
+        stage(&own, root);
+        assert_eq!(protected(), ["base recipe 2"], "not the user's");
+
+        let file = root.join("etc/zoi/config.yaml");
+        fs::create_dir_all(file.parent().expect("a directory")).expect("mkdir");
+        let text = "# By me.\njobs: 4 # enough\n\n# Last.\nsnapshots: off\n";
+        fs::write(&file, text).expect("write");
+        let read = || fs::read_to_string(&file).expect("read");
+
+        // The recipe protects `base`: this has nothing to add.
+        protect(&names(&["@core/base"])).expect("protected already");
+        assert_eq!(read(), text);
+        protect(&names(&["ssh", "@core/later"])).expect("protect");
+        assert_eq!(
+            read(),
+            format!(
+                "{text}protected_packages:\n- '@core/ssh'\n- '@core/later'\n"
+            )
+        );
+        assert_eq!(protected(), ["base recipe 2", "ssh setting 0"]);
+        assert_eq!(listed("not_installed"), serde_json::json!(["@core/later"]));
+        uninstall_from_system("ssh", false).expect_err("it is protected");
+
+        // Somebody's word is above that of a recipe, until it is taken back.
+        unprotect(&names(&["base"])).expect("unprotect");
+        assert_eq!(protected(), ["ssh setting 0"]);
+        assert_eq!(listed("unprotected"), serde_json::json!(["@core/base"]));
+        protect(&names(&["@core/base"])).expect("protect");
+        assert_eq!(protected(), ["base recipe 2", "ssh setting 0"]);
+        assert_eq!(listed("unprotected"), serde_json::json!([]));
+
+        unprotect(&names(&["ssh", "later"])).expect("unprotect");
+        assert_eq!(read(), text);
+        uninstall_from_system("ssh", false).expect("not protected any more");
+        let error = unprotect(&names(&["nothing"])).expect_err("no package");
+        assert!(error.to_string().contains("not protected"), "{error}");
+        unprotect(&names(&["shell"])).expect("it was not");
+        assert_eq!(read(), text);
+        protect(&names(&["app@1.0"])).expect_err("that is a pin");
+
+        // A user's own list is that user's to change.
+        let own = zoi_core::config_settings::path(false).expect("a path");
+        fs::create_dir_all(own.parent().expect("a directory")).expect("mkdir");
+        fs::write(&own, "protected_packages: ['@core/app']\n").expect("write");
+        assert_eq!(protected(), ["app setting 3", "base recipe 2"]);
+        unprotect(&names(&["app"])).expect("unprotect");
+        assert_eq!(protected(), ["base recipe 2"]);
+        assert_eq!(read(), text);
+
+        // The policy is above all of it.
+        unprotect(&names(&["base"])).expect("unprotect");
+        let policy = "policy:\n  protected_packages_unoverridable: true\n";
+        fs::write(&file, format!("{}{policy}", read())).expect("write");
+        assert_eq!(protected(), ["base recipe 2"]);
+        let error = unprotect(&names(&["app"])).expect_err("the policy");
+        assert!(error.to_string().contains("policy"), "{error}");
+    });
+}
+
+/// Zoi itself is only removed by saying so.
+#[test]
+fn zoi_cannot_be_unprotected() {
+    in_root(|root| {
+        let mut zoi = manifest("zoi", Scope::System, true, &[]);
+        zoi.installed_files = vec!["${usrroot}/usr/bin/zoi".to_string()].into();
+        stage(&zoi, root);
+        let error = zoi::cmd::protect::unprotect(&["zoi".to_string()])
+            .expect_err("no")
+            .to_string();
+        assert!(error.contains("--remove-protected"), "{error}");
+        assert!(!root.join("etc/zoi/config.yaml").exists());
+    });
+}

@@ -8,7 +8,7 @@
 //! a split package share, so a link alone does not say which sub-package is
 //! needed. The manifest of the dependent does, and is asked first.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use zoi_core::types::{InstallManifest, InstallReason};
 use zoi_resolver::{local, moved, resolve};
@@ -339,6 +339,33 @@ impl Installed {
             .remaining(index, &BTreeSet::new())
             .filter(|&dependent| self.weak.contains(&(dependent, index)))
             .collect())
+    }
+
+    /// How many installed packages stay because `package` does: what it
+    /// needs, what those need, and so on.
+    #[must_use]
+    pub fn count_held(&self, package: &InstallManifest) -> usize {
+        let Some(index) = self.position(package) else {
+            return 0;
+        };
+        let mut needs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (needed, dependents) in self.dependents.iter().enumerate() {
+            for &dependent in dependents {
+                if !self.weak.contains(&(dependent, needed)) {
+                    needs.entry(dependent).or_default().push(needed);
+                }
+            }
+        }
+        let mut held = BTreeSet::from([index]);
+        let mut open = vec![index];
+        while let Some(next) = open.pop() {
+            for &needed in needs.get(&next).into_iter().flatten() {
+                if held.insert(needed) {
+                    open.push(needed);
+                }
+            }
+        }
+        held.len() - 1
     }
 
     /// Of `candidates`, those nothing outside `candidates` and `removing`
