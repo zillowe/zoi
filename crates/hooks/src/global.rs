@@ -763,7 +763,8 @@ fn trusted_text(action: &HookAction) -> String {
 }
 
 /// Checks if a hook is trusted by comparing its hash against the trusted
-/// database.
+/// database, and asks about one that is not. What it does is only shown to
+/// somebody who can answer.
 fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
     let hash = zoi_core::hash::calculate_string_hash(
         &trusted_text(&hook.action),
@@ -794,6 +795,10 @@ fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
 
     if trusted.get(&hook.name) == Some(&hash) {
         return Ok(true);
+    }
+
+    if !utils::can_ask() {
+        return Ok(false);
     }
 
     println!(
@@ -931,7 +936,16 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
             && !hook.from_verified_package
             && !is_hook_trusted(hook, as_root)?
         {
-            println!("Skipping untrusted hook: {}", hook.name);
+            if utils::can_ask() {
+                println!("Skipping untrusted hook: {}", hook.name);
+            } else {
+                println!(
+                    "Skipping untrusted hook: {}. It is not from a package \
+                     with a verified signature, and nobody could be asked: \
+                     Zoi asks in a terminal.",
+                    hook.name
+                );
+            }
             continue;
         }
 

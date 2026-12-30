@@ -2662,12 +2662,18 @@ pub fn is_mini_mode() -> bool {
     std::env::var("ZOI_MINI_MODE").is_ok_and(|v| v == "1")
 }
 
+/// Whether somebody can answer a question of [`ask_for_confirmation`].
+#[must_use]
+pub fn can_ask() -> bool {
+    std::env::var("ZOI_TEST").is_err() && stdin().is_tty()
+}
+
 /// Prompts the user for confirmation (y/N) unless the `yes` flag is set.
 pub fn ask_for_confirmation(prompt: &str, yes: bool) -> bool {
     if yes {
         return true;
     }
-    if std::env::var("ZOI_TEST").is_ok() || !stdin().is_tty() {
+    if !can_ask() {
         return false;
     }
     crate::screen::suspend(|| {
