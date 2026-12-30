@@ -527,7 +527,8 @@ fn evaluate_lua_package(
 }
 
 /// Checks that a package's name, version, revision and sub-package names
-/// are each a single, plain path component.
+/// are each a single, plain path component, and that its repository is made
+/// of such.
 ///
 /// They become parts of archive names, build directories and store paths,
 /// so a value such as `../../evil` or `1.0/../../x` would point those
@@ -538,6 +539,12 @@ fn evaluate_lua_package(
 /// Returns an error naming the first value that is not allowed.
 pub fn validate_package_identity(package: &types::Package) -> Result<()> {
     validate_package_name("name", &package.name)?;
+    let repo = package.repo.strip_prefix('@').unwrap_or(&package.repo);
+    if !repo.is_empty() {
+        utils::validate_relative_name(repo).map_err(|e| {
+            anyhow!("repo '{}' is not allowed: {e}", repo.escape_debug())
+        })?;
+    }
     // A version may name a URL the version is read from; what it resolves
     // to is checked where it is used (see `validate_package_version`).
     let is_url =

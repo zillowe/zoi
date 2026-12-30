@@ -616,3 +616,55 @@ fn a_package_goes_before_the_providers_of_its_name() {
         resolve::resolve_source("sql", None, true, true).expect("the package");
     assert!(typed.path.ends_with("sql.pkg.lua"));
 }
+
+/// Names become directories: none may lead anywhere else.
+#[test]
+fn a_name_that_leaves_its_registry_is_refused() {
+    for source in [
+        "@main/../core/bash",
+        "@../core/bash",
+        "@main/./bash",
+        "@main//bash",
+        "@/main/bash",
+        "@//bash",
+        "@main/",
+        "@main/..",
+        "@main/.",
+        "@main\\core/bash",
+        "@main/ba\\sh",
+        "@main/ba\0sh",
+        "@main/ba\tsh",
+        "@main/ba\nsh",
+        "@main/bash:..",
+        "@main/bash:.",
+        "@main/bash:a\\b",
+        "@main/bash@../../evil",
+        "@main/bash@1\u{1b}[2J",
+        "..",
+        ".",
+        "/etc/passwd",
+        "../bash",
+        "bash\0",
+        "#..@main/bash",
+        "#a/../b@main/bash",
+        "#git@../x/bash",
+        "#git@repo/../../bash",
+        "#git@../x.pkg.lua"
+    ] {
+        let error = resolve::resolve_source(source, None, true, true)
+            .expect_err(source);
+        let message = format!("{error:#}");
+        assert!(message.contains("Invalid package name"), "{message}");
+        assert!(!message.contains(char::is_control), "{message:?}");
+    }
+    for source in [
+        "@core/python/six",
+        "gtk+",
+        "#zoidberg@core/glibc:devel@>=2.44, <3",
+        "#git:github.com/a/b@core/tool",
+        "libGL.so",
+        "a..b"
+    ] {
+        resolve::parse_source_string(source).expect(source);
+    }
+}

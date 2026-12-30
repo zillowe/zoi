@@ -1980,16 +1980,36 @@ pub fn safe_join(base: &Path, relative: &Path) -> Result<PathBuf> {
 /// # Errors
 ///
 /// Returns an error if the value is empty, a dot component, or contains a path
-/// separator or NUL byte.
+/// separator or a control character.
 pub fn validate_path_component(value: &str) -> Result<()> {
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || value.contains('/')
-        || value.contains('\\')
-        || value.as_bytes().contains(&0)
-    {
-        return Err(anyhow!("Invalid path component: {value}"));
+    if value.contains('/') {
+        return Err(anyhow!("'/' is not allowed in it"));
+    }
+    validate_relative_name(value)
+}
+
+/// Validates a name that is one filesystem path component, or several with
+/// `/` between them (`core/python`), so that it stays below the directory it
+/// is joined to.
+///
+/// # Errors
+///
+/// Returns an error if one of them is empty or a dot component, or contains a
+/// backslash or a control character.
+pub fn validate_relative_name(value: &str) -> Result<()> {
+    if value.contains(char::is_control) {
+        return Err(anyhow!("control characters are not allowed in it"));
+    }
+    if value.contains('\\') {
+        return Err(anyhow!("'\\' is not allowed in it"));
+    }
+    for part in value.split('/') {
+        if part.is_empty() {
+            return Err(anyhow!("a part of it is empty"));
+        }
+        if part == "." || part == ".." {
+            return Err(anyhow!("'{part}' is not allowed as a part of it"));
+        }
     }
     Ok(())
 }

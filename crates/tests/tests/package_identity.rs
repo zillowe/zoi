@@ -62,6 +62,21 @@ fn identities_that_leave_their_directory_are_refused() {
     }
 }
 
+/// The repository becomes directories below its registry.
+#[test]
+fn a_repository_that_leaves_its_registry_is_refused() {
+    let of = |repo: &str| Package {
+        repo: repo.to_string(),
+        ..package()
+    };
+    for good in ["", "core", "@core", "core/python"] {
+        validate_package_identity(&of(good)).expect(good);
+    }
+    for bad in ["..", "../../evil", "/etc", "core/", "a//b", "a\\b", "a\0"] {
+        assert!(validate_package_identity(&of(bad)).is_err(), "{bad:?}");
+    }
+}
+
 #[test]
 fn recipe_with_a_traversing_name_does_not_parse() {
     let dir = tempfile::tempdir().expect("tempdir");

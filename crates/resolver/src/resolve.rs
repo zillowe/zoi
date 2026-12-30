@@ -600,11 +600,58 @@ pub fn archive_sub_package(path: &Path) -> Option<String> {
     (!sub.is_empty() && !sub.contains('.')).then(|| sub.to_string())
 }
 
-/// Parses a source string into a `PackageRequest`.
+/// Checks the parts of `request`, which `source` names: they become
+/// directories of a registry and of the store, and must not lead out of them.
 ///
 /// # Errors
 ///
-/// Returns an error if the source string format is invalid.
+/// Returns an error that names `source` and what is wrong with it.
+fn check_names(source: &str, request: &PackageRequest) -> Result<()> {
+    let check = || {
+        if let Some(handle) = &request.handle {
+            zoi_core::utils::validate_relative_name(handle)?;
+        }
+        // The recipe of a local file may be of no repository.
+        let is_local = request.handle.as_deref() == Some("local");
+        if let Some(repo) = &request.repo
+            && !(is_local && repo.is_empty())
+        {
+            zoi_core::utils::validate_relative_name(repo)?;
+        }
+        zoi_core::utils::validate_path_component(&request.name)?;
+        if let Some(sub_package) = &request.sub_package {
+            zoi_core::utils::validate_path_component(sub_package)?;
+        }
+        match &request.version_spec {
+            Some(version) => {
+                if version.contains(['/', '\\'])
+                    || version.contains(char::is_control)
+                {
+                    return Err(anyhow!("its version cannot be one"));
+                }
+                Ok(())
+            }
+            None => Ok(())
+        }
+    };
+    check().map_err(|e| invalid_name(source, &e))
+}
+
+/// The error that `source` names no package, because of `why`.
+fn invalid_name(source: &str, why: &anyhow::Error) -> anyhow::Error {
+    anyhow!("Invalid package name '{}': {why}.", source.escape_debug())
+}
+
+/// Parses a source string into a `PackageRequest`.
+///
+/// Every name of a package goes through here, wherever it is from (the
+/// command line, a recipe, `zoi.lua`, `system.lua`, a lockfile), so what
+/// comes out can be made a path of (see [`check_names`]).
+///
+/// # Errors
+///
+/// Returns an error if the source string format is invalid, or a part of it
+/// would lead out of its registry.
 pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
     if let Some((url, sub_package, version_spec)) = split_url_source(source_str)
     {
@@ -634,9 +681,9 @@ pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
         });
     }
 
-    let caps = HANDLE_RE
-        .captures(source_str)
-        .ok_or_else(|| anyhow!("Invalid source string format"))?;
+    let caps = HANDLE_RE.captures(source_str).ok_or_else(|| {
+        invalid_name(source_str, &anyhow!("a line break is in it"))
+    })?;
     let handle = caps.name("handle").map(|m| m.as_str().to_string());
     let main_part = caps
         .name("main_part")
@@ -648,7 +695,7 @@ pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
         .as_str();
 
     let caps_main = MAIN_RE.captures(main_part).ok_or_else(|| {
-        anyhow!("Invalid source string format in '{main_part}'")
+        invalid_name(source_str, &anyhow!("expected @repo/name"))
     })?;
 
     let repo_and_name = caps_main
@@ -671,7 +718,10 @@ pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
             let (repo_str, name_str) = repo_and_name.split_at(slash_pos);
             (Some(repo_str.to_lowercase()), &name_str[1..])
         } else {
-            return Err(anyhow!("Invalid repo format: expected @repo/name"));
+            return Err(invalid_name(
+                source_str,
+                &anyhow!("expected @repo/name")
+            ));
         }
     } else {
         (None, repo_and_name)
@@ -684,17 +734,15 @@ pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
             (name_and_sub, None)
         };
 
-    if name.is_empty() {
-        return Err(anyhow!("Invalid source string: package name is empty."));
-    }
-
-    Ok(PackageRequest {
+    let request = PackageRequest {
         handle,
         repo,
         name: name.to_lowercase(),
         sub_package,
         version_spec
-    })
+    };
+    check_names(source_str, &request)?;
+    Ok(request)
 }
 
 /// The recipes of the registry checked out at `registry_path` whose
@@ -2658,6 +2706,10 @@ fn resolve_source_recursive(
 
         let repo_name =
             parts.first().ok_or_else(|| anyhow!("Invalid git source"))?;
+        for part in &parts {
+            zoi_core::utils::validate_path_component(part)
+                .map_err(|e| invalid_name(source, &e))?;
+        }
         let nested_path_parts = parts
             .get(1..)
             .ok_or_else(|| anyhow!("Invalid git source path"))?;
