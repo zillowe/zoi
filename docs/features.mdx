@@ -198,7 +198,8 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi version`: Print concise version and build information.
   - `zoi why`: Understand why a specific package is installed (e.g. as a dependency).
   - `zoi doctor`: Checks for common issues with your Zoi installation and provides actionable suggestions. It performs the following checks:
-    - **External Tools:** Reports a missing `git` (essential) or `bwrap` (recommended, for sandboxed and pure builds).
+    - **External Tools:** Reports a missing `git` (essential) or `bwrap` (recommended, for sandboxed and pure builds). Hooks of packages do not need `bwrap`.
+    - **Hooks:** Says when the kernel does not let Zoi run hooks without the network and with a `/tmp` of their own, as in most containers. Since Zoi 1.44.0.
     - **Interrupted Transactions:** Reports transactions that did not finish, and how to undo or keep them. Since Zoi 1.40.0.
     - **Broken Symlinks:** Scans for broken symbolic links in Zoi's binary directories.
     - **PATH Configuration:** Verifies that the Zoi binary directory is included in your system's `PATH`.

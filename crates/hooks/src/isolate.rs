@@ -94,6 +94,23 @@ pub(crate) fn command(
     Ok(Some(command))
 }
 
+/// Whether hooks can be kept away from the network and the shared `/tmp` for
+/// who runs this. Always so where it is not tried.
+#[must_use]
+pub fn works() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::works(Access {
+            network: false,
+            shared_tmp: false
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// The namespaces of Linux.
 #[cfg(target_os = "linux")]
 mod linux {
@@ -114,7 +131,6 @@ mod linux {
 
     /// What the child does before it becomes the hook. All of it is prepared
     /// before the fork: there, no memory may be allocated.
-    #[derive(Clone)]
     struct Plan {
         /// The namespaces that are created.
         flags: libc::c_int,
@@ -310,31 +326,9 @@ mod linux {
     /// Where the kernel does not allow that (in most containers, or for users
     /// on some systems), it runs without, as hooks did before.
     pub(super) fn confine(command: &mut Command, access: Access) {
-        /// What was found out so far.
-        static WORKS: Mutex<Option<HashMap<Access, bool>>> = Mutex::new(None);
-        let Some(plan) = Plan::of(access) else {
+        let Some(plan) = Plan::of(access).filter(|_| works(access)) else {
             return;
         };
-        let works = *WORKS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_default()
-            .entry(access)
-            .or_insert_with(|| {
-                let mut trial = Command::new("bash");
-                trial.args(["-c", ":"]).stdin(Stdio::null());
-                plan.clone().apply(&mut trial);
-                match trial.status() {
-                    Ok(status) => status.success(),
-                    Err(e) => {
-                        tell(&e.to_string());
-                        false
-                    }
-                }
-            });
-        if !works {
-            return;
-        }
         if !plan.tmp.is_empty()
             && std::env::var_os("TMPDIR")
                 .is_some_and(|dir| PathBuf::from(dir).starts_with(TMP))
@@ -342,6 +336,32 @@ mod linux {
             command.env_remove("TMPDIR");
         }
         plan.apply(command);
+    }
+
+    /// Whether the kernel lets a hook run with no more than `access`.
+    pub(super) fn works(access: Access) -> bool {
+        /// What was found out so far.
+        static WORKS: Mutex<Option<HashMap<Access, bool>>> = Mutex::new(None);
+        let Some(plan) = Plan::of(access) else {
+            return true;
+        };
+        *WORKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .entry(access)
+            .or_insert_with(|| {
+                let mut trial = Command::new("bash");
+                trial.args(["-c", ":"]).stdin(Stdio::null());
+                plan.apply(&mut trial);
+                match trial.status() {
+                    Ok(status) => status.success(),
+                    Err(e) => {
+                        tell(&e.to_string());
+                        false
+                    }
+                }
+            })
     }
 
     /// Whether the sandbox of another root can do without the network: it

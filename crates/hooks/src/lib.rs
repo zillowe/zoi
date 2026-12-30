@@ -18,7 +18,7 @@ use zoi_core::utils;
 /// Manages system-wide "Global Transaction Hooks".
 pub mod global;
 /// What a hook may use of the system.
-mod isolate;
+pub mod isolate;
 
 /// The type of hook being executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -360,6 +360,15 @@ const CHECKS: &[Check] = &[
         run: || Ok(missing_tools())
     },
     Check {
+        doing: "Checking how hooks run",
+        good: "Hooks run without the network and with a /tmp of their own, \
+               unless they say that they need more.",
+        heading: "Hooks are not kept apart from the system",
+        advice: "They work as before Zoi 1.44, and only those of packages \
+                 with a verified signature run without a question.",
+        run: || Ok(open_hooks())
+    },
+    Check {
         doing: "Checking for registry drift",
         good: "No registry drift detected.",
         heading: "Local .pkg.lua files differ from database hash",
@@ -674,17 +683,36 @@ fn missing_tools() -> Vec<Finding> {
         .line(format!("{} (essential)", tool.red()))
     });
     let recommended = tools.recommended_missing.into_iter().map(|tool| {
+        let without = if tool == "bwrap" {
+            "without it Zoi cannot build packages in an environment of their \
+             own (--pure), run programs in a sandbox or install into another \
+             root. Hooks of packages do not need it"
+        } else {
+            "some of what Zoi does is limited without it"
+        };
         Finding::warning(
             "missing-tool",
-            format!(
-                "{tool} is not installed: some of what Zoi does is limited \
-                 without it."
-            )
+            format!("{tool} is not installed: {without}.")
         )
         .level(Level::Note)
-        .line(format!("{} (recommended)", tool.yellow()))
+        .line(format!("{} (recommended): {without}.", tool.yellow()))
     });
     essential.chain(recommended).collect()
+}
+
+/// Whether hooks run with more than they need.
+fn open_hooks() -> Vec<Finding> {
+    if crate::pkg::hooks::isolate::works() {
+        return Vec::new();
+    }
+    let title = "Hooks of packages run with the network and the /tmp of the \
+                 system: the kernel does not let Zoi keep them away from it, \
+                 as in most containers.";
+    vec![
+        Finding::warning("open-hooks", title)
+            .level(Level::Note)
+            .line(title),
+    ]
 }
 
 /// The dependencies recorded as provided by this system (`host_provided` in
