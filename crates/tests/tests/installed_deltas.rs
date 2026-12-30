@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::common::registry::{
+use common::registry::{
     Build, Registry, archive_cache, empty_cache, install, installed, update,
     version_of
 };

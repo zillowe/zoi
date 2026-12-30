@@ -2,9 +2,8 @@
 
 use std::fs;
 
+use common::registry::{Build, Registry, install, installed};
 use zoi::pkg::doctor;
-
-use crate::common::registry::{Build, Registry, install, installed};
 
 mod common;
 

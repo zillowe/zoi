@@ -440,6 +440,9 @@ fn a_protected_package_only_goes_when_someone_insists() {
                 .expect("mkdir");
             fs::write(path, content).expect("write");
         };
+        let config =
+            zoi_core::utils::get_system_config_dir().join("config.yaml");
+        let config = config.to_str().expect("a path");
         let system = |id: &str, explicit: bool, deps: &[&str]| {
             stage(&manifest(id, Scope::System, explicit, deps), root);
         };
@@ -463,20 +466,17 @@ fn a_protected_package_only_goes_when_someone_insists() {
         assert!(error.contains("--remove-protected"), "{error}");
         assert!(error.contains("zoi unprotect @core/base:main"), "{error}");
 
-        write(
-            "etc/zoi/config.yaml",
-            "protected_packages: ['@core/mine']\n"
-        );
+        write(config, "protected_packages: ['@core/mine']\n");
         uninstall_from_system("mine", false).expect_err("it is named");
         write(
-            "etc/zoi/config.yaml",
+            config,
             "protected_packages: ['@core/mine']\npolicy: \
              {protected_packages_unoverridable: true}\n"
         );
         uninstall_from_system("mine", true).expect_err("the policy says no");
         assert_eq!(installed(Scope::System), ["base:main", "mine", "shell"]);
 
-        write("etc/zoi/config.yaml", "{}\n");
+        write(config, "{}\n");
         uninstall_from_system("base", true).expect("someone insists");
         assert_eq!(installed(Scope::System), ["mine"]);
     });
@@ -536,7 +536,8 @@ fn whoever_runs_the_system_decides_what_is_protected() {
         stage(&own, root);
         assert_eq!(protected(), ["base recipe 2"], "not the user's");
 
-        let file = root.join("etc/zoi/config.yaml");
+        let file =
+            zoi_core::utils::get_system_config_dir().join("config.yaml");
         fs::create_dir_all(file.parent().expect("a directory")).expect("mkdir");
         let text = "# By me.\njobs: 4 # enough\n\n# Last.\nsnapshots: off\n";
         fs::write(&file, text).expect("write");
@@ -603,6 +604,8 @@ fn zoi_cannot_be_unprotected() {
             .expect_err("no")
             .to_string();
         assert!(error.contains("--remove-protected"), "{error}");
-        assert!(!root.join("etc/zoi/config.yaml").exists());
+        let file =
+            zoi_core::utils::get_system_config_dir().join("config.yaml");
+        assert!(!file.exists());
     });
 }

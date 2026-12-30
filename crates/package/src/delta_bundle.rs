@@ -892,6 +892,8 @@ mod tests {
             room.free(5);
         });
         assert_eq!(*room.taken.lock().expect("lock"), 6);
-        assert!(workers(u64::MAX, 0).is_err());
+        // Where the free memory is not known, any amount is tried.
+        let is_known = memory::budget().is_some();
+        assert_eq!(workers(u64::MAX, 0).is_err(), is_known);
     }
 }

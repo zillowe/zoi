@@ -2,12 +2,11 @@
 //! last published one, from the registry's index. An older version that is
 //! asked for comes from its list of those it still keeps.
 
-use zoi_core::progress::Code;
-
-use crate::common::registry::{
+use common::registry::{
     Build, Registry, install, installed, plan_install, resolve, update,
     version_of
 };
+use zoi_core::progress::Code;
 
 mod common;
 
@@ -623,6 +622,10 @@ fn the_archive_takes_the_place_of_a_delta_that_fails() {
 fn a_delta_that_cannot_be_applied_is_not_downloaded() {
     // It takes more memory than any PC has, or another zstd.
     for (key, value) in [("memory", 1_u64 << 60), ("zstd", 99999)] {
+        if key == "memory" && zoi_core::memory::budget().is_none() {
+            // Only known on Linux: elsewhere it is tried.
+            continue;
+        }
         let registry = with_delta(|_| {});
         registry.edit_index(|entry| {
             let deltas = entry

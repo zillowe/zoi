@@ -3,12 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::TestContextGuard;
+use common::registry::{Build, Registry, install};
 use zoi::pkg::install::resolution_case::{self, Outcome};
 use zoi::pkg::install::resolver;
 use zoi_core::types::Scope;
-
-use crate::common::TestContextGuard;
-use crate::common::registry::{Build, Registry, install};
 
 mod common;
 

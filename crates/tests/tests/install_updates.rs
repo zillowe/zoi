@@ -1,9 +1,7 @@
 //! An install that needs a newer build of an installed package also updates
 //! the installed packages that only work with the old one.
 
-use crate::common::registry::{
-    Build, Registry, install, plan_install, version_of
-};
+use common::registry::{Build, Registry, install, plan_install, version_of};
 
 mod common;
 

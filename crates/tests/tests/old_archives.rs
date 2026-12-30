@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use crate::common::registry::{
+use common::registry::{
     Build, Registry, archive_cache, empty_cache, install, update, version_of
 };
 
