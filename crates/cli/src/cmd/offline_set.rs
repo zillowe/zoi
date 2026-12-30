@@ -54,15 +54,14 @@ pub fn activate(dir: &Path) -> Result<()> {
     );
     let opened = offline_set::open(dir, false)?;
     zoi_core::utils::set_db_dir_override(Some(opened.db_root.clone()));
+    let registries = opened.manifest.registries.len();
+    // One without authorities was used as it is, and warned about.
+    let is_verified = opened.verified == registries;
     eprintln!(
-        "{} Verified {} registr{}; installing offline from {}.",
+        "{} {} {registries} registr{}; installing offline from {}.",
         "::".bold().green(),
-        opened.manifest.registries.len(),
-        if opened.manifest.registries.len() == 1 {
-            "y"
-        } else {
-            "ies"
-        },
+        if is_verified { "Verified" } else { "Opened" },
+        if registries == 1 { "y" } else { "ies" },
         opened.archives.display()
     );
     let _ = ACTIVE.set(opened);

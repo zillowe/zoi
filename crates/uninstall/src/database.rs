@@ -25,20 +25,25 @@ pub struct Rebuilt {
 
 /// Makes this user's database of installed packages again if it is damaged,
 /// or has none of the packages that are installed. `None` when it is fine.
-/// Only meaningful while holding Zoi's lock.
+/// Only meaningful while holding Zoi's lock. `begins` is called before it is
+/// made, which can take a while.
 ///
 /// # Errors
 ///
 /// Returns an error in the cases of [`rebuild`]; a database that is only
 /// empty then stays so, as Zoi works without it.
-pub fn repair() -> anyhow::Result<Option<Rebuilt>> {
+pub fn repair(begins: impl FnOnce()) -> anyhow::Result<Option<Rebuilt>> {
     match db::condition(&db::get_db_path("local")?) {
         db::Condition::Good => Ok(None),
-        db::Condition::Damaged => rebuild().map(Some),
+        db::Condition::Damaged => {
+            begins();
+            rebuild().map(Some)
+        }
         db::Condition::Empty => {
             if local::get_installed_packages()?.is_empty() {
                 return Ok(None);
             }
+            begins();
             Ok(rebuild().ok())
         }
     }

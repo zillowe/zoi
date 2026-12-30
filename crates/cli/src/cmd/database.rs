@@ -25,7 +25,13 @@ fn warn(error: &anyhow::Error) {
 /// so. Only while holding Zoi's lock. A failure is a warning, as Zoi works
 /// without it.
 pub(crate) fn repair_installed() {
-    match pkg::uninstall::database::repair() {
+    let begins = || {
+        eprintln!(
+            "{} Making the database of installed packages...",
+            "::".bold().blue()
+        );
+    };
+    match pkg::uninstall::database::repair(begins) {
         Ok(Some(rebuilt)) => {
             if let Some(old) = rebuilt.damaged {
                 eprintln!(

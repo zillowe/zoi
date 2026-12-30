@@ -6,6 +6,10 @@
 //! long as the process uses it: the kernel frees the lock when the process
 //! ends, however it does. Whoever makes a new one, or clears the cache,
 //! removes those nobody has locked.
+//!
+//! One that took long to fill can be kept for the next process
+//! ([`WorkDir::keep`]): it gets the name of what it was made from, and all
+//! that use it share its lock.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -27,7 +31,9 @@ pub struct WorkDir {
     /// Its lock file.
     lock_path: PathBuf,
     /// The open lock file, which holds the lock.
-    _lock: fs::File
+    lock: fs::File,
+    /// Whether it stays when this is dropped, for others to use.
+    is_kept: bool
 }
 
 /// The directories of this process.
@@ -73,7 +79,8 @@ impl WorkDir {
             let made = Self {
                 path,
                 lock_path,
-                _lock: lock
+                lock,
+                is_kept: false
             };
             fs::create_dir(&made.path)
                 .with_context(|| format!("creating {}", made.path.display()))?;
@@ -88,6 +95,61 @@ impl WorkDir {
         ))
     }
 
+    /// The directory under `parent` that was kept as `name`, if there is one.
+    #[must_use]
+    pub fn open_kept(parent: &Path, name: &str) -> Option<Self> {
+        let lock_path = parent.join(format!("{name}{LOCK_SUFFIX}"));
+        let lock = fs::File::open(&lock_path).ok()?;
+        lock.try_lock_shared().ok()?;
+        let path = parent.join(name);
+        // Another process may have removed it before it was locked.
+        (is_at(&lock, &lock_path) && is_own_directory(&path)).then_some(Self {
+            path,
+            lock_path,
+            lock,
+            is_kept: true
+        })
+    }
+
+    /// Lets other processes use the directory as `name` from now on, for
+    /// what is only read. It is removed when a new one is made while nobody
+    /// uses it. `name` (letters and digits) has to tell all that the content
+    /// depends on, [`boot_id`] too: the content is not waited for until it
+    /// is on the disk, so after a power loss it may not be whole.
+    ///
+    /// Nothing in it may be open. If there is one of that name already, or it
+    /// cannot be renamed, it stays this process's own.
+    #[must_use]
+    pub fn keep(mut self, name: &str) -> Self {
+        let Some(parent) = self.path.parent() else {
+            return self;
+        };
+        let path = parent.join(name);
+        let lock_path = parent.join(format!("{name}{LOCK_SUFFIX}"));
+        let opened = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&lock_path);
+        let Ok(lock) = opened else {
+            return self;
+        };
+        if lock.try_lock_shared().is_err()
+            || !is_at(&lock, &lock_path)
+            || fs::rename(&self.path, &path).is_err()
+        {
+            return self;
+        }
+        OWN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.path);
+        let _ = fs::remove_file(&self.lock_path);
+        self.path = path;
+        self.lock_path = lock_path;
+        self.lock = lock;
+        self.is_kept = true;
+        self
+    }
+
     /// Where the directory is.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -97,6 +159,10 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
+        if self.is_kept {
+            let _ = self.lock.unlock();
+            return;
+        }
         OWN.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.path);
@@ -105,6 +171,40 @@ impl Drop for WorkDir {
             let _ = fs::remove_file(&self.lock_path);
         }
     }
+}
+
+/// Whether there is a directory at `path`, not a link to one, that belongs to
+/// this user: as root with another user's cache, what that user put there is
+/// not to be trusted.
+fn is_own_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_dir() && crate::utils::is_own_file(&m))
+}
+
+/// Whether the open `file` is the one at `path`, not one that was removed.
+fn is_at(file: &fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let id = |m: fs::Metadata| (m.dev(), m.ino());
+        file.metadata()
+            .ok()
+            .map(id)
+            .is_some_and(|own| fs::metadata(path).ok().map(id) == Some(own))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.exists()
+    }
+}
+
+/// What tells this start of the system from others; `None` where the system
+/// does not say (only Linux does).
+#[must_use]
+pub fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_string()).filter(|id| !id.is_empty())
 }
 
 /// Removes the directories under `parent` that no process uses. Returns how
@@ -176,6 +276,50 @@ mod tests {
         assert_eq!(clear_unused(&parent).expect("clear"), 1);
         drop(second);
         assert_eq!(fs::read_dir(&parent).expect("parent").count(), 0);
+    }
+
+    #[test]
+    fn a_kept_directory_is_shared_until_nobody_uses_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parent = tmp.path();
+        assert!(WorkDir::open_kept(parent, "abc").is_none());
+        let made = WorkDir::create(parent).expect("made");
+        fs::write(made.path().join("file"), "x").expect("write");
+        let first = made.path().to_path_buf();
+        let kept = made.keep("abc");
+        assert_eq!(kept.path(), parent.join("abc"));
+        assert!(!first.exists());
+        assert!(!is_own(kept.path()), "others use it too");
+        let shared = WorkDir::open_kept(parent, "abc").expect("shared");
+        drop(kept);
+        assert_eq!(clear_unused(parent).expect("clear"), 1);
+        assert!(shared.path().join("file").is_file());
+
+        // Not what somebody linked there.
+        #[cfg(unix)]
+        {
+            fs::write(parent.join("ef.lock"), "").expect("write");
+            std::os::unix::fs::symlink(shared.path(), parent.join("ef"))
+                .expect("link");
+            assert!(WorkDir::open_kept(parent, "ef").is_none());
+            fs::remove_file(parent.join("ef")).expect("remove");
+            fs::remove_file(parent.join("ef.lock")).expect("remove");
+        }
+
+        // Another process was faster with the same.
+        let second = WorkDir::create(parent).expect("second");
+        fs::write(second.path().join("file"), "y").expect("write");
+        let second = second.keep("abc");
+        assert_ne!(second.path(), shared.path());
+        assert!(second.path().join("file").is_file());
+        drop(second);
+
+        drop(shared);
+        assert!(parent.join("abc/file").is_file());
+        assert!(WorkDir::open_kept(parent, "abc").is_some());
+        drop(WorkDir::create(parent).expect("another"));
+        assert!(WorkDir::open_kept(parent, "abc").is_none());
+        assert_eq!(fs::read_dir(parent).expect("parent").count(), 0);
     }
 
     #[test]

@@ -211,6 +211,8 @@ pub struct OpenedSet {
     pub db_root: PathBuf,
     /// Keeps the working database until the last copy of this is dropped.
     _work: Arc<WorkDir>,
+    /// How many of its registries were verified by a signature.
+    pub verified: usize,
     /// Where its archives are.
     pub archives: PathBuf,
     /// Its manifest.
@@ -474,6 +476,121 @@ fn open_signed_clone(
     Ok(())
 }
 
+/// The name of what [`open`] makes of the set at `dir`, for the next process:
+/// it tells the files it is made from, whom this machine trusts for them,
+/// this Zoi, and this start of the system (see [`WorkDir::keep`]). `None` if
+/// a later change could go unnoticed, as the files are too new.
+fn name_of(
+    dir: &Path,
+    manifest: &Manifest,
+    trusts: &[Trust]
+) -> Option<String> {
+    use std::fmt::Write as _;
+
+    /// A change of a file soon after another may leave its time the same,
+    /// also where the filesystem only counts in steps of two seconds.
+    const SETTLED: std::time::Duration = std::time::Duration::from_secs(3);
+
+    let settled = std::time::SystemTime::now().checked_sub(SETTLED)?;
+    let mut all = format!(
+        "{}\n{}\n{}\n{}\n",
+        env!("CARGO_PKG_VERSION"),
+        zoi_core::work_dir::boot_id()?,
+        dir.canonicalize().ok()?.display(),
+        serde_json::to_string(manifest).ok()?
+    );
+    for trust in trusts {
+        writeln!(all, "{:?} {:?}", trust.authorities, trust.signing_keys)
+            .ok()?;
+    }
+    let files = walkdir::WalkDir::new(dir.join(DB_DIR)).sort_by_file_name();
+    for entry in files {
+        let entry = entry.ok()?;
+        let metadata = fs::symlink_metadata(entry.path()).ok()?;
+        let modified = metadata.modified().ok()?;
+        if modified > settled {
+            return None;
+        }
+        write!(
+            all,
+            "{} {:?} {} {modified:?}",
+            entry.path().display(),
+            metadata.file_type(),
+            metadata.len()
+        )
+        .ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // Set by the system whenever the file changes.
+            let changed = std::time::Duration::new(
+                u64::try_from(metadata.ctime()).ok()?,
+                u32::try_from(metadata.ctime_nsec()).ok()?
+            );
+            if std::time::UNIX_EPOCH + changed > settled {
+                return None;
+            }
+            write!(all, " {} {} {changed:?}", metadata.dev(), metadata.ino())
+                .ok()?;
+        }
+        all.push('\n');
+    }
+    let digest = zoi_core::hash::bytes_digest(all.as_bytes());
+    let hex = digest.rsplit(['-', ':']).next()?;
+    hex.get(..32).map(ToString::to_string)
+}
+
+/// Verifies registry `registry` in `work`, which [`open`] made of the set at
+/// `dir` before, by the keys that are trusted now.
+fn verify_again(
+    dir: &Path,
+    work: &Path,
+    registry: &SetRegistry,
+    trust: &Trust,
+    verbose: bool
+) -> Result<()> {
+    let handle = &registry.handle;
+    match registry.transport {
+        _ if trust.authorities.is_empty() => {
+            warn_unverified(registry);
+            Ok(())
+        }
+        Transport::Zrepo => {
+            let set = zrepo::base_artifact_path(&dir.join(DB_DIR), handle);
+            let certs =
+                pgp::get_certs_by_name_or_fingerprint(&trust.authorities)?;
+            pgp::verify_trusted_signature(
+                &zrepo::base_artifact_path(work, handle),
+                &zrepo::signature_path(&set),
+                certs
+            )?;
+            Ok(())
+        }
+        Transport::Git => crate::verify_registry_signature(
+            &work.join(handle),
+            &trust.authorities,
+            verbose
+        ),
+        Transport::Local => bail!("it has no signature")
+    }
+}
+
+/// Warns that `registry` of a set is used although nobody signed it.
+fn warn_unverified(registry: &SetRegistry) {
+    let handle = &registry.handle;
+    let what = match registry.transport {
+        Transport::Zrepo => {
+            "has no authorities: its snapshot in the package set is"
+        }
+        Transport::Git => "has no authorities: its tree in the package set is",
+        Transport::Local => "of the package set is a local directory: it is"
+    };
+    eprintln!(
+        "{} Registry '{handle}' {what} used unverified.",
+        "Warning:".yellow()
+    );
+}
+
 /// Verifies and copies registry `registry` of the set at `dir` into the
 /// working database `work`, with `trust`.
 fn open_registry(
@@ -494,11 +611,7 @@ fn open_registry(
             let bytes = fs::read(&snapshot)
                 .with_context(|| format!("reading {}", snapshot.display()))?;
             if trust.authorities.is_empty() {
-                eprintln!(
-                    "{} Registry '{handle}' has no authorities: its snapshot \
-                     in the package set is used unverified.",
-                    "Warning:".yellow()
-                );
+                warn_unverified(registry);
             } else {
                 let signature = zrepo::signature_path(&snapshot);
                 if !signature.is_file() {
@@ -569,11 +682,7 @@ fn open_registry(
             if trust.authorities.is_empty() {
                 core_utils::copy_dir_all(&set_db.join(handle), &tree)?;
                 copy_index(&set_db, work, handle)?;
-                eprintln!(
-                    "{} Registry '{handle}' has no authorities: its tree in \
-                     the package set is used unverified.",
-                    "Warning:".yellow()
-                );
+                warn_unverified(registry);
             } else {
                 open_signed_clone(
                     &set_db.join(handle),
@@ -600,11 +709,7 @@ fn open_registry(
                 );
             }
             check_space(&set_db, work, handle, size_of(&set_db.join(handle)))?;
-            eprintln!(
-                "{} Registry '{handle}' of the package set is a local \
-                 directory: it is used unverified.",
-                "Warning:".yellow()
-            );
+            warn_unverified(registry);
             core_utils::copy_dir_all(&set_db.join(handle), &tree)?;
             copy_index(&set_db, work, handle)?;
         }
@@ -615,6 +720,10 @@ fn open_registry(
 /// Opens the set at `dir`: imports the keys this machine trusts its
 /// registries' signatures by, verifies each registry and copies it into a
 /// working database (see the module documentation).
+///
+/// That database is kept in the cache for the next command that opens the
+/// same set, until the system is restarted. The signatures are verified
+/// again then.
 ///
 /// # Errors
 ///
@@ -630,11 +739,14 @@ pub fn open(dir: &Path, verbose: bool) -> Result<OpenedSet> {
             manifest.platform
         );
     }
-    // Each process has its own: another one may install from the same set.
-    let work = WorkDir::create(&zoi_core::cache::offline_sets_dir()?)?;
     let config = config::read_config()?;
-    for registry in &manifest.registries {
-        let trust = trust_for(&config, registry);
+    let trusts: Vec<Trust> = manifest
+        .registries
+        .iter()
+        .map(|registry| trust_for(&config, registry))
+        .collect();
+    let registries = || manifest.registries.iter().zip(&trusts);
+    for (registry, trust) in registries() {
         if !trust.configured {
             eprintln!(
                 "{} Registry '{}' ({}) of the package set is not configured \
@@ -644,17 +756,50 @@ pub fn open(dir: &Path, verbose: bool) -> Result<OpenedSet> {
                 registry.url
             );
         }
-        let imported = import_trusted_keys(dir, &trust);
+        let imported = import_trusted_keys(dir, trust);
         if verbose && !imported.is_empty() {
             println!("Imported keys: {}", imported.join(", "));
         }
-        open_registry(dir, work.path(), registry, &trust, verbose)
-            .map_err(|e| zoi_core::space::explain(e, work.path()))?;
     }
+
+    let parent = zoi_core::cache::offline_sets_dir()?;
+    let name = name_of(dir, &manifest, &trusts);
+    let kept = name
+        .as_deref()
+        .and_then(|name| WorkDir::open_kept(&parent, name))
+        .filter(|work| {
+            // If not, what is wrong is said when all is opened again.
+            registries().all(|(registry, trust)| {
+                verify_again(dir, work.path(), registry, trust, verbose).is_ok()
+            })
+        });
+    let work = if let Some(kept) = kept {
+        kept
+    } else {
+        // Each process has its own while it fills it: another one may
+        // install from the same set.
+        let work = WorkDir::create(&parent)?;
+        for (registry, trust) in registries() {
+            open_registry(dir, work.path(), registry, trust, verbose)
+                .map_err(|e| zoi_core::space::explain(e, work.path()))?;
+        }
+        db::close_cached_connections();
+        // Unless the set was changed meanwhile.
+        match name {
+            Some(name)
+                if name_of(dir, &manifest, &trusts).as_ref() == Some(&name) =>
+            {
+                work.keep(&name)
+            }
+            _ => work
+        }
+    };
+    let verified = trusts.iter().filter(|t| !t.authorities.is_empty()).count();
     Ok(OpenedSet {
         root: dir.to_path_buf(),
         db_root: work.path().to_path_buf(),
         _work: Arc::new(work),
+        verified,
         archives: archives_dir(dir),
         manifest
     })

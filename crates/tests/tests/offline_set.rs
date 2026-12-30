@@ -237,11 +237,70 @@ fn a_set_in_use_is_not_cleared() {
     assert!(!root.join("pkgdefs").exists());
     assert!(first.db_root.join(recipe).is_file());
 
-    let used = first.db_root.clone();
     drop(first);
-    assert!(!used.exists(), "nobody needs it any more");
     zoi_core::cache::clear(false).expect("clear");
     assert!(!root.exists());
+}
+
+/// The second time nothing is unpacked, but the signature still counts, and
+/// so does each change of the set.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unchanged_set_is_unpacked_once() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
+    ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    ctx.set_env_var("XDG_CONFIG_HOME", tmp.path().join("config"));
+    ctx.set_env_var("HOME", tmp.path().join("home"));
+    let tree = tmp.path().join("tree");
+    registry_tree(&tree, "1.0");
+    let key = signer(tmp.path(), "testreg-signer");
+    let set = tmp.path().join("set");
+    write_set(&set, &tree, &key, &key);
+    let settle = || {
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+    };
+    let open = || {
+        let opened = offline_set::open(&set, false).expect("the set opens");
+        assert_eq!(opened.verified, 1);
+        assert_eq!(indexed_versions(&opened.db_root), ["1.0"]);
+        opened.db_root.clone()
+    };
+
+    // Changed just now: another change could go unnoticed.
+    let new = open();
+    assert!(!new.exists());
+    settle();
+    let first = open();
+    let marker = first.join("marker");
+    fs::write(&marker, "").expect("the database is kept");
+    assert_eq!(open(), first);
+    assert!(marker.is_file(), "it is the same one");
+
+    // The same files again are other files.
+    let snapshot = set.join("db/testreg.zrepo");
+    fs::copy(&snapshot, tmp.path().join("copy")).expect("copy");
+    fs::rename(tmp.path().join("copy"), &snapshot).expect("rename");
+    settle();
+    let second = open();
+    assert_ne!(second, first);
+    assert!(!first.exists(), "nobody uses it");
+
+    // Its signature is looked at each time.
+    let intruder = signer(tmp.path(), "intruder");
+    let signature = zrepo::signature_path(&snapshot);
+    fs::remove_file(&signature).expect("remove");
+    pgp::sign_detached(
+        &snapshot,
+        &signature,
+        &intruder.secret.to_string_lossy()
+    )
+    .expect("signature");
+    settle();
+    let error = offline_set::open(&set, false).expect_err("wrong signer");
+    assert!(error.to_string().contains("does not verify"), "{error:#}");
 }
 
 #[test]
