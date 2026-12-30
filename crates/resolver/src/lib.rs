@@ -13,3 +13,4 @@ pub mod mini_resolve;
 pub mod moved;
 pub mod older;
 pub mod resolve;
+pub mod sqlite;

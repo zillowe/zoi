@@ -125,6 +125,22 @@ fn refresh_registry_db(
         println!("{msg}");
     }
 
+    // Changed rows go to a log first, then into the database: what is there
+    // now is the best guess at how much that can be.
+    let indexed = ["db", "db-wal"]
+        .iter()
+        .filter_map(|suffix| {
+            fs::metadata(db_root.join(format!("{registry_handle}.{suffix}")))
+                .ok()
+        })
+        .map(|metadata| metadata.len())
+        .sum::<u64>();
+    zoi_core::space::check(
+        db_root,
+        indexed.saturating_mul(2),
+        &format!("to index registry '{registry_handle}'")
+    )?;
+
     let mut conn = db::open_connection_in(db_root, registry_handle)?;
 
     let mut pkg_files = Vec::new();
@@ -357,16 +373,21 @@ fn refresh_registry_db(
 
     // The file lists of packages the index described are loaded when a
     // command needs them (`index::ensure_file_lists`).
-    let _ = index::record_file_lists(
+    db::unless_full(index::record_file_lists(
         &tx,
         registry_path,
         published.as_ref(),
         rewritten
-    );
+    ))?;
 
     db::clear_advisories(&tx)?;
     for (advisory, repo) in parsed_advisories {
-        let _ = db::update_advisory(&tx, &advisory, &repo, registry_handle);
+        db::unless_full(db::update_advisory(
+            &tx,
+            &advisory,
+            &repo,
+            registry_handle
+        ))?;
     }
 
     tx.commit()?;
@@ -2425,7 +2446,7 @@ fn sync_registry(
     live: Option<&Live>
 ) -> Result<SyncedRegistry> {
     let name = shown_name(&reg).to_string();
-    tell_registry(&name, || {
+    tell_registry(&name, db_root, || {
         fetch_and_index(reg, db_root, verbose, fallback, force, live)
     })
 }
@@ -2440,16 +2461,21 @@ fn shown_name(reg: &types::Registry) -> &str {
     }
 }
 
-/// Runs `work`, which syncs the registry `name`, and tells
+/// Runs `work`, which syncs the registry `name` into `db_root`, and tells
 /// [`zoi_core::progress`] about it.
 ///
 /// # Errors
 ///
 /// Returns the error of `work`.
-fn tell_registry<T>(name: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+fn tell_registry<T>(
+    name: &str,
+    db_root: &Path,
+    work: impl FnOnce() -> Result<T>
+) -> Result<T> {
     let _working = progress::Working::on_registry(name);
     progress::registry(name, State::Download, None);
     let result = work().map_err(|e| {
+        let e = zoi_core::space::explain(e, db_root);
         if e.is::<RefusedState>() {
             Code::Verification.mark(e)
         } else {
@@ -2878,7 +2904,10 @@ fn fetch_and_index(
         } else if force {
             // The index is made again in one transaction. Only one that
             // cannot be used at all is deleted for it.
-            refresh(&IndexSource::Scratch).or_else(|_| {
+            refresh(&IndexSource::Scratch).or_else(|e| {
+                if zoi_core::space::is_full(&e) {
+                    return Err(e);
+                }
                 db::close_cached_connections();
                 let db_path = db_root.join(format!("{}.db", reg.handle));
                 remove_journal(&db_path);
@@ -3513,7 +3542,7 @@ pub fn run_local(
 
                 Ok(((handle, url), resolved_hash))
             };
-            let synced = tell_registry(&name, sync);
+            let synced = tell_registry(&name, &local_db_root, sync);
             if let Some(live) = &live {
                 live.advance();
             }
@@ -3761,10 +3790,15 @@ fn failed_registries(failed: &[(String, anyhow::Error)]) -> anyhow::Error {
         .map(|(name, e)| format!("Registry '{name}': {e:#}"))
         .collect::<Vec<_>>()
         .join("\n");
-    if failed.len() == 1 {
+    let error = if failed.len() == 1 {
         anyhow!("{list}")
     } else {
         anyhow!("{} registries could not be synced:\n{list}", failed.len())
+    };
+    if failed.iter().any(|(_, e)| zoi_core::space::is_full(e)) {
+        Code::NoSpace.mark(error)
+    } else {
+        error
     }
 }
 

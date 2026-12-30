@@ -7,8 +7,10 @@
 //! ends, however it does. Whoever makes a new one, or clears the cache,
 //! removes those nobody has locked.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 
@@ -26,6 +28,19 @@ pub struct WorkDir {
     lock_path: PathBuf,
     /// The open lock file, which holds the lock.
     _lock: fs::File
+}
+
+/// The directories of this process.
+static OWN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Whether `path` is in a directory of this process, so that no other uses
+/// it.
+#[must_use]
+pub fn is_own(path: &Path) -> bool {
+    OWN.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|dir| path.starts_with(dir))
 }
 
 impl WorkDir {
@@ -62,6 +77,9 @@ impl WorkDir {
             };
             fs::create_dir(&made.path)
                 .with_context(|| format!("creating {}", made.path.display()))?;
+            OWN.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(made.path.clone());
             return Ok(made);
         }
         Err(anyhow!(
@@ -79,6 +97,9 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
+        OWN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.path);
         // The lock file last: a directory without one is an old one.
         if fs::remove_dir_all(&self.path).is_ok() || !self.path.exists() {
             let _ = fs::remove_file(&self.lock_path);
@@ -146,6 +167,8 @@ mod tests {
         assert_ne!(first.path(), second.path());
         assert_eq!(clear_unused(&parent).expect("clear"), 2);
         assert!(first.path().join("file").is_file());
+        assert!(is_own(&first.path().join("file")));
+        assert!(!is_own(&parent));
 
         let path = first.path().to_path_buf();
         drop(first);

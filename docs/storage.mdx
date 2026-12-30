@@ -68,6 +68,14 @@ When Zoi runs as root, including under `sudo` (and `sudo -E`), it always uses
 home directory: every root invocation then shares one install record, lock,
 pin list and history, and no root-owned files end up in a user's home.
 
+### When the disk is full
+
+Zoi checks that there is room before it downloads and installs packages, and, since Zoi 1.44.0, before it syncs a registry or unpacks an [offline package set](/docs/zds/zoi/zoios#offline-installation). It keeps 16 MiB free for itself. If a disk fills up all the same, the command stops with `There is no space left on <where it is mounted>`, and a registry keeps the index it had.
+
+With less than 16 MiB free, Zoi opens its databases without the shared `-shm` file, as writing to that on a full disk can end a program without an error message. `zoi uninstall` still works then, so you can make room, but only one Zoi can use a database at a time.
+
+Output that cannot be written, to a file on a full disk or to a terminal that was closed, does not stop a change to your packages: it is finished with all its hooks (since Zoi 1.44.0). A command that only shows something ends with an error then, as its output is not complete, and quietly when its reader leaves (`zoi list | head`).
+
 ### Two changes at once
 
 Only one Zoi changes the system's packages at a time, whoever runs it: `sudo zoi`, `zoid` (so also the Software Center) or your own `zoi` with a system package. The others wait and say for whom:

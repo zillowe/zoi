@@ -82,6 +82,8 @@ pub mod service;
 pub mod shell_profile;
 /// Declarative upstream sources of recipes.
 pub mod source;
+/// Full disks.
+pub mod space;
 /// Sysroot and installation path management.
 pub mod sysroot;
 /// The log file of a package transaction.

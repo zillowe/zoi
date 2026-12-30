@@ -156,8 +156,8 @@ impl LastPublished {
 ///
 /// # Errors
 ///
-/// Returns an error if the package's own row cannot be written. A
-/// sub-package that cannot be is a warning.
+/// Returns an error if the package's own row cannot be written, or the disk
+/// is full. Another problem with a sub-package is a warning.
 pub fn write_indexed_package(
     conn: &Connection,
     pkg: &types::Package,
@@ -203,15 +203,19 @@ pub fn write_indexed_package(
         })
     };
     if let Some((down_size, install_size)) = plain_sizes {
-        let _ = set_package_sizes(conn, pkg_id, down_size, install_size);
+        unless_full(set_package_sizes(conn, pkg_id, down_size, install_size))?;
     }
     // The archive's `.hash`, as published when this sync ran. Online,
     // the installer fetches the `.hash` of the archive it downloads
     // again; this copy is what an offline install from the cache checks
     // against. An empty value clears a stale one.
-    let _ = set_package_hash(conn, pkg_id, plain_hash.unwrap_or(""));
+    unless_full(set_package_hash(conn, pkg_id, plain_hash.unwrap_or("")))?;
     // With its name, an install knows without asking that it is there.
-    let _ = set_package_archive_name(conn, pkg_id, plain_name.unwrap_or(""));
+    unless_full(set_package_archive_name(
+        conn,
+        pkg_id,
+        plain_name.unwrap_or("")
+    ))?;
 
     for sub in pkg.sub_packages.iter().flatten() {
         if let Err(e) = update_package(
@@ -222,6 +226,9 @@ pub fn write_indexed_package(
             Some(sub),
             None
         ) {
+            if zoi_core::space::is_full(&e) {
+                return Err(e);
+            }
             eprintln!(
                 "Warning: failed to sync sub-package '{}:{}': {}",
                 pkg.name, sub, e
@@ -240,23 +247,23 @@ pub fn write_indexed_package(
                     set_package_sizes(conn, sub_id, down_size, install_size);
             }
             if let Some(list) = info.and_then(|i| i.files.as_ref()) {
-                let _ = index_package_files(conn, sub_id, list);
+                unless_full(index_package_files(conn, sub_id, list))?;
             }
-            let _ = set_package_hash(
+            unless_full(set_package_hash(
                 conn,
                 sub_id,
                 info.and_then(|i| i.hash.as_deref()).unwrap_or("")
-            );
-            let _ = set_package_archive_name(
+            ))?;
+            unless_full(set_package_archive_name(
                 conn,
                 sub_id,
                 info.and_then(|i| i.name.as_deref()).unwrap_or("")
-            );
+            ))?;
         }
     }
 
     if let Some(list) = plain_files {
-        let _ = index_package_files(conn, pkg_id, list);
+        unless_full(index_package_files(conn, pkg_id, list))?;
     }
     Ok(())
 }
@@ -376,4 +383,17 @@ pub fn write_older_index(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Passes over the error of something the index can do without, but not that
+/// the disk is full: what comes after would be missing too.
+///
+/// # Errors
+///
+/// Returns the error of `result` if the disk is full.
+pub fn unless_full<T>(result: Result<T>) -> Result<()> {
+    match result {
+        Err(e) if zoi_core::space::is_full(&e) => Err(e),
+        _ => Ok(())
+    }
 }

@@ -36,7 +36,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
-use zoi_core::progress::Code;
 use zoi_core::work_dir::WorkDir;
 use zoi_core::{config, pgp, types, utils as core_utils};
 use zoi_db as db;
@@ -333,16 +332,54 @@ pub fn import_keys(dir: &Path, manifest: &Manifest) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Whether `error` comes from a full disk. Git and `SQLite` only say so in
-/// their messages.
-fn is_disk_full(error: &anyhow::Error) -> bool {
-    if Code::of(error) == Some(Code::NoSpace) {
-        return true;
+/// How many bytes the file of `size` bytes takes on a disk.
+fn on_disk(size: u64) -> u64 {
+    /// What file systems allocate at least.
+    const BLOCK: u64 = 4096;
+    size.div_ceil(BLOCK).saturating_mul(BLOCK)
+}
+
+/// How many bytes the files under `dir`, or `dir` if it is a file, take on
+/// a disk.
+fn size_of(dir: &Path) -> u64 {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| on_disk(metadata.len().max(1)))
+        .sum()
+}
+
+/// How many bytes the files in the archive `tar` take on a disk.
+fn unpacked_size(tar: &[u8]) -> Result<u64> {
+    let mut size = 0_u64;
+    for entry in tar::Archive::new(tar).entries()? {
+        size = size.saturating_add(on_disk(entry?.size().max(1)));
     }
-    let text = format!("{error:#}").to_lowercase();
-    ["no space left on device", "disk is full", "quota exceeded"]
+    Ok(size)
+}
+
+/// Makes sure that there is room in `work` for `size` bytes of registry
+/// `handle` and for its index, before anything of it is written: a disk that
+/// fills up on the way is a problem for everything else that runs too.
+fn check_space(
+    set_db: &Path,
+    work: &Path,
+    handle: &str,
+    size: u64
+) -> Result<()> {
+    /// The index is copied, made again, and that goes through a log.
+    const COPIES: u64 = 4;
+    let index = ["db", "db-wal"]
         .iter()
-        .any(|full| text.contains(full))
+        .map(|suffix| size_of(&set_db.join(format!("{handle}.{suffix}"))))
+        .sum::<u64>()
+        .saturating_mul(COPIES);
+    zoi_core::space::check(
+        work,
+        size.saturating_add(index),
+        &format!("to unpack registry '{handle}' of the package set")
+    )
 }
 
 /// Copies registry `handle`'s index (and its SQLite journal) from `from`
@@ -503,6 +540,9 @@ fn open_registry(
                         "The snapshot of registry '{handle}' is damaged: {e}"
                     )
                 })?;
+            let size = unpacked_size(&tar)?
+                .saturating_add(on_disk(bytes.len() as u64));
+            check_space(&set_db, work, handle, size)?;
             zrepo::extract_tar(&tar, &tree)?;
             fs::copy(&snapshot, zrepo::base_artifact_path(work, handle))?;
             copy_index(&set_db, work, handle)?;
@@ -525,6 +565,7 @@ fn open_registry(
             }
         }
         Transport::Git => {
+            check_space(&set_db, work, handle, size_of(&set_db.join(handle)))?;
             if trust.authorities.is_empty() {
                 core_utils::copy_dir_all(&set_db.join(handle), &tree)?;
                 copy_index(&set_db, work, handle)?;
@@ -558,6 +599,7 @@ fn open_registry(
                      --output'"
                 );
             }
+            check_space(&set_db, work, handle, size_of(&set_db.join(handle)))?;
             eprintln!(
                 "{} Registry '{handle}' of the package set is a local \
                  directory: it is used unverified.",
@@ -606,20 +648,8 @@ pub fn open(dir: &Path, verbose: bool) -> Result<OpenedSet> {
         if verbose && !imported.is_empty() {
             println!("Imported keys: {}", imported.join(", "));
         }
-        open_registry(dir, work.path(), registry, &trust, verbose).map_err(
-            |e| {
-                if !is_disk_full(&e) {
-                    return e;
-                }
-                let place = work.path().parent().unwrap_or(work.path());
-                Code::NoSpace.mark(anyhow!(
-                    "There is not enough space to unpack registry '{}' of the \
-                     package set in {}. Free some and try again.",
-                    registry.handle,
-                    place.display()
-                ))
-            }
-        )?;
+        open_registry(dir, work.path(), registry, &trust, verbose)
+            .map_err(|e| zoi_core::space::explain(e, work.path()))?;
     }
     Ok(OpenedSet {
         root: dir.to_path_buf(),
@@ -715,23 +745,24 @@ mod tests {
         assert_eq!(archives_dir(plain.path()), plain.path());
     }
 
+    /// A small file takes a whole block, which adds up in a registry of
+    /// thousands of recipes.
     #[test]
-    fn a_full_disk_is_told_from_a_bad_signature() {
-        let full = |error: anyhow::Error| {
-            is_disk_full(&error.context("Registry 'r' does not verify"))
-        };
-        assert!(full(
-            std::io::Error::from(std::io::ErrorKind::StorageFull).into()
-        ));
-        assert!(full(
-            git2::Error::new(
-                git2::ErrorCode::GenericError,
-                git2::ErrorClass::Os,
-                "could not write to 'x': No space left on device"
-            )
-            .into()
-        ));
-        assert!(!full(anyhow!("the signature is not one of its keys")));
+    fn the_space_of_small_files_is_counted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("a"), "x").expect("write");
+        fs::write(dir.path().join("b"), vec![0; 5000]).expect("write");
+        assert!(size_of(dir.path()) >= 3 * 4096);
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_dir_all(".", dir.path()).expect("tar");
+        let tar = tar.into_inner().expect("tar");
+        assert!(unpacked_size(&tar).expect("size") >= 3 * 4096);
+        let error = check_space(dir.path(), dir.path(), "r", u64::MAX)
+            .expect_err("nothing has that much");
+        assert_eq!(
+            zoi_core::progress::Code::of(&error),
+            Some(zoi_core::progress::Code::NoSpace)
+        );
     }
 
     #[test]

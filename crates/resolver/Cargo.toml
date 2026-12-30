@@ -35,3 +35,6 @@ walkdir.workspace = true
 zoi-core.workspace = true
 zoi-lua.workspace = true
 zoi-purl.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

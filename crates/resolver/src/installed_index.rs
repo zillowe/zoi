@@ -179,9 +179,12 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
 fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let path = crate::resolve::get_db_root()?.join("local.db");
     let identity = file_identity(&path);
+    // How it is opened depends on whether the disk is full, so one from
+    // before is not used then, nor is this one kept.
+    let is_low = zoi_core::space::is_low(&path);
     let kept = CONNECTION.with(|kept| {
         kept.borrow_mut().take().filter(|(p, id, _)| {
-            *p == path && identity.is_some_and(|now| now == *id)
+            !is_low && *p == path && identity.is_some_and(|now| now == *id)
         })
     });
     let conn = match kept {
@@ -189,7 +192,7 @@ fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         None => open()?
     };
     let result = f(&conn);
-    if let Some(identity) = file_identity(&path) {
+    if !is_low && let Some(identity) = file_identity(&path) {
         CONNECTION.with(|kept| {
             *kept.borrow_mut() = Some((path, identity, conn));
         });
@@ -201,12 +204,9 @@ fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
 fn open() -> Result<Connection> {
     let db_root = crate::resolve::get_db_root()?;
     std::fs::create_dir_all(&db_root)?;
-    let conn = Connection::open(db_root.join("local.db"))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let conn = crate::sqlite::open_to_write(&db_root.join("local.db"))?;
     conn.execute_batch(
         "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS installed_index_roots (
             store_root TEXT PRIMARY KEY,
             fingerprint TEXT NOT NULL,

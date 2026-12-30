@@ -565,3 +565,47 @@ fn an_index_of_somebody_else_can_be_read() {
     copied.expect("it can be copied");
     assert!(copy.is_file());
 }
+
+/// A database that is full ends the indexing of a package, also when only
+/// one of its sub-packages does not fit.
+#[test]
+fn a_full_disk_is_not_a_warning() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    let conn = db::open_connection("reg").expect("open db");
+    let mut split = pkg("split", None);
+    split.sub_packages = Some(
+        (0..2000)
+            .map(|i| format!("a-long-sub-package-{i}"))
+            .collect()
+    );
+    let entry = db::IndexCacheEntry {
+        path: "core/split/split.pkg.lua".to_string(),
+        fingerprint: String::new(),
+        package_json: "{}".to_string(),
+        files: None,
+        sizes: None,
+        hash: None,
+        name: None,
+        subs: Vec::new(),
+        complete: true,
+        fetched_at: 0
+    };
+    let pages: i64 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("size");
+    conn.query_row(
+        &format!("PRAGMA max_page_count = {}", pages + 20),
+        [],
+        |_| Ok(())
+    )
+    .expect("limit");
+    let error = db::write_indexed_package(&conn, &split, "reg", &entry)
+        .expect_err("it does not fit");
+    assert_eq!(
+        zoi_core::progress::Code::of(&error),
+        Some(zoi_core::progress::Code::NoSpace),
+        "{error:#}"
+    );
+}

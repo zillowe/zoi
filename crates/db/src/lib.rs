@@ -17,18 +17,17 @@ use anyhow::{Result, anyhow};
 /// The `SQLite` connection the functions here take, for callers that hold
 /// one (a sync's transaction, a loader writing several rows).
 pub use rusqlite::Connection;
-use rusqlite::{
-    OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params
-};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
+use zoi_resolver::sqlite;
 
 mod older;
 mod versions;
 
 pub use older::{
     ArchiveInfo, LastPublished, OlderPackage, PublishedBuild, older_packages,
-    set_older_packages, write_indexed_package, write_older_index
+    set_older_packages, unless_full, write_indexed_package, write_older_index
 };
 pub use versions::{
     DeltaStep, Deltas, PackageVersions, VERSION_LIST_FORMAT, VersionList,
@@ -112,7 +111,8 @@ pub fn open_connection_in(
     Ok(conn)
 }
 
-/// Opens a raw `SQLite` connection and configures high-performance pragmas.
+/// Opens a raw `SQLite` connection and configures high-performance pragmas
+/// (see [`sqlite`]).
 ///
 /// Performance Tuning:
 /// - `WAL` (Write-Ahead Logging): Allows concurrent readers and a single
@@ -137,18 +137,7 @@ fn open_path(db_path: &std::path::Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let conn = Connection::open(db_path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-
-    conn.execute_batch(
-        "
-        PRAGMA foreign_keys = ON;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-    "
-    )?;
-
-    Ok(conn)
+    sqlite::open_to_write(db_path)
 }
 
 /// Opens the database at `path` only to read it, and returns the connection
@@ -158,17 +147,11 @@ fn open_path(db_path: &std::path::Path) -> Result<Connection> {
 ///
 /// Returns an error if it cannot be read, or is not a database.
 fn open_to_read(path: &Path) -> Result<(Connection, i64)> {
-    let flags =
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let ready = |conn: Connection| -> Result<(Connection, i64)> {
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version = schema_version(&conn)?;
         Ok((conn, version))
     };
-    let error = match Connection::open_with_flags(path, flags)
-        .map_err(anyhow::Error::from)
-        .and_then(ready)
-    {
+    let error = match sqlite::open_to_read(path).and_then(ready) {
         Ok(opened) => return Ok(opened),
         Err(e) => e
     };
@@ -176,23 +159,10 @@ fn open_to_read(path: &Path) -> Result<(Connection, i64)> {
     // its owner (root, for the system's) can create. Without a `-wal` file
     // nobody is writing and everything is in the database itself, so it can
     // be read as a file that does not change.
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    if !is_read_only(&error) || Path::new(&wal).exists() {
+    if !is_read_only(&error) || sqlite::has_log(path) {
         return Err(error);
     }
-    let Some(name) = path.to_str() else {
-        return Err(error);
-    };
-    let name = name
-        .replace('%', "%25")
-        .replace('?', "%3f")
-        .replace('#', "%23");
-    let conn = Connection::open_with_flags(
-        format!("file:{name}?immutable=1"),
-        flags | OpenFlags::SQLITE_OPEN_URI
-    )?;
-    ready(conn)
+    ready(sqlite::open_unchanging(path)?)
 }
 
 /// Whether `error` says that a database cannot be written to.
@@ -383,8 +353,17 @@ impl Drop for ReadConnection {
 fn read_connection(registry_handle: &str) -> Result<ReadConnection> {
     let path = get_db_path(registry_handle)?;
     if let Some(file) = file_id(&path) {
-        let generation = POOL_GENERATION.load(Ordering::SeqCst);
-        let idle = {
+        // How a connection is opened depends on whether the disk is full, so
+        // one from before is not used then, nor is one kept.
+        let is_low = zoi_core::space::is_low(&path);
+        let generation = if is_low {
+            u64::MAX
+        } else {
+            POOL_GENERATION.load(Ordering::SeqCst)
+        };
+        let idle = if is_low {
+            None
+        } else {
             let mut pool = READ_POOL
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

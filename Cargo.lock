@@ -11650,6 +11650,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "walkdir 3.1.1",
  "yaml_serde",
  "zoi-core",

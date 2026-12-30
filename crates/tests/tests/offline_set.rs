@@ -224,6 +224,14 @@ fn a_set_in_use_is_not_cleared() {
     assert!(first.db_root.join(recipe).is_file());
     let root = zoi_core::cache::get_cache_root().expect("cache");
     fs::create_dir_all(root.join("pkgdefs")).expect("other caches");
+    // Nothing is mapped into memory, where a full disk would end Zoi with a
+    // signal, also while the index is read.
+    let conn =
+        zoi_db::open_connection_in(&first.db_root, "testreg").expect("index");
+    zoi_db::set_meta(&conn, "x", "y").expect("write");
+    assert_eq!(indexed_versions(&first.db_root), ["1.0"]);
+    assert!(cfg!(not(unix)) || !first.db_root.join("testreg.db-shm").exists());
+    drop(conn);
     drop(second);
     zoi_core::cache::clear(false).expect("clear");
     assert!(!root.join("pkgdefs").exists());

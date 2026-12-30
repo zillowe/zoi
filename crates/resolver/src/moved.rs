@@ -228,16 +228,9 @@ impl Replacement {
 /// (`<handle>.db` next to the registry). `None` when there is no such index,
 /// or it holds no packages.
 fn indexed_replacing_recipes(registry_dir: &Path) -> Option<Vec<PathBuf>> {
-    use rusqlite::{Connection, OpenFlags};
-
     let handle = registry_dir.file_name()?.to_str()?;
     let db_path = registry_dir.with_file_name(format!("{handle}.db"));
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
-    )
-    .ok()?;
-    conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+    let conn = crate::sqlite::open_to_read(&db_path).ok()?;
     let indexed: bool = conn
         .query_row("SELECT EXISTS (SELECT 1 FROM index_cache)", [], |row| {
             row.get(0)

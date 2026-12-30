@@ -122,7 +122,11 @@ pub fn append(
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let mut content = begin()?;
             content.append(&mut data);
-            return crate::atomic::replace(path, content, 0o644);
+            crate::atomic::replace(path, &content, 0o644)?;
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+                reserve(&file, content.len() as u64);
+            }
+            return Ok(());
         }
         Err(e) => {
             return Err(e)
@@ -135,7 +139,10 @@ pub fn append(
         content.append(&mut data);
         data = content;
     }
-    file.set_len(end)?;
+    // Not without need: it can give back the space of `reserve`.
+    if file.metadata()?.len() != end {
+        file.set_len(end)?;
+    }
     file.seek(SeekFrom::Start(end))?;
     if let Err(e) = file.write_all(&data).and_then(|()| file.sync_data()) {
         // A full disk: do not leave half a line for the next event to follow.
@@ -143,8 +150,47 @@ pub fn append(
         return Err(e)
             .with_context(|| format!("Failed to write {}", path.display()));
     }
+    let end = end + data.len() as u64;
+    if matches!(event, Event::End(_)) {
+        let _ = file.set_len(end);
+    } else {
+        reserve(&file, end);
+    }
     Ok(())
 }
+
+/// How much space a log has for more events.
+#[cfg(target_os = "linux")]
+const RESERVE: u64 = 64 * 1024;
+
+/// Reserves space after the first `end` bytes of the log `file`. The disk can
+/// fill up while hooks run, and what is recorded then is small: that the
+/// packages are in place. Without that, the next run undoes them.
+///
+/// Not every filesystem can do this; events are then written as long as there
+/// is space.
+#[cfg(target_os = "linux")]
+fn reserve(file: &fs::File, end: u64) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use nix::fcntl::{FallocateFlags, fallocate};
+
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if meta.blocks() * 512 >= end + RESERVE / 2 {
+        return;
+    }
+    let (Ok(offset), Ok(length)) = (end.try_into(), RESERVE.try_into()) else {
+        return;
+    };
+    let _ =
+        fallocate(file, FallocateFlags::FALLOC_FL_KEEP_SIZE, offset, length);
+}
+
+/// Nothing is reserved here.
+#[cfg(not(target_os = "linux"))]
+fn reserve(_file: &fs::File, _end: u64) {}
 
 /// The length of the complete lines in `file`: all of it, unless a crash
 /// cut its last line short.
@@ -341,6 +387,35 @@ mod tests {
         fs::write(&path, "{\"begin\":{\"id\":\"i\",\"start_time\":\"t\"}}\n")
             .expect("write");
         assert_eq!(read(&path).expect("read").invocation, None);
+    }
+
+    /// The space for the last events is there before a full disk needs it, and
+    /// is given back at the end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn space_is_reserved_for_the_end_of_the_log() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.jsonl");
+        append(&path, &transaction(), &installing("a")).expect("append");
+        let (size, blocks) = {
+            let meta = fs::metadata(&path).expect("log");
+            (meta.len(), meta.blocks())
+        };
+        assert_eq!(size, fs::read(&path).expect("read").len() as u64);
+        if blocks * 512 < size + RESERVE {
+            // This filesystem cannot reserve space.
+            return;
+        }
+        append(&path, &transaction(), &Event::InPlace(true)).expect("append");
+        let meta = fs::metadata(&path).expect("log");
+        assert!(meta.blocks() * 512 >= meta.len() + RESERVE / 2);
+        assert!(read(&path).expect("read").in_place);
+        append(&path, &transaction(), &Event::End("later".to_string()))
+            .expect("append");
+        let meta = fs::metadata(&path).expect("log");
+        assert!(meta.blocks() * 512 < meta.len() + RESERVE / 2);
     }
 
     #[test]

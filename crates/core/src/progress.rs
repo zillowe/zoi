@@ -266,7 +266,7 @@ impl Code {
     /// The code of `error` or of what caused it.
     #[must_use]
     pub fn of(error: &anyhow::Error) -> Option<Self> {
-        error.chain().find_map(|cause| {
+        let known = error.chain().find_map(|cause| {
             if let Some(coded) = cause.downcast_ref::<Coded>() {
                 return Some(coded.code);
             }
@@ -279,6 +279,10 @@ impl Code {
                 }
                 _ => None
             }
+        });
+        known.or_else(|| {
+            crate::space::says_full(&error.root_cause().to_string())
+                .then_some(Self::NoSpace)
         })
     }
 
