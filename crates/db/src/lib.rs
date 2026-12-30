@@ -1905,6 +1905,31 @@ pub fn has_owner_besides(
     Ok(false)
 }
 
+/// Whether a package that is not one of `package_ids` has a file below the
+/// directory `dir`.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn has_file_below_besides(
+    conn: &Connection,
+    dir: &str,
+    package_ids: &[i64]
+) -> Result<bool> {
+    // `0` is the character after `/`.
+    let mut stmt = conn.prepare_cached(
+        "SELECT package_id FROM package_files WHERE path > ?1 || '/' AND path \
+         < ?1 || '0'"
+    )?;
+    let owners = stmt.query_map(params![dir], |row| row.get::<_, i64>(0))?;
+    for owner in owners {
+        if !package_ids.contains(&owner?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Returns the names of the packages that claim `path`, newest claim first.
 ///
 /// `package_files` records what a package installs, so this is the global view

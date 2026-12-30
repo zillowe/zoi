@@ -2104,6 +2104,10 @@ pub struct InstalledAttributes {
     /// `/usr/bin`, are not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dirs: BTreeMap<String, FileAttributes>,
+    /// The other directories that were made for files of packages, this one's
+    /// among them. They go with the last package that has something there.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub parents: BTreeSet<String>,
     /// The files that are not [`FileAttributes::plain`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, FileAttributes>,

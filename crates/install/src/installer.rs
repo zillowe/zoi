@@ -2189,8 +2189,9 @@ fn install_prepared(
         install_manifest.installed_size = Some(size);
         prepared.archive.record_in(&mut install_manifest);
         install_manifest.attributes =
-            (!install_manifest.installed_files.is_empty())
-                .then_some(attributes);
+            (!install_manifest.installed_files.is_empty()
+                || !attributes.dirs.is_empty())
+            .then_some(attributes);
         // An archive from no registry (a local `.zpa`, or one built here)
         // says itself what it provides and needs, so installed packages it
         // provides for are found and ABI-checked like registry ones.

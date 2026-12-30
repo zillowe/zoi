@@ -21,7 +21,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::anyhow;
 use colored::Colorize;
@@ -30,7 +30,7 @@ use zoi_core::{recorder, types, utils as core_utils};
 use zoi_db as db;
 use zoi_deps as dependencies;
 use zoi_hooks as hooks;
-use zoi_resolver::{local, resolve};
+use zoi_resolver::{local, package_dirs, resolve};
 use zoi_telemetry as telemetry;
 
 /// Gets the root directory for binaries based on the installation scope.
@@ -2439,14 +2439,18 @@ fn remove_shims(
     Ok(())
 }
 
-/// The files outside the store of the packages installed in a scope, to find
-/// by name.
+/// The files outside the store of the packages installed in a scope, and the
+/// directories they are in, to find by name.
 struct OutsideFiles {
     /// The packages.
     installed: Vec<Arc<types::InstallManifest>>,
     /// The hash of the name of each file, the position of its package in
     /// `installed` and its own in that; sorted.
     by_name: Vec<(u64, usize, usize)>,
+    /// The hash of the name of each directory that a package has or has a
+    /// file in, the position of the package in `installed`, and the recorded
+    /// path; sorted. Made when it is first needed.
+    dirs: OnceLock<Vec<(u64, usize, String)>>,
     /// For each of `installed`, whether it was removed since.
     is_gone: Vec<AtomicBool>,
     /// Where those asked for so far are.
@@ -2460,6 +2464,8 @@ struct Places {
     /// By name, the places of the files called so, and the positions in
     /// [`OutsideFiles::installed`] of the packages that have one there.
     of_name: HashMap<String, HashMap<PathBuf, Vec<usize>>>,
+    /// The same for directories.
+    of_dir: HashMap<String, HashMap<PathBuf, Vec<usize>>>,
     /// Where their directories are, which are few.
     locations: core_utils::RealLocations
 }
@@ -2487,6 +2493,7 @@ impl OutsideFiles {
             is_gone: installed.iter().map(|_| AtomicBool::new(false)).collect(),
             installed,
             by_name,
+            dirs: OnceLock::new(),
             places: Mutex::default()
         })
     }
@@ -2503,34 +2510,106 @@ impl OutsideFiles {
             return false;
         };
         let mut places = self.lock_places();
-        let Places { of_name, locations } = &mut *places;
-        let found = of_name.entry(name.to_string()).or_insert_with(|| {
-            let mut found: HashMap<PathBuf, Vec<usize>> = HashMap::new();
-            for (package, scope, file) in self.named(name) {
-                let Ok(file) = core_utils::expand_placeholders(
-                    file,
-                    std::path::Path::new(""),
-                    scope
-                ) else {
-                    continue;
-                };
-                let place = locations.of(std::path::Path::new(&file));
-                found.entry(place).or_default().push(package);
-            }
-            found
-        });
-        found.get(&locations.of(path)).is_some_and(|packages| {
-            packages.iter().any(|package| {
-                let is_there = self
-                    .is_gone
+        let Places {
+            of_name, locations, ..
+        } = &mut *places;
+        let found = of_name
+            .entry(name.to_string())
+            .or_insert_with(|| places_of(self.named(name), locations));
+        found
+            .get(&locations.of(path))
+            .is_some_and(|packages| self.is_other_among(packages, manifest))
+    }
+
+    /// Whether a package other than `manifest` that is still installed has
+    /// the directory at `path` or a file below it, whatever links lead there.
+    fn has_other_in(
+        &self,
+        path: &std::path::Path,
+        manifest: &types::InstallManifest
+    ) -> bool {
+        let text = path.to_string_lossy();
+        let Some(name) = file_name(&text) else {
+            return false;
+        };
+        let mut places = self.lock_places();
+        let Places {
+            of_dir, locations, ..
+        } = &mut *places;
+        let found = of_dir
+            .entry(name.to_string())
+            .or_insert_with(|| places_of(self.dirs_named(name), locations));
+        found
+            .get(&locations.of(path))
+            .is_some_and(|packages| self.is_other_among(packages, manifest))
+    }
+
+    /// Whether one of `packages`, by their position in [`Self::installed`], is
+    /// still installed and not the one of `manifest`.
+    fn is_other_among(
+        &self,
+        packages: &[usize],
+        manifest: &types::InstallManifest
+    ) -> bool {
+        packages.iter().any(|package| {
+            let is_there = self
+                .is_gone
+                .get(*package)
+                .is_some_and(|gone| !gone.load(Ordering::Relaxed));
+            is_there
+                && self
+                    .installed
                     .get(*package)
-                    .is_some_and(|gone| !gone.load(Ordering::Relaxed));
-                is_there
-                    && self.installed.get(*package).is_some_and(|other| {
-                        !plan::same_package(other, manifest)
-                    })
-            })
+                    .is_some_and(|other| !plan::same_package(other, manifest))
         })
+    }
+
+    /// The directories called `name`, as [`Self::named`].
+    fn dirs_named<'a>(
+        &'a self,
+        name: &'a str
+    ) -> impl Iterator<Item = (usize, types::Scope, &'a str)> {
+        let dirs = self.dirs.get_or_init(|| self.read_dirs());
+        let hash = hash_of(name);
+        let start = dirs.partition_point(|(other, ..)| *other < hash);
+        dirs.iter()
+            .skip(start)
+            .take_while(move |(other, ..)| *other == hash)
+            .filter(move |(.., dir)| file_name(dir) == Some(name))
+            .filter_map(|(_, package, dir)| {
+                let scope = self.installed.get(*package)?.scope;
+                Some((*package, scope, dir.as_str()))
+            })
+    }
+
+    /// Makes [`Self::dirs`].
+    fn read_dirs(&self) -> Vec<(u64, usize, String)> {
+        let mut dirs = Vec::new();
+        for (package, manifest) in self.installed.iter().enumerate() {
+            let mut seen: HashSet<&str> = HashSet::new();
+            for (dir, _) in package_dirs::recorded(manifest) {
+                seen.insert(dir);
+            }
+            let recorded: Vec<&str> = seen.iter().copied().collect();
+            let mut add_above = |path| {
+                for dir in package_dirs::above(path) {
+                    if !seen.insert(dir) {
+                        break;
+                    }
+                }
+            };
+            for file in &manifest.installed_files {
+                if !file.starts_with("${pkgstore}") {
+                    add_above(file.as_str());
+                }
+            }
+            recorded.into_iter().for_each(add_above);
+            dirs.extend(seen.into_iter().filter_map(|dir| {
+                Some((hash_of(file_name(dir)?), package, dir.to_string()))
+            }));
+        }
+        dirs.sort_unstable();
+        dirs
     }
 
     /// Locks [`Self::places`]. What a panic left behind is not used.
@@ -2563,6 +2642,27 @@ impl OutsideFiles {
                 file_name(path).is_some_and(|other| other == name)
             })
     }
+}
+
+/// Where the recorded paths `named` really are, each with the packages that
+/// have it.
+fn places_of<'a>(
+    named: impl Iterator<Item = (usize, types::Scope, &'a str)>,
+    locations: &mut core_utils::RealLocations
+) -> HashMap<PathBuf, Vec<usize>> {
+    let mut found: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (package, scope, path) in named {
+        let Ok(path) = core_utils::expand_placeholders(
+            path,
+            std::path::Path::new(""),
+            scope
+        ) else {
+            continue;
+        };
+        let place = locations.of(std::path::Path::new(&path));
+        found.entry(place).or_default().push(package);
+    }
+    found
 }
 
 /// A number for `name`, which another name can have as well.
@@ -2667,7 +2767,8 @@ impl<'a> OtherFiles<'a> {
         let has_outside = manifest
             .installed_files
             .iter()
-            .any(|file| !file.starts_with("${pkgstore}"));
+            .any(|file| !file.starts_with("${pkgstore}"))
+            || package_dirs::recorded(manifest).next().is_some();
         if !has_outside {
             return Ok(Self::default());
         }
@@ -2682,6 +2783,14 @@ impl<'a> OtherFiles<'a> {
         self.of
             .as_ref()
             .is_some_and(|(manifest, files)| files.has_other(path, manifest))
+    }
+
+    /// Whether another package has the directory at `path` or a file below
+    /// it, whatever links lead there.
+    fn have_in(&self, path: &std::path::Path) -> bool {
+        self.of
+            .as_ref()
+            .is_some_and(|(manifest, files)| files.has_other_in(path, manifest))
     }
 }
 
@@ -2809,8 +2918,7 @@ fn remove_active_version(
         .chain(replaced_whole.then(|| id_of(None)).flatten())
         .collect();
 
-    // Tried once each, when their files are gone: reading a large directory
-    // to see that it is not empty takes longer than removing a file.
+    // Tried once each, when their files are gone.
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for file_path_str in &manifest.installed_files {
         let expanded = core_utils::expand_placeholders(
@@ -2864,9 +2972,27 @@ fn remove_active_version(
         }
         dirs.extend(file_path.parent().map(std::path::Path::to_path_buf));
     }
+    // Those packages made go wherever they are (see `package_dirs`).
+    let mut made: HashSet<PathBuf> = HashSet::new();
+    for (dir, _) in package_dirs::recorded(manifest) {
+        made.insert(PathBuf::from(core_utils::expand_placeholders(
+            dir,
+            &version_dir,
+            scope
+        )?));
+    }
+    dirs.extend(made.iter().cloned());
     // The deepest first.
     for dir in dirs.iter().rev() {
-        core_utils::remove_empty_package_dirs(&dir.join("file"));
+        let is_gone = made.contains(dir)
+            && core_utils::is_empty_dir(dir)
+            && !others.have_in(dir)
+            && package_dirs::remove_empty(dir);
+        let inside = dir.join("file");
+        core_utils::remove_empty_package_dirs(
+            if is_gone { dir } else { &inside },
+            |dir| others.have_in(dir)
+        );
     }
 
     let manifest_path = version_dir.join(local::manifest_filename(sub_package));

@@ -245,8 +245,9 @@ pub fn elevate_install_node(
         signers: cmd.signers.clone()
     }
     .record_in(&mut manifest);
-    manifest.attributes =
-        (!manifest.installed_files.is_empty()).then_some(attributes);
+    manifest.attributes = (!manifest.installed_files.is_empty()
+        || !attributes.dirs.is_empty())
+    .then_some(attributes);
     local::write_manifest(&manifest)?;
     crate::pkg::install::installer::persist_package_source(
         &manifest,

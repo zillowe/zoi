@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,7 +19,8 @@ use zoi_core::utils::{self, real_location};
 use zoi_core::{selinux, types};
 use zoi_db as db;
 use zoi_package::installed_base::RecordWriter;
-use zoi_resolver::local;
+use zoi_resolver::package_dirs::Why;
+use zoi_resolver::{local, package_dirs};
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::attributes;
@@ -286,6 +287,105 @@ fn installed_mode(mode: u32, scope: types::Scope) -> u32 {
         mode & !0o002
     } else {
         mode
+    }
+}
+
+/// The directories outside the store that an install needs, by their recorded
+/// path (see [`package_dirs`]).
+#[derive(Default)]
+struct WantedDirs {
+    /// All of them.
+    all: BTreeSet<String>,
+    /// Those that were not there.
+    made: BTreeSet<String>
+}
+
+impl WantedDirs {
+    /// Adds the directories the recorded path `tracked` is in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `tracked` is no path a package may have.
+    fn add_above(&mut self, tracked: &str, scope: types::Scope) -> Result<()> {
+        if tracked.starts_with("${pkgstore}") {
+            return Ok(());
+        }
+        for dir in package_dirs::above(tracked) {
+            if !self.add(dir, Why::Above, scope)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the directory recorded as `tracked`, which the package ships, and
+    /// those it is in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `tracked` is no path a package may have.
+    fn add_shipped(
+        &mut self,
+        tracked: &str,
+        scope: types::Scope
+    ) -> Result<()> {
+        if tracked.starts_with("${pkgstore}") {
+            return Ok(());
+        }
+        self.add(tracked, Why::Shipped, scope)?;
+        self.add_above(tracked, scope)
+    }
+
+    /// Adds one, and tells whether it is new. If it is not there, other
+    /// installs of this process know from now on that it is a package's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `tracked` is no path a package may have.
+    fn add(
+        &mut self,
+        tracked: &str,
+        why: Why,
+        scope: types::Scope
+    ) -> Result<bool> {
+        let is_new = self.all.insert(tracked.to_string());
+        if is_new || why == Why::Shipped {
+            let path =
+                utils::expand_placeholders(tracked, Path::new(""), scope)?;
+            let path = Path::new(&path);
+            if self.made.contains(tracked)
+                || fs::symlink_metadata(path).is_err()
+            {
+                package_dirs::note_made(path, why);
+                self.made.insert(tracked.to_string());
+            }
+        }
+        Ok(is_new)
+    }
+
+    /// Those to record as `parents`: made by packages, and not in `shipped`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the installed packages cannot be read.
+    fn parents(
+        self,
+        shipped: &BTreeMap<String, types::FileAttributes>,
+        scope: types::Scope
+    ) -> Result<BTreeSet<String>> {
+        let mut parents = BTreeSet::new();
+        for dir in self.all {
+            if shipped.contains_key(&dir) || !package_dirs::is_noted(&dir) {
+                continue;
+            }
+            let path = utils::expand_placeholders(&dir, Path::new(""), scope)?;
+            if self.made.contains(&dir)
+                || package_dirs::made_by(Path::new(&path), scope)?.is_some()
+            {
+                parents.insert(dir);
+            }
+        }
+        Ok(parents)
     }
 }
 
@@ -2116,6 +2216,23 @@ fn extract_pooled_zpa(
     if is_split {
         changes.others_follow();
     }
+    let placed = objects
+        .values()
+        .flat_map(|object| &object.placements)
+        .filter(|placement| !placement.in_store)
+        .map(|placement| placement.tracked.clone());
+    let mut wanted_dirs = WantedDirs::default();
+    for path in placed {
+        wanted_dirs.add_above(&path, scope)?;
+    }
+    for mapping in &mappings {
+        for link in &mapping.symlinks {
+            wanted_dirs.add_above(&track_dest(&link.link)?, scope)?;
+        }
+        for dir in &mapping.dirs {
+            wanted_dirs.add_shipped(&track_dest(&dir.path)?, scope)?;
+        }
+    }
     changes.plan_with(&files, &dirs, store)?;
 
     // Step 1: Create directories
@@ -2141,7 +2258,8 @@ fn extract_pooled_zpa(
         }
         let tracked = track_dest(&mapped_dir.path)?;
         let wanted = directory_attributes(mapped_dir, scope);
-        if let Some(existing) = existing {
+        let is_made_here = wanted_dirs.made.contains(&tracked);
+        if let Some(existing) = existing.filter(|_| !is_made_here) {
             let is_as = |other: &types::FileAttributes| {
                 existing.is_dir()
                     && attributes::differences(&dest_path, other, given.owned)
@@ -2164,7 +2282,20 @@ fn extract_pooled_zpa(
                     }
                 }
             } else {
-                continue;
+                match package_dirs::made_by(&dest_path, scope)? {
+                    // Other packages just have something there: it is the
+                    // same whichever is installed first.
+                    Some(Why::Above) if existing.is_dir() => {
+                        changes.before_chmod(&dest_path, &existing)?;
+                        for reason in
+                            apply_directory(&dest_path, &wanted, scope)?
+                        {
+                            unset.add(&tracked, reason);
+                        }
+                    }
+                    Some(Why::Shipped) if is_as(&wanted) => {}
+                    _ => continue
+                }
             }
         } else {
             for reason in apply_directory(&dest_path, &wanted, scope)? {
@@ -2177,6 +2308,7 @@ fn extract_pooled_zpa(
         }
         given.dirs.insert(tracked, wanted);
     }
+    given.parents = wanted_dirs.parents(&given.dirs, scope)?;
 
     // Step 2: Install files, each pool object read once
     {

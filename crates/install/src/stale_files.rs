@@ -6,8 +6,11 @@
 //! place, as pacman and apk do, and leaves alone what must not go: files the
 //! new build installs under another spelling (`/usr/sbin/x` is `/usr/bin/x`
 //! when `usr/sbin` links to `bin`), files another package owns, configuration
-//! files the user changed, the package store and non-empty directories.
+//! files the user changed, the package store and non-empty directories. Of the
+//! directories, those the old build recorded go too when they are empty and
+//! nobody has them any more.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,11 +21,35 @@ use rusqlite::Connection;
 use zoi_core::utils::real_location;
 use zoi_core::{hash, types, utils};
 use zoi_db as db;
+use zoi_resolver::package_dirs;
 
 /// The files this process installed, by the package they belong to (see
 /// [`claim_files`]).
-static CLAIMED: Mutex<Option<HashMap<String, HashSet<PathBuf>>>> =
-    Mutex::new(None);
+static CLAIMED: Mutex<Option<HashMap<String, Claim>>> = Mutex::new(None);
+
+/// What a package claimed (see [`claim_files`]).
+struct Claim {
+    /// Where its files really are.
+    files: HashSet<PathBuf>,
+    /// The directories they are in.
+    dirs: HashSet<PathBuf>
+}
+
+/// All directories the paths `files` are in.
+fn dirs_of<'a>(
+    files: impl IntoIterator<Item = &'a PathBuf>
+) -> HashSet<PathBuf> {
+    let mut dirs = HashSet::new();
+    for file in files {
+        for dir in file.ancestors().skip(1) {
+            if dirs.contains(dir) {
+                break;
+            }
+            dirs.insert(dir.to_path_buf());
+        }
+    }
+    dirs
+}
 
 /// Names a package for [`claim_files`].
 #[must_use]
@@ -58,7 +85,13 @@ pub(crate) fn claim_real(package: String, files: HashSet<PathBuf>) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_or_insert_default()
-        .insert(package, files);
+        .insert(
+            package,
+            Claim {
+                dirs: dirs_of(&files),
+                files
+            }
+        );
 }
 
 /// Takes back what the package of `manifest` claimed (see [`claim_files`]):
@@ -80,11 +113,11 @@ pub(crate) fn unclaim(manifest: &types::InstallManifest) {
 pub fn claimed_from(previous: &types::InstallManifest) -> Vec<PathBuf> {
     let own_name = claimant_of(previous);
     let claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
-    let others: Vec<&HashSet<PathBuf>> = claimed
+    let others: Vec<&Claim> = claimed
         .iter()
         .flatten()
         .filter(|(package, _)| **package != own_name)
-        .map(|(_, files)| files)
+        .map(|(_, claim)| claim)
         .collect();
     if others.is_empty() {
         return Vec::new();
@@ -98,7 +131,7 @@ pub fn claimed_from(previous: &types::InstallManifest) -> Vec<PathBuf> {
                 .ok()
         })
         .map(|path| real_location(Path::new(&path)))
-        .filter(|path| others.iter().any(|files| files.contains(path)))
+        .filter(|path| others.iter().any(|other| other.files.contains(path)))
         .collect()
 }
 
@@ -175,6 +208,41 @@ fn is_kept_module(real: &Path, current: &HashSet<PathBuf>) -> bool {
         && !current.iter().any(|file| file.starts_with(&tree))
 }
 
+/// Whether another installed package than that of `own` (`package_id` in
+/// `conn`) has the directory `dir`, which is really at `real`, or a file
+/// below it. An unanswered question keeps the directory.
+fn others_have(
+    own: &types::InstallManifest,
+    dir: &Path,
+    real: &Path,
+    conn: &Connection,
+    package_id: i64
+) -> bool {
+    let is_below = |tracked: &str| {
+        db::has_file_below_besides(conn, tracked, &[package_id]).unwrap_or(true)
+    };
+    let root = zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
+    let in_root = dir.strip_prefix(&root).ok().map(|dir| {
+        utils::with_forward_slashes(&format!("${{usrroot}}/{}", dir.display()))
+    });
+    if in_root.is_some_and(|tracked| is_below(&tracked)) {
+        return true;
+    }
+    let Some(name) = real.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let own_name = claimant_of(own);
+    zoi_resolver::local::installed_in_scope(own.scope).map_or(
+        true,
+        |installed| {
+            installed.iter().any(|other| {
+                claimant_of(other) != own_name
+                    && package_dirs::recorded_by(other, name, real).is_some()
+            })
+        }
+    )
+}
+
 /// Removes the files `previous` (the manifest of the build being replaced)
 /// installed and `current` (the new build's) does not, in `scope`.
 ///
@@ -184,8 +252,9 @@ fn is_kept_module(real: &Path, current: &HashSet<PathBuf>) -> bool {
 /// it in this run ([`claim_files`]), when it is a module of a kernel that is
 /// kept, or when it is a configuration file (`backup`) whose content no longer
 /// matches the digest recorded at install.
-/// Directories are removed only when that leaves them empty, deepest first;
-/// a symlink to a directory is never removed.
+/// Directories are removed only when that leaves them empty, deepest first,
+/// also those `previous` records (see [`package_dirs`]), unless another
+/// package has them; a symlink to a directory is never removed.
 pub fn remove_dropped(
     previous: &types::InstallManifest,
     current: &types::InstallManifest,
@@ -229,8 +298,8 @@ pub fn remove_dropped(
     // writes it after that.
     let claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
     let claimed_by_other = |path: &Path| {
-        claimed.iter().flatten().any(|(package, files)| {
-            *package != own_name && files.contains(path)
+        claimed.iter().flatten().any(|(package, claim)| {
+            *package != own_name && claim.files.contains(path)
         })
     };
 
@@ -283,21 +352,45 @@ pub fn remove_dropped(
             result.removed.push(path);
         }
     }
-    drop(claimed);
-
+    // Asked about the few that are empty.
+    let current_dirs = OnceCell::new();
+    let mut stays = |dir: &Path| {
+        let real = locations.of(dir);
+        let current_dirs = current_dirs.get_or_init(|| {
+            let recorded = package_dirs::recorded(current)
+                .filter_map(|(dir, _)| expand(dir))
+                .map(|dir| real_location(&dir));
+            let mut dirs = dirs_of(&current_real);
+            dirs.extend(recorded);
+            dirs
+        });
+        let is_claimed = || {
+            claimed.iter().flatten().any(|(package, claim)| {
+                *package != own_name && claim.dirs.contains(&real)
+            })
+        };
+        current_dirs.contains(&real)
+            || is_claimed()
+            || others_have(previous, dir, &real, conn, package_id)
+    };
+    dirs.extend(
+        package_dirs::recorded(previous).filter_map(|(dir, _)| expand(dir))
+    );
     // Deepest first, so a parent is empty once its children are gone.
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     for dir in dirs {
-        if fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none())
-            && fs::remove_dir(&dir).is_ok()
+        if utils::is_empty_dir(&dir)
+            && !stays(&dir)
+            && package_dirs::remove_empty(&dir)
         {
             result.removed.push(dir);
         }
     }
     // Then the directories no package listed that are empty now.
     for path in &result.removed {
-        utils::remove_empty_package_dirs(path);
+        utils::remove_empty_package_dirs(path, &mut stays);
     }
+    drop(claimed);
 
     if !quiet {
         if !result.removed.is_empty() {

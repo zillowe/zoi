@@ -219,7 +219,8 @@ installed in that scope (since Zoi 1.44.0).
 
 *uninstall*, *un*, *rm*, *remove* _PACKAGES_... [_OPTIONS_]::
   Uninstall one or more previously installed packages, removing their files
-  from the store and their binary shims.
+  from the store and their binary shims. Directories that packages made go
+  with the last package that has something there, if they are empty.
 +
 Ctrl-C finishes the package being removed and puts back those already
 removed; a second Ctrl-C ends Zoi at once.

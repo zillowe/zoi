@@ -12,5 +12,6 @@ pub mod local;
 pub mod mini_resolve;
 pub mod moved;
 pub mod older;
+pub mod package_dirs;
 pub mod resolve;
 pub mod sqlite;

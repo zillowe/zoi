@@ -849,32 +849,47 @@ pub fn get_completions_dir(
     }
 }
 
+/// The directories below which there are only files of packages, relative to
+/// the system root.
+pub const PACKAGE_DIR_ROOTS: [&str; 7] = [
+    "usr/include",
+    "usr/lib",
+    "usr/lib64",
+    "usr/libexec",
+    "usr/share",
+    "usr/src",
+    "opt"
+];
+
+/// Whether `dir` is a directory with nothing in it.
+#[must_use]
+pub fn is_empty_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 /// Removes the directories that removing the installed file `path` left empty:
-/// its own, then the one above, and so on.
+/// its own, then the one above, and so on, until one `stays`, which is asked
+/// about empty ones.
 ///
-/// Manifests do not record the directories an install created. Only those
-/// inside `/usr/{include,lib,lib64,libexec,share,src}` and `/opt` go, never
-/// these themselves: an empty directory elsewhere may be there on purpose
-/// (`/etc/sudoers.d`, `/var/lib/...`), and one in a home directory may be the
-/// user's.
-pub fn remove_empty_package_dirs(path: &Path) {
+/// Only those inside [`PACKAGE_DIR_ROOTS`] go, never these themselves: an
+/// empty directory elsewhere may be there on purpose (`/etc/sudoers.d`,
+/// `/var/lib/...`), and one in a home directory may be the user's. There, the
+/// ones packages made are in their manifests.
+pub fn remove_empty_package_dirs(
+    path: &Path,
+    mut stays: impl FnMut(&Path) -> bool
+) {
     let root = crate::sysroot::apply_sysroot(PathBuf::from("/"));
-    let roots = [
-        "usr/include",
-        "usr/lib",
-        "usr/lib64",
-        "usr/libexec",
-        "usr/share",
-        "usr/src",
-        "opt"
-    ]
-    .map(|dir| root.join(dir));
+    let roots = PACKAGE_DIR_ROOTS.map(|dir| root.join(dir));
     for dir in path.ancestors().skip(1) {
         let inside = roots
             .iter()
             .any(|root| dir != root && dir.starts_with(root));
-        // Fails on a directory that is not empty, which ends the walk.
-        if !inside || fs::remove_dir(dir).is_err() {
+        if !inside
+            || !is_empty_dir(dir)
+            || stays(dir)
+            || fs::remove_dir(dir).is_err()
+        {
             return;
         }
     }

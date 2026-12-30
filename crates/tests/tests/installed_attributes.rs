@@ -13,7 +13,7 @@ use zoi::cli::InstallScope;
 use zoi::cmd;
 use zoi::pkg::install::restore::restore;
 use zoi::pkg::install::verify::{self, VerifyStatus};
-use zoi::pkg::{config, local, types};
+use zoi::pkg::{config, local, types, uninstall};
 use zoi_core::types::{
     MappedDir, MappedFile, MappedSymlink, PoolFileEntry, PooledZpaManifest,
     Scope, ScopeMapping, SubPackageMapping
@@ -677,4 +677,228 @@ fn an_update_changes_the_mode_of_the_packages_own_directories() {
             true
         )]
     );
+}
+
+/// Runs `zoi uninstall -y --scope system` for `name`.
+fn remove(name: &str) {
+    uninstall::run(name, Some(Scope::System), true, true, false)
+        .expect("uninstall");
+}
+
+/// All below the new root besides the package store and Zoi's own files: the
+/// path, the mode, and what is in it.
+fn tree(fixture: &Fixture) -> Vec<(PathBuf, u32, String)> {
+    let root = fixture.path("/");
+    walkdir::WalkDir::new(&root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            // The home directory of the test is below `/tmp`.
+            let zois = ["var/lib/zoi", "var/cache/zoi", "tmp"];
+            !zois.iter().any(|dir| entry.path() == root.join(dir))
+        })
+        .map(|entry| {
+            let entry = entry.expect("read");
+            let path = entry.path().strip_prefix(&root).expect("below");
+            let mode = entry.path().symlink_metadata().expect("stat").mode();
+            let text = fs::read_to_string(entry.path()).unwrap_or_default();
+            (path.to_path_buf(), mode, text)
+        })
+        .collect()
+}
+
+/// The directories recorded for the package `name`: those it ships, then
+/// those made for its files.
+fn recorded(name: &str) -> (Vec<String>, Vec<String>) {
+    let given = installed(name).attributes.expect("attributes");
+    let plain = |dir: &String| dir.replace("${usrroot}", "");
+    (
+        given.dirs.keys().map(plain).collect(),
+        given.parents.iter().map(plain).collect()
+    )
+}
+
+/// The directories a package brings go with it, and the next install is like
+/// the first. What was there before stays.
+#[test]
+fn a_removal_leaves_no_directories() {
+    let fixture = Fixture::new();
+    for dir in ["/etc/before", "/etc/used", "/usr/bin", "/var/lib"] {
+        fs::create_dir_all(fixture.path(dir)).expect("mkdir");
+    }
+    fixture.publish(
+        "tool",
+        "1.0.0",
+        "",
+        Content::default()
+            .dir("/etc/tool/a.conf.d", 0o755, "root")
+            .dir("/etc/tool/b.conf.d", 0o750, "root")
+            .dir("/etc/before", 0o755, "root")
+            .dir("/usr/lib/tool/plugins", 0o755, "root")
+            .dir("/var/lib/tool", 0o700, "root")
+            .file("/etc/used/deep/er/file", "file", 0o644, "root")
+            .file("/usr/bin/tool", "tool", 0o755, "root")
+    );
+    install(&["tool"]).expect("install");
+    let manifest = || {
+        serde_json::to_value(installed("tool")).expect("the manifest as JSON")
+    };
+    let first = (manifest(), tree(&fixture));
+    assert_eq!(
+        recorded("tool"),
+        (
+            vec![
+                "/etc/tool/a.conf.d".to_string(),
+                "/etc/tool/b.conf.d".to_string(),
+                "/usr/lib/tool/plugins".to_string(),
+                "/var/lib/tool".to_string(),
+            ],
+            vec![
+                "/etc/tool".to_string(),
+                "/etc/used/deep".to_string(),
+                "/etc/used/deep/er".to_string(),
+            ]
+        )
+    );
+
+    remove("tool");
+    for dir in [
+        "/etc/tool",
+        "/etc/used/deep",
+        "/usr/lib/tool",
+        "/var/lib/tool"
+    ] {
+        assert!(!fixture.path(dir).exists(), "{dir}");
+    }
+    for dir in ["/etc/before", "/etc/used", "/usr/bin", "/var/lib"] {
+        assert!(fixture.path(dir).is_dir(), "{dir}");
+    }
+
+    install(&["tool"]).expect("install");
+    assert_eq!((manifest(), tree(&fixture)), first);
+    install(&["tool"]).expect("nothing to do");
+    remove("tool");
+
+    // One with something in it, and a link in the place of one, stay.
+    install(&["tool"]).expect("install");
+    fs::write(fixture.path("/etc/tool/a.conf.d/mine"), "").expect("write");
+    let moved = fixture.path("/moved");
+    fs::rename(fixture.path("/var/lib/tool"), &moved).expect("rename");
+    symlink(&moved, fixture.path("/var/lib/tool")).expect("link");
+    remove("tool");
+    assert!(fixture.path("/etc/tool/a.conf.d/mine").is_file());
+    assert!(!fixture.path("/etc/tool/b.conf.d").exists());
+    assert!(fixture.path("/var/lib/tool").is_symlink());
+    assert!(moved.is_dir());
+}
+
+/// A directory that several packages have goes with the last of them, and
+/// it is the same whichever is installed first.
+#[test]
+fn a_directory_of_two_packages_goes_with_the_last() {
+    let fixture = Fixture::new();
+    fixture.publish(
+        "host",
+        "1.0.0",
+        "",
+        Content::default()
+            .dir("/etc/host/conf.d", 0o750, "root")
+            .dir("/usr/lib/host/plugins", 0o755, "root")
+            .file("/usr/bin/host", "host", 0o755, "root")
+    );
+    fixture.publish(
+        "plugin",
+        "1.0.0",
+        "",
+        Content::default()
+            .file("/etc/host/conf.d/plugin", "conf", 0o644, "root")
+            .file("/usr/lib/host/plugins/plugin", "plugin", 0o644, "root")
+    );
+    let dirs = ["/etc/host/conf.d", "/usr/lib/host/plugins"];
+    let mut trees = Vec::new();
+    for order in [["host", "plugin"], ["plugin", "host"]] {
+        for name in order {
+            install(&[name]).expect("install");
+        }
+        trees.push((recorded("host"), recorded("plugin"), tree(&fixture)));
+        assert_eq!(fixture.mode_and_group("/etc/host/conf.d").0, 0o750);
+
+        // The host still has them.
+        remove("plugin");
+        for dir in dirs {
+            assert!(fixture.path(dir).is_dir(), "{dir}");
+        }
+        assert!(found("host").is_empty(), "{:?}", found("host"));
+
+        // The plugin has them, even when its files are lost.
+        install(&["plugin"]).expect("install");
+        for dir in dirs {
+            fs::remove_file(fixture.path(dir).join("plugin")).expect("lost");
+        }
+        remove("host");
+        for dir in dirs {
+            assert!(fixture.path(dir).is_dir(), "{dir}");
+        }
+        remove("plugin");
+        assert!(!fixture.path("/etc/host").exists());
+    }
+    assert_eq!(trees.first(), trees.last());
+}
+
+/// An update removes the directories only the old version had.
+#[test]
+fn an_update_removes_the_directories_it_dropped() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("/etc/before")).expect("mkdir");
+    let content = || {
+        Content::default()
+            .dir("/etc/tool/kept.d", 0o755, "root")
+            .file("/usr/bin/tool", "tool", 0o755, "root")
+    };
+    fixture.publish(
+        "tool",
+        "1.0.0",
+        "",
+        content()
+            .dir("/etc/tool/dropped.d", 0o755, "root")
+            .dir("/etc/tool/filled.d", 0o755, "root")
+            .dir("/etc/tool/shared.d", 0o755, "root")
+            .dir("/etc/tool/inner.d", 0o755, "root")
+            .dir("/etc/before", 0o755, "root")
+            .dir("/var/lib/tool/old", 0o755, "root")
+    );
+    fixture.publish(
+        "other",
+        "1.0.0",
+        "",
+        Content::default()
+            .dir("/etc/tool/shared.d", 0o755, "root")
+            .file("/usr/bin/other", "other", 0o755, "root")
+    );
+    install(&["tool"]).expect("install");
+    install(&["other"]).expect("install");
+    fs::write(fixture.path("/etc/tool/filled.d/mine"), "").expect("write");
+
+    // One it shipped is now only where a file is.
+    fixture.publish(
+        "tool",
+        "2.0.0",
+        "",
+        content().file("/etc/tool/inner.d/file", "file", 0o644, "root")
+    );
+    update_all();
+    assert_eq!(installed("tool").version, "2.0.0");
+    for dir in ["/etc/tool/dropped.d", "/var/lib/tool"] {
+        assert!(!fixture.path(dir).exists(), "{dir}");
+    }
+    for dir in ["kept.d", "filled.d", "shared.d", "inner.d", "../before"] {
+        let dir = fixture.path("/etc/tool").join(dir);
+        assert!(dir.is_dir(), "{}", dir.display());
+    }
+    fs::remove_file(fixture.path("/etc/tool/filled.d/mine")).expect("remove");
+    fs::remove_dir(fixture.path("/etc/tool/filled.d")).expect("rmdir");
+    remove("tool");
+    assert!(!fixture.path("/etc/tool/inner.d").exists());
+    remove("other");
+    assert!(!fixture.path("/etc/tool").exists());
 }
