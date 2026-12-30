@@ -536,8 +536,7 @@ fn whoever_runs_the_system_decides_what_is_protected() {
         stage(&own, root);
         assert_eq!(protected(), ["base recipe 2"], "not the user's");
 
-        let file =
-            zoi_core::utils::get_system_config_dir().join("config.yaml");
+        let file = zoi_core::utils::get_system_config_dir().join("config.yaml");
         fs::create_dir_all(file.parent().expect("a directory")).expect("mkdir");
         let text = "# By me.\njobs: 4 # enough\n\n# Last.\nsnapshots: off\n";
         fs::write(&file, text).expect("write");
@@ -604,8 +603,7 @@ fn zoi_cannot_be_unprotected() {
             .expect_err("no")
             .to_string();
         assert!(error.contains("--remove-protected"), "{error}");
-        let file =
-            zoi_core::utils::get_system_config_dir().join("config.yaml");
+        let file = zoi_core::utils::get_system_config_dir().join("config.yaml");
         assert!(!file.exists());
     });
 }
