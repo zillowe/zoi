@@ -763,6 +763,15 @@ pub struct Package {
         with = "sub_zoios_serde"
     )]
     pub sub_zoios: Option<BTreeMap<String, Option<bool>>>,
+    /// Whether a system this is installed for cannot do without it. It is
+    /// then only removed when someone insists, unless the system's
+    /// `unprotected_packages` has it (see `zoi_uninstall::protected`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
+    /// `protected` for individual sub-packages, used instead of `protected`
+    /// for that sub-package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_protected: Option<BTreeMap<String, bool>>,
     /// How a system other than `ZoiOS` can provide this (`ZoiOS`-only)
     /// package itself, so packages that depend on it install there without
     /// it: what to look for on the host, and what to tell the user when it
@@ -1356,6 +1365,16 @@ impl Package {
             .or(self.scopes.as_ref())
     }
 
+    /// Whether the system cannot do without sub-package `sub` (see
+    /// [`Package::effective_sub_package`]): its `sub_protected` entry, or
+    /// else the package's `protected`.
+    #[must_use]
+    pub fn is_protected(&self, sub: Option<&str>) -> bool {
+        self.effective_sub_package(sub)
+            .and_then(|sub| self.sub_protected.as_ref()?.get(sub).copied())
+            .unwrap_or(self.protected)
+    }
+
     /// The `replaces` entries of sub-package `sub` (see
     /// [`Package::effective_sub_package`]): those of its `sub_replaces`, then
     /// the package's `replaces` for the packages that it does not name.
@@ -1389,9 +1408,9 @@ impl Package {
     /// Narrows `bins`, `provides`, `conflicts`, `backup`, `replaces`, `zoios`
     /// and `scopes` to sub-package `sub` (see
     /// [`Package::effective_sub_package`]) where `sub_bins`, `sub_provides`,
-    /// `sub_conflicts`, `sub_backup`, `sub_replaces`, `sub_zoios` or
-    /// `sub_scopes` declare its own; otherwise they stay the package-wide
-    /// values.
+    /// `sub_conflicts`, `sub_backup`, `sub_replaces`, `sub_zoios`,
+    /// `sub_scopes` or `sub_protected` declare its own; otherwise they stay
+    /// the package-wide values.
     pub fn apply_sub_package(&mut self, sub: Option<&str>) {
         let Some(sub) = self.effective_sub_package(sub).map(str::to_string)
         else {
@@ -1400,6 +1419,7 @@ impl Package {
         if let Some(zoios) = self.sub_zoios.as_ref().and_then(|m| m.get(&sub)) {
             self.zoios = *zoios;
         }
+        self.protected = self.is_protected(Some(&sub));
         if let Some(scopes) = self.scopes_for(Some(&sub)).cloned() {
             self.scopes = Some(scopes);
         }
@@ -2186,6 +2206,10 @@ pub struct InstallManifest {
     /// not bring one back that was removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommended: Vec<String>,
+    /// Whether its recipe says that the system cannot do without it (see
+    /// [`Package::protected`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     /// Resolved dependencies at the time of installation.
     #[serde(default)]
     pub dependencies_v2: Option<DependenciesV2>,
@@ -2493,6 +2517,10 @@ pub struct Config {
     /// besides those that always are (see `zoi_uninstall::protected`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_packages: Vec<String>,
+    /// Those that are not protected, although their recipe says so. Only the
+    /// system's configuration has it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprotected_packages: Vec<String>,
     /// The list of directories where packages are stored.
     #[serde(default)]
     pub pkg_dirs: Vec<String>,
@@ -2625,6 +2653,7 @@ impl Default for Config {
             strict_auto_deps: false,
             clean_requirements_on_remove: true,
             protected_packages: Vec::new(),
+            unprotected_packages: Vec::new(),
             pkg_dirs: Vec::new(),
             cache_mirrors: Vec::new(),
             versions: HashMap::new(),
@@ -2681,7 +2710,8 @@ pub struct Policy {
     /// Whether the setting to delete old archives is unoverridable.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clean_old_archives_unoverridable: bool,
-    /// Whether protected packages stay even with `--remove-protected`.
+    /// Whether protected packages stay, even with `--remove-protected` or
+    /// when `unprotected_packages` has them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub protected_packages_unoverridable: bool,
     /// Whether kernel retention settings can be overridden.
@@ -2883,7 +2913,13 @@ pub struct PurlPackageIndexV2 {
     pub compat: Option<Compat>,
     /// `compat` for individual sub-packages.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub sub_compat: BTreeMap<String, Compat>
+    pub sub_compat: BTreeMap<String, Compat>,
+    /// Whether a system cannot do without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
+    /// `protected` for individual sub-packages.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_protected: BTreeMap<String, bool>
 }
 
 /// Resolved dependencies in a simplified format (V2).

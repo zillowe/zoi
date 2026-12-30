@@ -89,9 +89,10 @@ pub struct Setting {
     pub lock: Option<&'static str>
 }
 
-/// The settings of snapshots, which are of the whole system: only its
+/// The settings that are about the whole system, not a user: only its
 /// configuration has them.
-const SNAPSHOT_KEYS: &[&str] = &[
+const SYSTEM_KEYS: &[&str] = &[
+    "unprotected_packages",
     "snapshots",
     "snapshots_keep_important",
     "snapshots_min_free"
@@ -107,7 +108,7 @@ impl Setting {
     /// Whether only the system's configuration has it.
     #[must_use]
     pub fn is_system_only(&self) -> bool {
-        self.group == Group::Policy || SNAPSHOT_KEYS.contains(&self.key)
+        self.group == Group::Policy || SYSTEM_KEYS.contains(&self.key)
     }
 
     /// Whether `config`'s policy stops users from changing it.
@@ -218,7 +219,9 @@ pub const SETTINGS: &[Setting] = &[
     setting(Group::Packages, "clean_requirements_on_remove", "Remove what is no longer needed", Kind::Switch, None,
         "Removing or updating a package also removes what was only installed for it and nothing needs any more."),
     setting(Group::Packages, "protected_packages", "Protected packages", Kind::List, None,
-        "Packages of the system that are only removed when you insist, besides the base system, Zoi and the running kernel."),
+        "Packages of the system that are only removed when you insist, besides Zoi, the running kernel and those whose recipe says so."),
+    setting(Group::Packages, "unprotected_packages", "Not protected", Kind::List, Some("protected_packages_unoverridable"),
+        "Packages of the system that are removed like any other, although their recipe says that the system needs them."),
     setting(Group::Packages, "rollback_enabled", "Keep the previous version", Kind::Switch, Some("rollback_enabled_unoverridable"),
         "An updated package can be taken back to the version before."),
     setting(Group::Packages, "jobs", "Work done at once", Kind::Number(1024), Some("jobs_unoverridable"),
@@ -507,7 +510,7 @@ fn check_file(
                     .to_string()
             );
         } else if layer != Layer::System
-            && (name == "remote_policy" || SNAPSHOT_KEYS.contains(&name))
+            && (name == "remote_policy" || SYSTEM_KEYS.contains(&name))
         {
             add(
                 Some(name),

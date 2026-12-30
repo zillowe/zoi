@@ -951,7 +951,9 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
                         maintainer: pkg.maintainer.name,
                         author: pkg.author.map(|a| a.name),
                         compat: pkg.compat,
-                        sub_compat: pkg.sub_compat.unwrap_or_default()
+                        sub_compat: pkg.sub_compat.unwrap_or_default(),
+                        protected: pkg.protected,
+                        sub_protected: pkg.sub_protected.unwrap_or_default()
                     }
                 );
             }

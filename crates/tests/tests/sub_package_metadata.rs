@@ -265,3 +265,32 @@ fn archive_installs_link_only_their_sub_packages_bins() {
         vec!["split", "splitd"]
     );
 }
+
+/// `sub_protected` is for one sub-package, and is not written when unset.
+#[test]
+fn a_recipe_protects_its_package_or_a_part_of_it() {
+    let pkg = parse(
+        r#"
+    sub_packages = { "main", "dev" },
+    main_subs = { "main" },
+    sub_protected = { main = true },
+"#
+    );
+    assert!(!pkg.protected);
+    assert!(for_sub(&pkg, None).protected);
+    assert!(for_sub(&pkg, Some("main")).protected);
+    assert!(!for_sub(&pkg, Some("dev")).protected);
+
+    let pkg = parse(
+        r#"
+    protected = true,
+    sub_packages = { "main", "dev" },
+    sub_protected = { dev = false },
+"#
+    );
+    assert!(for_sub(&pkg, Some("main")).protected);
+    assert!(!for_sub(&pkg, Some("dev")).protected);
+
+    let json = serde_json::to_string(&parse("")).expect("json");
+    assert!(!json.contains("protected"), "{json}");
+}

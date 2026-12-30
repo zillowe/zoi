@@ -48,6 +48,7 @@ fn manifest(name: &str, deps: &[&str]) -> types::InstallManifest {
         detected_deps: None,
         backup: None,
         recommended: Vec::new(),
+        protected: false,
         installed_dependencies: deps
             .iter()
             .map(|d| format!("zoi:#local@core/{d}@1.0.0"))

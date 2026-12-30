@@ -75,6 +75,8 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `compat`           | `table`                        | For a ZoiOS-only package (`zoios = true`): how another system can provide it itself, so packages that depend on it install there without it. See [Host-provided Dependencies](#host-provided-dependencies).                                                                                                                                                                                          |
 | `sub_compat`       | `table`                        | `compat` for individual sub-packages, keyed by sub-package name (e.g. `libgcc = { libs = { "libgcc_s.so.1" } }`).                                                                                                                                                                                                                                                                                    |
 | `sub_zoios`        | `table`                        | `zoios` for individual sub-packages, keyed by sub-package name: `true`, `false` or `"any"` (e.g. `cli = "any"`). See [Split Packages](#6-split-packages).                                                                                                                                                                                                                                            |
+| `protected`        | `boolean`                      | Set it to `true` when a system cannot start or be repaired without the package, such as the base system of a distribution (since Zoi 1.44.0). See [Protected Packages](#protected-packages).                                                                                                                                                                                                         |
+| `sub_protected`    | `table`                        | `protected` for individual sub-packages, keyed by sub-package name (e.g. `main = true`; since Zoi 1.44.0).                                                                                                                                                                                                                                                                                           |
 | `sub_scopes`       | `table`                        | `scopes` for individual sub-packages, keyed by sub-package name (e.g. `cli = { "system", "user", "project" }`). See [Split Packages](#6-split-packages).                                                                                                                                                                                                                                             |
 | `zsa`              | `boolean`                      | Whether source archive bundling (`.zsa`) is enabled (defaults to `true`). Set to `false` (or set `no_zsa = true`) to skip bundling and publishing `.zsa` source archives for huge repositories (e.g. Linux kernel, GCC, or firmware).                                                                                                                                                                |
 | `zpa`              | `boolean`                      | Whether the package may be distributed as prebuilt archives (`.zpa`, defaults to `true`). Set to `false` (or set `no_zpa = true`) to distribute only the `.pkg.lua` file, for software that may not be redistributed in built form: `zoi package build` builds nothing for it (and CI publishes nothing), no `.zsa` is bundled either, and `zoi install` always builds it on the installing machine. |
@@ -145,6 +147,25 @@ See what your **processor, memory, disks and network** are doing.
 - `icon` and the screenshots must be `https://` URLs.
 
 Desktop applications rarely need them: most install a MetaInfo file that says the same, which registries publish as an [AppStream catalog](/docs/zds/zoi/repositories). What the recipe sets comes first, so set only what is missing or wrong. Terminal tools have no such file, so for them the recipe is the only source.
+
+### Protected Packages
+
+With `protected = true`, Zoi refuses to remove the package from the system scope, also with `-y` (since Zoi 1.44.0). A distribution marks the package its base system is made of:
+
+```lua
+metadata({
+  name = "base",
+  -- ...
+  sub_packages = { "main", "dev" },
+  sub_protected = { main = true },
+})
+```
+
+What the package needs stays with it, so mark the one that brings the others in, not each of them.
+
+The field is a question to the user, not a lock: `zoi uninstall --remove-protected` removes the package, and `sudo zoi unprotect <package>` ends its protection. In the user and project scopes it does nothing.
+
+The field is recorded when the package is installed. If you add or remove it, raise the `revision`: only then does `zoi update` bring it to systems that have the package.
 
 ### Host-provided Dependencies
 

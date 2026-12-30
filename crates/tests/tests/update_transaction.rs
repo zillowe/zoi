@@ -2839,3 +2839,22 @@ fn an_update_keeps_the_optional_dependencies_that_were_chosen() {
     assert_eq!(app.chosen_optionals, ["zoi:@core/extra:even more tools"]);
     assert_eq!(version_of("extra").as_deref(), Some("1.0.0"));
 }
+
+/// A new build tells the installed package what its recipe says about
+/// protection, also when that is all that changed.
+#[test]
+fn an_update_brings_the_protection_of_the_recipe() {
+    let fixture = Fixture::new(true);
+    fixture.publish_files("first", "protected = true,", &[]);
+    fixture.installed("first", "1.0.0", Scope::User);
+    let is_protected = || {
+        local::get_installed_packages()
+            .expect("installed")
+            .iter()
+            .any(|manifest| manifest.name == "first" && manifest.protected)
+    };
+    assert!(!is_protected());
+    update_all().expect("update");
+    assert_eq!(version_of("first").as_deref(), Some("2.0.0"));
+    assert!(is_protected());
+}

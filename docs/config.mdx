@@ -238,14 +238,20 @@ Whether `zoi uninstall`, and `zoi update` since Zoi 1.44.0, also remove the pack
 
 System packages that `zoi uninstall` only removes with `--remove-protected` (since Zoi 1.44.0). These are always protected and need no entry:
 
-- the base system of a ZoiOS distribution (`@core/base` and `@core/parlex`), and with it what boots the system,
-- Zoi itself,
-- the kernel that runs now.
+- packages whose [recipe says so](/docs/zds/zoi/creating-packages) (`protected = true`), such as the base system of a ZoiOS distribution, unless [`unprotected_packages`](#unprotected_packages) names them,
+- Zoi itself and the kernel that runs now.
 
 What a protected package needs stays with it. `-y` does not remove one, and neither do `zoi autoremove`, updates, `zoi system apply` and programs such as the Software Center. A user's list is added to the system's; a project's is ignored.
 
 - **Type:** `array` of `string`
 - **Example:** `protected_packages: ["@core/openssh"]`
+
+### `unprotected_packages`
+
+System packages that are removed like any other, although their recipe protects them (since Zoi 1.44.0). `zoi unprotect` adds to it, and `zoi protect` takes the entry out again. It has no effect on Zoi and the running kernel, nor on what `protected_packages` names. Only the system's configuration can have it.
+
+- **Type:** `array` of `string`
+- **Example:** `unprotected_packages: ["@core/base"]`
 
 ### `versions`
 
@@ -419,7 +425,7 @@ When a policy field is set to `true`, the corresponding configuration from the s
 - `system_generations_limit_unoverridable`: If `true`, the `system_generations_limit` setting is locked.
 - `max_delta_steps_unoverridable`: If `true`, the `max_delta_steps` setting is locked.
 - `clean_old_archives_unoverridable`: If `true`, the `clean_old_archives` setting is locked.
-- `protected_packages_unoverridable`: If `true`, `--remove-protected` has no effect: protected packages stay (since Zoi 1.44.0).
+- `protected_packages_unoverridable`: If `true`, `--remove-protected`, `unprotected_packages` and `zoi unprotect` have no effect: protected packages stay (since Zoi 1.44.0).
 - `kernel_retention_unoverridable`: If `true`, the `kernel_retention` setting is locked.
 - `max_resolution_depth_unoverridable`: If `true`, the `max_resolution_depth` setting is locked.
 - `offline_mode_unoverridable`: If `true`, the `offline_mode` setting is locked.

@@ -97,6 +97,7 @@ pub fn create_manifest(
         });
     }
 
+    let protected = pkg.is_protected(sub_package.as_deref());
     Ok(types::InstallManifest {
         name: pkg.name.clone(),
         version: pkg.version.clone().ok_or_else(|| {
@@ -124,6 +125,7 @@ pub fn create_manifest(
         backup,
         installed_dependencies,
         recommended: Vec::new(),
+        protected,
         dependencies_v2,
         chosen_options,
         chosen_optionals,

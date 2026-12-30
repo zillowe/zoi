@@ -118,6 +118,7 @@ fn test_verify_installed_detects_modification() {
         detected_deps: None,
         backup: None,
         recommended: Vec::new(),
+        protected: false,
         installed_dependencies: Vec::new(),
         dependencies_v2: None,
         chosen_options: Vec::new(),

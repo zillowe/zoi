@@ -427,7 +427,7 @@ fn directories_left_empty_go_with_the_files() {
     });
 }
 
-/// The base system and what the configuration names is not removed by `-y`,
+/// What its recipe protects and the configuration names is not removed by `-y`,
 /// not on the side either, and what it needs stays with it.
 #[test]
 fn a_protected_package_only_goes_when_someone_insists() {
@@ -440,12 +440,13 @@ fn a_protected_package_only_goes_when_someone_insists() {
                 .expect("mkdir");
             fs::write(path, content).expect("write");
         };
-        write("etc/os-release", "ID=zoios\n");
         let system = |id: &str, explicit: bool, deps: &[&str]| {
             stage(&manifest(id, Scope::System, explicit, deps), root);
         };
         system("shell", false, &[]);
-        system("base:main", false, &["shell"]);
+        let mut base = manifest("base:main", Scope::System, false, &["shell"]);
+        base.protected = true;
+        stage(&base, root);
         system("tool", false, &[]);
         system("app", true, &["base:main", "tool"]);
         system("mine", true, &[]);
@@ -460,6 +461,7 @@ fn a_protected_package_only_goes_when_someone_insists() {
         let error = format!("{error:#}");
         assert!(error.contains("#local@core/base:main"), "{error}");
         assert!(error.contains("--remove-protected"), "{error}");
+        assert!(error.contains("zoi unprotect @core/base:main"), "{error}");
 
         write(
             "etc/zoi/config.yaml",

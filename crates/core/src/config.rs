@@ -849,8 +849,9 @@ fn read_config_uncached() -> Result<Config> {
     merged_cfg.versions.extend(user_cfg.versions);
     merged_cfg.versions.extend(project_cfg.versions);
 
-    // A user can only protect more. A checkout has no say in what stays on
-    // the system.
+    // A user can only protect more; the rest is for root to say. A checkout
+    // has no say in what stays on the system.
+    merged_cfg.unprotected_packages = system_cfg.unprotected_packages;
     merged_cfg.protected_packages = system_cfg.protected_packages;
     merged_cfg
         .protected_packages

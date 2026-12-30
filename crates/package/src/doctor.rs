@@ -506,6 +506,15 @@ fn validate_sub_package_keys(
                 .collect()
         ),
         (
+            "sub_protected",
+            package
+                .sub_protected
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
             "sub_compat",
             package
                 .sub_compat

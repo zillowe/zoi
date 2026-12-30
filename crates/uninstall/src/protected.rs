@@ -1,9 +1,14 @@
 //! Packages the system cannot do without.
 //!
-//! On a system of Zoi's (`ZoiOS`) these are the base system and what boots
-//! it, everywhere Zoi itself and the running kernel, and what the
-//! `protected_packages` setting adds. What a protected package needs cannot
-//! go either, as the package stays.
+//! These are Zoi itself and the running kernel, the packages of the system
+//! whose recipe says so (`protected = true`), and what the
+//! `protected_packages` setting adds. The setting `unprotected_packages`
+//! takes the word of a recipe back, but not Zoi and the kernel. What a
+//! protected package needs cannot go either, as the package stays.
+//!
+//! A recipe can come from anywhere, and all it gets by this is a question:
+//! `--remove-protected` removes the package, and `zoi unprotect` ends it. Only
+//! the policy `protected_packages_unoverridable` makes it more.
 //!
 //! They are never removed on the side: not as a dependency nothing needs any
 //! more, nor by an update. Whoever names one has to say `--remove-protected`,
@@ -13,13 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::anyhow;
 use zoi_core::progress::Code;
-use zoi_core::types::{InstallManifest, Scope};
+use zoi_core::types::{Config, InstallManifest, Scope};
 use zoi_resolver::resolve::{self, PackageRequest};
 
 use crate::plan::asks_for;
-
-/// What a `ZoiOS` system is made of.
-const BASE_SYSTEM: [&str; 2] = ["@core/base", "@core/parlex"];
 
 /// Set by `--remove-protected` (see [`set_allowed`]).
 static ALLOWED: AtomicBool = AtomicBool::new(false);
@@ -33,8 +35,8 @@ pub fn set_allowed(allowed: bool) {
 /// Why a package is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// The base system needs it.
-    Base,
+    /// Its recipe says that the system needs it.
+    Recipe,
     /// The `protected_packages` setting names it.
     Setting,
     /// It is Zoi.
@@ -46,7 +48,7 @@ pub enum Why {
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Base => "it is the base system, which nothing works without",
+            Self::Recipe => "its recipe says that the system needs it",
             Self::Setting => "the 'protected_packages' setting names it",
             Self::Zoi => "it is Zoi itself",
             Self::Kernel => "it is the kernel that runs now"
@@ -54,40 +56,71 @@ impl std::fmt::Display for Why {
     }
 }
 
+impl Why {
+    /// Whether `zoi unprotect` can end it.
+    #[must_use]
+    pub fn can_end(self) -> bool {
+        matches!(self, Self::Recipe | Self::Setting)
+    }
+
+    /// Its name in JSON.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Recipe => "recipe",
+            Self::Setting => "setting",
+            Self::Zoi => "zoi",
+            Self::Kernel => "kernel"
+        }
+    }
+}
+
 /// Which packages are protected.
 #[derive(Debug, Default)]
 pub struct Protection {
-    /// The packages named in a list, and in which.
-    named: Vec<(PackageRequest, Why)>,
+    /// The packages the `protected_packages` setting names.
+    named: Vec<PackageRequest>,
+    /// The packages the `unprotected_packages` setting names.
+    unprotected: Vec<PackageRequest>,
     /// The release of the running kernel, when this is about the running
     /// system.
     kernel: Option<String>,
-    /// Whether `--remove-protected` has no effect.
+    /// Whether neither `--remove-protected` nor `unprotected_packages` has an
+    /// effect.
     locked: bool
+}
+
+/// Reads the packages a setting lists. What names none is left out.
+fn read_list(names: &[String]) -> Vec<PackageRequest> {
+    names
+        .iter()
+        .filter_map(|name| resolve::parse_source_string(name).ok())
+        .collect()
+}
+
+/// `manifest` as `zoi protect` and the settings name it: `@repo/name[:sub]`.
+#[must_use]
+pub fn short_name(manifest: &InstallManifest) -> String {
+    let sub = manifest
+        .sub_package
+        .as_ref()
+        .map_or_else(String::new, |sub| format!(":{sub}"));
+    format!("@{}/{}{sub}", manifest.repo, manifest.name)
 }
 
 impl Protection {
     /// Reads what is protected on this system.
     #[must_use]
     pub fn load() -> Self {
-        let config = zoi_core::config::read_config().unwrap_or_default();
-        let base: &[&str] = if zoi_core::utils::is_zoios() {
-            &BASE_SYSTEM
-        } else {
-            &[]
-        };
-        let base = base.iter().map(|name| (*name, Why::Base));
-        let named = config
-            .protected_packages
-            .iter()
-            .map(|name| (name.as_str(), Why::Setting));
+        Self::of(&zoi_core::config::read_config().unwrap_or_default())
+    }
+
+    /// What is protected on this system with the settings `config`.
+    #[must_use]
+    pub fn of(config: &Config) -> Self {
         Self {
-            named: base
-                .chain(named)
-                .filter_map(|(name, why)| {
-                    Some((resolve::parse_source_string(name).ok()?, why))
-                })
-                .collect(),
+            named: read_list(&config.protected_packages),
+            unprotected: read_list(&config.unprotected_packages),
             kernel: zoi_core::sysroot::get_sysroot()
                 .is_none()
                 .then(|| {
@@ -127,10 +160,15 @@ impl Protection {
         {
             return Some(Why::Kernel);
         }
-        self.named
-            .iter()
-            .find(|(request, _)| asks_for(request, manifest))
-            .map(|(_, why)| *why)
+        let has = |list: &[PackageRequest]| {
+            list.iter().any(|request| asks_for(request, manifest))
+        };
+        if has(&self.named) {
+            Some(Why::Setting)
+        } else {
+            (manifest.protected && (self.locked || !has(&self.unprotected)))
+                .then_some(Why::Recipe)
+        }
     }
 
     /// Refuses to remove `packages`, which someone asked for, if one of them
@@ -146,26 +184,46 @@ impl Protection {
         if ALLOWED.load(Ordering::SeqCst) && !self.locked {
             return Ok(());
         }
-        let protected: Vec<String> = packages
+        let protected: Vec<(&InstallManifest, Why)> = packages
             .into_iter()
-            .filter_map(|manifest| {
-                let source = crate::unversioned_manifest_source(manifest);
-                Some(format!("{source}: {}", self.why(manifest)?))
-            })
+            .filter_map(|manifest| Some((manifest, self.why(manifest)?)))
             .collect();
         if protected.is_empty() {
             return Ok(());
         }
+        let list: Vec<String> = protected
+            .iter()
+            .map(|(manifest, why)| {
+                let source = crate::unversioned_manifest_source(manifest);
+                format!("{source}: {why}")
+            })
+            .collect();
         let way = if self.locked {
             "The policy of this system does not let anyone remove them."
+                .to_string()
         } else {
-            "Without them this system may not start any more. If you really \
-             want that, add --remove-protected."
+            let can_end: Vec<String> = protected
+                .iter()
+                .filter(|(_, why)| why.can_end())
+                .map(|(manifest, _)| short_name(manifest))
+                .collect();
+            let other = if can_end.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " To protect them no longer: zoi unprotect {}",
+                    can_end.join(" ")
+                )
+            };
+            format!(
+                "Without them this system may not start any more. If you \
+                 really want that, add --remove-protected.{other}"
+            )
         };
         Err(Code::Protected.mark(anyhow!(
             "These packages are protected, so nothing was removed:\n  - \
              {}\n{way}",
-            protected.join("\n  - ")
+            list.join("\n  - ")
         )))
     }
 }
@@ -197,20 +255,14 @@ mod tests {
 
     #[test]
     fn what_the_system_needs_is_protected() {
-        let request = |name| resolve::parse_source_string(name).expect("name");
         let protection = Protection {
-            named: vec![
-                (request("@core/base:main"), Why::Base),
-                (request("@core/vim"), Why::Setting),
-            ],
+            named: read_list(&["@core/vim".to_string()]),
             kernel: Some("7.1.0-parlex".to_string()),
-            locked: false
+            ..Protection::default()
         };
         let why = |name, sub, scope, files: &[&str]| {
             protection.why(&installed(name, sub, scope, files))
         };
-        assert_eq!(why("base", Some("main"), "system", &[]), Some(Why::Base));
-        assert_eq!(why("base", Some("dev"), "system", &[]), None);
         assert_eq!(why("vim", None, "system", &[]), Some(Why::Setting));
         assert_eq!(why("vim", None, "user", &[]), None, "not the system's");
         let zoi = ["${usrroot}/usr/bin/zoi"];
@@ -240,5 +292,49 @@ mod tests {
         protection.locked = true;
         let error = protection.check([&zoi]).expect_err("protected");
         assert!(!error.to_string().contains("--remove-protected"), "{error}");
+    }
+
+    #[test]
+    fn the_word_of_a_recipe_can_be_taken_back() {
+        let protection = |unprotected: &str, locked| Protection {
+            unprotected: read_list(&[unprotected.to_string()]),
+            locked,
+            ..Protection::default()
+        };
+        let mut base = installed("base", Some("main"), "system", &[]);
+        assert_eq!(Protection::default().why(&base), None);
+        base.protected = true;
+        assert_eq!(Protection::default().why(&base), Some(Why::Recipe));
+        assert_eq!(protection("base:dev", false).why(&base), Some(Why::Recipe));
+        assert_eq!(protection("@core/base", false).why(&base), None);
+        // The policy is above it.
+        let locked = protection("@core/base", true);
+        assert_eq!(locked.why(&base), Some(Why::Recipe));
+        let error = locked.check([&base]).expect_err("protected").to_string();
+        assert!(!error.contains("unprotect"), "{error}");
+
+        let error = Protection::default().check([&base]).expect_err("no");
+        let error = error.to_string();
+        for part in [
+            "its recipe says",
+            "--remove-protected",
+            "zoi unprotect @core/base:main"
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        // Neither ends Zoi's own protection.
+        let mut zoi = installed("zoi", None, "system", &["/usr/bin/zoi"]);
+        zoi.protected = true;
+        let protection = protection("@core/zoi", false);
+        assert_eq!(protection.why(&zoi), Some(Why::Zoi));
+        let error = protection.check([&zoi]).expect_err("protected");
+        assert!(!error.to_string().contains("unprotect"), "{error}");
+        // It is the system's word only.
+        let own = installed("base", None, "user", &[]);
+        let own = InstallManifest {
+            protected: true,
+            ..own
+        };
+        assert_eq!(Protection::default().why(&own), None);
     }
 }
