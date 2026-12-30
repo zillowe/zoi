@@ -420,7 +420,7 @@ pub fn require_identity(manifest_bytes: &[u8]) -> Result<()> {
     }
     Err(anyhow!(
         "the archive does not say which package it is, which its registry \
-         requires. It was built with a version of Zoi before 1.40"
+         requires"
     ))
 }
 
@@ -429,8 +429,8 @@ pub fn require_identity(manifest_bytes: &[u8]) -> Result<()> {
 /// without this a mirror could serve an old build with a known hole, or
 /// another package, under the name of this one.
 ///
-/// Manifests that name no package (archives of older versions of Zoi) pass,
-/// unless the registry requires it (see [`require_identity`]).
+/// Manifests that name no package pass, unless the registry requires it (see
+/// [`require_identity`]).
 /// A newer revision than asked for passes too: the registry can publish one
 /// after the last sync.
 ///

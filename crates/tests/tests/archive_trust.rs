@@ -623,7 +623,7 @@ function package() zcp("fix.patch", "${pkgstore}/fix.patch") end
     added.push(("extra.sh".to_string(), b"evil".to_vec()));
     assert!(check(&added).is_err(), "an added file");
 
-    // Only the recipe is signed, as older versions of Zoi did.
+    // Only the recipe is signed.
     let recipe_only: Vec<_> = entries
         .into_iter()
         .filter(|(name, _)| {

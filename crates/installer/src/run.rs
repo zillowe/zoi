@@ -137,7 +137,7 @@ impl Runner {
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             let log = options.open(path).ok()?;
-            // Also one that an older version left, which everybody may read.
+            // Also one that was there, which everybody may read.
             #[cfg(unix)]
             log.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
                 0o600

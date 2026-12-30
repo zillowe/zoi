@@ -18,24 +18,23 @@ the software of the configured registries, with the title, description,
 icon and screenshots their recipes give (see *zoi-lua*(5)), and installs,
 updates and removes it by running *zoi*.
 
-Since Zoi 1.41.0 it also shows, on Linux, what *flatpak*(1) has, in version 1.12
-or newer: the applications of its remotes, such as Flathub, and those that are
-installed. An application that Zoi and Flatpak both have is one entry, whose
-page tells what each has. Zoi's come first, and the lists can be limited to
-either. The search also finds applications by their names and keywords in other
-languages. The page of an application says which remote it is from, whether
-Flathub has checked that it comes from who makes it, whether its code is open
-and whether it still gets updates. Flatpak's lists of applications are updated
-once a day, and since Zoi 1.41.0 whenever Check again is pressed. Without
-Flatpak, nothing of this is shown.
+It also shows, on Linux, what *flatpak*(1) has, in version 1.12 or newer: the
+applications of its remotes, such as Flathub, and those that are installed. An
+application that Zoi and Flatpak both have is one entry, whose page tells what
+each has. Zoi's come first, and the lists can be limited to either. The search
+also finds applications by their names and keywords in other languages. The page
+of an application says which remote it is from, whether Flathub has checked that
+it comes from who makes it, whether its code is open and whether it still gets
+updates. Flatpak's lists of applications are updated once a day, and whenever
+Check again is pressed. Without Flatpak, nothing of this is shown.
 
 The titles, icons and screenshots of Zoi's applications are in the catalog that
-their registry publishes, which *zoi sync* installs for the whole system. Since Zoi 1.44.0 the Software Center
-fetches it for itself also where the system has an older one, once for each new
-one that the synced registry names.
+their registry publishes, which *zoi sync* installs for the whole system. The
+Software Center fetches it for itself also where the system has an older one,
+once for each new one that the synced registry names.
 
 Applications are the same when they have the same ID; names are not compared.
-Since Zoi 1.44.0 capitals make no difference: _org.mozilla.Firefox_ and
+Capitals make no difference: _org.mozilla.Firefox_ and
 _org.mozilla.firefox_ are one entry, which either finds. Where one remote has
 both, they are only taken for one application when they also have the same name;
 the older one is then marked and comes last. Each offer and each installed copy
@@ -48,78 +47,77 @@ Where an application can come from several sources, a menu beside Install has
 them, with the version and size of each; Zoi comes first. It says that an
 application runs in a sandbox once its remote has said what it may do, and only
 if all of that is known and none of it is a way out, such as keys, or places
-that programs outside the sandbox start or trust. Before *flatpak*
-installs one, the remote is asked what it comes to: how much is downloaded,
-whether the runtime it needs comes too, and what it may do outside its sandbox.
-Since Zoi 1.42.0 exactly that build is installed: directly before anything is
-changed, all that Flatpak is about to do is compared with it, and nothing is
-installed if it is something else. Flatpak asks for the password itself where it
-needs one. Installing can be cancelled while something is downloaded;
-a runtime that was finished by then stays. Removing an application keeps its
-settings and files in *~/.var/app* unless they are ticked to go too. History
-does not list what *flatpak* did, and cannot undo it.
+that programs outside the sandbox start or trust. Before *flatpak* installs one,
+the remote is asked what it comes to: how much is downloaded, whether the
+runtime it needs comes too, and what it may do outside its sandbox. Exactly that
+build is installed: directly before anything is changed, all that Flatpak is
+about to do is compared with it, and nothing is installed if it is something
+else. Flatpak asks for the password itself where it needs one. Installing can be
+cancelled while something is downloaded; a runtime that was finished by then
+stays. Removing an application keeps its settings and files in *~/.var/app*
+unless they are ticked to go too. History does not list what *flatpak* did, and
+cannot undo it.
 
-Since Zoi 1.41.0 the page of an application that *flatpak* installed lists the
-add-ons that the remote it is from has for it, such as plugins, but only those
-that fit the installed version. They go where the application is, for the user
-or for everyone, and may do what the application may do. One that *flatpak*
-brings with the application by itself is not removed there.
+The page of an application that *flatpak* installed lists the add-ons that the
+remote it is from has for it, such as plugins, but only those that fit the
+installed version. They go where the application is, for the user or for
+everyone, and may do what the application may do. One that *flatpak* brings with
+the application by itself is not removed there.
 
-Since Zoi 1.41.0 Sources has a Flatpak tab with the remotes of *flatpak*. It
-adds Flathub, whose key is part of this program, and others from their
-_.flatpakrepo_ file, telling the fingerprint of their key first. A remote that
-does not sign what it offers can only be added in a terminal. Only Flathub
-itself gets the name _flathub_ and is shown as Flathub; another remote that
-calls itself that is shown by its address. Remotes are
-turned on and off there, and removed once nothing is installed from them.
-Without *flatpak*, the tab says how to install it. When *flatpak* is there but
-fails or takes too long, the tab says that instead, and can check again.
+Sources has a Flatpak tab with the remotes of *flatpak*. It adds Flathub, whose
+key is part of this program, and others from their _.flatpakrepo_ file, telling
+the fingerprint of their key first. A remote that does not sign what it offers
+can only be added in a terminal. Only Flathub itself gets the name _flathub_ and
+is shown as Flathub; another remote that calls itself that is shown by its
+address. Remotes are turned on and off there, and removed once nothing is
+installed from them. Without *flatpak*, the tab says how to install it. When
+*flatpak* is there but fails or takes too long, the tab says that instead, and
+can check again.
 
-Since Zoi 1.42.0 each remote has a page there, with its address, keys and
-website. It sets the place of the remote in the order, which decides whose
-offer comes first where several have the same application; a file that says
-what is on offer, as *flatpak remote-modify --filter* takes it; and whether
-runtimes can come from it. Of Flathub, only the verified applications, only
-those that are free software, or only those that are both can be used. For a
-remote for everyone Flatpak can ask for the password. The name, address and
-keys of a remote are not changed there: add it again to see what you trust.
+Each remote has a page there, with its address, keys and website. It sets the
+place of the remote in the order, which decides whose offer comes first where
+several have the same application; a file that says what is on offer, as
+*flatpak remote-modify --filter* takes it; and whether runtimes can come from
+it. Of Flathub, only the verified applications, only those that are free
+software, or only those that are both can be used. For a remote for everyone
+Flatpak can ask for the password. The name, address and keys of a remote are not
+changed there: add it again to see what you trust.
 
-Since Zoi 1.42.0 Maintenance has a Flatpak tab where *flatpak* can be used. It
-lists the applications of *flatpak* that run, and ends one after a question.
-It checks the files of what is installed for the user or for everyone
-(*flatpak repair --dry-run*), and downloads again what is damaged; for everyone
-that asks for the administrator's password. It chooses the languages whose
-translations are downloaded, lists all runtimes and add-ons with the
-applications that use them, and what *flatpak* did in the last 30 days, which
-it reads from the system's journal.
+Maintenance has a Flatpak tab where *flatpak* can be used. It lists the
+applications of *flatpak* that run, and ends one after a question. It checks the
+files of what is installed for the user or for everyone (*flatpak repair
+--dry-run*), and downloads again what is damaged; for everyone that asks for the
+administrator's password. It chooses the languages whose translations are
+downloaded, lists all runtimes and add-ons with the applications that use them,
+and what *flatpak* did in the last 30 days, which it reads from the system's
+journal.
 
-Since Zoi 1.42.0 the Software Center uses Flatpak's library, _libflatpak_, in a
-program of its own, *zoi-software-center-flatpak*. It is no command for people:
-the Software Center starts it, as the user, from beside itself or from
-*/usr/libexec* (or where it was built for), and never from *PATH*. Should it
-crash, the Software Center stays open and says so. Where only the library is
-missing, which some distributions have in a package of its own, the Flatpak tab
-says which package to install.
+The Software Center uses Flatpak's library, _libflatpak_, in a program of its
+own, *zoi-software-center-flatpak*. It is no command for people: the Software
+Center starts it, as the user, from beside itself or from */usr/libexec* (or
+where it was built for), and never from *PATH*. Should it crash, the Software
+Center stays open and says so. Where only the library is missing, which some
+distributions have in a package of its own, the Flatpak tab says which package
+to install.
 
-Since Zoi 1.41.0 Maintenance lists, under Space, the runtimes of *flatpak* that
-nothing needs, and the data in *~/.var/app* of applications that are gone. Both
-are only removed when asked. The page of an application forgets what it was
-allowed when it asked, such as the camera. The settings choose whether Zoi or
-*flatpak* comes first for what both have.
+Maintenance lists, under Space, the runtimes of *flatpak* that nothing needs,
+and the data in *~/.var/app* of applications that are gone. Both are only
+removed when asked. The page of an application forgets what it was allowed when
+it asked, such as the camera. The settings choose whether Zoi or *flatpak* comes
+first for what both have.
 
-Since Zoi 1.42.0 *What it may do* on the page of an application from *flatpak*
-changes what that reaches: the network, windows and sound, files and folders,
-devices, other programs and services by their D-Bus names, and variables of its
-environment. It marks what was changed, and resets one change or all. The same
-is in the settings for all applications at once; what is set for one of them
-counts for more. Nothing is written until *Review and save...* has shown what
-changes, in words and as lines of the file. The page and that review say what
-leaves nothing of the sandbox: the whole session bus,
-*org.freedesktop.Flatpak*, or all devices. They also say which files lead out of
-it when they can be changed, since other programs start from them: *host*, the
-home folder, *xdg-config*, *xdg-data* and places in them such as
-*~/.local/share/flatpak*, where an application could allow itself more. With
-*:ro* it can read everything there.
+*What it may do* on the page of an application from *flatpak* changes what that
+reaches: the network, windows and sound, files and folders, devices, other
+programs and services by their D-Bus names, and variables of its environment. It
+marks what was changed, and resets one change or all. The same is in the
+settings for all applications at once; what is set for one of them counts for
+more. Nothing is written until *Review and save...* has shown what changes, in
+words and as lines of the file. The page and that review say what leaves nothing
+of the sandbox: the whole session bus, *org.freedesktop.Flatpak*, or all
+devices. They also say which files lead out of it when they can be changed,
+since other programs start from them: *host*, the home folder, *xdg-config*,
+*xdg-data* and places in them such as *~/.local/share/flatpak*, where an
+application could allow itself more. With *:ro* it can read everything there.
 
 The changes are for the user, or for everyone where the application is
 installed for everyone. Only those for everyone ask for the password. They
@@ -134,68 +132,67 @@ and the files it was given by opening or choosing them with it. Taking one back
 does so only for this application, and does not delete the file. *flatpak
 document-unexport* takes it from every application.
 
-Since Zoi 1.42.0 the page of an application from *flatpak* holds it at its
-version and lets it go again, as *flatpak mask* does, and lists the older
-versions that its source still has. Going to one asks first: security problems
-that were fixed since then come back, and it is held there, without updates,
-until it is let go. A hold is let go for that change and set again, by the same
-patterns, also when the change fails. For everyone all of it is done as root
-after asking for the password once. When it is interrupted, the hold is set again
-at the next start; one for everyone needs the password, so Updates says so, has
-a button for it, and leaves the application out until then. A hold that can be
-for others too, such as _org.example.*_, is only let go in a terminal.
+The page of an application from *flatpak* holds it at its version and lets it go
+again, as *flatpak mask* does, and lists the older versions that its source
+still has. Going to one asks first: security problems that were fixed since then
+come back, and it is held there, without updates, until it is let go. A hold is
+let go for that change and set again, by the same patterns, also when the change
+fails. For everyone all of it is done as root after asking for the password
+once. When it is interrupted, the hold is set again at the next start; one for
+everyone needs the password, so Updates says so, has a button for it, and leaves
+the application out until then. A hold that can be for others too, such as
+_org.example.*_, is only let go in a terminal.
 
-Also since Zoi 1.42.0, another branch, such as _beta_, is installed beside the
-one that is there, with the same settings and files. The page chooses which of
-them the menu starts, as *flatpak make-current* does. An application that goes
-by another name now has a button that moves to the new one, with its settings
-and files. Maintenance keeps runtimes that nothing needs, as *flatpak pin* does,
-and lists those that are kept.
+Another branch, such as _beta_, is installed beside the one that is there, with
+the same settings and files. The page chooses which of them the menu starts, as
+*flatpak make-current* does. An application that goes by another name now has a
+button that moves to the new one, with its settings and files. Maintenance keeps
+runtimes that nothing needs, as *flatpak pin* does, and lists those that are
+kept.
 
-Since Zoi 1.42.0 the page of an installed application from *flatpak* tells how
-much it keeps in *~/.var/app*, opens that folder, and deletes it when asked.
-Everybody on a computer has their own there, also of an application that is for
-everyone. *Keep a copy* makes one in a file, _ID-DATE.tar.zst_ unless it gets
-another name, that only the user can read. All is in it but the *cache* folder,
-sockets and extended attributes. *Bring back* puts such a copy in the place of
-what the application has now, also on another PC, after telling when and from
-which version it was made. It is unpacked and checked first, and only takes the
-place of the other when it is whole; until then nothing is changed. None of
-this is done while the application runs.
+The page of an installed application from *flatpak* tells how much it keeps in
+*~/.var/app*, opens that folder, and deletes it when asked. Everybody on a
+computer has their own there, also of an application that is for everyone. *Keep
+a copy* makes one in a file, _ID-DATE.tar.zst_ unless it gets another name, that
+only the user can read. All is in it but the *cache* folder, sockets and
+extended attributes. *Bring back* puts such a copy in the place of what the
+application has now, also on another PC, after telling when and from which
+version it was made. It is unpacked and checked first, and only takes the place
+of the other when it is whole; until then nothing is changed. None of this is
+done while the application runs.
 
-Since Zoi 1.42.0 an application that *flatpak* installed only for the user can
-be for everyone instead, and the other way round, where its source is set up for
-both and it is not held. The question says what changes with that. It is
-installed in the new place first, and only then removed from the old one; the
-settings and files are the same for both. Its add-ons stay where they are and go
-on working, but those that *flatpak* removes with an application have to be
-installed again.
+An application that *flatpak* installed only for the user can be for everyone
+instead, and the other way round, where its source is set up for both and it is
+not held. The question says what changes with that. It is installed in the new
+place first, and only then removed from the old one; the settings and files are
+the same for both. Its add-ons stay where they are and go on working, but those
+that *flatpak* removes with an application have to be installed again.
 
-Since Zoi 1.42.0 an application from *flatpak* can also be copied to a drive
-with the runtime it needs, for a computer without a network, as *flatpak
-create-usb* does. Its source needs a collection ID for that, which the page of
-Flathub in Sources sets, and its runtime has to be in the same place, for the
-user or for everyone. Afterwards the command is shown that installs it from the
-drive on the other computer, whose source needs the same ID. The window itself
-does not install from a drive.
+An application from *flatpak* can also be copied to a drive with the runtime it
+needs, for a computer without a network, as *flatpak create-usb* does. Its
+source needs a collection ID for that, which the page of Flathub in Sources
+sets, and its runtime has to be in the same place, for the user or for everyone.
+Afterwards the command is shown that installs it from the drive on the other
+computer, whose source needs the same ID. The window itself does not install
+from a drive.
 
 *Details* on its page lists what *flatpak info* knows of it: its ID, build, source,
 place, runtime and SDK. Where *flatpak* refuses something because of parental
 controls, a list of what is allowed, or a source that wants a login, which the
 window does not offer, the window says so in words.
 
-Since Zoi 1.43.0 it also shows, on Linux, the snaps of Canonical's Snap Store,
-where *snapd* 2.60 or newer runs. It asks *snapd* over */run/snapd.socket*, and
-does not need the *snap*(8) command. Installed snaps are among the other
-software. The store has no list that could be kept on the computer, so what is
-searched for is sent to it: 0.6 seconds after the last key, from two characters
-on, and not when the lists are limited to Zoi or Flatpak. What it finds is below
-everything else, under *From the Snap Store*. *Search the Snap Store too* under
-Snap in Sources turns that off. The name of a snap is also sent when its page is
-opened, and *snapd* sends the installed ones to look for updates. A snap with
-the same application ID as something from Zoi or Flatpak is on the page of that,
-which keeps its own words and pictures. One with several applications in it has a
-page of its own.
+It also shows, on Linux, the snaps of Canonical's Snap Store, where *snapd* 2.60
+or newer runs. It asks *snapd* over */run/snapd.socket*, and does not need the
+*snap*(8) command. Installed snaps are among the other software. The store has
+no list that could be kept on the computer, so what is searched for is sent to
+it: 0.6 seconds after the last key, from two characters on, and not when the
+lists are limited to Zoi or Flatpak. What it finds is below everything else,
+under *From the Snap Store*. *Search the Snap Store too* under Snap in Sources
+turns that off. The name of a snap is also sent when its page is opened, and
+*snapd* sends the installed ones to look for updates. A snap with the same
+application ID as something from Zoi or Flatpak is on the page of that, which
+keeps its own words and pictures. One with several applications in it has a page
+of its own.
 
 The Snap tab in Sources says whether snaps can be used, and what to do when
 *snapd* is missing, turned off, too old or still being set up. It also says what
@@ -228,17 +225,17 @@ of the settings and files of now, for everybody, and *Delete* deletes it for goo
 (*snap forget*). Only an installed snap can have its copy restored: install it
 again first, then restore.
 
-Since Zoi 1.43.0 *Manage* on the page of an installed snap leads to a page about
-looking after it. All changes there are for everyone. *Hold* has the snap stay at
-its version, also when everything is updated by hand (*snap refresh --hold*); it
-gets no security fixes then, and Updates lists it with the other versions that
-are held. *Go back* returns to the version before, which *snapd* has kept with
-the settings of that time (*snap revert*). *snapd* then skips the version that was
+*Manage* on the page of an installed snap leads to a page about looking after
+it. All changes there are for everyone. *Hold* has the snap stay at its version,
+also when everything is updated by hand (*snap refresh --hold*); it gets no
+security fixes then, and Updates lists it with the other versions that are held.
+*Go back* returns to the version before, which *snapd* has kept with the
+settings of that time (*snap revert*). *snapd* then skips the version that was
 left, and installs the next newer one. *Versions in the store* lists the store's
 channels, and moves the snap to one of them (*snap refresh --channel*): to the
 version there, also an older one, with its updates from then on. One whose
-version has no sandbox, or is meant for testing, takes a tick. A snap from a file
-has no channels.
+version has no sandbox, or is meant for testing, takes a tick. A snap from a
+file has no channels.
 
 *What it may use* on the same page lists what a snap may use besides its own
 files, such as the home folder, the camera or the network, and changes it at once
@@ -259,46 +256,46 @@ every day, on Saturdays, or on the first Saturday of a month (*refresh.timer* of
 one of these is chosen. *Pause all updates* has it update nothing by itself
 (*snap refresh --hold*); updates can still be installed in Updates.
 
-Discover features one application a day. Since Zoi 1.44.0 that is every second
-day one that only Flatpak has, where its remotes offer any, and a row below the
-others has more of those. Only applications with an icon, a summary and
-screenshots that still get updates are shown there, and those that Flathub has
-verified come first. Everyone with the same sources sees the same ones on the
-same day. A list of the distribution's of what to feature is kept to. For this
-nothing is asked that is not fetched for the lists of software anyway; snaps are
-not suggested, as the Snap Store has no such list.
+Discover features one application a day. That is every second day one that only
+Flatpak has, where its remotes offer any, and a row below the others has more of
+those. Only applications with an icon, a summary and screenshots that still get
+updates are shown there, and those that Flathub has verified come first.
+Everyone with the same sources sees the same ones on the same day. A list of the
+distribution's of what to feature is kept to. For this nothing is asked that is
+not fetched for the lists of software anyway; snaps are not suggested, as the
+Snap Store has no such list.
 
 Installed and Updates list what is on the computer, History can undo a change,
 and the settings hold every setting of Zoi's *config.yaml*.
 
-Since Zoi 1.44.0 the screenshots on the page of an application turn by one
-picture with the buttons at both ends of their row, with Left and Right while
-one of them has the keyboard, with Shift and the wheel, or with a sideways
-gesture. A wheel without Shift scrolls the page. A press on one enlarges it, and
-Left and Right turn the large ones too.
+The screenshots on the page of an application turn by one picture with the
+buttons at both ends of their row, with Left and Right while one of them has the
+keyboard, with Shift and the wheel, or with a sideways gesture. A wheel without
+Shift scrolls the page. A press on one enlarges it, and Left and Right turn the
+large ones too.
 
 Updates installs everything, the ones that are chosen, or only the security
 fixes, and can download them to be installed later. It lists the updates that
 wait for other software, with the reason, and the versions that are held,
 which it lets go. Where Zoi is no package itself, a newer Zoi is there too.
 
-Since Zoi 1.41.0 Updates also lists what *flatpak* can update, with all of its
-runtimes and add-ons in one row for each of the user and everyone. What is held
-with *flatpak mask* is left out. Since Zoi 1.42.0 one that was held after it was
-listed is named as not updated, instead of being passed over. An application
-whose new version may do more than the installed one, or that goes by another
-name now, is asked about before anything is updated. *flatpak* does not say
-which of them fix security problems. Since Zoi 1.42.0 its updates can be
-downloaded to be installed later too. What an update may do is asked about when
-it is installed, and one that brings a new runtime, or goes by another name now,
-still needs the network then.
+Updates also lists what *flatpak* can update, with all of its runtimes and
+add-ons in one row for each of the user and everyone. What is held with *flatpak
+mask* is left out. One that was held after it was listed is named as not
+updated, instead of being passed over. An application whose new version may do
+more than the installed one, or that goes by another name now, is asked about
+before anything is updated. *flatpak* does not say which of them fix security
+problems. Its updates can be downloaded to be installed later too. What an
+update may do is asked about when it is installed, and one that brings a new
+runtime, or goes by another name now, still needs the network then.
 
-Since Zoi 1.43.0 Updates also lists newer versions of the installed snaps, but
-not of those that are held. *snapd* installs them by itself, too. A snap that is running is not updated: the window says to close it. One
-whose new version has no sandbox any more, or is meant for testing, is asked
-about, with the same tick as before it is installed. Snaps cannot be downloaded
-to be installed later, and what *snapd* did is not in History. What other snaps
-need, such as _core24_, is updated by *snapd* only and is not listed.
+Updates also lists newer versions of the installed snaps, but not of those that
+are held. *snapd* installs them by itself, too. A snap that is running is not
+updated: the window says to close it. One whose new version has no sandbox any
+more, or is meant for testing, is asked about, with the same tick as before it
+is installed. Snaps cannot be downloaded to be installed later, and what *snapd*
+did is not in History. What other snaps need, such as _core24_, is updated by
+*snapd* only and is not listed.
 
 Installed also lists what none of the sources in use offers any more. There,
 and in the lists of software, several packages can be selected and removed or
@@ -374,10 +371,9 @@ The window shows changes made elsewhere, such as by *zoi* in a terminal,
 after a few seconds. Closed while something is being installed, updated or
 removed, it asks whether to stay open or to close once that is done.
 
-Since Zoi 1.41.0 there is one window for each desktop on Linux: started again,
-such as by opening a file or a link, the program hands that over to the window
-that is open, which comes to the front. With *--config* it always opens a
-window of its own.
+There is one window for each desktop on Linux: started again, such as by opening
+a file or a link, the program hands that over to the window that is open, which
+comes to the front. With *--config* it always opens a window of its own.
 
 While Zoi works, the window shows how far it is. An installation, removal or
 update can be cancelled until it starts to change packages. It cannot when it
@@ -402,13 +398,12 @@ installing it for the user only, or having *zoi doctor* look for the cause.
 On Linux, *zoi-software-center-notify.timer* (*systemctl --user*) looks for
 updates once a day and tells of new ones in a notification, security fixes
 first. Those of *flatpak* are among them, with its runtimes as one, which are no
-reason to tell by themselves, unless its
-remotes take too long to answer. Since Zoi 1.43.0 it counts newer snaps too, but
-does not tell of them alone: *snapd* updates those by itself. The distribution decides whether it is on at first; the settings turn
+reason to tell by themselves, unless its remotes take too long to answer. It
+counts newer snaps too, but does not tell of them alone: *snapd* updates those
+by itself. The distribution decides whether it is on at first; the settings turn
 it on and off with *systemctl*(1). They do not show it where it is not
-installed, where the administrator masked it, or while
-*zoi-update-notice.timer* is enabled, which shows the updates at login: it
-does nothing then.
+installed, where the administrator masked it, or while *zoi-update-notice.timer*
+is enabled, which shows the updates at login: it does nothing then.
 
 == Options
 
@@ -416,19 +411,19 @@ _PACKAGE_::
   Show this package, given as _repository/name_ or _name_.
 
 _FILE_::
-  Only on Linux, since Zoi 1.41.0: ask about the application that a
-  _.flatpakref_ file names, or the remote that a _.flatpakrepo_ file names. It
-  can also be an address that starts with _https://_ or _flatpak+https://_. A
-  _.flatpakref_ file can name remotes that are not set up. Each is asked about
-  by itself, with the fingerprint of its key, before the question whether to
-  install the application, and none is added without that.
+  Only on Linux: ask about the application that a _.flatpakref_ file names, or
+  the remote that a _.flatpakrepo_ file names. It can also be an address that
+  starts with _https://_ or _flatpak+https://_. A _.flatpakref_ file can name
+  remotes that are not set up. Each is asked about by itself, with the
+  fingerprint of its key, before the question whether to install the
+  application, and none is added without that.
 +
-Since Zoi 1.42.0 it can also be a _.flatpak_ file, which has the whole
-application in it and has to be on this computer. The question whether to
-install it says that nothing proves who made it, and shows what it may do and
-the address its updates come from, which is added as a source; without an
-address in the file there are no updates. The runtime it needs comes from the
-sources that are set up; one that the file names is asked about first.
+It can also be a _.flatpak_ file, which has the whole application in it and has
+to be on this computer. The question whether to install it says that nothing
+proves who made it, and shows what it may do and the address its updates come
+from, which is added as a source; without an address in the file there are no
+updates. The runtime it needs comes from the sources that are set up; one that
+the file names is asked about first.
 +
 A file never changes a source that is there. It cannot take the place of an
 application from one of your sources. A newer file for an application that came
@@ -438,20 +433,20 @@ application a source of the same name is for. Where that is another application,
 it keeps its source, and the new one gets another name, which the question shows
 (_paint1-origin_ beside _paint-origin_).
 +
-Since Zoi 1.43.0 it can also be a _.snap_ file on this computer, where *snapd*
-runs. *unsquashfs*(1) reads what the snap says of itself. The window then says
-that the file is not signed and whether the snap has a sandbox, and installs it
-only after a tick that you trust where it is from (*snap install --dangerous*),
-with another one for a classic or devmode snap. It takes the place of an
-installed snap of the same name, whose settings and files stay, and gets no
-updates. A file that changed after it was shown is not installed. *Choose a file*
-under Snap in Sources opens one, too.
+It can also be a _.snap_ file on this computer, where *snapd* runs.
+*unsquashfs*(1) reads what the snap says of itself. The window then says that
+the file is not signed and whether the snap has a sandbox, and installs it only
+after a tick that you trust where it is from (*snap install --dangerous*), with
+another one for a classic or devmode snap. It takes the place of an installed
+snap of the same name, whose settings and files stay, and gets no updates. A
+file that changed after it was shown is not installed. *Choose a file* under
+Snap in Sources opens one, too.
 +
-Since Zoi 1.43.0 it can also be a _.zpa_ file on this computer: a package of Zoi's
-own. *Choose a file* under Registries in Sources opens one, too. The window has
-*zoi package info* look into it, which runs nothing of it, and shows what it is,
-what it needs besides, for whom it is installed, and whether it takes the place
-of another version. It also says who signed the file:
+It can also be a _.zpa_ file on this computer: a package of Zoi's own. *Choose a
+file* under Registries in Sources opens one, too. The window has *zoi package
+info* look into it, which runs nothing of it, and shows what it is, what it
+needs besides, for whom it is installed, and whether it takes the place of
+another version. It also says who signed the file:
 +
 --
 * *Signed by* one of the registries in use, or with a key that the signature
@@ -470,10 +465,9 @@ newer file. The source of a package (_.zsa_, _.pkg.lua_) has to be built first, 
 a terminal with *zoi install*.
 
 _LINK_::
-  Since Zoi 1.41.0: show the application with this ID, given as
-  _appstream:ID_. Since Zoi 1.43.0 also the snap with this name, given as
-  _snap://NAME_ or as its page _https://snapcraft.io/NAME_. A link installs
-  nothing.
+  Show the application with this ID, given as _appstream:ID_, or the snap with
+  this name, given as _snap://NAME_ or as its page _https://snapcraft.io/NAME_.
+  A link installs nothing.
 
 *--updates*::
   Show the updates.
@@ -501,14 +495,13 @@ _LINK_::
 /etc/zoi-software-center/config.yaml::
 /usr/share/zoi-software-center/config.yaml::
   The distribution's set-up: the window's name and logo, the featured
-  applications and the rows of the front page. The first one found is used,
-  and every setting is optional. Since Zoi 1.43.0 an installed snap can be
-  featured as _snap:NAME_.
+  applications and the rows of the front page. The first one found is used, and
+  every setting is optional. An installed snap can be featured as _snap:NAME_.
 
 ~/.config/zoi-software-center/settings.json::
   The window's own settings, such as its theme: `desktop`, `light`, `dark` or
-  `night` (pure black) as `appearance`. Since Zoi 1.43.0, `snaps` is `false`
-  when the Snap Store is not searched (default: `true`).
+  `night` (pure black) as `appearance`. `snaps` is `false` when the Snap Store
+  is not searched (default: `true`).
 
 ~/.cache/zoi-software-center::
   Downloaded icons and screenshots, what Flatpak's remotes offer, and the updates that were told of.

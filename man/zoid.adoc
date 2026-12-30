@@ -244,20 +244,19 @@ For a system in another root (`zoi --root`, `zoi system distro build`) every
 step, the bootloader included, works inside that root; the host's bootloader
 is never touched. *grub-mkconfig* runs inside the root.
 
-Several kernels are kept bootable at once. Before an upgrade (`zoi update`,
-or `zoi install` of a kernel package already installed) removes a kernel,
-its image and initramfs are copied to `/boot/zoi-retained/<version>/`, where
-the bootloader reads kernels, and its module tree is kept in
-`/var/lib/zoi/kernels` and put back at `/usr/lib/modules/<version>` (marked
-`.zoi-retained`) once the upgrade is done. The menu starts the newest
-installed kernel, also after a downgrade, when a kept one is newer (since Zoi
-1.44.0). A bad kernel update can be
-recovered from by selecting an earlier entry at the next boot (or, with
-*systemd-boot*, automatically). The number kept is controlled by the
-`kernel_retention` setting, and defaults to three; a pruned kernel's files
-and entries go, never those of the running one. The menu starts the copies from
-before the upgrade changes a file, and the upgrade does not start when `/boot`
-or the EFI system partition has no room for it (*zoi system kernel prune*).
+Several kernels are kept bootable at once. Before an upgrade (`zoi update`, or
+`zoi install` of a kernel package already installed) removes a kernel, its image
+and initramfs are copied to `/boot/zoi-retained/<version>/`, where the
+bootloader reads kernels, and its module tree is kept in `/var/lib/zoi/kernels`
+and put back at `/usr/lib/modules/<version>` (marked `.zoi-retained`) once the
+upgrade is done. The menu starts the newest installed kernel, also after a
+downgrade, when a kept one is newer. A bad kernel update can be recovered from
+by selecting an earlier entry at the next boot (or, with *systemd-boot*,
+automatically). The number kept is controlled by the `kernel_retention` setting,
+and defaults to three; a pruned kernel's files and entries go, never those of
+the running one. The menu starts the copies from before the upgrade changes a
+file, and the upgrade does not start when `/boot` or the EFI system partition
+has no room for it (*zoi system kernel prune*).
 
 == Declarative system state
 

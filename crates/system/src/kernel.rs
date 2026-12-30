@@ -2941,8 +2941,7 @@ pub const BOOT_SETUP_VERSION: u32 = 2;
 pub const BOOT_SETUP_STAMP: &str = "var/lib/zoi/boot-setup-version";
 
 /// The [`BOOT_SETUP_VERSION`] the boot files of the system under `root`
-/// were last written with; `0` when never recorded (written by a Zoi
-/// before the stamp existed).
+/// were last written with; `0` when never recorded.
 #[must_use]
 pub fn recorded_boot_setup(root: &Path) -> u32 {
     fs::read_to_string(root.join(BOOT_SETUP_STAMP))
@@ -3510,7 +3509,7 @@ mod tests {
         let empty = temp_root();
         assert!(!boot_setup_outdated(empty.path()));
 
-        // Written by a Zoi before the stamp: outdated.
+        // Without a stamp: outdated.
         let root = seeded_root("6.12.1", "vmlinuz-6.12.1");
         assert_eq!(recorded_boot_setup(root.path()), 0);
         assert!(boot_setup_outdated(root.path()));

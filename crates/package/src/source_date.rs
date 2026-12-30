@@ -77,8 +77,8 @@ pub fn of_tree(dir: &Path, started: SystemTime) -> u64 {
 }
 
 /// The date of a build at `started` from the source bundle unpacked in
-/// `dir`: the user's, else the one the bundle records. In a bundle made
-/// before Zoi 1.40.0 it is that of its newest file.
+/// `dir`: the user's, else the one the bundle records. In a bundle that
+/// records none it is that of its newest file.
 ///
 /// # Errors
 ///

@@ -162,16 +162,15 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
 +
 Detected dependencies: *zoi package build* records the shared libraries
 (`so:libfoo.so.1`, with symbol versions) and pkg-config packages
-(`pkgconfig:foo`) each sub-package provides and needs, and installs
-resolve the needs through the packages that provide them. *auto_deps*
-(`false` turns this off), *provides_exclude* and *requires_exclude* (lists
-of globs, or regular expressions starting with `^` or ending with `$`,
-matching entries to leave out) control it. Since Zoi 1.42.0, a library
-without a soname that is directly in a library directory is recorded by its
-file name, and a `.pc` link to a file staged with it by the link's name. A
-library that no package records but a recipe lists in *provides*, or a file
-list has, is only warned about when the recipe that needs it does not declare
-that package. A recorded one is always a dependency, even on a package
+(`pkgconfig:foo`) each sub-package provides and needs, and installs resolve the
+needs through the packages that provide them. *auto_deps* (`false` turns this
+off), *provides_exclude* and *requires_exclude* (lists of globs, or regular
+expressions starting with `^` or ending with `$`, matching entries to leave out)
+control it. A library without a soname that is directly in a library directory
+is recorded by its file name, and a `.pc` link to a file staged with it by the
+link's name. A library that no package records but a recipe lists in *provides*,
+or a file list has, is only warned about when the recipe that needs it does not
+declare that package. A recorded one is always a dependency, even on a package
 declared as optional: *requires_exclude* keeps it optional.
 +
 What software centers show: *title* (such as `"OBS Studio"`),
@@ -302,7 +301,7 @@ package lint --recipe* check the field without downloading.
   *post_install*, *pre_upgrade*, *post_upgrade*, *pre_remove*, and
   *post_remove*. Each value is a command list, optionally keyed by OS.
   On Linux they have no network and a private `/tmp`, unless *network* or
-  *shared_tmp* is true (since Zoi 1.44.0).
+  *shared_tmp* is true.
 
 *service*(_table_)::
   Declare the package's background service, set up at install and managed
@@ -370,11 +369,11 @@ immediately.
 
 *zlicense*(_source_, [_name_])::
   Stage a license file into the package license directory,
-  _/usr/share/licenses/<pkg>_ in system scope (_<pkg>-<sub>_ for a
-  sub-package other than _main_). _name_ renames the file. If _source_ is
-  a symbolic link, the content of the file it leads to is installed (since
-  Zoi 1.41.0); a link that leads nowhere, or out of the source directory,
-  fails the build. In a directory, links that work inside it are kept.
+  _/usr/share/licenses/<pkg>_ in system scope (_<pkg>-<sub>_ for a sub-package
+  other than _main_). _name_ renames the file. If _source_ is a symbolic link,
+  the content of the file it leads to is installed; a link that leads nowhere,
+  or out of the source directory, fails the build. In a directory, links that
+  work inside it are kept.
 
 *zdoc*(_source_, [_name_])::
   Stage a documentation file, into _/usr/share/doc/<pkg>_ (or

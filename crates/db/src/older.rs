@@ -45,8 +45,7 @@ pub struct ArchiveInfo {
     pub deps: Option<zoi_core::autodeps::DetectedDeps>,
     /// The deltas that lead to it from the builds before: the one that makes
     /// it, the one that makes the build that is applied to, and so on. Empty
-    /// when there is no delta, absent when that is not known. Since Zoi
-    /// 1.44.0.
+    /// when there is no delta, absent when that is not known.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

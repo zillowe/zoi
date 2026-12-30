@@ -364,8 +364,9 @@ const CHECKS: &[Check] = &[
         good: "Hooks run without the network and with a /tmp of their own, \
                unless they say that they need more.",
         heading: "Hooks are not kept apart from the system",
-        advice: "They work as before Zoi 1.44, and only those of packages \
-                 with a verified signature run without a question.",
+        advice: "They work all the same, with the network and the /tmp of the \
+                 system, and only those of packages with a verified signature \
+                 run without a question.",
         run: || Ok(open_hooks())
     },
     Check {

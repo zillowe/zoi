@@ -985,7 +985,7 @@ pub fn enroll_limine(
         .iter()
         .map(|file| guest_path(root, &file.binary).display().to_string())
         .collect();
-    // One written by an earlier Zoi has no second copy yet.
+    // There may be no second copy yet.
     let spare = crate::boot::Limine::new(config, None)
         .spare_config()
         .filter(|_| crate::boot::spare_name(&text).is_some());

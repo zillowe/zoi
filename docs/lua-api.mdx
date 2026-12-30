@@ -28,7 +28,7 @@ Zoi evaluates every `.pkg.lua` to read its metadata, including during `zoi sync`
 
 - APIs that run commands or change files are unavailable and raise an error if called from top-level code: `cmd`, `zpatch`, `zsed`, the `z*` staging functions (`zcp`, `zlicense`, `zdoc`, `zman`, `zshell`, `zln`, `zchmod`, `zchown`, `zsetcap`, `zmkdir`, `zrm`), `addPgpKey`, `UTILS.FILE`, `UTILS.DOWNLOAD`, `UTILS.EXTRACT`, `UTILS.MAKE_ARCHIVE`, and `UTILS.FS.copy`/`move`/`chmod`. Call them inside lifecycle functions (`prepare`, `build`, `package`, …), which run with the full API.
 - Read-only helpers stay available: `UTILS.FETCH.*`, `UTILS.PARSE.*`, `UTILS.FS.exists`, `UTILS.ARCHIVE.list`, `verifyHash`, `verifySignature`, `SYSTEM`, `ZOI`, and the registration functions (`metadata`, `dependencies`, …).
-- While a registry is indexed (`zoi sync`, and building a registry's index), recipes have no network access since Zoi 1.40.0: `UTILS.FETCH.*`, and `verifySignature` with the key given as a URL, raise an error. A recipe whose top-level code needs them is left out of the index, and Zoi says so. It is then missing from `zoi search` and lists, but `zoi show` and `zoi install` still find it by its name, and it may fetch then. Write versions into the recipes of a registry instead, or fetch in a lifecycle function.
+- While a registry is indexed (`zoi sync`, and building a registry's index), recipes have no network access: `UTILS.FETCH.*`, and `verifySignature` with the key given as a URL, raise an error. A recipe whose top-level code needs them is left out of the index, and Zoi says so. It is then missing from `zoi search` and lists, but `zoi show` and `zoi install` still find it by its name, and it may fetch then. Write versions into the recipes of a registry instead, or fetch in a lifecycle function.
 - Builtin libraries and `UTILS` are read-only, so top-level code cannot redefine functions such as `string.trim`.
 - `IMPORT` and `INCLUDE` only accept relative paths inside the package directory; `REQUIRE` only loads modules from `lua-utils` (below).
 - The evaluation fails when it computes for more than 30 seconds (waiting for a download does not count) or uses more than 1 GiB of memory. Builds have no such limits.
@@ -116,7 +116,7 @@ Stages a license file for the package. The destination path is determined by the
 - **source**: Path relative to `BUILD_DIR` (for example inside the extracted tarball, `foo-1.0/COPYING`), or use `${pkgluadir}`.
 - **name** (optional): The file name to install it as. Defaults to the source's file name; use it when two licenses share a name (`zlicense("foo-1.0/lib/LICENSE", "LICENSE.lib")`).
 
-Since Zoi 1.41.0, the content of the file is installed when `source` is a symbolic link; one that leads nowhere, or out of the source directory, is an error. See [Links in the Source](./creating-packages#links-in-the-source).
+The content of the file is installed when `source` is a symbolic link; one that leads nowhere, or out of the source directory, is an error. See [Links in the Source](./creating-packages#links-in-the-source).
 
 `<dir>` is the package name, or `<name>-<sub>` while packaging a sub-package other than `main` (for example `systemd-libs`), so sub-packages of one package never install the same file.
 
@@ -245,11 +245,11 @@ Sets the ownership of a staged file or directory. Nothing is changed while build
 
 Files without a `zchown` record no owner, so they belong to whoever installs the package (root, for a system install); `zoi package build --fakeroot` records `root:root` for all of them. In user and project installs, recorded owners are ignored.
 
-Names are looked up in the system the package is installed into. A user or group of the package itself comes from a `sysusers.d` file it installs (`${usrroot}/usr/lib/sysusers.d/my-app.conf`): Zoi creates those accounts before it sets the owners (since Zoi 1.44.0). When there is no such user or group, the install reports the file and the command fails.
+Names are looked up in the system the package is installed into. A user or group of the package itself comes from a `sysusers.d` file it installs (`${usrroot}/usr/lib/sysusers.d/my-app.conf`): Zoi creates those accounts before it sets the owners. When there is no such user or group, the install reports the file and the command fails.
 
 ### `zsetcap(path, capabilities)`
 
-Gives a program file capabilities: single rights of root, instead of all of them as with setuid. Like the owner of `zchown`, they are recorded in the archive and set when the package is installed in the system scope, so no `setcap` in a hook is needed. Since Zoi 1.40.0.
+Gives a program file capabilities: single rights of root, instead of all of them as with setuid. Like the owner of `zchown`, they are recorded in the archive and set when the package is installed in the system scope, so no `setcap` in a hook is needed.
 
 - **path**: Path to the program itself, already staged by an earlier `zcp`. Links and directories cannot have capabilities.
 - **capabilities**: The capabilities as `setcap` takes them: one or more names, `=` or `+`, and the letters `e`, `i` and `p`. Separate several such clauses with spaces.
@@ -261,7 +261,7 @@ zsetcap("${usrroot}/usr/bin/ping", "cap_net_raw=ep")
 zsetcap("${usrroot}/usr/bin/btop", "cap_dac_read_search,cap_perfmon=ep")
 ```
 
-A capability Linux does not know, or a file that is not staged, fails the build. On a filesystem that cannot store capabilities, the program is installed without them, with a warning. User and project installs ignore them. Older versions of Zoi install the program without them.
+A capability Linux does not know, or a file that is not staged, fails the build. On a filesystem that cannot store capabilities, the program is installed without them, with a warning. User and project installs ignore them.
 
 ### `zmkdir(path)`
 
@@ -340,7 +340,7 @@ Executes another Lua script located in the same directory. Useful for sharing lo
   and won't be available for installation.
 </Callout>
 
-### `REQUIRE(name)` (Zoi 1.35.7+)
+### `REQUIRE(name)`
 
 Loads a shared Lua module of the recipe's registry and returns what it returns, usually a table of helper functions. Recipes use it for build steps and helpers that many of them repeat; their metadata stays in the recipe, so it can still be read on its own.
 
@@ -416,8 +416,8 @@ Defines commands to run at specific points in the package's lifecycle. See [Crea
 **Table Fields:**
 
 - `pre_install`, `post_install`, `pre_upgrade`, `post_upgrade`, `pre_remove`, `post_remove`: (table) The commands, optionally by platform.
-- `network`: (boolean, default `false`) Give the hooks the network. Without it they have none on Linux (since Zoi 1.44.0).
-- `shared_tmp`: (boolean, default `false`) Let the hooks use the `/tmp` of the system instead of a private, empty one (since Zoi 1.44.0).
+- `network`: (boolean, default `false`) Give the hooks the network. Without it they have none on Linux.
+- `shared_tmp`: (boolean, default `false`) Let the hooks use the `/tmp` of the system instead of a private, empty one.
 
 ### `service(table)`
 
@@ -428,7 +428,7 @@ Declares the package's background service. See [Creating Packages](./creating-pa
 - `units`: (table) Service files the package ships, by manager: `{ systemd = { "sshd.service" }, openrc = { "sshd" }, launchd = { "org.example.daemon" }, windows = { "Example" } }`.
 - `run`: (string) A command Zoi generates a service for, where the manager has no shipped units. `${pkgstore}`, `${usrroot}` and `${usrhome}` are expanded.
 - `run_at_load`: (boolean) Enable and start the service on its first install.
-- `restart`: (boolean, default `true`) Restart the service on an upgrade if it runs, and stop it when the package is removed. `false` leaves it running and tells the user (since Zoi 1.40.0).
+- `restart`: (boolean, default `true`) Restart the service on an upgrade if it runs, and stop it when the package is removed. `false` leaves it running and tells the user.
 - `working_dir`: (string) Directory to run in.
 - `env`: (table) Environment variables.
 - `log_path`: (string) Path for standard output.

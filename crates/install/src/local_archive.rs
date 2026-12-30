@@ -45,9 +45,8 @@ pub enum Doubt {
     /// The key that signed it is known here, but no registry is signed with
     /// it.
     OtherKey,
-    /// It is signed by a registry, but an older version of Zoi built it: the
-    /// signature does not cover what it does when it is installed, or not
-    /// which package it is.
+    /// It is signed by a registry, but the signature does not cover what it
+    /// does when it is installed, or not which package it is.
     PartlySigned
 }
 

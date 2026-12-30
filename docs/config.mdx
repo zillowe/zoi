@@ -26,20 +26,20 @@ The files are loaded and merged in the following order of precedence (lower numb
    - **Path:** `./.zoi/pkgs/config.yaml` (relative to the current directory)
    - Anyone can put this file into a repository you clone, so it cannot change where packages come from or what is trusted. Zoi ignores these settings there, with a warning that names them: `default_registry`, `added_registries`, `pkg_dirs`, `cache_mirrors`, `policy` and `remote_policy`. Its `git_repos` are added to yours only once you have [approved the project](/docs/zds/zoi/project-config#approving-a-project). Set them in your own configuration, or declare a project's registries in [`zoi.lua`](/docs/zds/zoi/project-config).
 
-When Zoi works on another root (`--root`, `zoi system distro build`), it reads these files inside that root. Since Zoi 1.43.0, `jobs` and `download_jobs` come from the machine Zoi runs on when the files in that root do not set them.
+When Zoi works on another root (`--root`, `zoi system distro build`), it reads these files inside that root. `jobs` and `download_jobs` come from the machine Zoi runs on when the files in that root do not set them.
 
 A setting without a value (`jobs:`) counts as not set. Zoi stops with an error when the system's or your configuration is not valid, rather than running without its policy; a project's file that is not valid is ignored with a warning. [`zoi config check`](#checking-the-files) finds the mistakes.
 
 <Callout title="Spec v2 Note">
-  In Zoi Specification v2 (Zoi v1.20.0+), project-specific dependencies and
-  registry definitions should be placed in `zoi.lua`. The project `config.yaml`
-  remains useful for overriding tool-specific behaviors or system paths for a
-  specific workspace.
+  In Zoi Specification v2, project-specific dependencies and registry
+  definitions should be placed in `zoi.lua`. The project `config.yaml` remains
+  useful for overriding tool-specific behaviors or system paths for a specific
+  workspace.
 </Callout>
 
 ## Changing Settings from the Command Line
 
-Since Zoi 1.39.0, `zoi config` shows and changes settings without opening the file:
+`zoi config` shows and changes settings without opening the file:
 
 ```sh
 zoi config list                       # every setting and its value
@@ -51,7 +51,7 @@ sudo zoi config set --system download_jobs 4
 
 ### Checking the Files
 
-Since Zoi 1.40.0, `zoi config check` looks for mistakes in the system's, your and the current project's configuration: files and values that are not valid, settings that do not exist (`josb`), and settings that have no effect where they are, because the system's policy locks them or a project cannot set them. It exits with an error when it finds any.
+`zoi config check` looks for mistakes in the system's, your and the current project's configuration: files and values that are not valid, settings that do not exist (`josb`), and settings that have no effect where they are, because the system's policy locks them or a project cannot set them. It exits with an error when it finds any.
 
 ```sh
 zoi config check
@@ -162,7 +162,7 @@ Enables or disables Zoi's opt-in anonymous telemetry. See the [Telemetry page](/
 Whether every install, uninstall and upgrade is recorded for `zoi history`: when, by whom and with which command, without passwords and tokens. The log is `audit/audit.json` in Zoi's state directory. It belongs to whoever ran Zoi, so changes made as root are in root's, and only its owner can read it. At 5 MB it is renamed to `audit.1.json`, which takes the place of an older one, and a new one goes on from there. If it cannot be written, Zoi says so and the packages are changed all the same. What is done to another root (`--root`, images) is not recorded.
 
 - **Type:** `boolean`
-- **Default:** `true` (before Zoi 1.44.0: `false`)
+- **Default:** `true`
 - **Example:** `audit_log_enabled: false`
 
 ### `rollback_enabled`
@@ -175,9 +175,9 @@ If `true`, Zoi will keep the previous version of a package when upgrading, allow
 
 ### `jobs`
 
-The number of packages Zoi builds and installs at once. This can speed up the installation of multiple packages or packages with many dependencies. Setting this to `0` uses one job per CPU core. Without this setting, Zoi builds 3 packages at once and, since Zoi 1.44.0, installs one per CPU core (at most 16). Downloads have their own limit, `download_jobs`.
+The number of packages Zoi builds and installs at once. This can speed up the installation of multiple packages or packages with many dependencies. Setting this to `0` uses one job per CPU core. Without this setting, Zoi builds 3 packages at once and installs one per CPU core (at most 16). Downloads have their own limit, `download_jobs`.
 
-Downloads and installs overlap: each package is installed as soon as its archive is downloaded and verified and the packages it depends on are installed, while the others are still downloading. A system-scope install first downloads and verifies every archive, so nothing on the system changes before all of them verified, and then installs them in dependency order. Since Zoi 1.44.0, a new package there that has no hooks and no service, and replaces nothing, does not wait for its dependencies: if one of them fails, all of them are removed again. It still waits for one that brings a link or a directory with special permissions its files go into.
+Downloads and installs overlap: each package is installed as soon as its archive is downloaded and verified and the packages it depends on are installed, while the others are still downloading. A system-scope install first downloads and verifies every archive, so nothing on the system changes before all of them verified, and then installs them in dependency order. A new package there that has no hooks and no service, and replaces nothing, does not wait for its dependencies: if one of them fails, all of them are removed again. It still waits for one that brings a link or a directory with special permissions its files go into.
 
 - **Type:** `integer`
 - **Default:** `3` (builds)
@@ -220,7 +220,7 @@ If `true`, Zoi will not attempt to connect to the network. It will rely entirely
 
 ### `strict_auto_deps`
 
-Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-dependencies) (a shared library or pkg-config package a build needs) that no known package provides stops the install. By default Zoi warns and continues with the package's declared dependencies, so packages keep installing while a registry is being rebuilt. A provider that lacks a symbol version the package needs is always an error. A library that no package records, but that a package the recipe declares is known to have, does not stop it (since Zoi 1.42.0). `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
+Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-dependencies) (a shared library or pkg-config package a build needs) that no known package provides stops the install. By default Zoi warns and continues with the package's declared dependencies, so packages keep installing while a registry is being rebuilt. A provider that lacks a symbol version the package needs is always an error. A library that no package records, but that a package the recipe declares is known to have, does not stop it. `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
 
 - **Type:** `boolean`
 - **Default:** `false`
@@ -228,7 +228,7 @@ Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-depend
 
 ### `clean_requirements_on_remove`
 
-Whether `zoi uninstall`, and `zoi update` since Zoi 1.44.0, also remove the packages that were installed as dependencies and that nothing installed needs any more, as dnf's setting of the same name does. An update removes those the updated packages no longer need. Packages you installed yourself are never removed this way, and a dependency another installed package still needs stays. When off, `zoi uninstall --recursive` removes them for one uninstall and `zoi autoremove` removes them all later; when on, `--keep-deps` keeps them for one uninstall or update.
+Whether `zoi uninstall`, and `zoi update`, also remove the packages that were installed as dependencies and that nothing installed needs any more, as dnf's setting of the same name does. An update removes those the updated packages no longer need. Packages you installed yourself are never removed this way, and a dependency another installed package still needs stays. When off, `zoi uninstall --recursive` removes them for one uninstall and `zoi autoremove` removes them all later; when on, `--keep-deps` keeps them for one uninstall or update.
 
 - **Type:** `boolean`
 - **Default:** `true`
@@ -236,7 +236,7 @@ Whether `zoi uninstall`, and `zoi update` since Zoi 1.44.0, also remove the pack
 
 ### `protected_packages`
 
-System packages that `zoi uninstall` only removes with `--remove-protected` (since Zoi 1.44.0). [`zoi protect`](/docs/zds/zoi/features#zoi-protect-packages) edits the list. These are protected without an entry:
+System packages that `zoi uninstall` only removes with `--remove-protected`. [`zoi protect`](/docs/zds/zoi/features#zoi-protect-packages) edits the list. These are protected without an entry:
 
 - packages whose [recipe says so](/docs/zds/zoi/creating-packages) (`protected = true`), such as the base system of a ZoiOS distribution, unless [`unprotected_packages`](#unprotected_packages) names them,
 - Zoi itself and the kernel that runs now.
@@ -248,7 +248,7 @@ What a protected package needs stays with it. `-y` does not remove one, and neit
 
 ### `unprotected_packages`
 
-System packages that are removed like any other, although their recipe protects them (since Zoi 1.44.0). `zoi unprotect` adds to it, and `zoi protect` takes the entry out again. It has no effect on Zoi and the running kernel, nor on what `protected_packages` names. Only the system's configuration can have it.
+System packages that are removed like any other, although their recipe protects them. `zoi unprotect` adds to it, and `zoi protect` takes the entry out again. It has no effect on Zoi and the running kernel, nor on what `protected_packages` names. Only the system's configuration can have it.
 
 - **Type:** `array` of `string`
 - **Example:** `unprotected_packages: ["@core/base"]`
@@ -276,7 +276,7 @@ Defines the maximum number of ZoiOS system generations to keep in the store and 
 - **Default:** `4`
 - **Value of 0:** Infinite generations (no pruning).
 - **Note:** The current active generation is never pruned. Pinned ones do not count.
-- **Note:** On a btrfs ZoiOS root, it is also how many [snapshots](/docs/zds/zoi/zoios#snapshots) of `/` are kept (pinned ones and the one the system runs from do not count, and are never pruned; since Zoi 1.40.0 manual ones do not count either, and those from before important changes have [a limit of their own](#snapshots_keep_important)). With little free space fewer are kept: see [`snapshots_min_free`](#snapshots_min_free).
+- **Note:** On a btrfs ZoiOS root, it is also how many [snapshots](/docs/zds/zoi/zoios#snapshots) of `/` are kept (pinned ones and the one the system runs from do not count, and are never pruned; manual ones do not count either, and those from before important changes have [a limit of their own](#snapshots_keep_important)). With little free space fewer are kept: see [`snapshots_min_free`](#snapshots_min_free).
 - **Example:** `system_generations_limit: 10`
 
 ### `snapshots`
@@ -292,7 +292,7 @@ When ZoiOS takes a btrfs snapshot of `/` before changing the system. Only used w
 
 ### `snapshots_keep_important`
 
-How many btrfs snapshots of `/` from before an important change are kept, besides the [others](#system_generations_limit), so that small updates do not push them out. A change is important when it touches what the system starts with: a kernel or its modules, firmware, dracut and what else goes into an initramfs, a bootloader, systemd, glibc or D-Bus. Read from the system configuration (`/etc/zoi/config.yaml`) only. Since Zoi 1.40.0.
+How many btrfs snapshots of `/` from before an important change are kept, besides the [others](#system_generations_limit), so that small updates do not push them out. A change is important when it touches what the system starts with: a kernel or its modules, firmware, dracut and what else goes into an initramfs, a bootloader, systemd, glibc or D-Bus. Read from the system configuration (`/etc/zoi/config.yaml`) only.
 
 - **Type:** `integer`
 - **Default:** `4`
@@ -301,7 +301,7 @@ How many btrfs snapshots of `/` from before an important change are kept, beside
 
 ### `snapshots_min_free`
 
-The percentage of the filesystem to keep free. While less is free, btrfs snapshots of `/` are deleted when a new one is taken: the oldest first, but important ones after the others, and manual ones after those. The last two, the pinned ones and the one the system runs from always stay. Read from the system configuration (`/etc/zoi/config.yaml`) only. Since Zoi 1.40.0.
+The percentage of the filesystem to keep free. While less is free, btrfs snapshots of `/` are deleted when a new one is taken: the oldest first, but important ones after the others, and manual ones after those. The last two, the pinned ones and the one the system runs from always stay. Read from the system configuration (`/etc/zoi/config.yaml`) only.
 
 - **Type:** `integer` (percent)
 - **Default:** `10`
@@ -332,7 +332,7 @@ The most deltas Zoi applies one after the other to make a new archive from the i
 
 ### `clean_old_archives`
 
-Since Zoi 1.44.0: whether the archive cache is cleaned after an install or update that worked. For each package of which the installed build's archive is in the cache, the archives of older builds are deleted, with the files next to them. The first time, that is also what earlier versions of Zoi left. Zoi says how much was freed.
+Whether the archive cache is cleaned after an install or update that worked. For each package of which the installed build's archive is in the cache, the archives of older builds are deleted, with the files next to them. Zoi says how much was freed.
 
 These are kept:
 
@@ -425,7 +425,7 @@ When a policy field is set to `true`, the corresponding configuration from the s
 - `system_generations_limit_unoverridable`: If `true`, the `system_generations_limit` setting is locked.
 - `max_delta_steps_unoverridable`: If `true`, the `max_delta_steps` setting is locked.
 - `clean_old_archives_unoverridable`: If `true`, the `clean_old_archives` setting is locked.
-- `protected_packages_unoverridable`: If `true`, `--remove-protected`, `unprotected_packages` and `zoi unprotect` have no effect: protected packages stay (since Zoi 1.44.0).
+- `protected_packages_unoverridable`: If `true`, `--remove-protected`, `unprotected_packages` and `zoi unprotect` have no effect: protected packages stay.
 - `kernel_retention_unoverridable`: If `true`, the `kernel_retention` setting is locked.
 - `max_resolution_depth_unoverridable`: If `true`, the `max_resolution_depth` setting is locked.
 - `offline_mode_unoverridable`: If `true`, the `offline_mode` setting is locked.
@@ -511,4 +511,4 @@ policy:
 - `ZOI_DB_DIR`: The directory holding the synced registries (`<dir>/<handle>/`) and their indexes (`<dir>/<handle>.db`), instead of the scope's database directory (`$XDG_DATA_HOME/zoi/pkgs/db`, or `/var/lib/zoi/pkgs/db` as root or on a sysroot). Package resolution reads it and `zoi sync` writes it, unless `--scope` is given.
 - `ZOI_STRICT_AUTO_DEPS`: `1` makes a detected dependency no known package provides an error, as `strict_auto_deps: true` does.
 - `ZOI_LOCK_TIMEOUT`: How many seconds a command waits for another Zoi that is changing packages before it gives up (`0` fails at once). Without it, a command in a terminal waits until the other one is done, or until you press Ctrl+C, and any other gives up after 120 seconds. See [Two changes at once](/docs/zds/zoi/storage#two-changes-at-once).
-- `ZOI_SAVE_RESOLUTION`: A file to save a resolution to, for a problem report (since Zoi 1.44.0). See [Reporting a resolution that fails](/docs/zds/zoi/dependencies#reporting-a-resolution-that-fails).
+- `ZOI_SAVE_RESOLUTION`: A file to save a resolution to, for a problem report. See [Reporting a resolution that fails](/docs/zds/zoi/dependencies#reporting-a-resolution-that-fails).

@@ -129,9 +129,8 @@ desktop's sans-serif and monospace fonts are used.
   the installation, in the new system, and when the installation stops).
 *--distro* _FILE_::
   The distribution definition (see *zoios-installer*(8)). Without one, the
-  window only says how to get it (since Zoi 1.41.0). Its *name* titles
-  the window, its *logo* (*logo_light* in the light theme) is
-  shown in the sidebar, and a profile's
+  window only says how to get it. Its *name* titles the window, its *logo*
+  (*logo_light* in the light theme) is shown in the sidebar, and a profile's
   *screenshots* are shown when it is picked.
 *--target* _DIR_::
   Where the new system is mounted while installing (default _/mnt_).

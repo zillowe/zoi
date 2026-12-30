@@ -83,9 +83,8 @@ impl GenerationManager {
     }
 
     /// Opens the generation store under an explicit root, creating it if
-    /// absent. As root, the saved configurations that every user can read, as
-    /// Zoi before 1.40.0 left them, are made private: they have password
-    /// hashes.
+    /// absent. As root, saved configurations that every user can read are
+    /// made private: they have password hashes.
     ///
     /// # Errors
     ///

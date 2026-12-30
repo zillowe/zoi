@@ -129,7 +129,7 @@ checks({
   - Refer to exports as `alias:selector`. Imports are cloned under `.zoi/imports/alias`, with only the commit that is needed when the server allows it, else with the whole history (as for a shortened commit hash); `.zoi` and `.zoi/imports` must be real directories, not links. An alias cannot contain `/`, `\` or `:`.
 - **`package`**: Optional repository export declaration. `main` is selected by default; `packages` maps selectors to `.pkg.lua` files or repository-relative folders. `package("path")` remains shorthand for `package({ main = "path" })`. This is separate from the `.pkg.lua` lifecycle function named `package`.
 - **`registries`**: A map of handles to registry definitions (`url`, `revision`, `type`). `zoi sync --local` fetches them into `./.zoi/pkgs/db`. Zoi uses them in the project's directory once you have [approved the project](#approving-a-project) with `zoi env allow`; until then `zoi install` and `zoi dev` ignore them and say so. Nothing is written to a configuration file. A project's registries come without trusted keys, follow the system's policy and never replace yours: one with the handle of a registry you have configured is left out, and `zoi sync --local` refuses it, unless it is the same registry, whose revision the project then pins.
-  - `type`: (string) `"added"` (default): the registry is reached with an explicit `#handle@repo/name`. `"set"` does the same, with a warning: since Zoi 1.40.0 a project cannot replace your default registry, so bare names such as `@main/eza` always resolve from it.
+  - `type`: (string) `"added"` (default): the registry is reached with an explicit `#handle@repo/name`. `"set"` does the same, with a warning: a project cannot replace your default registry, so bare names such as `@main/eza` always resolve from it.
 - **`packages`**: A map or list of `@repo/package` identifiers. An entry may name a sub-package (`@core/llvm:clang`) or another package manager (`npm:lodash`); `alias:selector` is read as an import reference only when `alias` is declared in `imports`.
   - `version`: (string) Version requirement, supports ranges (`^1.0`, `>=2.0`, `~1.2.3`) and channels (`@nightly`). The syntax is described in [Dependencies](/docs/zds/zoi/dependencies).
   - `sub_packages`: (list of string) Install these sub-packages (each as `name:sub`) instead of the package's default ones. The entry's other settings apply to each of them.
@@ -267,7 +267,7 @@ When `zoi.lock` already exists, `zoi install` (without package names) checks the
 
 A repository you just cloned is somebody else's. Two things in it need your approval first: what the shell hook does with it, and the package sources it adds.
 
-The shell hook works by itself when you enter a directory, so the repository could change your shell. Since Zoi 1.40.0 it therefore ignores a project until you approve it. It does not even read the project's `zoi.lua`, and prints one line when you enter:
+The shell hook works by itself when you enter a directory, so the repository could change your shell. It therefore ignores a project until you approve it. It does not even read the project's `zoi.lua`, and prints one line when you enter:
 
 ```text
 zoi: the project in /home/you/app is not approved; run 'zoi env allow' to let the shell hook use it
@@ -292,7 +292,7 @@ zoi env deny    # Take the approval back
 
 ### The Project's Package Database
 
-`zoi sync --local` writes the project's registries to `./.zoi/pkgs/db`, and commands in the project's directory look packages up there before the global database. Since Zoi 1.40.0 that needs one of these:
+`zoi sync --local` writes the project's registries to `./.zoi/pkgs/db`, and commands in the project's directory look packages up there before the global database. That needs one of these:
 
 - You made it with your own `zoi sync --local`. Zoi records that in `project-databases.json` in your user state directory. The first sync deletes a database that came with the checkout.
 - You approved the project. The database must not hold a registry you have configured then: only your own sync can pin one of those.

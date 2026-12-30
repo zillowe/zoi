@@ -54,8 +54,8 @@ pub struct AuditEntry {
     pub scope: types::Scope,
     /// Registry handle.
     pub registry: String,
-    /// The command that did it, without what may be secret. A Zoi before
-    /// 1.44 did not record it.
+    /// The command that did it, without what may be secret. `None`
+    /// when it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// The ID of the transaction it was done in.

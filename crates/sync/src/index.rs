@@ -96,7 +96,7 @@ pub struct IndexHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filelists: Option<FileListsRef>,
     /// The list of the older builds the registry still keeps, when it has
-    /// any ([`db::VersionList`]). Since Zoi 1.44.0.
+    /// any ([`db::VersionList`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<FileListsRef>
 }
@@ -130,7 +130,7 @@ pub struct IndexEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_keys: Option<Vec<String>>,
     /// The shared modules (`lua-utils`) the recipe loaded meanwhile, with
-    /// their digests: the package is only for these. Since Zoi 1.44.0.
+    /// their digests: the package is only for these.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub modules: BTreeMap<String, Option<String>>,
     /// The evaluated package.
@@ -140,7 +140,7 @@ pub struct IndexEntry {
     #[serde(default)]
     pub archives: BTreeMap<String, Option<ArchiveInfo>>,
     /// The last published build, while the newest one is not (completely)
-    /// published. A Zoi before 1.44.0 does not know it.
+    /// published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<PublishedBuild>
 }
@@ -1086,8 +1086,8 @@ fn index_entry(
     let content = fs::read(path).ok()?;
     let recipe = zoi_core::hash::bytes_digest(&content);
 
-    // Another module can make another package of the same recipe. (Before
-    // Zoi 1.44.0 it was only noted that there are modules.)
+    // Another module can make another package of the same recipe. (An entry
+    // can also only note that there are modules, as `REQUIRE`.)
     let same_package = |entry: &IndexEntry| {
         entry.recipe == recipe
             && entry

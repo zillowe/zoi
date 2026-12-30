@@ -129,7 +129,7 @@ Only paths in your home directory (not the home directory itself), Zoi's data di
 
 ## Graphical Programs
 
-The sockets of the display and the sound server are not in the sandbox, and neither is the graphics card. Since Zoi 1.40.0 each has its own field, off by default:
+The sockets of the display and the sound server are not in the sandbox, and neither is the graphics card. Each has its own field, off by default:
 
 - `wayland = true` shares the socket of the Wayland display.
 - `x11 = true` shares the socket of the X11 display and its cookie. X11 does not separate programs: this one can then see the windows of all others and everything that is typed. Its shared memory is also the one of your session.
@@ -182,7 +182,7 @@ They are strictly confined to `~/.mozilla` and `~/Downloads`.
 
 ## The System Call Filter
 
-Since Zoi 1.40, programs in the sandbox also run under a filter for system calls (seccomp), on x86-64, ARM64 and RISC-V. Everything is allowed except calls that normal programs do not make and that are known ways out of a sandbox. These fail with "Operation not permitted":
+Programs in the sandbox also run under a filter for system calls (seccomp), on x86-64, ARM64 and RISC-V. Everything is allowed except calls that normal programs do not make and that are known ways out of a sandbox. These fail with "Operation not permitted":
 
 - the kernel's keyring (`add_key`, `request_key`, `keyctl`), `bpf` and `userfaultfd`
 - the newer mount calls (`open_tree`, `move_mount`, `fsopen` and similar) and `open_by_handle_at`

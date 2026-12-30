@@ -346,8 +346,8 @@ fn a_packages_files_are_found_by_index() {
     assert!(plan.contains("idx_package_files_package"), "{plan}");
 }
 
-/// A database of Zoi before the names of archives were in it gets them. One
-/// that is older is refused, with what to do, and made anew by a rebuild.
+/// A database without the names of archives in it gets them. One with a layout
+/// older than that is refused, with what to do, and made anew by a rebuild.
 #[test]
 fn an_older_database_is_updated_or_refused() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -516,7 +516,7 @@ fn an_old_index_of_somebody_else_says_what_to_do() {
     ctx.set_env_var("HOME", tmp.path());
     let path = zoi_db::get_db_path("old").expect("path");
     std::fs::create_dir_all(path.parent().expect("parent")).expect("db dir");
-    // As from an older Zoi, and not in WAL mode.
+    // With an older layout, and not in WAL mode.
     let conn = rusqlite::Connection::open(&path).expect("database");
     conn.execute_batch("PRAGMA user_version = 4")
         .expect("table");

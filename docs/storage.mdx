@@ -35,7 +35,7 @@ paths individually:
   `C:\ProgramData\zoi\pkgs\bin` (system)
 
 Where Windows allows no links, a shim is a copy of Zoi. `zoi upgrade` and
-`zoi update --all` replace the copies of an older Zoi (since Zoi 1.40.0).
+`zoi update --all` replace these copies too.
 
 On most distributions `~/.local/bin` is already on `PATH`. If it is not, run
 `zoi shell <shell>` to add it automatically, or export it manually:
@@ -47,9 +47,9 @@ export PATH="$HOME/.local/bin:$PATH"
 ### Cache layout
 
 The cache directory contains downloaded archives under `archives/` and cached
-package definitions under `pkgdefs/`. Run `zoi cache ls` to inspect it and
-`zoi cache clear` to wipe it entirely when you need to reclaim disk space. Since
-Zoi 1.44.0, archives that newer ones took the place of are
+package definitions under `pkgdefs/`. Run `zoi cache ls` to inspect it and `zoi
+cache clear` to wipe it entirely when you need to reclaim disk space. Archives
+that newer ones took the place of are
 [deleted after an update](/docs/zds/zoi/config#clean_old_archives).
 
 ## System scope
@@ -70,11 +70,11 @@ pin list and history, and no root-owned files end up in a user's home.
 
 ### When the disk is full
 
-Zoi checks that there is room before it downloads and installs packages, and, since Zoi 1.44.0, before it syncs a registry or unpacks an [offline package set](/docs/zds/zoi/zoios#offline-installation). It keeps 16 MiB free for itself. If a disk fills up all the same, the command stops with `There is no space left on <where it is mounted>`, and a registry keeps the index it had.
+Zoi checks that there is room before it downloads and installs packages, and before it syncs a registry or unpacks an [offline package set](/docs/zds/zoi/zoios#offline-installation). It keeps 16 MiB free for itself. If a disk fills up all the same, the command stops with `There is no space left on <where it is mounted>`, and a registry keeps the index it had.
 
 With less than 16 MiB free, Zoi opens its databases without the shared `-shm` file, as writing to that on a full disk can end a program without an error message. `zoi uninstall` still works then, so you can make room, but only one Zoi can use a database at a time.
 
-Output that cannot be written, to a file on a full disk or to a terminal that was closed, does not stop a change to your packages: it is finished with all its hooks (since Zoi 1.44.0). A command that only shows something ends with an error then, as its output is not complete, and quietly when its reader leaves (`zoi list | head`).
+Output that cannot be written, to a file on a full disk or to a terminal that was closed, does not stop a change to your packages: it is finished with all its hooks. A command that only shows something ends with an error then, as its output is not complete, and quietly when its reader leaves (`zoi list | head`).
 
 ### Two changes at once
 
@@ -84,7 +84,7 @@ Only one Zoi changes the system's packages at a time, whoever runs it: `sudo zoi
 :: Waiting for `zoi update --all`, started by anna at 14:02... (Ctrl+C to stop waiting)
 ```
 
-Since Zoi 1.44.0, this holds for the whole command. When you run `zoi` as yourself, a helper started through `sudo` or `doas` takes the lock at the first change of the system and keeps it until your command ends. If the system's packages changed after your command planned its work, it stops and asks you to run it again.
+This holds for the whole command. When you run `zoi` as yourself, a helper started through `sudo` or `doas` takes the lock at the first change of the system and keeps it until your command ends. If the system's packages changed after your command planned its work, it stops and asks you to run it again.
 
 The lock is `/var/lib/zoi/state/pkgs/changes.lock`, which only root can open, so no other user can hold up the system's updates. `changes.json` beside it says who has the lock, or had it last. The kernel frees the lock when that process ends, also when it is killed, so there is never anything to remove by hand. Your own packages have a lock of their own in your state directory, and so does each `--root`.
 

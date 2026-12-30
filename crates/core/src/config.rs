@@ -60,8 +60,8 @@ pub fn is_official_registry_url(url: &str) -> bool {
 }
 
 /// Adds the authorities built into this Zoi to `reg` when it is the official
-/// registry, however it was configured (`zoi sync set <url>`, or an entry
-/// saved by an older Zoi that had fewer keys): a saved list only adds keys,
+/// registry, however it was configured (`zoi sync set <url>`, or a saved
+/// entry that has fewer keys): a saved list only adds keys,
 /// so the official registry's commits are always checked.
 pub fn apply_builtin_authorities(reg: &mut Registry) {
     if !is_official_registry_url(&reg.url) {

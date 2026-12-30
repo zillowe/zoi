@@ -1836,8 +1836,8 @@ fn drop_installed_dependencies(
         };
         let installed = match whole_target(node, targets) {
             // It is one of what the update puts in the place of its package.
-            // An earlier version of Zoi, or an update that was interrupted,
-            // can have installed it already.
+            // An update that was interrupted can have installed it
+            // already.
             Some(_) => {
                 local::find_installed_manifests_matching(&request, scope)?
             }
@@ -3688,9 +3688,9 @@ fn scan_updates(
     let live =
         (!quiet).then(|| Live::new("Checking", installed_packages.len()));
 
-    // Those an earlier version of Zoi lost when they were split are not
-    // installed, but are updated to what they should have become. Where all of
-    // that is installed already, only some of the old build is left.
+    // Those that were lost when they were split are not installed, but are
+    // updated to what they should have become. Where all of that is
+    // installed already, only some of the old build is left.
     let mut replaced = Vec::new();
     for whole in split::lost(&installed_packages) {
         let Scanned::Update(candidate) = scan_for_update(whole) else {
@@ -4108,9 +4108,9 @@ struct LeftOut {
     up_to_date: usize,
     /// How many updates there are that `--security` leaves out.
     others: usize,
-    /// Packages in one piece that an earlier version of Zoi replaced with the
-    /// sub-packages they were split into, leaving some of them behind, each
-    /// with its new build.
+    /// Packages in one piece that were replaced with the sub-packages they
+    /// were split into, with some of them left behind, each with its new
+    /// build.
     replaced: Vec<(types::InstallManifest, types::Package)>
 }
 
@@ -4150,9 +4150,9 @@ pub struct FinishSplit {
     pub new: types::Package
 }
 
-/// Finishes what an earlier version of Zoi left of `whole`, whose new build
-/// `new` is installed in pieces (see [`split::finish_lost`]), as root when that
-/// is needed. They are there for the reason it was.
+/// Finishes what is left of `whole`, whose new build `new` is installed in
+/// pieces (see [`split::finish_lost`]), as root when that is needed. They are
+/// there for the reason it was.
 ///
 /// # Errors
 ///
@@ -4190,8 +4190,8 @@ fn finish_lost(
 /// # Errors
 ///
 /// Returns an error if the installed packages cannot be read, or, changing
-/// nothing, if `whole` is no system package, not one that an earlier version
-/// of Zoi left behind or not completely replaced, or `new` is another package.
+/// nothing, if `whole` is no system package, not one that was left behind or
+/// not completely replaced, or `new` is another package.
 pub fn finish_split_as_root(work: &FinishSplit) -> Result<()> {
     let FinishSplit { whole, new } = work;
     check_system_scope([whole])?;
@@ -4222,8 +4222,7 @@ pub fn finish_split_as_root(work: &FinishSplit) -> Result<()> {
 }
 
 /// Makes the sub-packages of `new` that stand for `whole` packages the user
-/// asked for when that was one. An earlier version of Zoi installed them as
-/// something others need.
+/// asked for when that was one. They can be recorded as something others need.
 ///
 /// # Errors
 ///

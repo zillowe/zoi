@@ -390,9 +390,9 @@ fn read_version_dirs(package_dir: &Path) -> Result<Vec<PathBuf>> {
 /// for a rollback are not installed.
 ///
 /// The exception is a package of which `latest` leads nowhere and no
-/// sub-package is installed: then it is the build the lockfile records. Zoi
-/// 1.38 left that behind when it installed sub-packages over a package in one
-/// piece and removed them again because its update failed.
+/// sub-package is installed: then it is the build the lockfile records. That
+/// is left behind when sub-packages are installed over a package in one piece
+/// and removed again because the update failed.
 ///
 /// A directory that cannot be read counts as empty: see [`check_manifests`]
 /// for a caller that must not miss a package.
@@ -846,8 +846,8 @@ pub fn is_from_another_registry(
 }
 
 /// The installed builds of the package `name` of `repo` (or its sub-package)
-/// in `scope`, whatever registry they are from: more than one only where a
-/// Zoi before 1.44 installed one from another registry over it. The one from
+/// in `scope`, whatever registry they are from: more than one only where one
+/// from another registry was installed over it. The one from
 /// `registry_handle` comes first.
 ///
 /// # Errors
@@ -1080,9 +1080,9 @@ pub fn add_dependent(package_dir: &Path, dependent_id: &str) -> Result<()> {
 
 /// Removes a dependent ID from a package's dependents list.
 ///
-/// Dependent IDs have been recorded in several shapes over time:
+/// Dependent IDs are recorded in several shapes:
 /// `#handle@repo/name@version` (install graph), `#handle@repo/name:sub@version`
-/// (lockfile / source strings) and the legacy unversioned
+/// (lockfile / source strings) and the unversioned
 /// `#handle@repo/name`. Besides the exact ID, this also removes recorded
 /// entries that refer to the same parent in another shape:
 ///

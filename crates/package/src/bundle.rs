@@ -923,8 +923,8 @@ pub fn run_for_platform(
 
     // Embedded signatures are added to the archive itself so they travel
     // with the bundle. The one over the definition names it (see
-    // [`select_bundle_pkg_lua`]) and is what older versions of Zoi check;
-    // the one over the list covers everything in the bundle.
+    // [`select_bundle_pkg_lua`]); the one over the list covers everything in
+    // the bundle.
     if let Some(keys) = embed_key {
         let sig_name = format!("{main_definition}.sig");
         writer.data(&sig_name, &sign_bytes(&fs::read(package_file)?, keys)?)?;

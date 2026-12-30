@@ -38,7 +38,7 @@ pub enum Doubt {
     UnknownKey,
     /// Zoi knows the key, but no registry signs with it.
     OtherKey,
-    /// The signature leaves out what an older Zoi did not write down.
+    /// The signature does not cover all of the file.
     PartlySigned,
     /// Something a newer Zoi knows of.
     #[serde(other)]
@@ -58,8 +58,7 @@ impl Doubt {
                 "The file is signed with a key that none of your sources uses"
             }
             Self::PartlySigned => {
-                "An older Zoi made the file, and its signature does not cover \
-                 all of it"
+                "The signature does not cover all of the file"
             }
             Self::Other => "The signature of the file proves nothing"
         }

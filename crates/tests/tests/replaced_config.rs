@@ -1620,10 +1620,10 @@ fn a_part_the_whole_package_never_had_needs_its_update_first() {
     assert_eq!(read(manual).as_deref(), Some("2"));
 }
 
-/// Zoi before 1.40.1 installed a part of the split package over the whole one
-/// and left the rest without a package. The next update finds it.
+/// A part of the split package was installed over the whole one, and the rest
+/// is left without a package. The next update finds it.
 #[test]
-fn a_package_an_earlier_zoi_lost_is_found_again() {
+fn a_package_that_was_lost_is_found_again() {
     for (edit, _) in UNDONE {
         let fixture = Fixture::new();
         fixture.publish_whole();
@@ -1634,7 +1634,7 @@ fn a_package_an_earlier_zoi_lost_is_found_again() {
         }
         fixture.publish_split();
         let whole = build_of("acl");
-        fixture.installed_by_earlier_zoi(&whole, "libs", LIB, "libacl 2");
+        fixture.installed_over(&whole, "libs", LIB, "libacl 2");
         assert_eq!(installed(), ["acl:libs", "app"], "acl is lost");
 
         update_all();
@@ -1654,9 +1654,9 @@ const RULES: &str = "${usrhome}/share/audit/rules";
 
 impl Fixture {
     /// Installs the sub-package `sub` of 2.0.0 of the installed package
-    /// `whole`, with one file, over it as Zoi before 1.40.1 did: for
-    /// something that needs it, and as if it were another package.
-    fn installed_by_earlier_zoi(
+    /// `whole`, with one file, over it for something that needs it, as if
+    /// it were another package.
+    fn installed_over(
         &self,
         whole: &types::InstallManifest,
         sub: &str,
@@ -1722,18 +1722,18 @@ fn assert_audit_is_split() {
     assert_eq!(read(RULES), None, "the user removed it");
 }
 
-/// Several sub-packages stand for the package, and Zoi before 1.40.1 did not
-/// install all of them: the files of the missing one are not deleted, and it
+/// Several sub-packages stand for the package, and not all of them were
+/// installed: the files of the missing one are not deleted, and it
 /// is installed.
 #[test]
-fn a_main_part_an_earlier_zoi_did_not_install_is_not_deleted() {
+fn a_main_part_that_was_not_installed_is_not_deleted() {
     for with_main in [false, true] {
         let fixture = Fixture::new();
         fixture.installed_audit();
         let whole = build_of("audit");
-        fixture.installed_by_earlier_zoi(&whole, "libs", LIB, "2");
+        fixture.installed_over(&whole, "libs", LIB, "2");
         if with_main {
-            fixture.installed_by_earlier_zoi(&whole, "main", TOOL, "2");
+            fixture.installed_over(&whole, "main", TOOL, "2");
         }
         let package = types::Package {
             name: "audit".to_string(),
@@ -1876,8 +1876,8 @@ fn parts_of_a_package_that_is_not_completely_split_can_be_removed() {
     let fixture = Fixture::new();
     fixture.installed_audit();
     let whole = build_of("audit");
-    fixture.installed_by_earlier_zoi(&whole, "libs", LIB, "2");
-    fixture.installed_by_earlier_zoi(&whole, "main", TOOL, "2");
+    fixture.installed_over(&whole, "libs", LIB, "2");
+    fixture.installed_over(&whole, "main", TOOL, "2");
 
     uninstall("audit:main");
 
@@ -1902,8 +1902,8 @@ fn unused_parts_of_a_package_that_is_not_completely_split_are_removed() {
     let fixture = Fixture::new();
     fixture.installed_audit();
     let asked_for = build_of("audit");
-    fixture.installed_by_earlier_zoi(&asked_for, "libs", LIB, "2");
-    fixture.installed_by_earlier_zoi(&asked_for, "main", TOOL, "2");
+    fixture.installed_over(&asked_for, "libs", LIB, "2");
+    fixture.installed_over(&asked_for, "main", TOOL, "2");
     let autoremove = || cmd::autoremove::run(true, false).expect("autoremove");
 
     autoremove();
@@ -1930,11 +1930,11 @@ fn unused_parts_of_a_package_that_is_not_completely_split_are_removed() {
     assert_audit_is_gone(&asked_for);
 }
 
-/// The update of Zoi 1.38 failed after it had installed parts over the whole
-/// package, and it removed them again: `latest` leads nowhere. The package is
-/// still installed, as the lockfile says, and is updated.
+/// An update failed after it had installed parts over the whole package, and
+/// they were removed again: `latest` leads nowhere. The package is still
+/// installed, as the lockfile says, and is updated.
 #[test]
-fn a_package_an_earlier_zoi_did_not_put_back_is_installed() {
+fn a_package_that_was_not_put_back_is_installed() {
     let fixture = Fixture::new();
     fixture.installed_audit();
     let whole = build_of("audit");
@@ -1948,7 +1948,7 @@ fn a_package_an_earlier_zoi_did_not_put_back_is_installed() {
     let conn = zoi_db::open_connection("local").expect("database");
     let mut store = PathBuf::new();
     for (sub, file) in [("libs", LIB), ("main", TOOL)] {
-        fixture.installed_by_earlier_zoi(&whole, sub, file, "2");
+        fixture.installed_over(&whole, sub, file, "2");
         let piece = build_of(&format!("audit:{sub}"));
         zoi_core::recorder::remove_package_from_record(&piece).expect("record");
         zoi_db::delete_package(
@@ -1988,7 +1988,7 @@ fn a_package_an_earlier_zoi_did_not_put_back_is_installed() {
 /// It can have installed all of them, too. What only the whole package had is
 /// left then, and goes with the next update.
 #[test]
-fn what_an_earlier_zoi_left_of_a_package_is_cleared_away() {
+fn what_is_left_of_a_package_is_cleared_away() {
     let fixture = Fixture::new();
     fixture.publish_whole();
     install("@core/app");
@@ -2004,7 +2004,7 @@ fn what_an_earlier_zoi_left_of_a_package_is_cleared_away() {
     fixture.publish_split();
     update_all();
     assert_split();
-    // As it was before 1.40.1.
+    // The build in one piece is left behind.
     fs::create_dir_all(&store).expect("directory");
     let manifest = serde_json::to_vec(&whole).expect("manifest");
     fs::write(store.join(local::manifest_filename(None)), manifest)
@@ -2942,8 +2942,8 @@ fn a_system_package_is_renamed_by_a_user() {
     fixture.unprotect_system();
 }
 
-/// What Zoi before 1.40.1 left of a system package is cleared away for a user
-/// without rights, too, and its sub-packages are there for its reason.
+/// What is left of a split system package is cleared away for a user without
+/// rights, too, and its sub-packages are there for its reason.
 #[cfg(unix)]
 #[test]
 fn what_is_left_of_a_system_package_is_cleared_away_for_a_user() {
@@ -2969,8 +2969,8 @@ fn what_is_left_of_a_system_package_is_cleared_away_for_a_user() {
     );
     let files = [("main", tool, "2"), ("rules", rules, "2")];
     fixture.publish("audit", "2.0.0", &fields, "", &files);
-    fixture.installed_by_earlier_zoi(&whole, "main", tool, "2");
-    fixture.installed_by_earlier_zoi(&whole, "rules", rules, "2");
+    fixture.installed_over(&whole, "main", tool, "2");
+    fixture.installed_over(&whole, "rules", rules, "2");
     fixture.protect_system();
 
     update_all();
@@ -3016,7 +3016,7 @@ fn root_helpers_refuse_packages_of_other_scopes() {
     fixture.installed_audit();
     let whole = build_of("audit");
     for (sub, file) in [("libs", LIB), ("main", TOOL), ("rules", RULES)] {
-        fixture.installed_by_earlier_zoi(&whole, sub, file, "2");
+        fixture.installed_over(&whole, sub, file, "2");
     }
     let recipe = zoi_install::split::kept_recipe(&whole).expect("its recipe");
     for scope in [Scope::User, Scope::Project] {
@@ -3063,7 +3063,7 @@ fn a_root_helper_reads_the_main_parts_from_the_store() {
     );
     let files = [("main", tool, "2"), ("rules", rules, "2")];
     fixture.publish("audit", "2.0.0", &fields, "", &files);
-    fixture.installed_by_earlier_zoi(&whole, "main", tool, "2");
+    fixture.installed_over(&whole, "main", tool, "2");
     let mut recipe =
         zoi_install::split::kept_recipe(&whole).expect("its recipe");
     recipe.main_subs = Some(vec!["main".to_string()]);

@@ -2949,7 +2949,7 @@ mod tests {
         assert!(all.contains("zram needs a size"), "{all}");
         assert!(all.contains("the swap file needs a size"), "{all}");
 
-        // What earlier installers wrote means what it did.
+        // A swap without a size gets one.
         for (swap, zram, file) in [
             (serde_json::json!({"swap": "zram"}), true, None),
             (serde_json::json!({"swap": "file"}), false, Some(8)),

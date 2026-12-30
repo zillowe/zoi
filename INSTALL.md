@@ -183,10 +183,10 @@ cargo install zoi-rs
 
 ## Software Center
 
-Since Zoi 1.39.0 every release also has the Software Center
-(`zoi-software-center`), a graphical program to find, install, update and
-undo software with Zoi. It runs the `zoi` command, so install Zoi first. All
-files are on the [latest release](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases).
+Every release also has the Software Center (`zoi-software-center`), a graphical
+program to find, install, update and undo software with Zoi. It runs the `zoi`
+command, so install Zoi first. All files are on the [latest
+release](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases).
 
 **Debian / Ubuntu and Fedora / RHEL:**
 
@@ -213,7 +213,7 @@ client or AppImageUpdate updates it by downloading only what changed.
 mkdir software-center
 tar -xf zoi-software-center-linux-amd64.tar.zst -C software-center
 install -Dm755 software-center/zoi-software-center ~/.local/bin/zoi-software-center
-# For Flatpak (since Zoi 1.42.0): it is looked for beside the program.
+# For Flatpak: it is looked for beside the program.
 install -Dm755 software-center/libexec/zoi-software-center-flatpak ~/.local/bin/zoi-software-center-flatpak
 mkdir -p ~/.local/share
 cp -r software-center/share/. ~/.local/share/
@@ -233,9 +233,9 @@ in the wiki.
 
 ## ZoiOS Media Writer
 
-Since Zoi 1.40.0 every release also has the ZoiOS Media Writer
-(`zoios-media-writer`), which writes Parlex Linux or an ISO file to a USB
-drive, on Linux, macOS and Windows. It does not need Zoi. All files are on the
+Every release also has the ZoiOS Media Writer (`zoios-media-writer`), which
+writes Parlex Linux or an ISO file to a USB drive, on Linux, macOS and Windows.
+It does not need Zoi. All files are on the
 [latest release](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases).
 
 **Debian / Ubuntu and Fedora / RHEL:**

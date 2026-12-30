@@ -52,7 +52,7 @@ fn an_update_deletes_the_archives_before() {
     }
     install(&["foo", "foo-bar"]).expect("install");
     assert_eq!(cached(), ["foo-1.0", "foo-bar-1.0"]);
-    // Older ones, that an earlier Zoi left.
+    // Older ones, that were left there.
     let old = registry.cached("foo", "0.9");
     fs::write(&old, "old").expect("write");
     let notes = ["hash", "sig", "files", "size", "deps", "rebuilt"]

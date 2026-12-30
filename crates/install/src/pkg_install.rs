@@ -2268,7 +2268,7 @@ fn extract_pooled_zpa(
             let earlier = before.iter().find_map(|build| {
                 build.attributes.as_ref()?.dirs.get(&tracked)
             });
-            // One from before Zoi recorded them, which was made as it is to
+            // One that is not on record, and was made as it is to
             // be. In a first install, it is somebody else's.
             let is_unrecorded = !before.is_empty()
                 && before.iter().all(|build| build.attributes.is_none());

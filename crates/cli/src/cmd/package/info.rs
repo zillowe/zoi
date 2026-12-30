@@ -62,10 +62,7 @@ fn told(about: &About) -> String {
                 Doubt::OtherKey => {
                     "the key that signed it is of no registry in use"
                 }
-                Doubt::PartlySigned => {
-                    "the signature does not cover all of it, as an older \
-                     version of Zoi built it"
-                }
+                Doubt::PartlySigned => "the signature does not cover all of it"
             }
         )
     };

@@ -295,9 +295,8 @@ fn refresh_registry_db(
 
     let tx = conn.transaction()?;
 
-    // Without a cache (first sync, an index written by an older Zoi, or one
-    // that is to be made again) the existing rows cannot be trusted to match
-    // their recipes: start over.
+    // Without a cache (first sync, or an index that is to be made again) the
+    // existing rows cannot be trusted to match their recipes: start over.
     if cache.is_empty() {
         db::clear_registry(&tx)?;
         db::store_index_cache(&tx, &[])?;

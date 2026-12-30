@@ -1,9 +1,9 @@
 //! The staging roots (`pkgstore`, `usrroot`, `usrhome`, `createpkgdir`) are
 //! destinations, never directories of the package itself.
 //!
-//! Zoi 1.29.12 recorded the top-level `usrroot` staging directory as a
-//! `${pkgstore}/usrroot` directory, so every archive listed it first in its
-//! `.files` sidecar and installs created an empty `usrroot` directory in the
+//! Recorded as a `${pkgstore}/usrroot` directory, the top-level `usrroot`
+//! staging directory would be the first in the `.files` sidecar of every
+//! archive, and installs would create an empty `usrroot` directory in the
 //! package store.
 
 use std::collections::BTreeMap;

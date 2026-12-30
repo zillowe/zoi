@@ -140,9 +140,9 @@ const BASHRC: &str = if cfg!(target_os = "macos") {
     ".bashrc"
 };
 
-/// A `home.lua` as our documentation has shown since 1.39.0.
+/// A `home.lua` with only packages, dotfiles and variables.
 #[test]
-fn a_file_of_before_keeps_working() {
+fn a_simple_file_works() {
     let home = Home::new();
     let tool = home.recipe("tool", "true");
     home.write("code/dotfiles/zshrc", "zsh");

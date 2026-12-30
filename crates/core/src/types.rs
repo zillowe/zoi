@@ -184,7 +184,6 @@ pub enum SignMode {
     #[default]
     Embed,
     /// Write a detached `<archive>.sig` sidecar next to the archive.
-    /// This is the legacy behavior.
     File
 }
 
@@ -250,7 +249,7 @@ pub struct MappedFile {
     pub mode: u32,
     /// When the built file was last modified, in seconds since the Unix
     /// epoch. Kept per destination, as one pool object can stand for files
-    /// with different times. Missing in archives built before Zoi 1.39.0.
+    /// with different times. Missing when the archive records none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime: Option<u64>,
     /// The owner of the file.
@@ -2301,11 +2300,11 @@ pub struct Transaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     /// The command that started it, without what may be secret, and who ran
-    /// that. A Zoi before 1.44 did not record it.
+    /// that. `None` when it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation: Option<crate::invocation::Invocation>,
-    /// When it was finished. `None` while it is not, and for one of a Zoi
-    /// before 1.44.
+    /// When it was finished. `None` while it is not, and when it was not
+    /// recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time: Option<String>,
     /// The list of operations to be performed in this transaction.

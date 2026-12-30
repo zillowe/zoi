@@ -18,10 +18,10 @@
 //! next update finds it (see [`lost`]) and installs the missing ones. After
 //! that it is off the record: one the user removes then does not come back.
 //!
-//! Zoi before 1.40.1 did not know any of this. It installed `acl:libs` over
-//! `acl` as a package of its own, for something that needed it, and the
-//! programs of `acl` stayed behind without a package. The records still have
-//! the whole package then, which is how it is found (see [`lost`]).
+//! `acl:libs` can also have been installed over `acl` as a package of its own,
+//! for something that needed it, with the programs of `acl` left behind
+//! without a package. The records still have the whole package then, which is
+//! how it is found (see [`lost`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -231,8 +231,8 @@ pub fn whole_before_node(node: &InstallNode) -> Option<InstallManifest> {
 }
 
 /// The package `pkg` in one piece, if it is not installed any more but the
-/// records say that it is: an earlier version of Zoi installed a piece of it
-/// as a package of its own, or its update did not get to all of them.
+/// records say that it is: a piece of it was installed as a package of its
+/// own, or its update did not get to all of them.
 fn lost_whole(pkg: &Package, handle: &str) -> Option<InstallManifest> {
     let dir =
         local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name).ok()?;
@@ -284,9 +284,8 @@ fn is_on_record(manifest: &InstallManifest) -> bool {
 }
 
 /// The packages in one piece that were replaced with only some of their
-/// pieces, which are among `installed`: by an earlier version of Zoi, or by an
-/// update that was interrupted. The rest of their files is still there, and is
-/// theirs.
+/// pieces, which are among `installed`, such as by an update that was
+/// interrupted. The rest of their files is still there, and is theirs.
 #[must_use]
 pub fn lost(installed: &[InstallManifest]) -> Vec<InstallManifest> {
     let mut found: Vec<InstallManifest> = Vec::new();
@@ -311,8 +310,8 @@ pub fn lost(installed: &[InstallManifest]) -> Vec<InstallManifest> {
 
 /// Has the pieces among `installed` count as packages the user asked for when
 /// that is what the whole package was that is not completely replaced (see
-/// [`lost`]). An earlier version of Zoi installed them as something others
-/// need, and the next update corrects that. Until then they are not unused.
+/// [`lost`]). They can be recorded as something others need, and the next
+/// update corrects that. Until then they are not unused.
 pub fn take_over_reasons(installed: &mut [InstallManifest]) {
     let wholes = lost(installed);
     for whole in wholes
@@ -594,9 +593,9 @@ pub fn mains_of(
     installed_mains(&pkg, &whole.registry_handle)
 }
 
-/// Finishes what an earlier version of Zoi left of the package `whole` (see
-/// [`lost`]): files only it had, and the records of it. For a system package
-/// this needs the right to write the system.
+/// Finishes what is left of the package `whole` (see [`lost`]): files only it
+/// had, and the records of it. For a system package this needs the right to
+/// write the system.
 ///
 /// Changes nothing unless [`is_replaced`]: the files can be those of a piece
 /// that is missing.

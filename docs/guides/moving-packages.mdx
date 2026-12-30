@@ -37,7 +37,7 @@ Several packages can be merged into one by listing all of them; a package split 
 
 ### Merging a Package into a Sub-Package
 
-`replaces` moves an old package to the new one as a whole: its `main_subs` are installed. When the old package became one **sub-package** of a split package, name it in `sub_replaces` instead (Zoi 1.35.5+):
+`replaces` moves an old package to the new one as a whole: its `main_subs` are installed. When the old package became one **sub-package** of a split package, name it in `sub_replaces` instead:
 
 ```lua
 -- core/lvm2/lvm2.pkg.lua
@@ -54,7 +54,7 @@ metadata({
 })
 ```
 
-Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and the old ID resolves to it. Where `@core/lvm2` is still installed in one piece, from before it was split, `zoi update --all` updates it first and then moves `@core/device-mapper` (since Zoi 1.40.1). If an old package is named in both, `sub_replaces` decides. Older Zoi reads only `replaces`, so listing the old package there too moves systems that still run it to the whole package instead of leaving them with an ID that no longer exists.
+Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and the old ID resolves to it. Where `@core/lvm2` is still installed in one piece, from before it was split, `zoi update --all` updates it first and then moves `@core/device-mapper`. If an old package is named in both, `sub_replaces` decides.
 
 ### What Zoi Does
 
@@ -67,7 +67,7 @@ Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and
 
   It installs the new package into the same scope, hands over the old one's dependents and install reason (a dependency stays a dependency, and a package you asked for stays one), then removes the old package. Files the new package installs over the old one's are not conflicts; they are kept when the old package is removed. `--dry-run` shows what would be moved, and `-y` agrees to every move.
 
-  `zoi update @core/perl-error` does the same for that package only, whether or not the registry still has the old recipe (since Zoi 1.40.0; before, it could fail with "is not installed" after it had replaced the package).
+  `zoi update @core/perl-error` does the same for that package only, whether or not the registry still has the old recipe.
 
 - **Resolution:** an old ID that is no longer in the registry resolves to its replacement, so `zoi install @core/perl-error`, and recipes that still depend on `zoi:@core/perl-error`, get `@core/perl/error`:
 
@@ -75,12 +75,12 @@ Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and
   :: @core/perl-error was moved to @core/perl/error.
   ```
 
-- **Pins** (`zoi pin`) hold a package under the name they were made with. A pinned package is not moved, and what needs its replacement is held back or refused with the pin as the reason, until `zoi unpin` (since Zoi 1.40.1; before, the package was replaced and the pin lost its meaning). The same goes for obsolete packages.
-- **`system.lua` and `home.lua`** may list the old ID: it stands for the packages that replaced it, so applying them neither installs nor removes anything (since Zoi 1.40.1; before, `zoi system apply` removed the new package as one that is not listed). Write the new ID there when you edit the file next.
+- **Pins** (`zoi pin`) hold a package under the name they were made with. A pinned package is not moved, and what needs its replacement is held back or refused with the pin as the reason, until `zoi unpin`. The same goes for obsolete packages.
+- **`system.lua` and `home.lua`** may list the old ID: it stands for the packages that replaced it, so applying them neither installs nor removes anything. Write the new ID there when you edit the file next.
 
 ### Configuration, Services and Hooks
 
-Since Zoi 1.40.0, a replacement treats these as an upgrade of the same package does:
+A replacement treats these as an upgrade of the same package does:
 
 - **Configuration files** you changed stay in place and in use, and the new package's version is merged in or saved as `.zoinew`. One you did not change becomes the new package's version. It is enough that one of the two recipes lists the file in `backup`, and it does not matter which sub-package has it now. A changed file that the new package does not have stays where it is, and belongs to no package. See [Configuration Merging](/docs/zds/zoi/guides/config-merging#when-another-package-takes-over).
 - **Services** both packages have stay as you left them: enabled, disabled or blocked. They are restarted if they run (unless one of the recipes sets `restart = false`). This also holds when the unit has another name now, if the old name is an alias of the new one or the other way round (`Alias=` or a link the package ships), and for the service Zoi generates from `run`. `run_at_load` only enables services that the old package did not have. Those only the old package has are stopped and disabled.

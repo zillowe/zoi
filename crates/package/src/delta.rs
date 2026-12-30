@@ -303,7 +303,7 @@ pub(crate) fn new_objects<'a>(
 }
 
 /// The full version of the build that the pooled `manifest.json` in
-/// `manifest` names; `None` when it was built before Zoi 1.40.0.
+/// `manifest` names; `None` when it names none.
 fn built_version(manifest: &[u8]) -> Option<String> {
     let manifest: serde_json::Value = serde_json::from_slice(manifest).ok()?;
     let identity = manifest.get(crate::build::PACKAGE_IDENTITY_KEY)?;

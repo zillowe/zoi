@@ -28,8 +28,8 @@ pub fn runtimes(scope: Scope) -> String {
 }
 
 /// How much of a checksum tells one build from another when the user is told
-/// of updates. More would tell them again of those that were told of before
-/// Zoi 1.42.0, which kept as much.
+/// of updates. With another length they would be told again of those they were
+/// told of already.
 const SHORT: usize = 12;
 
 /// The start of `commit`.

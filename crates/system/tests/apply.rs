@@ -185,10 +185,10 @@ fn records_with_password_hashes_are_private() {
     assert_eq!(recorded.run, None, "it is for one apply");
 }
 
-/// Zoi before 1.40.0 let every user read them, and replacing a file keeps its
+/// Every user may be able to read them, and replacing a file keeps its
 /// permissions.
 #[test]
-fn records_of_an_older_version_become_private() {
+fn records_that_everybody_can_read_become_private() {
     use std::os::unix::fs::PermissionsExt as _;
 
     use zoi_system::apply::APPLIED_STATE;

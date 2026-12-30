@@ -167,17 +167,17 @@ one that zoi.lua or zoi.lock asks for, a warning names both versions.
 `zoi update --scope project` _PACKAGE_ updates it.
 +
 While the newest build of a package is not published yet, its last published
-build is installed, if everything fits (since Zoi 1.44.0). A version that is
-asked for is never replaced by another one.
+build is installed, if everything fits. A version that is asked for is never
+replaced by another one.
 +
 _name_@_version_ installs an older version (*abc@1.19* its newest build,
-*abc@1.19-2* that build) if the registry still has it, with the older
-versions of others that it needs (since Zoi 1.44.0). *zoi show --versions*
-lists them. If not everything fits, nothing is installed. It replaces an
-installed version that is not the one asked for.
+*abc@1.19-2* that build) if the registry still has it, with the older versions
+of others that it needs. *zoi show --versions* lists them. If not everything
+fits, nothing is installed. It replaces an installed version that is not the one
+asked for.
 +
 A package from another registry, or from a file, takes the place of the one
-installed in that scope (since Zoi 1.44.0).
+installed in that scope.
 +
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with
@@ -201,10 +201,9 @@ installed in that scope (since Zoi 1.44.0).
   installed.
 *--sha256*=_DIGEST_:: Install the one `.zpa` file given only if this is its
   SHA-256 digest, as *zoi package info* tells it. Zoi installs a copy of its
-  own, so a file that is changed meanwhile is never installed (since Zoi
-  1.43.0).
+  own, so a file that is changed meanwhile is never installed.
 *--require-signature*:: With *--sha256*: install the file only if it is signed
-  by a key that is trusted here (since Zoi 1.43.0).
+  by a key that is trusted here.
 *--type*=_TYPE_:: Build type when building from source.
 *--dry-run*:: Show what would be done without changing anything.
 *-b*, *--build*:: Force building from source.
@@ -282,16 +281,15 @@ upgrade. Packages locked to a version or forbidden (*pin*) are skipped,
 whichever way they are named; one held to a range only when the new version
 is outside it. While the newest build of a package is not published yet, its
 last published one is taken if that is newer than the installed one, and the
-package is kept as it is otherwise (since Zoi 1.44.0).
+package is kept as it is otherwise.
 +
-Dependencies the updated packages no longer need, and that nothing else
-needs, are removed once all updates are installed, by the rules of
-*uninstall* and in the same transaction (since Zoi 1.44.0). They are listed
-before the question. A failed update removes nothing. Packages installed
-directly stay, as do those nothing needed before the update already
-(*autoremove* removes them). *--keep-deps* or
-_clean_requirements_on_remove: false_ keeps them all. Optional dependencies
-that were chosen for a package stay chosen.
+Dependencies the updated packages no longer need, and that nothing else needs,
+are removed once all updates are installed, by the rules of *uninstall* and in
+the same transaction. They are listed before the question. A failed update
+removes nothing. Packages installed directly stay, as do those nothing needed
+before the update already (*autoremove* removes them). *--keep-deps* or
+_clean_requirements_on_remove: false_ keeps them all. Optional dependencies that
+were chosen for a package stay chosen.
 +
 Afterwards the old versions are removed from the store, except the newest
 three when *rollback_enabled* is set and the recipe does not say *rollback =
@@ -335,19 +333,19 @@ distribution (os-release's *VERSION_ID*, last seen in
 *HOME_URL*).
 
 *downgrade*, *dg* _PACKAGE_ [_VERSION_] [*--scope*=_SCOPE_]::
-  Install an older version of an installed package, in the scope it is
-  installed in. Without _VERSION_, the versions in the local store and archive
-  cache (full versions, *[epoch_]version-revision*) and, since Zoi 1.44.0,
-  those the registry still has are offered in a selection prompt. _VERSION_
-  is a version (its newest build kept here), a full version or a channel; one
-  that is not kept here is downloaded from the registry, if that still has
-  it, and one that is not older than the installed one is an error. It is required without
-  a terminal or with *-y*. The package keeps its install reason. A
-  version in the local store is activated from there, unless it needs its
-  archive (it has files outside the store, or is a system package and you are
-  not root). Offline, a cached archive needs the checksum noted when it was
-  last checked or a valid signature. An older version with a known security
-  problem the installed one has not is asked about, as in *install*.
+  Install an older version of an installed package, in the scope it is installed
+  in. Without _VERSION_, the versions in the local store and archive cache (full
+  versions, *[epoch_]version-revision*) and those the registry still has are
+  offered in a selection prompt. _VERSION_ is a version (its newest build kept
+  here), a full version or a channel; one that is not kept here is downloaded
+  from the registry, if that still has it, and one that is not older than the
+  installed one is an error. It is required without a terminal or with *-y*. The
+  package keeps its install reason. A version in the local store is activated
+  from there, unless it needs its archive (it has files outside the store, or is
+  a system package and you are not root). Offline, a cached archive needs the
+  checksum noted when it was last checked or a valid signature. An older version
+  with a known security problem the installed one has not is asked about, as in
+  *install*.
 
 *rollback* _PACKAGE_ [*--scope*=_SCOPE_]::
   Roll a package back to the newest stored version that is older than the
@@ -474,16 +472,16 @@ after it, flags included (even *-h*, *-v*, *-y*, *--bin*, *--offline* or
 repository tier. *-t*, *--type*=_TYPE_:: Filter by package type.
 *-m*, *--foreign*:: Show packages not present in any registry.
 *--signed-by*=_KEY_:: Installed packages whose archive this key signed: a key
-name of *zoi pgp list* or a full fingerprint (since Zoi 1.44.0).
+name of *zoi pgp list* or a full fingerprint.
 *-s*, *--sub-packages*:: With *--all*, list each sub-package of a split
 package (as `name:sub`) instead of one row per package.
 *--json*:: Print the packages as JSON (schema *zoi.list.v1*).
 
 *show* _PACKAGE_ [_OPTIONS_]::
-  Show detailed information about a package, or about the version of it that
-  is named (_PACKAGE_@_VERSION_). Dependencies are only
-  counted; *zoi tree* lists them. An installed package is shown with the
-  digest of its archive and the keys that signed it (since Zoi 1.44.0).
+  Show detailed information about a package, or about the version of it that is
+  named (_PACKAGE_@_VERSION_). Dependencies are only counted; *zoi tree* lists
+  them. An installed package is shown with the digest of its archive and the
+  keys that signed it.
 +
 *--raw*:: Print the unformatted package definition. *--purl*:: Resolve
 using the PURL specification. *--versions*:: List the versions its registry
@@ -936,8 +934,7 @@ installed or in the archive cache.
   each library the new build no longer provides, or that lost symbol
   versions or symbols, which would stop programs linked against the old one
   from starting. Exits with status 2 when there is any, 0 otherwise. Lost
-  copies of C++ inline functions and templates are mentioned but do not count
-  (since Zoi 1.41.0).
+  copies of C++ inline functions and templates are mentioned but do not count.
 
 *lint* _ARCHIVES_... [_OPTIONS_]::
   Check built `.zpa` archives for packaging faults (hardening, RPATH,
@@ -963,8 +960,8 @@ checked. A changed configuration file is shown, but is no failure.
 *restore* _PACKAGES_... | *--all* [*--scope*=_SCOPE_]::
   Give the files of installed packages the modes, owners, capabilities and
   SELinux labels they were installed with, and make missing directories and
-  links again (since Zoi 1.44.0). Files whose content differs are listed:
-  they need *zoi install --force*.
+  links again. Files whose content differs are listed: they need *zoi install
+  --force*.
 
 *doctor* _FILE_ [_OPTIONS_]::
   Lint and validate a package definition.
@@ -978,9 +975,9 @@ checked. A changed configuration file is shown, but is no failure.
 
 *info* _FILE_ [*--json*]::
   Say what a `.zpa` file is and who signed it, without running or installing
-  anything of it (since Zoi 1.43.0). A file that must not be installed is an
-  error that says why: it is damaged, its signature does not verify, it is for
-  another platform, or the signature policy does not allow it.
+  anything of it. A file that must not be installed is an error that says why:
+  it is damaged, its signature does not verify, it is for another platform, or
+  the signature policy does not allow it.
 
 *inspect* _FILE_ [_OPTIONS_]::
   Inspect a package definition and its output metadata.
@@ -1017,23 +1014,21 @@ instead of writing.
   Initialize a new registry layout (default: current directory).
 
 *generate-metadata*, *gen-meta* [*--index*=_PLATFORM_]... [*--filelists-url*=_URL_ *--filelists-out*=_DIR_] [*--versions-url*=_URL_ *--versions-out*=_DIR_] [*--refresh*=_RECIPE_]... [*--refresh-all*]::
-  Generate `packages.json` and `advisories.json` for a registry. With
-  *--index*, also write `index/<platform>.jsonl` for each platform: every
-  package evaluated, with its archives' hash and sizes, so a sync needs
-  neither to evaluate recipes nor to fetch each archive's `.hash`, `.size`
-  and `.files`. The archives' file lists go to
-  `index/<platform>.files.json.zst`, or with *--filelists-url* (where
-  `{file}` is their name) to *--filelists-out*, to be uploaded there. The list of
-  the older builds the registry still has goes to
+  Generate `packages.json` and `advisories.json` for a registry. With *--index*,
+  also write `index/<platform>.jsonl` for each platform: every package
+  evaluated, with its archives' hash and sizes, so a sync needs neither to
+  evaluate recipes nor to fetch each archive's `.hash`, `.size` and `.files`.
+  The archives' file lists go to `index/<platform>.files.json.zst`, or with
+  *--filelists-url* (where `{file}` is their name) to *--filelists-out*, to be
+  uploaded there. The list of the older builds the registry still has goes to
   `index/<platform>.versions.json.zst`, or likewise with *--versions-url* to
-  *--versions-out* (since Zoi 1.44.0). Only
-  changed recipes and archives not published yet are looked up again;
-  *--refresh* looks up a recipe's archives again after a rebuild. A lookup
-  that fails is made again a few times; an archive that still cannot be
-  looked up is left out, for clients to look up themselves. Without the
-  previous index's file lists the command fails, unless *--refresh-all*
-  looks everything up again. Offline, unchanged recipes are kept as they are
-  and the archives of all others are left out, with a warning.
+  *--versions-out*. Only changed recipes and archives not published yet are
+  looked up again; *--refresh* looks up a recipe's archives again after a
+  rebuild. A lookup that fails is made again a few times; an archive that still
+  cannot be looked up is left out, for clients to look up themselves. Without
+  the previous index's file lists the command fails, unless *--refresh-all*
+  looks everything up again. Offline, unchanged recipes are kept as they are and
+  the archives of all others are left out, with a warning.
 
 *check*, *lint*, *audit*::
   Validate registry integrity and package definitions.
@@ -1268,8 +1263,8 @@ does nothing after *livepatch disable*.
 root.
 *firmware list* [*--json*]:: List the devices whose own firmware (UEFI, SSDs,
 docks) fwupd knows. The *firmware* commands work on every Linux system with
-fwupd, since Zoi 1.41.0, and need no root: fwupd asks for a password through
-polkit where one is needed.
+fwupd, and need no root: fwupd asks for a password through polkit where one is
+needed.
 *firmware check* [*--json*]:: Show the firmware updates there are, with what is
 new in them. fwupd's lists of updates are renewed first when they are old (a
 day), unless *--offline* is given.

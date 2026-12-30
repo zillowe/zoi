@@ -21,7 +21,7 @@ Each entry follows the format `manager:package[@version][:description]`. If the 
   - Note: For `deno` dependencies, use a `-` separator instead of `:` (e.g. `deno:npm-chalk` or `deno:jsr-@std/bytes`).
 - **Virtual Packages:** You can depend on a virtual package name that is satisfied by any package that includes it in its `provides` list. When several do, see [Smart Provider Selection](/docs/zds/zoi/features#advanced-capabilities) for which one is taken.
 - **Split packages:** Use the dependency group's `sub_packages` map to add dependencies that only apply to a specific sub-package. Any package can depend on a specific sub-package with `zoi:package:subpackage` (e.g. `zoi:linux:main` or `zoi:@core/gcc:libgcc`); only that sub-package is installed. The full Zoi form is `zoi:@repo/name[:subpackage][@version][:description]`. A sub-package is a single word without spaces, so a description that follows the package directly must contain a space (e.g. `zoi:@core/bubblewrap:for isolated builds`).
-- **Version:** Zoi dependencies take an exact version (`1.2.3`), comparisons (`>=`, `>`, `<=`, `<`, `=`, `!=`) joined by commas or spaces (`>=2.0, <3`), SemVer's `^1.2`, `~1.2.3` and `1.2.*`, alternatives joined by `||`, `*`, or a channel name (`stable`). Versions compare the way package versions do (segment by segment, like RPM and pacman), so `>=10.6p2`, `<2026f` or `>=2.41.1.2` work, and `1.0~rc1` is older than `1.0`; an epoch is written `1_2.0`. A requirement without an epoch compares the version alone (`<3` accepts 2.0 of any epoch); with one, the epoch counts first (`>=1_2.0` accepts 2.0 of epoch 1 and every version of epoch 2, since Zoi 1.40.0). A requirement Zoi cannot read is an error, never "any version". External dependencies support exact versions and safe version forms beginning with `=`, `^`, or `~`; their package manager ultimately decides whether a version can be enforced. An optional `v` prefix is supported (e.g. `@v1.2.3`).
+- **Version:** Zoi dependencies take an exact version (`1.2.3`), comparisons (`>=`, `>`, `<=`, `<`, `=`, `!=`) joined by commas or spaces (`>=2.0, <3`), SemVer's `^1.2`, `~1.2.3` and `1.2.*`, alternatives joined by `||`, `*`, or a channel name (`stable`). Versions compare the way package versions do (segment by segment, like RPM and pacman), so `>=10.6p2`, `<2026f` or `>=2.41.1.2` work, and `1.0~rc1` is older than `1.0`; an epoch is written `1_2.0`. A requirement without an epoch compares the version alone (`<3` accepts 2.0 of any epoch); with one, the epoch counts first (`>=1_2.0` accepts 2.0 of epoch 1 and every version of epoch 2). A requirement Zoi cannot read is an error, never "any version". External dependencies support exact versions and safe version forms beginning with `=`, `^`, or `~`; their package manager ultimately decides whether a version can be enforced. An optional `v` prefix is supported (e.g. `@v1.2.3`).
   - Examples: `npm:typescript@5.3.2`, `cargo:bat@v0.24.0`, `apt:curl=7.68.0-1ubuntu2.18`.
   - For `zoi` packages, you can use a channel name like `zoi:my-pkg@stable`.
   - External dependency names and versions must not contain shell-control syntax. Zoi rejects these values before invoking the external package manager.
@@ -156,13 +156,13 @@ dependencies({
 })
 ```
 
-| Operator              | Meaning                                                                                                                                                                                                                               |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `a or b [or c ...]`   | One of them. The solver takes an alternative that is already installed, else (since Zoi 1.44.0) one that the transaction installs anyway, else the first one written that works with the rest of the transaction; when one conflicts, or needs a package that cannot be found, it moves on to the next. |
-| `a and b`             | All of them.                                                                                                                                                                                                                          |
-| `a with b`            | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect.                                                                     |
-| `a if c [else b]`     | `a` when `c` holds, else `b` (or nothing).                                                                                                                                                                                            |
-| `a unless c [else b]` | `a` when `c` does not hold, else `b` (or nothing).                                                                                                                                                                                    |
+| Operator              | Meaning                                                                                                                                                                                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `a or b [or c ...]`   | One of them. The solver takes an alternative that is already installed, else one that the transaction installs anyway, else the first one written that works with the rest of the transaction; when one conflicts, or needs a package that cannot be found, it moves on to the next. |
+| `a and b`             | All of them.                                                                                                                                                                                                                                                                         |
+| `a with b`            | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect.                                                                                                                    |
+| `a if c [else b]`     | `a` when `c` holds, else `b` (or nothing).                                                                                                                                                                                                                                           |
+| `a unless c [else b]` | `a` when `c` does not hold, else `b` (or nothing).                                                                                                                                                                                                                                   |
 
 - Terms are ordinary dependency strings (`manager:package[@version]`), without descriptions; a description goes after the closing parenthesis.
 - Keywords are separate words. Different operators cannot be mixed without parentheses (`(a or b and c)` is an error), as in RPM.
@@ -193,14 +193,14 @@ dependencies({
 
 - `recommends` entries are installed with the package, unless `--no-recommends` is given (or `ZOI_NO_RECOMMENDS=1` is set). A recommendation that does not exist, needs a package that does not, has no matching version, or conflicts with the rest of the transaction is left out instead of failing it (Zoi says so). Only Zoi packages can be recommended.
 - `supplements` is the reverse: the package is added, as if recommended, to every transaction that includes a package one of its entries names (an entry may be a boolean expression, read as a condition). It is found through the synced registry index, so it works for registry packages. A supplement is recorded as a dependency of the package it supplements, and `--no-recommends` leaves it out too.
-- A package works without what it recommends, so since Zoi 1.44.0 `zoi uninstall` removes a recommended package or a supplement like one nothing needs. It then stays away: updates of the package that recommends it do not bring it back, and neither do they add one that was left out when the package was installed. Only what a new version is the first to recommend is added. To get one back, install it by name. `zoi autoremove` keeps a recommended package while a package that recommends it is installed, and `zoi why` says which one that is.
+- A package works without what it recommends, so `zoi uninstall` removes a recommended package or a supplement like one nothing needs. It then stays away: updates of the package that recommends it do not bring it back, and neither do they add one that was left out when the package was installed. Only what a new version is the first to recommend is added. To get one back, install it by name. `zoi autoremove` keeps a recommended package while a package that recommends it is installed, and `zoi why` says which one that is.
 - `zoi tree` marks recommended dependencies, and `zoi tree --optional` lists both fields.
 
 ### Choosing options
 
 `--choose <package>` (repeatable, on any command that resolves packages) picks the entries of `options` groups it names, by the dependency string as written, its package (`@core/libressl`) or the package name (`libressl`), without a prompt. A group nothing names is asked about as before.
 
-`--with <package>` (since Zoi 1.40.0, repeatable, on the same commands) also installs the entries of `optional` it names, in the same way. `--all-optional` of `zoi install` takes all of them.
+`--with <package>` (repeatable, on the same commands) also installs the entries of `optional` it names, in the same way. `--all-optional` of `zoi install` takes all of them.
 
 ### Locks: `zoi pin`
 
@@ -219,7 +219,7 @@ A plan that needs another version (or a forbidden package) fails, and the error 
 
 ### When resolution fails
 
-A failed resolution lists what you asked for and what the packages in the conflict need (since Zoi 1.44.0; before, it told how the solver found it). All of these cannot be true at once:
+A failed resolution lists what you asked for and what the packages in the conflict need. All of these cannot be true at once:
 
 ```text
 Error: Dependency resolution failed: these do not go together:
@@ -370,7 +370,7 @@ If conflicts are detected, Zoi displays the conflicts and prompts whether to con
 
 ## Reporting a resolution that fails
 
-When Zoi finds no set of packages that fits, or not the one you expect, save what it had to work with and attach the file to your report (since Zoi 1.44.0):
+When Zoi finds no set of packages that fits, or not the one you expect, save what it had to work with and attach the file to your report:
 
 ```sh
 ZOI_SAVE_RESOLUTION=case.tar.zst zoi install @main/foo

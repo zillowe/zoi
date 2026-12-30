@@ -3,7 +3,7 @@ title: home.lua Reference
 description: Guide to declaring your own packages, dotfiles, environment, services and desktop settings.
 ---
 
-The `~/.config/zoi/home.lua` file declares your personal environment: your user-scoped packages, dotfiles, environment variables, background services and desktop settings. It works on every system Zoi runs on since Zoi 1.39.0; before, only on ZoiOS.
+The `~/.config/zoi/home.lua` file declares your personal environment: your user-scoped packages, dotfiles, environment variables, background services and desktop settings. It works on every system Zoi runs on.
 
 ## Core Functions
 
@@ -35,7 +35,7 @@ packages({
 })
 ```
 
-Since Zoi 1.41.0, `"flatpak:org.gimp.GIMP"` installs an application from [Flathub](https://flathub.org) for you alone, without root; before, for everyone. Flatpak has to be installed. If Flathub is not set up for you, Zoi adds it, with the signing key that comes with Zoi. An application that is there already, for you or for everyone, is left as it is. When the entry goes, Zoi uninstalls the application if it had installed it for this file. What the application kept in `~/.var/app` stays, and so do runtimes nothing needs any more: `flatpak uninstall --unused` removes those. `flatpak update` updates applications, not `zoi home apply`.
+`"flatpak:org.gimp.GIMP"` installs an application from [Flathub](https://flathub.org) for you alone, without root. Flatpak has to be installed. If Flathub is not set up for you, Zoi adds it, with the signing key that comes with Zoi. An application that is there already, for you or for everyone, is left as it is. When the entry goes, Zoi uninstalls the application if it had installed it for this file. What the application kept in `~/.var/app` stays, and so do runtimes nothing needs any more: `flatpak uninstall --unused` removes those. `flatpak update` updates applications, not `zoi home apply`.
 
 ---
 
@@ -43,7 +43,7 @@ Since Zoi 1.41.0, `"flatpak:org.gimp.GIMP"` installs an application from [Flathu
 
 Manages symbolic links for configuration files. Zoi will automatically create the symlink and its parent directories. Supports `~/` expansion for the source path.
 
-Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. What was there comes back when the entry goes (since Zoi 1.41.0). Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories. A source that does not exist, or that is the target itself (since Zoi 1.41.0), is an error, and what is at the target stays; the other dotfiles and `env` are still applied.
+Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. What was there comes back when the entry goes. Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories. A source that does not exist, or that is the target itself, is an error, and what is at the target stays; the other dotfiles and `env` are still applied.
 
 | Key                      | Value                          |
 | :----------------------- | :----------------------------- |
@@ -60,7 +60,7 @@ dotfiles({
 })
 ```
 
-Since Zoi 1.41.0, the value can also be a table, and Zoi then writes the file itself:
+The value can also be a table, and Zoi then writes the file itself:
 
 ```lua
 dotfiles({
@@ -93,13 +93,11 @@ dotfiles({
 
 `{{other}}` that is not in `values` stays as it is, for files that use `{{ }}` themselves. A value that appears nowhere is an error. For conditions and loops, use Lua. Secrets go into `values`, or are the whole `text`; `ZOISEC` strings elsewhere are not decrypted.
 
-Zoi before 1.41.0 cannot read a `home.lua` with such a table, and changes nothing then.
-
 ---
 
 ### `env(table)`
 
-Defines personal environment variables. Since Zoi 1.41.0, they are active by themselves: open a new terminal after the first apply.
+Defines personal environment variables. They are active by themselves: open a new terminal after the first apply.
 
 | Where                       | How                                                                                                                                                       |
 | :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -113,7 +111,7 @@ Zoi adds its line for your shell and for others that have a startup file, below 
 
 A value is text, not shell code: `$HOME` in it is not replaced. Only you can read the files with the values, since they hold your decrypted secrets.
 
-A name can have letters, digits and `_`, and does not start with a digit. Do not use the names of variables the shell itself has: zsh takes no text for `LINES` or `HISTSIZE`, and nothing for `UID`, `path` or `status`. Zoi warns of them, and your other variables are not affected. A secret that cannot be decrypted, because another computer's key encrypted it, leaves out that variable only and is reported (since Zoi 1.41.0; before, no variable was written).
+A name can have letters, digits and `_`, and does not start with a digit. Do not use the names of variables the shell itself has: zsh takes no text for `LINES` or `HISTSIZE`, and nothing for `UID`, `path` or `status`. Zoi warns of them, and your other variables are not affected. A secret that cannot be decrypted, because another computer's key encrypted it, leaves out that variable only and is reported.
 
 ```lua
 env({
@@ -128,7 +126,7 @@ env({
 
 ### `services(table)`
 
-Since Zoi 1.41.0: background services of yours, which run while you are logged in. The key is the name of the service.
+Background services of yours, which run while you are logged in. The key is the name of the service.
 
 ```lua
 services({
@@ -168,7 +166,7 @@ This works with systemd and launchd. With OpenRC and on Windows, Zoi says that i
 
 ### `desktop(table)`
 
-Since Zoi 1.41.0: settings of GNOME and KDE.
+Settings of GNOME and KDE.
 
 ```lua
 desktop({
@@ -206,7 +204,7 @@ A KDE file that is one of your `dotfiles` has its settings there, not here.
 
 ### `SYSTEM` and `HERE`
 
-Since Zoi 1.41.0, one file can serve several computers and be kept in a repository:
+One file can serve several computers and be kept in a repository:
 
 | Value                        | Meaning                                                                                            |
 | :--------------------------- | :------------------------------------------------------------------------------------------------- |
@@ -237,7 +235,7 @@ To apply your user configuration:
 zoi home apply
 ```
 
-Since Zoi 1.41.0, this also removes what is no longer in the file: see [What Is Removed](#what-is-removed).
+This also removes what is no longer in the file: see [What Is Removed](#what-is-removed).
 
 Zoi will:
 
@@ -248,13 +246,13 @@ Zoi will:
 5. **Set the settings of your desktop.**
 6. **Remove** what an earlier apply put there and the file no longer has.
 
-A mistake in the file, such as wrong syntax, stops everything before anything is changed. After that, one part that fails does not stop the others: Zoi lists what went wrong at the end and exits with 1 (since Zoi 1.41.0; before, a package that failed stopped the rest).
+A mistake in the file, such as wrong syntax, stops everything before anything is changed. After that, one part that fails does not stop the others: Zoi lists what went wrong at the end and exits with 1.
 
-Run it as yourself. `sudo zoi home` is refused since Zoi 1.41.0: it mixed your home with root's records, and left files in it that belonged to root.
+Run it as yourself. `sudo zoi home` is refused: it would mix your home with root's records, and leave files in it that belong to root.
 
 ### Looking First
 
-Since Zoi 1.41.0:
+Before you apply, you can see what would change:
 
 ```sh
 zoi home apply --dry-run         # what an apply would do to this computer
@@ -268,7 +266,7 @@ An apply does not update packages that are installed: use `zoi update`.
 
 ### What Is Removed
 
-Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/state/zoi/home` (`~/Library/Application Support/zoi/home` on macOS). When you delete an entry and apply, what it had put there goes. Only what is in the record, and still as Zoi left it, is ever removed:
+Zoi keeps a record of what `home.lua` put where, in `~/.local/state/zoi/home` (`~/Library/Application Support/zoi/home` on macOS). When you delete an entry and apply, what it had put there goes. Only what is in the record, and still as Zoi left it, is ever removed:
 
 - **Packages**, unless another package needs them. A package you had installed yourself and then listed counts as one of `home.lua`. Those you never listed stay.
 - **Links**, when they still lead where Zoi pointed them, and folders Zoi made for them, when they are empty. If Zoi had moved a file of yours to `.zoi-bak`, or replaced a link, that comes back.
@@ -280,7 +278,7 @@ Since Zoi 1.41.0, Zoi keeps a record of what `home.lua` put where, in `~/.local/
 
 If you changed a link or file Zoi had put there, it stays yours. While `home.lua` still has it, Zoi asks whether to replace it. Without a terminal, or with `-y`, it stays and is reported. `zoi home apply --replace` replaces all such files, and `--replace=.zshrc` only that one; yours are kept as `.zoi-bak`.
 
-The first apply with Zoi 1.41.0 removes nothing: there is no record of what earlier versions did. Links that already are exactly as the file says are taken into it. Others, such as the relative links of GNU Stow, are replaced by links to the same file.
+The first apply removes nothing, as there is no record yet. Links that already are exactly as the file says are taken into it. Others, such as the relative links of GNU Stow, are replaced by links to the same file.
 
 With `-f`, each file has its own entries: applying `work.lua` does not remove what `home.lua` put there. If a file no longer exists, its entries belong to the one that is applied next, so a repository can be moved.
 
@@ -288,7 +286,7 @@ If an apply is interrupted, apply again: it finishes the work.
 
 ### Going Back
 
-Since Zoi 1.41.0, the last 20 applies that changed something are kept:
+The last 20 applies that changed something are kept:
 
 ```sh
 zoi home generations          # their number, date and what changed
@@ -304,7 +302,7 @@ A rollback is a generation of its own, so another `zoi home rollback` takes it b
 
 ### Changing It from the Command Line
 
-Since Zoi 1.39.0, commands can edit the file for you and apply the change at once. They touch only the lines concerned, so your comments and layout stay:
+Commands can edit the file for you and apply the change at once. They touch only the lines concerned, so your comments and layout stay:
 
 ```sh
 zoi home add @main/bat                # list it in packages(), and install it
@@ -317,7 +315,7 @@ zoi home unset env.EDITOR
 zoi home show                         # what the file declares, as JSON
 ```
 
-They carry out only their own change, not others you made to the file by hand since the last apply (since Zoi 1.41.0). The file is created if you have none. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file, and `edit --dry-run` only shows what the changes would do (since Zoi 1.40.0), as `apply --dry-run` does.
+They carry out only their own change, not others you made to the file by hand since the last apply. The file is created if you have none. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file, and `edit --dry-run` only shows what the changes would do, as `apply --dry-run` does.
 
 ### Shell Integration
 

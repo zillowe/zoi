@@ -50,9 +50,9 @@ Add `OPENSSL_STATIC=1` or `SQLITE3_STATIC=1` to link the system library
 statically instead (it must ship a static `.a`, as Debian's `-dev` packages
 do).
 
-Leave zstd as it is, compiled in. Since Zoi 1.44.0 applying the small delta of
-a kernel compresses its modules again, which gives the same files only with the
-zstd version that the registry's Zoi has. A Zoi linked to another one (with
+Leave zstd as it is, compiled in. Applying the small delta of a kernel
+compresses its modules again, which gives the same files only with the zstd
+version that the registry's Zoi has. A Zoi linked to another one (with
 `ZSTD_SYS_USE_PKG_CONFIG=1`) still works, but takes the full archives.
 
 #### Runtime Dependencies
@@ -177,7 +177,7 @@ never from the binary. So do the screenshots shown for each profile
 (`screenshots`), files the live image provides; pictures it does not have are
 left out.
 
-Neither installer has a definition built in (since 1.41.0), and neither starts
+Neither installer has a definition built in, and neither starts
 without one. Package yours as `/usr/share/zoios-installer/distro.yaml`, with
 the pictures it names, and have the packages of the installers require it, as
 Zoidberg's `@core/zoi:installer` requires `@core/parlex/installer`. `man
@@ -194,23 +194,22 @@ just gui-test            # its tests (headless windows)
 
 ### The Software Center
 
-`crates/software-center` builds `zoi-software-center`, the graphical
-software center (GPUI, through gpui-kit), for Linux and macOS.
-Zoi's releases ship it since 1.39.0, listed in the signed `SHA512SUMS` like
-every other file:
+`crates/software-center` builds `zoi-software-center`, the graphical software
+center (GPUI, through gpui-kit), for Linux and macOS. Zoi's releases ship it,
+listed in the signed `SHA512SUMS` like every other file:
 
 | File | What it is |
 | --- | --- |
-| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its helper for Flatpak under `libexec/` (since 1.42.0), its desktop entry, metadata, file type and icon under `share/`, and its systemd units under `lib/` |
+| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its helper for Flatpak under `libexec/`, its desktop entry, metadata, file type and icon under `share/`, and its systemd units under `lib/` |
 | `zoi-software-center-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
 | `zoi-software-center_VERSION_{amd64,arm64}.deb`, `zoi-software-center-VERSION.{x86_64,aarch64}.rpm` | packages that depend on `zoi`, and recommend `flatpak` and its library |
 | `zoi-software-center-macos-{amd64,arm64}.zip` | `Software Center.app`, not notarized by Apple |
 
-`scripts/software-center.sh` builds them. ZoiOS distributions package it
-from Zoi's source tarball instead. It needs the same development files as the graphical installer on
-Linux, and since 1.42.0 those of Flatpak's library, 1.12 or newer
-(`libflatpak-dev`, `flatpak-devel`), which
-`./configure --with-bin=zoi-software-center` checks for:
+`scripts/software-center.sh` builds them. ZoiOS distributions package it from
+Zoi's source tarball instead. It needs the same development files as the
+graphical installer on Linux, and those of Flatpak's library, 1.12 or newer
+(`libflatpak-dev`, `flatpak-devel`), which `./configure
+--with-bin=zoi-software-center` checks for:
 
 ```sh
 cargo build -p zoi-software-center --release
@@ -229,7 +228,7 @@ setuid: Flatpak asks polkit itself.
 | `target/release/zoi-software-center-flatpak` | `/usr/libexec/zoi-software-center-flatpak` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.desktop` | `/usr/share/applications/org.zillowe.SoftwareCenter.desktop` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.metainfo.xml` | `/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml` |
-| `crates/software-center/data/org.zillowe.SoftwareCenter.mime.xml` (since 1.43.0) | `/usr/share/mime/packages/org.zillowe.SoftwareCenter.xml` |
+| `crates/software-center/data/org.zillowe.SoftwareCenter.mime.xml` | `/usr/share/mime/packages/org.zillowe.SoftwareCenter.xml` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.service` | `/usr/lib/systemd/user/zoi-software-center-notify.service` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.timer` | `/usr/lib/systemd/user/zoi-software-center-notify.timer` |
@@ -245,17 +244,16 @@ user can still turn it off. Do not where something else tells of updates, as
 Discover and GNOME Software do.
 
 The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
-entry must keep that name. Since Zoi 1.41.0 the entry also opens `.flatpakref`
-and `.flatpakrepo` files, and `flatpak+https:` and `appstream:` links, and since
-Zoi 1.43.0 `.snap` files and `snap:` links. Looking into a `.snap` file takes
-`unsquashfs` (squashfs-tools), which snapd needs too. Since Zoi 1.43.0 it opens
-Zoi's own `.zpa` files as well. The file under `mime/packages` gives those their
-type, `application/x-zpa`, once `update-mime-database /usr/share/mime` has run;
-without it they are plain zstd files, and an archiver opens them. Where
-another program opens any of these too, such as Discover or GNOME Software
-(which take `application/x-zpa` where `zoid` runs, since it tells PackageKit's
-frontends of that type), a distribution chooses the default in
-`mimeapps.list`:
+entry must keep that name. The entry also opens `.flatpakref` and `.flatpakrepo`
+files, and `flatpak+https:` and `appstream:` links, and `.snap` files and
+`snap:` links. Looking into a `.snap` file takes `unsquashfs` (squashfs-tools),
+which snapd needs too. It opens Zoi's own `.zpa` files as well. The file under
+`mime/packages` gives those their type, `application/x-zpa`, once
+`update-mime-database /usr/share/mime` has run; without it they are plain zstd
+files, and an archiver opens them. Where another program opens any of these too,
+such as Discover or GNOME Software (which take `application/x-zpa` where `zoid`
+runs, since it tells PackageKit's frontends of that type), a distribution
+chooses the default in `mimeapps.list`:
 
 ```ini
 [Default Applications]
@@ -275,17 +273,16 @@ At run time it needs:
   session, as the graphical installer does,
 - `pkexec` (polkit, with the desktop's agent) for changes for everyone,
 - recommended: the Zeno fonts (`@main/fonts/zeno`),
-- optional, since Zoi 1.41.0: `flatpak` 1.12 or newer, for the applications of
-  Flatpak. Without it nothing of them is shown. Since Zoi 1.42.0 its library
-  (`libflatpak.so.0`) too, which some distributions package apart from the
-  command: `libflatpak0` in Debian, `flatpak-libs` in Fedora. Recommend both
-  rather than requiring them.
+- optional: `flatpak` 1.12 or newer, for the applications of Flatpak. Without it
+  nothing of them is shown. Its library (`libflatpak.so.0`) too, which some
+  distributions package apart from the command: `libflatpak0` in Debian,
+  `flatpak-libs` in Fedora. Recommend both rather than requiring them.
 
 ### The Media Writer
 
 `crates/media-writer` builds `zoios-media-writer`, a graphical program (GPUI,
 through gpui-kit) that writes Parlex Linux or an ISO file to a USB drive, on
-Linux, macOS and Windows. Zoi's releases ship it since 1.40.0:
+Linux, macOS and Windows. Zoi's releases ship it:
 
 | File | What it is |
 | --- | --- |

@@ -10,7 +10,7 @@ use crate::pkg::types;
 #[must_use]
 pub fn installed(manifest: &types::InstallManifest) -> Value {
     let archive = manifest.archive.clone().unwrap_or_default();
-    // A Zoi before 1.44 did not record it.
+    // It may not be on record.
     let size = manifest.installed_size.or_else(|| {
         Some(super::uninstall::installed_size(manifest))
             .filter(|&size| size > 0 || manifest.installed_files.is_empty())

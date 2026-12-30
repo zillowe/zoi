@@ -23,7 +23,7 @@ pub struct BundleCommand {
     pub sign: Option<String>,
 
     /// How to attach the signature when --sign is used. `embed` stores the
-    /// signature inside the bundle; `file` writes a legacy `.sig` sidecar.
+    /// signature inside the bundle; `file` writes a detached `.sig` file.
     #[arg(long, value_enum, default_value_t = super::build::SignModeArg::Embed)]
     pub sign_mode: super::build::SignModeArg,
 

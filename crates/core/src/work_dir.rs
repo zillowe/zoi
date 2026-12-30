@@ -244,7 +244,7 @@ pub fn clear_unused(parent: &Path) -> Result<usize> {
         } else {
             let mut lock = path.clone().into_os_string();
             lock.push(LOCK_SUFFIX);
-            // Made by a Zoi before 1.44, or half removed.
+            // Without a lock, or half removed.
             if !Path::new(&lock).exists() {
                 let _ = fs::remove_dir_all(&path);
             }

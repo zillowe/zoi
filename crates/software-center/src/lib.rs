@@ -117,15 +117,14 @@ pub const ASSETS: napled::MoreAssets<CenterIcons> =
 #[derive(Parser, Debug, Clone)]
 #[command(name = "zoi-software-center", version, about, long_about = None)]
 pub struct Args {
-    /// What to show: a package, as repository/name or name; since Zoi 1.41.0
-    /// also a link to an application (appstream:ID)
+    /// What to show: a package, as repository/name or name, a link to an
+    /// application (appstream:ID)
     #[cfg_attr(
         target_os = "linux",
-        doc = "or a .flatpakref or .flatpakrepo file, or the address of one; \
-               since Zoi 1.42.0 also a .flatpak file, and since Zoi 1.43.0 a \
-               .snap file"
+        doc = "or a .flatpakref or .flatpakrepo file, or the address of one, \
+               a .flatpak file, a .snap file"
     )]
-    /// or, since Zoi 1.43.0, a package file (.zpa)
+    /// or a package file (.zpa)
     #[arg(value_name = "PACKAGE")]
     pub package: Option<String>,
 

@@ -1167,8 +1167,7 @@ fn nothing_is_wrong_without_a_manager_for_the_service() {
     service::deactivate(&package, false).expect("uninstall");
 }
 
-/// `restart` is only written when it is off, so older versions of Zoi read
-/// the packages that do not use it as before.
+/// `restart` is only written when it is off.
 #[test]
 fn restart_is_only_written_when_it_is_off() {
     let mut service = shipping("systemd", &["web"]);

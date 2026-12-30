@@ -81,8 +81,8 @@ pub enum HelperCommands {
     #[command(hide = true)]
     HandOver(InputJsonCommand),
 
-    /// Internal: Clear away what an earlier Zoi left of a system package
-    /// that was split, as root
+    /// Internal: Clear away what is left of a system package that was
+    /// split, as root
     #[command(hide = true)]
     FinishSplit(InputJsonCommand),
 

@@ -61,9 +61,8 @@ pub fn read_applied_state(root: &Path) -> AppliedState {
 }
 
 /// Takes the file at `path`, which has password hashes in it, away from
-/// everybody but its owner. Zoi before 1.40.0 let every user read those it
-/// wrote, and replacing a file keeps its permissions. Does nothing when there
-/// is no such file.
+/// everybody but its owner, as replacing a file keeps its permissions. Does
+/// nothing when there is no such file.
 ///
 /// # Errors
 ///

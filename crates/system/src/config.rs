@@ -54,7 +54,7 @@ pub struct SystemMetadata {
     pub dns: Option<DnsSetting>,
     /// Parameters appended to the kernel command line.
     pub kernel_params: Option<String>,
-    /// Accepted for compatibility but not acted on: a desktop is installed
+    /// Accepted but not acted on: a desktop is installed
     /// by listing its packages in `packages({...})`. Applying a
     /// configuration that sets it reports a warning.
     pub desktop: Option<String>

@@ -799,8 +799,8 @@ pub fn show_key(name: &str) -> Result<()> {
         return Err(anyhow!("Key with name '{name}' not found."));
     }
 
-    // Only the public key is printed, even from a key file stored by an
-    // older Zoi that kept secret key material.
+    // Only the public key is printed, even from a key file that has
+    // secret key material.
     let (cert, _) = public_key_bytes(&fs::read(&key_path)?)?;
     let armored = String::from_utf8(cert.armored().to_vec()?)?;
     println!("{armored}");
@@ -1337,8 +1337,8 @@ fn armor_signature(
 /// Signing happens in Zoi itself, with Sequoia. `keys` is one or more
 /// signing keys separated by commas; the signature then carries one
 /// signature per key, so a file can be signed with a classical and a
-/// post-quantum key at once (older Zoi versions accept it through the
-/// classical one). Each entry is either:
+/// post-quantum key at once (who has only one of the two public keys can
+/// still check it). Each entry is either:
 ///
 /// - a path to an `OpenPGP` secret key file (armored or binary), or
 /// - `env:NAME`, an armored secret key held in the environment variable `NAME`.

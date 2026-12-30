@@ -151,8 +151,8 @@ fn git_urls_match_without_suffix_or_case() {
     ));
 }
 
-/// An official registry entry saved by an older Zoi, with fewer trusted keys
-/// and its URL without `.git`, still trusts every key built into this Zoi,
+/// A saved official registry entry with fewer trusted keys and its URL without
+/// `.git` still trusts every key built into this Zoi,
 /// and keeps the ones it saved.
 #[test]
 fn official_registry_gains_built_in_keys_missing_from_its_saved_list() {

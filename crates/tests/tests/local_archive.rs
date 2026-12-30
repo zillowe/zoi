@@ -340,7 +340,7 @@ fn nothing_proves_who_made_the_other_files() {
         doubt(&test.archive(&parts, Some(&test.stranger))),
         Doubt::UnknownKey
     );
-    // An older Zoi did not write down which package it built.
+    // It does not say which package it is.
     let unnamed = Parts {
         named: false,
         ..Default::default()

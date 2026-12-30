@@ -494,7 +494,7 @@ mod tests {
             Some("later")
         );
 
-        // The first line of a Zoi before 1.44.
+        // A first line without who started it.
         fs::write(&path, "{\"begin\":{\"id\":\"i\",\"start_time\":\"t\"}}\n")
             .expect("write");
         assert_eq!(read(&path).expect("read").invocation, None);

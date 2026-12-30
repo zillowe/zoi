@@ -14,7 +14,7 @@ use colored::Colorize;
 pub enum SignModeArg {
     /// Store the signature inside the archive.
     Embed,
-    /// Write a legacy `.sig` sidecar next to the archive.
+    /// Write a detached `.sig` sidecar next to the archive.
     File
 }
 
@@ -60,7 +60,7 @@ pub struct BuildCommand {
     pub sign: Option<String>,
 
     /// How to attach the signature when --sign is used. `embed` stores the
-    /// signature inside the archive; `file` writes a legacy `.sig` sidecar.
+    /// signature inside the archive; `file` writes a detached `.sig` file.
     #[arg(long, value_enum, default_value_t = SignModeArg::Embed)]
     pub sign_mode: SignModeArg,
 

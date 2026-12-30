@@ -306,16 +306,16 @@ fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Says what to do when `error` means that the database at `path`, made by
-/// an older Zoi, is not this user's to migrate: the system's registries are
-/// root's.
+/// Says what to do when `error` means that the database at `path`, which has
+/// an older layout, is not this user's to migrate: the system's registries
+/// are root's.
 fn explain_read_only(error: anyhow::Error, path: &Path) -> anyhow::Error {
     if !is_read_only(&error) {
         return error;
     }
     error.context(format!(
-        "{} was made by an older version of Zoi, and only its owner can bring \
-         it up to date: run 'sudo zoi sync'",
+        "{} has an outdated layout, and only its owner can bring it up to \
+         date: run 'sudo zoi sync'",
         path.display()
     ))
 }
@@ -1984,8 +1984,7 @@ pub fn get_other_owners(
 /// `registry` is the registry handle the package was installed from. When
 /// `Some`, only the row from that registry is removed, so uninstalling
 /// `#reg-a@core/foo` does not also drop `#reg-b@core/foo`. `None` removes the
-/// package from every registry (legacy behavior, for callers that do not
-/// know the handle).
+/// package from every registry (for callers that do not know the handle).
 ///
 /// # Errors
 ///

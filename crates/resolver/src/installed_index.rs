@@ -10,7 +10,7 @@
 //! checks the fingerprints of the directories it answers for, and of the
 //! store itself for directories added or removed, and reads again any that
 //! changed. So the index never answers differently from the store, whoever
-//! changed it: an older Zoi, a rollback, an interrupted install or a hand
+//! changed it: another Zoi, a rollback, an interrupted install or a hand
 //! edit.
 //!
 //! Timestamps have a coarse granularity, so a change made within the same

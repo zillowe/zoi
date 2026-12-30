@@ -8,7 +8,7 @@
 //!
 //! The commits go into a repository of their own inside the clone's `.git`,
 //! which borrows the clone's objects: Git marks a repository it fetched into
-//! with a filter as partial, which libgit2 and older Zois do not open. A
+//! with a filter as partial, which libgit2 does not open. A
 //! server without filters sends everything there, and the files are taken
 //! from it instead of being fetched again.
 //!

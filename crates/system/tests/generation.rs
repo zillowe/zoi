@@ -72,8 +72,8 @@ fn the_active_generation_marker_is_written_next_to_the_generations() {
 
 #[test]
 fn generation_records_written_with_chrono_timestamps_still_load() {
-    // Zoi up to 1.29.22 wrote `created_at` with chrono, as an RFC 3339 time
-    // with a `+00:00` offset; jiff writes `Z`. Both must load.
+    // An RFC 3339 time can have a `+00:00` offset, as chrono writes it; jiff
+    // writes `Z`. Both must load.
     let dir = tempdir().expect("temp dir");
     let gen_root = dir.path().join("generations");
     fs::create_dir_all(gen_root.join("1")).expect("create record dir");

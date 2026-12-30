@@ -18,11 +18,10 @@ use crate::{doctor as pkg_doctor, init_lsp};
 
 /// Reports `repo.yaml` keys that Zoi no longer reads.
 ///
-/// The `zrepo` section used to take a `delta` key naming a bsdiff patch. That
-/// is gone: snapshots transfer through a zsync control file instead, named by
-/// `control`. The old key is dropped silently when the manifest is parsed, so
-/// a registry still carrying one looks configured while its clients quietly
-/// download whole snapshots. This is the only place that says so.
+/// Snapshots transfer through a zsync control file, named by `control` in the
+/// `zrepo` section. A `delta` key there is dropped silently when the manifest
+/// is parsed, so a registry carrying one looks configured while its clients
+/// quietly download whole snapshots. This is the only place that says so.
 ///
 /// A manifest that cannot be read or parsed yields no findings, rather than
 /// an error: a broken manifest is reported by the checks that actually parse

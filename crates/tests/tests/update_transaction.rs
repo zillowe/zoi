@@ -2859,8 +2859,8 @@ fn an_update_brings_the_protection_of_the_recipe() {
     assert!(is_protected());
 }
 
-/// How much room a package takes is recorded, and told of one of which an
-/// older Zoi did not record it.
+/// How much room a package takes is recorded, and told of one of which it is
+/// not on record.
 #[test]
 fn the_installed_size_is_known() {
     let fixture = Fixture::new(true);
