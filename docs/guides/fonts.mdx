@@ -58,7 +58,7 @@ end
 
 On Linux, simply copying font files is often not enough for applications to recognize them immediately. You should use Zoi's built-in **Transaction Hooks** to trigger `fc-cache`.
 
-Zoi includes a built-in hook called `update-font-cache` that automatically runs `fc-cache -fv` whenever files are modified under `usr/share/fonts/` or `usr/local/share/fonts/`.
+Zoi includes a built-in hook called `update-font-cache` that automatically runs `fc-cache -s` whenever files are modified under `usr/share/fonts/` or `usr/local/share/fonts/`.
 
 <Callout title="Automatic Integration">
   If you stage your fonts to `${usrroot}/usr/share/fonts/...`, Zoi will

@@ -146,7 +146,7 @@ This allows hooks to perform scope-specific actions, such as reloading a user-sp
 Zoi ships with several essential builtin hooks for Linux systems:
 
 - **`update-icon-cache`**: Runs `gtk-update-icon-cache` once when files under icon theme directories are modified.
-- **`update-font-cache`**: Runs `fc-cache -fv` when fonts are modified.
+- **`update-font-cache`**: Runs `fc-cache -s` when fonts are modified (`fc-cache -f` before Zoi 1.44.0, which read all fonts again).
 - **`update-desktop-database`**: Runs `update-desktop-database -q` when `.desktop` files are modified.
 - **`ldconfig`**: Runs `ldconfig` when shared libraries (`.so` files) are modified.
 
