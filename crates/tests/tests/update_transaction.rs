@@ -2205,7 +2205,11 @@ fn run_on_a_terminal(test: &str) -> (Vec<String>, String) {
     let written_text = String::from_utf8_lossy(&written).into_owned();
     let status = child.wait().expect("it ends");
     assert!(status.success(), "{written_text}");
-    let mut parser = vt100::Parser::new(200, 80, 0);
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(200).expect("rows"),
+        vt100::Parser::<()>::DEFAULT_COLS,
+        0
+    );
     parser.process(&written);
     let rows = parser
         .screen()

@@ -1,6 +1,7 @@
 //! The live lines on an emulated terminal.
 
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
@@ -32,7 +33,11 @@ impl Shared {
     /// An empty one with `columns` and `rows`.
     fn new(columns: u16, rows: u16) -> Self {
         Self(Arc::new(Mutex::new(Emulator {
-            parser: vt100::Parser::new(rows, columns, 100_000),
+            parser: vt100::Parser::new(
+                NonZeroU16::new(rows).expect("rows"),
+                NonZeroU16::new(columns).expect("columns"),
+                100_000
+            ),
             size: Size { columns, rows },
             drawings: 0
         })))
@@ -48,6 +53,7 @@ impl Shared {
     fn rows(&self) -> Vec<Line> {
         let mut emulator = lock(&self.0);
         let (height, width) = emulator.parser.screen().size();
+        let (height, width) = (height.get(), width.get());
         let screen = emulator.parser.screen_mut();
         screen.set_scrollback(usize::MAX);
         let mut all = Vec::new();
@@ -81,7 +87,7 @@ impl Shared {
         let screen = emulator.parser.screen();
         let (_, width) = screen.size();
         (0..)
-            .zip(screen.rows(0, width))
+            .zip(screen.rows(0, width.get()))
             .filter(|(_, text)| is_live(text))
             .map(|(row, _)| row)
             .collect()
@@ -399,7 +405,10 @@ fn resizing_leaves_one_live_line() {
         {
             let mut emulator = lock(&terminal.0);
             emulator.size.columns = columns;
-            emulator.parser.screen_mut().set_size(30, columns);
+            emulator.parser.screen_mut().set_size(
+                NonZeroU16::new(30).expect("rows"),
+                NonZeroU16::new(columns).expect("columns")
+            );
         }
         draw_and_check(&screen, &terminal);
         note(&screen, &format!("line {index}"));
