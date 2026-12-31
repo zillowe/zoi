@@ -3,5 +3,11 @@
 # as a start: the sleeping system has the boot partition mounted. Run by
 # systemd before ("pre") and after ("post") the computer sleeps.
 [ "$2" != suspend ] || exit 0
-/usr/bin/zoi system boot sleep "$1"
+if ! /usr/bin/zoi system boot sleep "$1"; then
+    case "$1" in
+        pre) what="Waking up counts as a start that failed, and may write to the boot partition while the sleeping system uses it" ;;
+        *) what="Starts are not counted until the next good one" ;;
+    esac
+    echo "<3>zoi: The boot files could not be changed. $what. Is the boot partition full or read-only?" >&2
+fi
 sync

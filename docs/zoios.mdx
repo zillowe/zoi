@@ -1125,6 +1125,11 @@ own is needed as well: `RequiredBy=boot-complete.target` and
 `Before=boot-complete.target` in its unit. `zoi-boot-good.service` then sets the
 count back.
 
+In a graphical system whose display manager fails, a start is not good though SSH
+works: something older starts, unless somebody logs in within the 3 minutes. On a
+computer you only use over SSH, turn the graphical login off:
+`sudo systemctl set-default multi-user.target`.
+
 **A failed start** is any other: a kernel panic, a restart or switching the
 computer off before the login is there, a power cut, or a start that hangs.
 
@@ -1155,7 +1160,9 @@ uses an emergency shell. Shutting down has no limit but systemd's own.
 **Hibernation.** Waking up is not a start, so before the computer hibernates Zoi has
 the bootloader count nothing and write nothing to the boot partition, which the
 sleeping system still uses (`/usr/lib/systemd/system-sleep/zoi`). When it wakes up,
-or after the next good start if it could not, counting goes on.
+or after the next good start if it could not, counting goes on. If the boot files
+cannot be changed before (the partition is full or read-only), the journal has an
+error from `zoi`, and waking up counts as a failed start.
 
 **A start with something older is temporary.** Files in `/home` are kept. In a
 snapshot, what changes in the system is lost at the next start. The same kernel
@@ -1199,8 +1206,9 @@ the same.
   that names none, which an earlier installation can leave in the firmware.
 - Only snapshots start by themselves whose system has this check too
   (`zoi-boot-good.service`). Others can be chosen in the menu.
-- To have an unattended computer with several kernels never stop at the menu, turn
-  the counting off (`tries = 0`): it then always starts the first entry.
+- When every kernel and snapshot has used up its tries, the menu waits for somebody.
+  For a server nobody can reach, consider `tries = 0`: nothing is counted, it always
+  starts the first entry, and nothing restarts it when it hangs.
 
 `tries`, `fallback_snapshots`, `start_timeout` and `fallback` in
 [`bootloader({...})`](/docs/zds/zoi/guides/system-lua#bootloadertable) change or
