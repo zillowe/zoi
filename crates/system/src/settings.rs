@@ -248,7 +248,7 @@ pub fn apply_settings(
     }
     if !config.filesystems.is_empty() {
         let fstab = crate::mount::generate_fstab(&config.filesystems);
-        check(apply_fstab(&mut w, &fstab));
+        check(apply_fstab(&mut w, &fstab, config.anyway));
     }
 
     let mut services = BTreeMap::new();
@@ -726,14 +726,21 @@ const FSTAB_BACKUP: &str = "/etc/fstab.zoi-bak";
 
 /// Writes `/etc/fstab`, keeping the one before it in [`FSTAB_BACKUP`]. On
 /// the running system `findmnt` checks it first: a mistake in it can stop
-/// the next start.
-fn apply_fstab(w: &mut Writer, fstab: &str) -> Result<()> {
+/// the next start. With `anyway` it is written even so.
+fn apply_fstab(w: &mut Writer, fstab: &str, anyway: bool) -> Result<()> {
     let old = read_or_empty(&w.path("/etc/fstab"))?;
     if old == fstab {
         return Ok(());
     }
-    if w.root == Path::new("/") {
-        verify_fstab(fstab)?;
+    if w.root == Path::new("/") && !anyway {
+        let problems = verify_fstab(fstab)?;
+        if !problems.is_empty() {
+            bail!(
+                "filesystems({{...}}) in system.lua would make a wrong \
+                 /etc/fstab, so it was left as it is: {}",
+                problems.join("; ")
+            );
+        }
     }
     let has_entries = old
         .lines()
@@ -746,9 +753,13 @@ fn apply_fstab(w: &mut Writer, fstab: &str) -> Result<()> {
     w.write("/etc/fstab", fstab)
 }
 
-/// Checks the text of an `/etc/fstab` with `findmnt --verify`, when the
-/// system has it.
-fn verify_fstab(fstab: &str) -> Result<()> {
+/// What `findmnt --verify` finds wrong with the text of an `/etc/fstab`:
+/// nothing when the system does not have it.
+///
+/// # Errors
+///
+/// Returns an error if the text cannot be given to it.
+pub(crate) fn verify_fstab(fstab: &str) -> Result<Vec<String>> {
     use std::io::Write as _;
 
     let mut file = tempfile::NamedTempFile::new()
@@ -761,21 +772,25 @@ fn verify_fstab(fstab: &str) -> Result<()> {
         .env("LC_ALL", "C")
         .output()
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let problems = fstab_problems(
+    Ok(fstab_problems(
         fstab,
         &String::from_utf8_lossy(&output.stdout),
         &String::from_utf8_lossy(&output.stderr)
-    );
-    if !problems.is_empty() {
-        bail!(
-            "filesystems({{...}}) in system.lua would make a wrong \
-             /etc/fstab, so it was left as it is: {}",
-            problems.join("; ")
-        );
-    }
-    Ok(())
+    ))
+}
+
+/// Whether `warning` of `findmnt --verify` says that a filesystem has another
+/// type than its entry, so that it cannot be mounted. Only of types with one
+/// driver each: ext4's also mounts ext3, and NTFS has several.
+fn is_wrong_type(warning: &str) -> bool {
+    const KNOWN: &[&str] = &["btrfs", "ext4", "f2fs", "swap", "vfat", "xfs"];
+    warning
+        .split_once(" does not match with on-disk ")
+        .is_some_and(|(entry, disk)| {
+            KNOWN.contains(&entry.trim()) && KNOWN.contains(&disk.trim())
+        })
 }
 
 /// The errors in what `findmnt --verify` printed about `fstab`, each with
@@ -802,7 +817,14 @@ fn fstab_problems(fstab: &str, stdout: &str, stderr: &str) -> Vec<String> {
         .collect();
     let mut target = "";
     for line in stdout.lines() {
-        let Some(error) = line.trim_start().strip_prefix("[E] ") else {
+        let line_start = line.trim_start();
+        if let Some(warning) = line_start.strip_prefix("[W] ")
+            && is_wrong_type(warning)
+            && !may_be_missing(target)
+        {
+            problems.push(format!("{target}: {warning}"));
+        }
+        let Some(error) = line_start.strip_prefix("[E] ") else {
             // Each entry's messages are indented under its mount point.
             if !line.starts_with(char::is_whitespace) {
                 target = line;
@@ -1264,6 +1286,14 @@ mod tests {
         assert_eq!(
             fstab_problems(fstab, output, "\n0 parse errors, 3 errors\n"),
             ["/data: unreachable on boot required source: UUID=3"]
+        );
+        let output = "/\n   [W] ext4 does not match with on-disk \
+                      btrfs\n/usb\n   [W] xfs does not match with on-disk \
+                      ext4\n/data\n   [W] ext4 does not match with on-disk \
+                      ext3\n";
+        assert_eq!(
+            fstab_problems(fstab, output, ""),
+            ["/: ext4 does not match with on-disk btrfs"]
         );
         let broken = "findmnt: /tmp/x: parse error at line 3 -- ignored\n";
         assert_eq!(fstab_problems(fstab, "", broken).len(), 1);

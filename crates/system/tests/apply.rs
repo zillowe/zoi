@@ -169,7 +169,7 @@ fn records_with_password_hashes_are_private() {
     let r = root.path();
     let mut config = config();
     config.source = Some("system({})".to_string());
-    config.allow_lockout = true;
+    config.anyway = true;
     config.run = Some(zoi_system::config::RunOptions {
         offline: true,
         ..Default::default()
@@ -181,7 +181,7 @@ fn records_with_password_hashes_are_private() {
         assert_eq!(mode & 0o777, 0o600, "{file}");
     }
     let recorded = read_applied_state(r).config.expect("a configuration");
-    assert!(!recorded.allow_lockout, "it is for one apply");
+    assert!(!recorded.anyway, "it is for one apply");
     assert_eq!(recorded.run, None, "it is for one apply");
 }
 

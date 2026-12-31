@@ -67,7 +67,7 @@ const UKIFY_CONFIGURATION: &[&str] = &[
 ];
 
 /// Where `ukify` is.
-const UKIFY: &[&str] = &["usr/bin/ukify", "usr/lib/systemd/ukify"];
+pub(crate) const UKIFY: &[&str] = &["usr/bin/ukify", "usr/lib/systemd/ukify"];
 
 /// What else goes into a unified kernel image or signs it.
 const IMAGE_PARTS: &[&str] = &[

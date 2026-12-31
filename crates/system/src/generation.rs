@@ -224,7 +224,7 @@ impl GenerationManager {
         if let Some(config) = config {
             // The options are for one apply, not for a rollback to it.
             let config = &crate::config::SystemConfig {
-                allow_lockout: false,
+                anyway: false,
                 run: None,
                 ..config.clone()
             };

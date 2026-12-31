@@ -282,7 +282,7 @@ pub fn apply_configuration(
         dry_run,
         // Nobody works in a system that is not running, and one being built
         // may have no accounts yet.
-        allow_lockout: config.allow_lockout || root != Path::new("/"),
+        allow_lockout: config.anyway || root != Path::new("/"),
         previous: previous.config.as_ref()
     };
     let applied = if dry_run {
@@ -369,22 +369,8 @@ pub fn apply_configuration(
     settings::unmanage(root, &gone_paths, dry_run, &mut settings_report);
 
     // --- Services ---
-    // A service Zoi enabled that nothing asks for any more is disabled. One
-    // Zoi disabled is left disabled: what it was before is not known.
-    let mut services = settings_report.services.clone();
-    let mut undone = Vec::new();
-    // systemd-resolved stays while NetworkManager resolves through it (a
-    // desktop that once had network = "networkd").
-    let keep_resolver = settings::resolver_in_use(root, &services);
-    for (name, enabled) in &previous.services {
-        if *enabled
-            && !services.contains_key(name)
-            && !(keep_resolver && name == settings::RESOLVED_SERVICE)
-        {
-            services.insert(name.clone(), false);
-            undone.push(name.clone());
-        }
-    }
+    let (services, mut undone) =
+        services_after(root, &previous, &settings_report.services);
     let failed = if dry_run {
         crate::service::service_changes(root, &services, &undone).map(
             |changes| {
@@ -450,7 +436,7 @@ pub fn apply_configuration(
             state_services.insert(name, true);
         }
         let mut applied = config.clone();
-        applied.allow_lockout = false;
+        applied.anyway = false;
         applied.run = None;
         if accounts_failed {
             // Not applied, so not what the next apply compares with: a new
@@ -477,10 +463,36 @@ pub fn apply_configuration(
     outcome
 }
 
+/// The services to enable or disable when `asked` is what a configuration
+/// says, and those of them that it no longer mentions: a service Zoi enabled
+/// that nothing asks for any more is disabled. One Zoi disabled is left
+/// disabled: what it was before is not known.
+pub(crate) fn services_after(
+    root: &Path,
+    previous: &AppliedState,
+    asked: &BTreeMap<String, bool>
+) -> (BTreeMap<String, bool>, Vec<String>) {
+    let mut services = asked.clone();
+    let mut undone = Vec::new();
+    // systemd-resolved stays while NetworkManager resolves through it (a
+    // desktop that once had network = "networkd").
+    let keep_resolver = settings::resolver_in_use(root, &services);
+    for (name, enabled) in &previous.services {
+        if *enabled
+            && !services.contains_key(name)
+            && !(keep_resolver && name == settings::RESOLVED_SERVICE)
+        {
+            services.insert(name.clone(), false);
+            undone.push(name.clone());
+        }
+    }
+    (services, undone)
+}
+
 /// What applying the accounts of `config` would do, those that `previous`
 /// had Zoi create and that are gone from it included. Why these could not be
 /// removed goes to `errors`.
-fn preview_accounts(
+pub(crate) fn preview_accounts(
     root: &Path,
     config: &SystemConfig,
     previous: &AppliedState,

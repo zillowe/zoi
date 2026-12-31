@@ -20,6 +20,8 @@ extern crate zoi_core;
 pub mod account;
 pub mod apply;
 pub mod boot;
+/// Whether a configuration would break the system.
+pub mod check;
 #[cfg(unix)]
 /// Client side of the `zoid` daemon protocol.
 pub mod client;

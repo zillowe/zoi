@@ -151,7 +151,9 @@ pub struct AccountReport {
     /// membership naming a group that does not exist.
     pub warnings: Vec<String>,
     /// In a dry run, each change in words, without password hashes.
-    pub changes: Vec<Change>
+    pub changes: Vec<Change>,
+    /// Who could administer the system before, and who can after it.
+    pub(crate) administrators: Administrators
 }
 
 impl AccountReport {
@@ -1456,7 +1458,7 @@ fn holds_ssh_key(path: &Path) -> bool {
 
 /// Where `path`, a path inside the system under `root`, leads there: links
 /// are read as that system reads them. `None` when they lead in a circle.
-fn place_in(root: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn place_in(root: &Path, path: &Path) -> Option<PathBuf> {
     use std::path::Component;
 
     let parts = |path: &Path| -> Vec<_> {
@@ -1516,14 +1518,26 @@ fn is_shell_there(root: &Path, shell: &str) -> bool {
 }
 
 /// Somebody who can log in and administer the system.
-#[derive(Debug)]
-struct Administrator {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Administrator {
     /// The login name.
-    name: String,
+    pub(crate) name: String,
     /// Whether it is root itself, who needs no `sudo`.
-    is_root: bool,
+    pub(crate) is_root: bool,
     /// Whether there is a password; else it is only an SSH key.
-    has_password: bool
+    pub(crate) has_password: bool,
+    /// The login shell in `/etc/passwd`.
+    pub(crate) shell: String
+}
+
+/// Who can log in and administer the system around a change.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Administrators {
+    /// Those who could before it.
+    pub(crate) before: Vec<Administrator>,
+    /// Those who can after it. In a dry run a shell that is missing counts
+    /// when all depends on it, as a package may still bring it.
+    pub(crate) after: Vec<Administrator>
 }
 
 /// Who in `db` can log in and administer the system: root and the members of
@@ -1563,7 +1577,8 @@ fn administrators(
             found.push(Administrator {
                 name: user.name.clone(),
                 is_root,
-                has_password
+                has_password,
+                shell: user.shell.clone()
             });
         }
     }
@@ -1590,7 +1605,7 @@ fn check_lockout(
          login shell that is installed and the group wheel, and run `sudo zoi \
          system apply`. If nobody is to administer the system (also when a \
          rollback stopped here), declare that in system.lua and run `sudo zoi \
-         system apply --allow-lockout`",
+         system apply --anyway`",
         names.join(", ")
     )
 }
@@ -1806,6 +1821,7 @@ pub(crate) fn preview_accounts<S: std::hash::BuildHasher>(
                 report.removed_users = removed.removed_users;
                 report.removed_groups = removed.removed_groups;
                 report.kept_groups = removed.kept_groups;
+                report.administrators.after = removed.administrators.after;
                 for warning in &removed.warnings {
                     push_unique(&mut report.warnings, warning);
                 }
@@ -2028,6 +2044,10 @@ fn reconcile_in<S: std::hash::BuildHasher>(
     );
     check_lockout(&administered, &still_administered, options.allow_lockout)?;
     report.warnings.extend(sudo_warning(&still_administered));
+    report.administrators = Administrators {
+        before: administered,
+        after: still_administered
+    };
 
     for name in new_users {
         create_home(db, root, name, dry_run, report)?;
@@ -2310,6 +2330,10 @@ fn remove_in(
         administrators_after(db, root, has_key, options.dry_run, report);
     check_lockout(&administered, &still_administered, options.allow_lockout)?;
     report.warnings.extend(sudo_warning(&still_administered));
+    report.administrators = Administrators {
+        before: administered,
+        after: still_administered
+    };
     Ok(())
 }
 
@@ -3414,7 +3438,7 @@ mod tests {
             let error = reapply(root, &before, &after.users)
                 .expect_err("nobody could log in");
             let error = error.to_string();
-            for part in ["can: alice.", "system.lua", "--allow-lockout"] {
+            for part in ["can: alice.", "system.lua", "--anyway"] {
                 assert!(error.contains(part), "{error}");
             }
             assert_eq!(accounts(), old);

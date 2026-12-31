@@ -1195,11 +1195,14 @@ could be carried out. With *--no-apply* they only change the file. *edit
 *system* _SUBCOMMAND_ (ZoiOS only, except *secret* and *distro*)::
   Manage the underlying ZoiOS system.
 
-*apply* [_FILE_] [*--allow-lockout*] [*--dry-run*]::
+*apply* [_FILE_] [*--anyway*] [*--dry-run*]::
   Apply a system configuration (default: /etc/zoi/system.lua). These
   subcommands act on the running system through *zoid* and reject the
-  global *--root* option. No account is changed if nobody could log in
-  and administer the system afterwards, unless *--allow-lockout* is given.
+  global *--root* option. When the configuration would break the system (it
+  would not start, nobody could log in and administer it, or it could not be
+  reached over SSH any more), Zoi says which setting does and how to correct
+  it, and asks before going on. *-y* does not answer that. Without a terminal
+  it is refused. *--anyway* applies it without asking.
   *--dry-run* shows what would change (packages, users and groups,
   settings, services, boot) and changes nothing. It needs root.
 *diff* [_GENERATION_]:: Show what /etc/zoi/system.lua declares differently

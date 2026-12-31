@@ -333,11 +333,11 @@ pub struct SystemConfig {
     /// system generation. `None` for a configuration built in code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Not from the file: `zoi system apply --allow-lockout`, which goes on
-    /// even if nobody can administer the system afterwards. It is for one
-    /// apply and never recorded.
+    /// Not from the file: `zoi system apply --anyway`, which goes on even if
+    /// it breaks the system ([`crate::check`]). It is for one apply and never
+    /// recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_lockout: bool,
+    pub anyway: bool,
     /// Not from the file: Zoi's own options for one apply, which the daemon
     /// installs packages with. Never recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,7 +625,7 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
         .map_err(|e| anyhow!("Failed to execute system.lua: {e}"))?;
 
     let mut config = SystemConfig {
-        allow_lockout: false,
+        anyway: false,
         run: None,
         system: system_data
             .lock()

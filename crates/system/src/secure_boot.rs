@@ -655,7 +655,7 @@ impl SignTarget {
 
 /// The ESP's default-path loaders (`EFI/BOOT/BOOT<ARCH>.EFI`) holding
 /// `marker`.
-fn fallback_loaders(esp: &Path, marker: &[u8]) -> Vec<PathBuf> {
+pub(crate) fn fallback_loaders(esp: &Path, marker: &[u8]) -> Vec<PathBuf> {
     ["BOOTX64.EFI", "BOOTIA32.EFI", "BOOTAA64.EFI"]
         .iter()
         .map(|name| esp.join("EFI/BOOT").join(name))

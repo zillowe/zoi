@@ -335,11 +335,12 @@ impl Failure {
     #[must_use]
     pub fn terminal(&self) -> Option<(&'static str, String)> {
         // system.lua was put back, so the command alone would do nothing.
-        if self.error.contains("--allow-lockout") {
+        if self.error.contains("--anyway") {
             return Some((
-                "Zoi stopped to keep you from being locked out. If you are \
-                 sure, make the change in /etc/zoi/system.lua yourself, then:",
-                "sudo zoi system apply --allow-lockout".to_string()
+                "Zoi stopped because this would break the computer. If you \
+                 are sure, make the change in /etc/zoi/system.lua yourself, \
+                 then:",
+                "sudo zoi system apply --anyway".to_string()
             ));
         }
         match self.tried.as_ref().map(|t| &t.action) {
@@ -794,8 +795,7 @@ mod tests {
             Some("sudo zoi system snapshot rollback 12 --force")
         );
         assert_eq!(back("there is no such snapshot"), None);
-        let locked =
-            Failure::new("x", "Run `zoi system apply --allow-lockout`");
+        let locked = Failure::new("x", "Run `zoi system apply --anyway`");
         assert!(locked.terminal().is_some());
         let other = Failure::new("x", "use '--force'");
         assert_eq!(other.terminal(), None);

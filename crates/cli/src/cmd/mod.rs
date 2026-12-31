@@ -118,6 +118,8 @@ pub mod snapshot_files;
 pub mod sync;
 /// The `system` command.
 pub mod system;
+/// What a `system.lua` would break, said before it is applied.
+pub(crate) mod system_check;
 /// What `zoi system apply --dry-run` and `zoi system diff` show.
 pub mod system_plan;
 /// The `telemetry` command.

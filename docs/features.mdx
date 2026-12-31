@@ -1301,7 +1301,7 @@ Manage the underlying ZoiOS system. Everything but `secret` and `distro` works o
 
 **Subcommands:**
 
-- `apply [file]`: Apply a declarative system configuration (default: `/etc/zoi/system.lua`). `--allow-lockout` applies it even if nobody could log in and administer the system afterwards. `--dry-run` shows what would change in each part of the system and changes nothing.
+- `apply [file]`: Apply a declarative system configuration (default: `/etc/zoi/system.lua`). It first checks whether the configuration would break the system, and asks before it goes on; `--anyway` applies it without asking. `--dry-run` shows what would change in each part of the system and changes nothing.
 - `diff [generation]`: Show what `/etc/zoi/system.lua` declares differently from a generation, or from the configuration applied last.
 - `show`, `add`, `remove`, `set`, `unset`, `edit`: Show or change `/etc/zoi/system.lua` and apply it, as [`zoi home`](#zoi-home) does for `home.lua`. See [Changing it from the command line](/docs/zds/zoi/guides/system-lua#changing-it-from-the-command-line).
 - `list`: List system generations, with the snapshot taken before each.

@@ -43,7 +43,7 @@ sudo zoi system apply
 sudo zoi system apply ./my-server.lua
 ```
 
-Users and groups are not changed if nobody could log in and administer the system afterwards (see [`users({...})`](/docs/zds/zoi/guides/system-lua#userstable)). `--allow-lockout` applies them anyway.
+First it checks whether the configuration would break the system: it would not start, nobody could log in and administer it, or you could not reach it over SSH any more. It then says which setting is wrong, why, and how to correct it, and asks before it goes on (see [The Check Before an Apply](/docs/zds/zoi/guides/system-lua#the-check-before-an-apply)). `-y` does not answer that question. `--anyway` applies the configuration without asking; without it and without a terminal, nothing is changed.
 
 #### `--dry-run`
 
@@ -72,7 +72,7 @@ Services
 - **Services**: the ones that are not yet as declared.
 - **Boot**: the kernel command line, and the `bootloader`, `security` and `secure_boot` settings compared with the last apply.
 
-It exits with an error when a part could not be applied. The other sections are compared with the packages installed now, so users, groups and services that come with a new package are not known yet. Packages from a URL or a git repository are named without their version and dependencies, as reading them would download them. Reading recipes can fill Zoi's own cache.
+It also shows what the check before an apply finds. It exits with an error when a part could not be applied, or when the configuration would break the system. The other sections are compared with the packages installed now, so users, groups and services that come with a new package are not known yet. Packages from a URL or a git repository are named without their version and dependencies, as reading them would download them. Reading recipes can fill Zoi's own cache.
 
 ### `zoi system diff [generation]`
 

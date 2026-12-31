@@ -425,7 +425,7 @@ Accounts are written directly to `/etc/passwd`, `/etc/shadow`, `/etc/group` and
 - **Home directories are created from `/etc/skel`** with mode `0700`.
 - **An account with no `password_hash` is locked, not passwordless.** It cannot be logged into with a password, but root `su` and SSH key login still work.
 - **`password_hash` is the first password.** It is set when the account is made, and again only when you change the value in `system.lua`. A password changed with `passwd` or in the desktop's settings stays. A value that is not a hash (such as a plain password) is refused.
-- **You cannot lock yourself out by accident.** `zoi system apply` changes no account if afterwards neither root nor a member of `wheel` (or `sudo`, `admin`) could log in, with a password or an SSH key. A `password_hash` that no password can match (a cut-off one, say) does not count, nor does a `shell` that is not installed. `--allow-lockout` applies it anyway. If the only administrators have just an SSH key and no password, it warns, since `sudo` may ask for one.
+- **You cannot lock yourself out by accident.** `zoi system apply` changes no account if afterwards neither root nor a member of `wheel` (or `sudo`, `admin`) could log in, with a password or an SSH key. A `password_hash` that no password can match (a cut-off one, say) does not count, nor does a `shell` that is not installed. This is part of [the check before an apply](#the-check-before-an-apply), and `--anyway` applies it even so. If the only administrators have just an SSH key and no password, it warns, since `sudo` may ask for one.
 - **A group taken out of `groups` is left.** Removing `"wheel"` from a user's `groups` takes the user out of `wheel`. Memberships that `system.lua` never listed stay. When the whole entry of an account Zoi did not create is removed, the account keeps its groups.
 - **SSH keys are kept outside the home directory.** Zoi makes sshd read `/etc/ssh/authorized_keys.d/` with a drop-in in `/etc/ssh/sshd_config.d/`; the user's own `~/.ssh/authorized_keys` still works and is never changed. A key removed from `ssh_keys` can no longer log in. A file in `/etc/ssh/authorized_keys.d/` that Zoi did not write is never changed: declaring `ssh_keys` for the same user is an error. sshd uses only one `AuthorizedKeysFile` setting, so Zoi warns when yours names other places. The SSH server itself is enabled with `services({ ["sshd.service"] = { enable = true } })`.
 - **`ZOISEC:` values are decrypted automatically**, so an encrypted hash works directly as `password_hash`. Encrypt the hash, not the password, and use `sudo`: `sudo zoi system secret encrypt` asks for it. Each user has their own key, and `system.lua` is read with root's.
@@ -497,7 +497,7 @@ Defines the disk layout and mount points for `/etc/fstab`.
 
 `/etc/fstab` is only written when the block lists at least one filesystem; without it, the existing file is left alone.
 
-The file that is replaced is kept as `/etc/fstab.zoi-bak`. On the running system, Zoi first checks the new one with `findmnt --verify` (when it is installed), and leaves `/etc/fstab` as it is if that finds an error, such as a device that does not exist. A device with the option `nofail` may be missing.
+The file that is replaced is kept as `/etc/fstab.zoi-bak`. On the running system, Zoi first checks the new one with `findmnt --verify` (when it is installed), and does not apply the configuration if that finds an error, such as a device that does not exist (see [the check before an apply](#the-check-before-an-apply)). A device with the option `nofail` may be missing.
 
 | Field     | Type     | Description                                                |
 | :-------- | :------- | :--------------------------------------------------------- |
@@ -541,6 +541,37 @@ Zoi will resolve the packages, install them to the store, create a new **System 
 
 The apply is idempotent: running it twice with no change in between performs no
 writes, which is what makes it safe to schedule.
+
+### The Check Before an Apply
+
+Before anything is changed, Zoi compares the configuration with the system it is for. When applying it would break the system, Zoi says which setting does, why, and how to correct it, and asks whether to apply it anyway. The answer is no unless you say yes, also with `-y`. Without a terminal to ask in, the apply is refused.
+
+`sudo zoi system apply --anyway` applies the configuration without asking. `zoi system add`, `remove`, `set`, `unset` and `edit` make the same check before they change the file. They have no `--anyway`: change the file with `--no-apply`, then apply it.
+
+What breaks the system:
+
+| Setting                           | What is found                                                                                                                                                                                                                                                                                                                          |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages`                        | Every kernel is removed.                                                                                                                                                                                                                                                                                                               |
+| `kernel_params`                   | Every start ends in a shell (`single`, `rd.break`, `init=/bin/sh`) or turns the computer off. `init=` or `systemd.unit=` names something that is not installed. `root=` names a device that does not exist. What finds the root filesystem now is missing: `root=`, the subvolume in `rootflags=`, or `rd.luks` for an encrypted disk. |
+| `bootloader`                      | `type` is changed to a bootloader that is not on this computer. No partition is mounted at `efi_dir` or `xbootldr_dir`.                                                                                                                                                                                                                |
+| `secure_boot`                     | Secure Boot is on in the firmware, and signing is turned off, or sbctl's key is not enrolled.                                                                                                                                                                                                                                          |
+| `security`                        | SELinux is enforced without a policy.                                                                                                                                                                                                                                                                                                  |
+| `filesystems`                     | An entry cannot be mounted, or names a btrfs subvolume that does not exist. `/usr` or `/var` was mounted and is no longer listed. There is no entry for `/`, and `kernel_params` do not have `rw`.                                                                                                                                     |
+| `users`, `packages`, `services`   | Nobody could log in and administer the system: no password or SSH key is left, the login shell is removed, only SSH keys are left and the SSH server is off, or `sudo` (and what else makes an administrator root) is removed. D-Bus is turned off or removed.                                                                         |
+| `services`, `packages`, `network` | You are connected over SSH, and no SSH server or nothing that sets up the network runs afterwards.                                                                                                                                                                                                                                     |
+
+Zoi only warns, and goes on, when the system still starts, or when it cannot be sure. When packages are installed in the same apply, for example, a missing program can come with them. It also warns about:
+
+- no network or no graphical login afterwards, or two services that both do one of them
+- `network = "networkd"` on a computer that uses Wi-Fi, as it sets up cables only
+- `systemd-resolved` turned off while `dns` or `network` needs it
+- `/home`, `/boot`, `/efi` or `/.snapshots` no longer mounted
+- a `start_timeout` below systemd's own 90 seconds
+- a new `keymap` when the password of an encrypted disk is typed at the start
+- Secure Boot without a key to sign with, or unified kernel images without `ukify`
+
+`--dry-run` shows the same findings beside what would change. `zoi system distro build` has no system to compare with, so it only warns about what is wrong everywhere, such as `single` in `kernel_params`.
 
 ### Changing It from the Command Line
 

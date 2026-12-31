@@ -326,6 +326,14 @@ pub fn run_system(command: DeclareSubcommands) -> Result<()> {
         return crate::cmd::system_plan::dry_run(&parse_system_lua(&text)?);
     }
 
+    let mut config = parse_system_lua(&text)?;
+    if apply {
+        crate::cmd::system_check::confirm(
+            &mut config,
+            "Correct it, or do it even so: add --no-apply to only change \
+             /etc/zoi/system.lua, then run `sudo zoi system apply --anyway`."
+        )?;
+    }
     let differs = text != source;
     if differs {
         edit::write(&path, &text, 0o600)?;
@@ -335,7 +343,6 @@ pub fn run_system(command: DeclareSubcommands) -> Result<()> {
         return Ok(());
     }
     println!("Applying {}...", path.display().to_string().cyan());
-    let mut config = parse_system_lua(&text)?;
     config.run = Some(crate::cmd::system::run_options());
     match zoi_system::client::send_request(Request::ApplySystemConfig(
         Box::new(config)

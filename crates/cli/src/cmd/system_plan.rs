@@ -12,6 +12,7 @@ use zoi_install::resolver::{DependencyGraph, InstallNode};
 use zoi_project::config::ProjectConfig;
 use zoi_resolver::local;
 use zoi_system::apply::{apply_configuration, load_applied_state};
+use zoi_system::check::Severity;
 use zoi_system::config::{SystemConfig, load_system_lua};
 use zoi_system::generation::GenerationManager;
 use zoi_system::plan::{Change, PACKAGES, Plan, Section};
@@ -45,17 +46,40 @@ fn require_root(command: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error without root, or if something could not be applied.
+/// Returns an error without root, if something could not be applied, or if it
+/// would break the system.
 pub fn dry_run(config: &SystemConfig) -> Result<()> {
     require_root("apply --dry-run")?;
-    let mut plan = apply_configuration(Path::new("/"), config, true).plan();
+    let findings = crate::cmd::system_check::findings(config);
+    // What breaks the system is said by the check, and once.
+    let whole = SystemConfig {
+        anyway: true,
+        ..config.clone()
+    };
+    let mut plan = apply_configuration(Path::new("/"), &whole, true).plan();
     add_packages(config, &mut plan);
+    let failing = plan.problems.len();
+    let mut breaking = 0;
+    for finding in findings {
+        if finding.severity == Severity::Breaks && !config.anyway {
+            breaking += 1;
+            plan.problems.push(finding.text());
+        } else {
+            plan.warnings.push(finding.text());
+        }
+    }
     plan.print();
-    if !plan.problems.is_empty() {
+    if failing > 0 {
         return Err(anyhow!(
-            "{} part(s) of the configuration cannot be applied. Nothing was \
-             changed.",
-            plan.problems.len()
+            "{failing} part(s) of the configuration cannot be applied. \
+             Nothing was changed."
+        ));
+    }
+    if breaking > 0 {
+        return Err(anyhow!(
+            "This configuration would break the system: correct what is \
+             listed above, or apply it even so with --anyway. Nothing was \
+             changed."
         ));
     }
     println!(

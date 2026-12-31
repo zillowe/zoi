@@ -49,10 +49,10 @@ pub enum SystemSubcommands {
         /// Path to the system configuration file
         #[arg(default_value = "/etc/zoi/system.lua")]
         file: String,
-        /// Apply it even if nobody could log in and administer the system
-        /// afterwards
+        /// Apply it even if it breaks the system: it would not start, or
+        /// nobody could log in and administer it afterwards
         #[arg(long)]
-        allow_lockout: bool,
+        anyway: bool,
         /// Show what would change in each part of the system, and change
         /// nothing
         #[arg(long)]
@@ -631,6 +631,9 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 }
 
                 print_build_summary(&target, &config, dry_run);
+                crate::cmd::system_check::print(
+                    &zoi_system::check::check_alone(&config)
+                );
 
                 if !dry_run
                     && !zoi_core::utils::ask_for_confirmation(
@@ -1064,22 +1067,23 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
         }
         SystemSubcommands::Apply {
             file,
-            allow_lockout,
+            anyway,
             dry_run
         } => {
             if dry_run {
                 let mut config = load_system_lua(&file)?;
-                config.allow_lockout = allow_lockout;
+                config.anyway = anyway;
                 return crate::cmd::system_plan::dry_run(&config);
             }
+            println!("Reading system configuration from {}...", file.cyan());
+            let mut config = load_system_lua(&file)?;
+            config.anyway = anyway;
+            crate::cmd::system_check::confirm(
+                &mut config,
+                "Correct it, or add --anyway to apply it even so."
+            )?;
             #[cfg(unix)]
             {
-                println!(
-                    "Reading system configuration from {}...",
-                    file.cyan()
-                );
-                let mut config = load_system_lua(&file)?;
-                config.allow_lockout = allow_lockout;
                 config.run = Some(run_options());
                 let response =
                     send_request(Request::ApplySystemConfig(Box::new(config)))?;
@@ -1087,7 +1091,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _ = (file, allow_lockout);
+                let _ = config;
                 return Err(anyhow!(
                     "OS management daemon commands are only supported on Unix."
                 ));
