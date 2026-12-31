@@ -1111,7 +1111,9 @@ and `bootctl set-default` (or `d` in systemd-boot's menu). It is not counted, an
 not restarted when it hangs. Two bootloaders differ: systemd-boot counts such a
 start of a kernel or snapshot in the list above too, until one starts well; and
 with Limine, a new kernel loses one try when you start another system right after
-the update, and is then tried once more.
+the update. The next time ZoiOS starts, the computer restarts once by itself, early,
+to start the new kernel. With `tries = 1` there is no try left for that, and the new
+kernel is given up.
 
 **A good start** is one where the login is there: D-Bus, `systemd-logind` and
 `systemd-user-sessions` run, and the display manager in a graphical system, else a

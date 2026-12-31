@@ -144,7 +144,7 @@ in_initramfs() {
 }
 
 # Counts a start of the step $2 on the boot partition mounted at $1. Fails
-# when it took no try.
+# when it took no try, with 2 when the new kernel is to start instead, at once.
 count_in() {
     dir=$1/zoi-boot
     [ -s "$dir/steps" ] && [ ! -e "$dir/asleep" ] || return 1
@@ -152,18 +152,24 @@ count_in() {
     [ "$tries" -gt 0 ] || return 1
     first=
     known=
+    armed=
+    [ ! -s "$dir/armed" ] || read -r armed <"$dir/armed"
+    is_step=
     while read -r id; do
         [ "$id" != "$STOP" ] || break
         [ -n "$first" ] || first=$id
         [ "$id" != "$2" ] || known=1
+        [ "$id" != "$armed" ] || is_step=1
     done <"$dir/steps"
     [ -n "$known" ] || return 1
     ! foreign || return 1
     # The step that was to start.
     expected=$first
     [ ! -s "$dir/current" ] || read -r expected <"$dir/current"
-    if [ -s "$dir/armed" ]; then
-        read -r armed <"$dir/armed"
+    if [ -z "$is_step" ]; then
+        # Damaged: there is no such kernel to wait for.
+        rm -f "$dir/armed"
+    else
         if [ "$armed" = "$2" ]; then
             # The new kernel got here: from now on it is one like any other.
             rm -f "$dir/armed"
@@ -171,10 +177,16 @@ count_in() {
             return
         fi
         # It did not. When this is the step after it, that uses up a try:
-        # it stopped at once, or something else was started once.
-        [ "$2" != "$expected" ] || take "$armed"
+        # it stopped at once, or something else was started once. For that
+        # try it starts now: at the next restart, something else may be
+        # started again.
+        again=
+        if [ "$2" = "$expected" ] && take "$armed" && in_initramfs; then
+            again=1
+        fi
         if [ "$(number "$dir/$armed.n")" -lt "$tries" ]; then
-            set_variable LoaderEntryOneShot "$dir/$armed.efi"
+            set_variable LoaderEntryOneShot "$dir/$armed.efi" || again=
+            [ -z "$again" ] || return 2
             [ "$2" = "$expected" ] && take "$2"
             return
         fi
@@ -248,7 +260,11 @@ counted() {
         # the initramfs ends.
         [ "${1:-}" = count ] || ! in_initramfs || return 1
         count "$step"
-        [ $? = 0 ] || return 1
+        case $? in
+            0) ;;
+            2) restart "The new kernel was not seen starting and is tried again." ;;
+            *) return 1 ;;
+        esac
     elif ! has zoi.boot.counted; then
         # GRUB only gives that parameter to a start it counted.
         took_a_try || return 1

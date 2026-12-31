@@ -494,12 +494,17 @@ mod tests {
             .expect("sh")
     }
 
-    /// Counts a start of the step `id` as the initramfs does. Whether it took
-    /// a try, so that it is restarted.
+    /// Counts a start of the step `id`. Whether it took a try, so that it is
+    /// restarted.
     fn start(dir: &Path, id: &str) -> bool {
+        begin(dir, id) == Some(0)
+    }
+
+    /// Counts a start of the step `id`: 0 when it took a try, 2 when the new
+    /// kernel is to start instead, at once.
+    fn begin(dir: &Path, id: &str) -> Option<i32> {
         let partition = dir.display().to_string();
-        let out = boot_watch(dir, &["count-in", &partition, id]);
-        out.status.success()
+        boot_watch(dir, &["count-in", &partition, id]).status.code()
     }
 
     /// Makes `dir` the root of an initramfs.
@@ -580,6 +585,7 @@ mod tests {
     fn comes_to_rest(case: ([&str; 2], &str, &str, &str)) {
         let (counts, current, variable, armed) = case;
         let (dir, state) = partition(true);
+        in_initramfs(dir.path());
         for (name, text) in [
             ("a.n", counts[0]),
             ("b.n", counts[1]),
@@ -600,7 +606,9 @@ mod tests {
         let mut restarts = 0;
         loop {
             let id = limine(&state);
-            if id == "zoios-stop" || id == "Windows" || !start(dir.path(), &id)
+            if id == "zoios-stop"
+                || id == "Windows"
+                || begin(dir.path(), &id) == Some(1)
             {
                 break;
             }
@@ -688,6 +696,38 @@ mod tests {
         assert!(start(dir.path(), &limine(&state)));
         assert_eq!(used(&state), [1, 0]);
         assert_eq!(limine(&state), "a");
+    }
+
+    /// Someone who starts Windows after each update still gets new kernels.
+    #[test]
+    fn a_new_kernel_starts_at_once_when_another_system_came_first() {
+        let (dir, state) = partition(true);
+        in_initramfs(dir.path());
+        for _ in 0..3 {
+            state.arm().expect("arm");
+            // Limine forgets what was to start once, and Windows starts.
+            assert_eq!(limine(&state), "a");
+            // Then the older kernel, which does not go on.
+            assert_eq!(limine(&state), "b");
+            assert_eq!(begin(dir.path(), "b"), Some(2));
+            assert_eq!(used(&state), [1, 0]);
+            assert_eq!(limine(&state), "a");
+            assert_eq!(begin(dir.path(), "a"), Some(0));
+            assert!(!state.waits_for("a"));
+            state.forget(Some(&["a".to_string()])).expect("good");
+            assert_eq!(used(&state), [0, 0]);
+            assert_eq!(limine(&state), "a");
+        }
+        // One that dies at once is given up after its tries.
+        state.arm().expect("arm");
+        for start in [Some(2), Some(0)] {
+            assert_eq!(limine(&state), "a");
+            assert_eq!(limine(&state), "b");
+            assert_eq!(begin(dir.path(), "b"), start);
+        }
+        assert_eq!(used(&state), [2, 1]);
+        assert!(!state.waits_for("a"));
+        assert_eq!(limine(&state), "b");
     }
 
     #[test]
