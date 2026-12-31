@@ -35,8 +35,9 @@ pub(crate) enum Step<'a> {
         old: &'a types::InstallManifest,
         /// The same build, as installed.
         build: Box<types::InstallManifest>,
-        /// The sub-packages it was split into, of which something can be
-        /// left: an undo that was interrupted put this build back.
+        /// The newer build, or the sub-packages it was split into, of which
+        /// something can be left: an undo that was interrupted put this
+        /// build back.
         pieces: Vec<types::InstallManifest>
     },
     /// This build is in the store: it is activated.
@@ -146,11 +147,30 @@ pub(crate) fn plan<'a>(
     // What the steps so far put back, for a package the transaction changed
     // twice.
     let mut put_back: Vec<&types::InstallManifest> = Vec::new();
+    // The packages in one piece that come back.
+    let wholes: Vec<&types::InstallManifest> = operations
+        .iter()
+        .filter_map(|operation| match operation {
+            types::TransactionOperation::Upgrade {
+                old_manifest,
+                new_manifest
+            } if split::is_piece_of_installed(new_manifest, old_manifest) => {
+                Some(&**old_manifest)
+            }
+            _ => None
+        })
+        .collect();
     for operation in operations {
         let mut pieces = Vec::new();
         let old = match operation {
             types::TransactionOperation::Install { manifest } => {
-                steps.push(Step::Remove(manifest));
+                // It is cleared away with the other pieces.
+                let is_piece = wholes
+                    .iter()
+                    .any(|whole| split::is_piece_of_installed(manifest, whole));
+                if !is_piece {
+                    steps.push(Step::Remove(manifest));
+                }
                 continue;
             }
             types::TransactionOperation::Uninstall { manifest } => manifest,
@@ -206,6 +226,17 @@ pub(crate) fn plan<'a>(
             Ok(mut step) => {
                 if matches!(step, Step::Keep { .. }) {
                     pieces = pieces_of(operations, old);
+                    // An undo that was interrupted put it back, and did not
+                    // get to clearing the newer build away.
+                    if let types::TransactionOperation::Upgrade {
+                        new_manifest,
+                        ..
+                    } = operation
+                        && uninstall::plan::same_package(new_manifest, old)
+                        && !uninstall::same_build(new_manifest, old)
+                    {
+                        pieces.push((**new_manifest).clone());
+                    }
                 }
                 step.set_pieces(pieces);
                 put_back.push(old);
@@ -250,10 +281,13 @@ fn pieces_of(
     operations
         .iter()
         .filter_map(|operation| match operation {
-            types::TransactionOperation::Upgrade { new_manifest, .. } => {
+            types::TransactionOperation::Install {
+                manifest: new_manifest
+            }
+            | types::TransactionOperation::Upgrade { new_manifest, .. } => {
                 Some(&**new_manifest)
             }
-            _ => None
+            types::TransactionOperation::Uninstall { .. } => None
         })
         .filter(|new| split::is_piece_of_installed(new, whole))
         .cloned()

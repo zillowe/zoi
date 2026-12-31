@@ -312,7 +312,10 @@ fn install_with_upgrade_hooks(
     if let Some(whole) = &whole {
         split::remember(whole, &node.store_version());
     }
+    let brings_back = whole.is_none() || !split::joins_unfinished(node);
     let previous = previous.or(whole);
+    // What an undo of this brings back.
+    let undone_to = previous.clone().filter(|_| brings_back);
     let upgrade_hooks = pkg
         .hooks
         .as_ref()
@@ -344,7 +347,7 @@ fn install_with_upgrade_hooks(
                     old.store_version() != now.store_version()
                 })
             {
-                record(finished_operation(previous, now))?;
+                record(finished_operation(undone_to, now))?;
             }
             return Err(e);
         }
@@ -356,7 +359,7 @@ fn install_with_upgrade_hooks(
         crate::cmd::post_transaction::restore_replaced_kernel(old);
     }
     crate::cmd::messages::note(node, previous.as_ref());
-    record(finished_operation(previous, manifest.clone()))?;
+    record(finished_operation(undone_to, manifest.clone()))?;
     if let Some(hooks) = upgrade_hooks {
         crate::cmd::failed_hooks::run_after_install(hooks, &manifest)?;
     }

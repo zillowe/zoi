@@ -1453,21 +1453,12 @@ fn a_new_sub_package_takes_files_of_an_installed_one() {
     }
 }
 
-/// An undo that is killed once the package is back in one piece, before its
-/// sub-packages are cleared away, does that when it runs again.
-#[test]
-fn an_interrupted_undo_clears_the_parts_away() {
-    let fixture = Fixture::new();
-    fixture.publish_whole();
-    install("@core/app");
-    let whole = build_of("acl");
-    fixture.publish_split();
-    update_all();
-    assert_split();
-    let pieces = [build_of("acl:libs"), build_of("acl:main")];
-    // What the undo does before it is killed.
+/// Installs the build `old` again, as an undo does before it is killed.
+fn install_again(old: &types::InstallManifest) {
+    let source =
+        format!("#{REGISTRY}@core/{}@{}", old.name, old.store_version());
     let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
-        &[format!("#{REGISTRY}@core/acl@1.0.0-1")],
+        &[source],
         Some(Scope::User),
         true,
         true,
@@ -1486,7 +1477,7 @@ fn an_interrupted_undo_clears_the_parts_away() {
         .find(|(_, node)| node.sub_package.is_none())
         .expect("the old build");
     let mut node = node.clone();
-    node.pkg.backup.clone_from(&whole.backup);
+    node.pkg.backup.clone_from(&old.backup);
     let action = plan.get(id).expect("its action");
     let prepared = zoi_install::installer::prepare_node(
         &node, action, None, None, false, false
@@ -1497,6 +1488,55 @@ fn an_interrupted_undo_clears_the_parts_away() {
         &node, &prepared, None, true, true, true, false
     )
     .expect("installs");
+}
+
+/// The same for an ordinary update: the newer build is cleared away when the
+/// undo runs again.
+#[test]
+fn an_interrupted_undo_clears_the_newer_build_away() {
+    let fixture = Fixture::new();
+    fixture.publish("tool", "1.0.0", "", "", &[("", TOOL, "1")]);
+    install("@core/tool");
+    let old = build_of("tool");
+    let files = [("", TOOL, "2"), ("", "${pkgstore}/share/new", "2")];
+    fixture.publish("tool", "2.0.0", "", "", &files);
+    update_all();
+    let new = build_of("tool");
+    assert_eq!(new.version, "2.0.0");
+    let store = |build: &types::InstallManifest| {
+        local::get_package_version_dir(
+            build.scope,
+            &build.registry_handle,
+            &build.repo,
+            &build.name,
+            &build.store_version()
+        )
+        .expect("directory")
+    };
+    install_again(&old);
+    assert_eq!(build_of("tool").version, "1.0.0");
+    assert!(store(&new).exists(), "it is cleared later");
+
+    cmd::transaction::undo(None, false, true).expect("undone");
+
+    assert_eq!(build_of("tool").version, "1.0.0");
+    assert_eq!(read(TOOL).as_deref(), Some("1"));
+    assert!(!store(&new).exists(), "nothing of the newer build is left");
+}
+
+/// An undo that is killed once the package is back in one piece, before its
+/// sub-packages are cleared away, does that when it runs again.
+#[test]
+fn an_interrupted_undo_clears_the_parts_away() {
+    let fixture = Fixture::new();
+    fixture.publish_whole();
+    install("@core/app");
+    let whole = build_of("acl");
+    fixture.publish_split();
+    update_all();
+    assert_split();
+    let pieces = [build_of("acl:libs"), build_of("acl:main")];
+    install_again(&whole);
     assert_eq!(installed(), ["acl", "acl:libs", "acl:main", "app"]);
     assert_eq!(read(ADDED).as_deref(), Some("2"), "it is cleared later");
 
@@ -1872,6 +1912,43 @@ fn a_main_part_that_was_not_installed_is_not_deleted() {
 
         assert_audit_is_split();
     }
+}
+
+/// A sub-package that does not stand for the package is installed while the
+/// split is not finished. Undoing that only removes it: the package was not in
+/// one piece any more before.
+#[test]
+fn undoing_a_part_of_an_unfinished_split_does_not_bring_the_whole_back() {
+    let fixture = Fixture::new();
+    fixture.installed_audit();
+    let whole = build_of("audit");
+    fixture.installed_over(&whole, "main", TOOL, "2");
+    // As an install records it: the sub-package needs this one.
+    let mut main = build_of("audit:main");
+    main.installed_dependencies =
+        vec![format!("zoi:#{REGISTRY}@core/audit:libs@2.0.0")];
+    local::write_manifest(&main).expect("manifest");
+    // It is meant to be on record still.
+    let lost = zoi_install::split::lost(
+        &local::get_installed_packages().expect("installed")
+    );
+    assert_eq!(lost.len(), 1);
+    let gone = |unfinished: &[types::InstallManifest]| {
+        zoi_package::doctor_system::validate_lockfile_integrity(unfinished)
+            .expect("lockfile")
+    };
+    assert_eq!(gone(&[]), ["audit"]);
+    assert!(gone(&lost).is_empty(), "{:?}", gone(&lost));
+
+    install("@core/audit:libs");
+    assert_eq!(installed(), ["audit:libs", "audit:main"]);
+    cmd::transaction::undo(None, false, true).expect("undone");
+
+    assert_eq!(installed(), ["audit:main"]);
+    assert_eq!(read(TOOL).as_deref(), Some("2"));
+    assert_eq!(read(RULES).as_deref(), Some("1"), "it comes later");
+    update_all();
+    assert_audit_is_split();
 }
 
 /// Zoi is killed after the first of two sub-packages that stand for the
@@ -2939,7 +3016,8 @@ fn a_link_an_interrupted_install_left_is_no_version() {
 fn a_package_from_a_git_repository_is_installed() {
     for repo in ["git/mine", "git:example.org/me/mine"] {
         let fixture = Fixture::new();
-        fixture.publish("tool", "1.0.0", "", "", &[("", TOOL, "1")]);
+        let files = [("", TOOL, "1"), ("", "${pkgstore}/share/data", "1")];
+        fixture.publish("tool", "1.0.0", "", "", &files);
         fixture.publish("other", "1.0.0", "", "", &[("", LIB, "1")]);
         let clone = zoi_core::utils::get_git_base_dir(Scope::User)
             .expect("directory")
@@ -2984,6 +3062,8 @@ fn a_package_from_a_git_repository_is_installed() {
 
         assert_eq!(manifest.repo, repo);
         assert_eq!(read(TOOL).as_deref(), Some("1"));
+        // Its files are where its manifest is.
+        assert_eq!(zoi_transaction::undo::missing_files(&manifest), Some(0));
     }
 }
 

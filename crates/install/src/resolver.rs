@@ -130,7 +130,8 @@ impl InstallNode {
         let whole = previous
             .is_none()
             .then(|| crate::split::whole_before_node(self))
-            .flatten();
+            .flatten()
+            .filter(|_| !crate::split::joins_unfinished(self));
         let previous_whole = whole.is_some();
         let previous = previous.or(whole);
         Ok(zoi_core::types::PendingOperation {

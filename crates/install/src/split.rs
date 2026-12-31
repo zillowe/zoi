@@ -44,7 +44,9 @@ struct Replaced {
     /// The full version of the build that is split.
     by: String,
     /// The sub-packages of that build that were installed.
-    installed: BTreeSet<String>
+    installed: BTreeSet<String>,
+    /// Whether it was not installed any more before that (see [`lost`]).
+    was_lost: bool
 }
 
 /// The whole packages replaced in this transaction.
@@ -230,6 +232,30 @@ pub fn whole_before_node(node: &InstallNode) -> Option<InstallManifest> {
     )
 }
 
+/// Whether `node` installs a piece that does not stand for the whole package,
+/// of one whose split another transaction began and did not finish. The whole
+/// package was not installed any more before that, so an undo of the install
+/// does not bring it back.
+#[must_use]
+pub fn joins_unfinished(node: &InstallNode) -> bool {
+    let (pkg, handle) = (&node.pkg, &node.registry_handle);
+    let sub = node.sub_package.as_deref();
+    if !is_piece(sub) || is_main(pkg, sub) || lost_whole(pkg, handle).is_none()
+    {
+        return false;
+    }
+    let by = node.store_version();
+    !REPLACED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|replaced| {
+            replaced.by == by
+                && !replaced.was_lost
+                && is_package(&replaced.whole, pkg, handle)
+        })
+}
+
 /// The package `pkg` in one piece, if it is not installed any more but the
 /// records say that it is: a piece of it was installed as a package of its
 /// own, or its update did not get to all of them.
@@ -332,6 +358,13 @@ pub fn take_over_reasons(installed: &mut [InstallManifest]) {
 /// process installed for `whole` before is no longer claimed for it.
 pub fn remember(whole: &InstallManifest, by: &str) {
     crate::stale_files::unclaim(whole);
+    let is_installed = local::installed_of_package(
+        whole.scope,
+        &whole.registry_handle,
+        &whole.repo,
+        &whole.name
+    )
+    .is_ok_and(|builds| builds.iter().any(|build| build.sub_package.is_none()));
     let mut replaced = REPLACED.lock().unwrap_or_else(PoisonError::into_inner);
     let is_known = replaced.iter().any(|known| {
         known.by == by
@@ -344,7 +377,8 @@ pub fn remember(whole: &InstallManifest, by: &str) {
         replaced.push(Replaced {
             whole: whole.clone(),
             by: by.to_string(),
-            installed: BTreeSet::new()
+            installed: BTreeSet::new(),
+            was_lost: !is_installed
         });
     }
 }
