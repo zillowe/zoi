@@ -75,6 +75,8 @@ pub(crate) mod listing;
 pub mod man;
 /// The `mark` command.
 pub mod mark;
+/// What recipes tell the user after an install or an update.
+pub mod messages;
 /// The `migrate` command.
 pub mod migrate;
 /// Installing from an offline package set (`--archives`).

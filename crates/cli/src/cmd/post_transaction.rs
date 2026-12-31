@@ -361,6 +361,7 @@ pub fn run_pre_transaction_hooks(
 /// was given.
 pub fn run(transaction_id: &str, mut scope: Scope) -> Vec<String> {
     progress::keep_changes();
+    crate::cmd::messages::settle(transaction_id);
     let mut problems = std::mem::take(
         &mut *EARLIER.lock().unwrap_or_else(PoisonError::into_inner)
     );
@@ -490,6 +491,7 @@ pub fn scope_of(transaction: &types::Transaction) -> Scope {
 /// fails.
 pub fn rollback(transaction_id: &str) -> anyhow::Result<Vec<String>> {
     progress::phase(Phase::Undo);
+    crate::cmd::messages::forget(transaction_id);
     // Read before the undo, with what was half done: a completed rollback
     // deletes the log.
     let undone = transaction::settle(transaction_id)?;

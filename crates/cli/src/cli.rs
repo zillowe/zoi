@@ -1840,6 +1840,7 @@ fn run_hook_command(command: &Commands) -> Option<anyhow::Result<()>> {
 /// Reports the `error` that `command_name` failed with, and exits.
 fn fail(command_name: &str, error: &anyhow::Error) -> ! {
     zoi_telemetry::sentry_capture_error(command_name, error.as_ref());
+    cmd::messages::tell();
     // With its causes: the outermost message alone can be as little as which
     // source failed.
     eprintln!("Error: {error:#}");
@@ -1896,6 +1897,7 @@ pub fn is_bare_invocation(err: &clap::Error, arg_count: usize) -> bool {
 /// subcommand fails.
 pub fn run() -> anyhow::Result<()> {
     let result = run_command_line();
+    cmd::messages::tell();
     zoi_core::progress::end(result.as_ref().err());
     result
 }

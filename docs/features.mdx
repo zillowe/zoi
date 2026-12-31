@@ -260,6 +260,7 @@ Every line has an `event`. Any line can have a `percent` (0 to 100, for the whol
 | `package`  | `package` (`#zoidberg@main/gcc:libs`), `version` and `state`: `download` (or built), `ready`, `install`, `remove`, `done` or `failed`. A failed one has a `code` and a `message`.     |
 | `registry` | `registry` (its handle, or its URL while that is not known) and `state`: `download`, `done` or `failed`. A failed one has a `code` and a `message`.                                   |
 | `bytes`    | `done` and `total` (left out when it is not known) of the download for a `package` or `registry`. At most about ten a second. `done` can go down, when a download starts over.        |
+| `message`  | `package` and `text`, of one or more lines: what the recipe of a package that was installed or updated tells the user. Show it. Comes before `end`.                                   |
 | `end`      | `ok`; `changed`: `no`, `undone` (packages changed and were put back) or `yes`. When it is not `ok`, a `code` and a `message`, and `files` or `advisories` (see below). The last line. |
 
 `code` is one of `cancelled`, `offline`, `download`, `not-published`, `verification` (a checksum, a signature, or a registry state that is refused), `not-found`, `not-installed`, `dependencies`, `conflict`, `file-conflict`, `no-space`, `permission`, `busy` (another Zoi is at work), `vulnerable` (known security problems nobody accepted) and `failed` (anything else). `message` is for people.

@@ -101,8 +101,8 @@ These options may appear before any command.
 *--progress-fd*=_FD_::
   For programs that run Zoi: write what the command does to the open file
   descriptor _FD_, as one JSON object per line: its phase and whether it can
-  be cancelled, the packages, the bytes downloaded, the percentage, and the
-  outcome with an error code. With 1, standard output has only these lines,
+  be cancelled, the packages, the bytes downloaded, the percentage, what
+  packages tell the user, and the outcome with an error code. With 1, standard output has only these lines,
   and messages go to standard error. The last line of a command that failed
   also lists the files in the way or the advisories. The format is described in the
   documentation of the command line. Not on Windows.

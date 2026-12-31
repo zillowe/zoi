@@ -1558,6 +1558,7 @@ fn install_upgrade_graph(
                 true,
                 verbose
             )?;
+            crate::cmd::messages::note(node, replaced);
             if let Some(old) = replaced {
                 crate::cmd::post_transaction::restore_replaced_kernel(old);
                 if target.is_some() {
@@ -4158,6 +4159,7 @@ fn run_update_all_logic(
             "::".bold().blue(),
             own.exe.display()
         );
+        crate::cmd::messages::tell();
         let error = reexec(&own.exe, &sources);
         eprintln!(
             "{}: could not start the updated Zoi ({error}); this one updates \

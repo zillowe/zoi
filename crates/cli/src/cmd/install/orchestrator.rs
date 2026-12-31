@@ -355,6 +355,7 @@ fn install_with_upgrade_hooks(
     {
         crate::cmd::post_transaction::restore_replaced_kernel(old);
     }
+    crate::cmd::messages::note(node, previous.as_ref());
     record(finished_operation(previous, manifest.clone()))?;
     if let Some(hooks) = upgrade_hooks {
         crate::cmd::failed_hooks::run_after_install(hooks, &manifest)?;

@@ -70,6 +70,7 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `replaces`         | `list`                         | Packages this one replaces (moved, renamed or merged), each an ID with an optional version range, such as `"@core/perl-error<=0.17031"`. `zoi update` moves installed ones to this package, and their old IDs resolve to it. See [Moving, Renaming and Retiring Packages](/docs/zds/zoi/guides/moving-packages).                                                                                     |
 | `backup`           | `list`                         | A list of configuration files to preserve during upgrades. Zoi will create `.zoinew` and `.zoisave` files for these. Supports placeholders like `${pkgstore}`, `${usrroot}` and `${usrhome}`. Also applies when another package replaces this one. See [Configuration Merging](/docs/zds/zoi/guides/config-merging).                                                                                 |
 | `regenerated`      | `list`                         | Files that the system writes anew after the install, such as a database made from what other packages bring. Updates replace them like all other files, but `zoi package verify` and `zoi package restore` only check that they are there, not what is in them, their mode or owner. Paths as in `backup`; `*` and `?` match within a name (`"${usrroot}/etc/my-app/cache.*"`). For what the user changes, use `backup`. |
+| `messages`         | `table`                        | What to tell the user at the end of an install or an update. See [Messages](#8-messages-and-update-notices).                                                                                                                                                                                                                                                                                         |
 | `rollback`         | `boolean`                      | `false` keeps no previous version in the store after `zoi update`, so `zoi rollback` has nothing to return to (for large packages whose old builds are not worth the space). Unset, the `rollback_enabled` setting decides (the newest three versions are kept).                                                                                                                                     |
 | `lint_ignore`      | `list`                         | `zoi package lint` checks this package waives, by keyword (e.g. `{ "elf-no-fortify" }`). Give the reason in a comment next to it. See `zoi package lint --list`.                                                                                                                                                                                                                                     |
 | `zoios`            | `boolean`                      | Restricts installation to ZoiOS systems (`true`), non-ZoiOS systems (`false`), or both (`nil`/unset).                                                                                                                                                                                                                                                                                                |
@@ -952,9 +953,30 @@ hooks({
 
 ---
 
-## 8. Update Notices
+## 8. Messages and Update Notices
 
-Use the top-level `updates{...}` block to show structured update notes, important changes, or vulnerability notices to users.
+Set `messages` in the metadata when something is left to do by hand after an install or an update:
+
+```lua
+metadata({
+  -- ...
+  messages = {
+    install = "Create the database with 'my-app init' before the first start.",
+    update = {
+      ["2.0"] = "The database has a new format: run 'my-app migrate' once.",
+    },
+  },
+})
+```
+
+- `install` is shown after the first install.
+- `update` has messages by version (`[epoch_]version[-revision]`). Each is shown after an update from an older build to that version or a newer one, so nobody sees it twice, and who skips a version still gets it. Leave it in the recipe as long as people may update from before it.
+
+Zoi shows them once, after everything else the command prints, and gives them to programs with `--progress-fd` (the `message` event). A message of a split package is shown when one of its main sub-packages (`main_subs`) is installed or updated. A package that takes the place of another one (`replaces`) shows its `install` message. After an install or update that is rolled back, there is none.
+
+Only write what the user has to do or know: what the package can do itself belongs in a hook, and news about the software does not belong here.
+
+The top-level `updates{...}` block shows notes before the package is installed or updated, and asks whether to go on:
 
 ```lua
 updates({

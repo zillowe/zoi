@@ -364,6 +364,13 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         registry: Option<String>
     },
+    /// A package has something to tell the user, who has to see it.
+    Message {
+        /// The package, as a source without a version.
+        package: String,
+        /// What it says, of one or more lines.
+        text: String
+    },
     /// The last line.
     End {
         /// Whether the command succeeded.
@@ -918,6 +925,16 @@ pub fn bytes(done: u64, total: Option<u64>, planned: bool) {
         {
             reporter.bytes(done, total.filter(|t| *t > 0), subject);
         }
+    });
+}
+
+/// Tells the user's program what `package` has to say.
+pub fn message(package: &str, text: &str) {
+    with(|reporter| {
+        reporter.write(Event::Message {
+            package: package.to_string(),
+            text: text.to_string()
+        });
     });
 }
 

@@ -328,6 +328,19 @@ pub struct UpdateInfo {
     pub message: String
 }
 
+/// What a recipe tells the user at the end of a command that installed or
+/// updated the package, such as what is left to do by hand.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct Messages {
+    /// After the first install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+    /// After an update from a build older than the version each is keyed by
+    /// (`[epoch_]version[-revision]`), so that nobody sees one twice.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub update: BTreeMap<String, String>
+}
+
 /// Defines a specific configuration change applied by an Extension.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "type")]
@@ -733,6 +746,9 @@ pub struct Package {
     /// Update notices or warnings for the package.
     #[serde(default)]
     pub updates: Option<Vec<UpdateInfo>>,
+    /// What to tell the user after an install or an update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Messages>,
     /// Lifecycle hooks for installation, upgrade, and removal.
     #[serde(default)]
     pub hooks: Option<Hooks>,

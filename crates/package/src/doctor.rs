@@ -152,6 +152,7 @@ pub fn run(
 
     validate_sub_package_keys(&package, &mut report);
     validate_regenerated(&package, &mut report);
+    validate_messages(&package, &mut report);
 
     if let Err(e) = super::autodeps::filters(&package) {
         report.errors.push(format!("{e}."));
@@ -421,6 +422,25 @@ fn validate_dependency_string(
             }
         }
         Ok(_) => {}
+    }
+}
+
+/// Reports messages for updates to a version that the package does not have
+/// yet: nobody gets to see them.
+fn validate_messages(package: &types::Package, report: &mut DoctorReport) {
+    use zoi_core::version::FullVersion;
+
+    let Some(version) = &package.version else {
+        return;
+    };
+    let own = FullVersion::new(package.epoch, version, &package.revision);
+    for since in package.messages.iter().flat_map(|m| m.update.keys()) {
+        if FullVersion::parse(since) > own {
+            report.warnings.push(format!(
+                "metadata.messages.update: '{since}' is newer than the \
+                 package, so its message is not shown."
+            ));
+        }
     }
 }
 

@@ -202,6 +202,10 @@ files staged with *zshell*, which Zoi records by itself), *build_network*
 (`true` when `build()`, `package()` or `test()` download something, so that
 *zoi package build --offline-build* leaves them the network), *build_flags*,
 *debug* and *sources* (see below).
+*messages* is a table with what to tell the user at the end of the command:
+*install*, after the first install, and *update*, a table of messages by
+version (`[epoch_]version[-revision]`), each shown after an update from an
+older build to that version or a newer one.
 *backup* and *regenerated* accept the placeholders `${pkgstore}`,
 `${usrroot}` and `${usrhome}`.
 +
@@ -297,7 +301,8 @@ package lint --recipe* check the field without downloading.
 
 *updates*(_list_)::
   Update messages shown to the user during upgrades. Each entry has
-  *type* (`update`, `change`, or `vulnerability`) and *message*.
+  *type* (`update`, `change`, or `vulnerability`) and *message*. For what is
+  left to do afterwards, see *messages* in *metadata*.
 
 *hooks*(_table_)::
   Shell commands run at lifecycle points: *pre_install*,
