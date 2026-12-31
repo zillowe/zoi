@@ -3,6 +3,7 @@
 //! and it ends soon after. It opens no window itself, but starts the program
 //! again for that.
 
+pub mod details;
 pub mod search;
 
 use std::process::{Command, Stdio};
@@ -22,7 +23,9 @@ const IDLE: Duration = Duration::from_mins(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Service {
     /// Software that is not installed, for the search in the overview
-    Search
+    Search,
+    /// The page of an application, for "App Details" in its menu
+    AppDetails
 }
 
 /// Serves `service` until nothing is asked any more.
@@ -39,6 +42,9 @@ pub fn serve(service: Service, options: &Options) -> Result<()> {
                 let search = search::Search::new(options.cache.clone(), tell);
                 bus.serve_at(search::PATH, search).name(search::NAME)
             }
+            Service::AppDetails => bus
+                .serve_at(details::PATH, details::Details::new(tell))
+                .name(details::NAME)
         };
         bus.build().await
     })
@@ -69,10 +75,27 @@ fn open_window(args: &[&str]) {
     }
 }
 
-/// What the interface `served` says of its methods, on one line.
+/// The methods of the interface `served`, each with the types of what it takes
+/// and then gives.
 #[cfg(test)]
-fn described(served: &impl zbus::object_server::Interface) -> String {
+fn methods(
+    served: &impl zbus::object_server::Interface
+) -> Vec<(String, String)> {
     let mut text = String::new();
     served.introspect_to_writer(&mut text, 0);
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let quoted = |rest: &str| rest.split('"').next().map(str::to_string);
+    text.split("<method name=\"")
+        .skip(1)
+        .filter_map(|method| {
+            let types: Vec<String> =
+                method.split("type=\"").skip(1).filter_map(quoted).collect();
+            Some((quoted(method)?, types.join(" ")))
+        })
+        .collect()
+}
+
+/// A method as [`methods`] tells it.
+#[cfg(test)]
+fn own((name, types): (&str, &str)) -> (String, String) {
+    (name.to_string(), types.to_string())
 }

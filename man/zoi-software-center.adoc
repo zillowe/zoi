@@ -428,6 +428,10 @@ for it: the session's D-Bus starts the program when something is searched, and i
 ends a minute after the last search. GNOME's settings turn it off, under Search,
 as for any application.
 
+*App Details* in the menu of an application in GNOME opens its page here where
+the distribution has set that up. It can only be where GNOME Software is not
+installed: GNOME asks for it by that name, and it opens there otherwise.
+
 == Options
 
 _PACKAGE_::
@@ -507,7 +511,8 @@ _LINK_::
 *--serve* _WHAT_::
   Only on Linux: answer GNOME's Shell over D-Bus, without a window, until
   nothing was asked for a minute. The session's bus runs it. _WHAT_ is *search*,
-  the search in the overview.
+  the search in the overview, or *app-details*, the page of an application from
+  its menu.
 
 *--config* _FILE_::
   Use _FILE_ as the distribution's set-up.

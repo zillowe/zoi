@@ -296,24 +296,17 @@ mod tests {
     #[test]
     fn it_is_what_the_shell_calls() {
         let (search, _told) = search(Path::new("/nowhere"));
-        let text = super::super::described(&search);
-        for (method, types) in [
-            ("GetInitialResultSet", &["as", "as"][..]),
-            ("GetSubsearchResultSet", &["as", "as", "as"]),
-            ("GetResultMetas", &["as", "aa{sv}"]),
-            ("ActivateResult", &["s", "as", "u"]),
-            ("LaunchSearch", &["as", "u"])
-        ] {
-            let start = format!("<method name=\"{method}\">");
-            let (_, rest) = text.split_once(&start).expect(method);
-            let (body, _) = rest.split_once("</method>").expect("its end");
-            let found: Vec<&str> = body
-                .split("type=\"")
-                .skip(1)
-                .filter_map(|rest| rest.split('"').next())
-                .collect();
-            assert_eq!(found, types, "{method}");
-        }
+        let expected = [
+            ("GetInitialResultSet", "as as"),
+            ("GetSubsearchResultSet", "as as as"),
+            ("GetResultMetas", "as aa{sv}"),
+            ("ActivateResult", "s as u"),
+            ("LaunchSearch", "as u")
+        ];
+        assert_eq!(
+            super::super::methods(&search),
+            expected.map(super::super::own)
+        );
     }
 
     #[test]

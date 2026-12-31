@@ -728,6 +728,32 @@ fn orphans(
     found
 }
 
+/// What names the package among `installed` that brought the desktop entry
+/// `id` (`org.kde.okular.desktop`), if any did.
+#[cfg(target_os = "linux")]
+pub(crate) fn with_entry(
+    id: &str,
+    installed: &[InstallManifest]
+) -> Option<String> {
+    let is_it = |file: &String| {
+        file.rsplit_once("/share/applications/")
+            .is_some_and(|(_, name)| name == id)
+    };
+    installed
+        .iter()
+        // A project's packages are its own.
+        .filter(|one| one.scope != Scope::Project)
+        .find(|one| one.installed_files.iter().any(is_it))
+        .map(|one| {
+            source(
+                &one.registry_handle,
+                &one.repo,
+                &one.name,
+                one.sub_package.as_deref()
+            )
+        })
+}
+
 /// What the installed files of an application say to start it by.
 fn launch_of(
     manifest: &InstallManifest,

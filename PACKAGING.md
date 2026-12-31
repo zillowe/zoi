@@ -232,6 +232,7 @@ setuid: Flatpak asks polkit itself.
 | `crates/software-center/data/org.zillowe.SoftwareCenter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg` |
 | `crates/software-center/data/gnome/org.zillowe.SoftwareCenter.search-provider.ini` | `/usr/share/gnome-shell/search-providers/org.zillowe.SoftwareCenter.search-provider.ini` |
 | `crates/software-center/data/gnome/org.zillowe.SoftwareCenter.SearchProvider.service` | `/usr/share/dbus-1/services/org.zillowe.SoftwareCenter.SearchProvider.service` |
+| `crates/software-center/data/gnome/app-details/org.gnome.Software.{desktop,service}` | `/usr/share/doc/zoi-software-center/app-details/` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.service` | `/usr/lib/systemd/user/zoi-software-center-notify.service` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.timer` | `/usr/lib/systemd/user/zoi-software-center-notify.timer` |
 | `crates/software-center/data/systemd/50-zoi-software-center.conf` | `/usr/share/doc/zoi-software-center/50-zoi-software-center.conf` |
@@ -245,10 +246,19 @@ installs the last of the three systemd files as
 user can still turn it off. Do not where something else tells of updates, as
 Discover and GNOME Software do.
 
-The two files under `data/gnome` have the search in GNOME's overview find
+The two files in `data/gnome` have the search in GNOME's overview find
 software that is not installed. Without GNOME they do nothing. The D-Bus file
 starts `/usr/bin/zoi-software-center`; change its `Exec` where the program is
 elsewhere.
+
+The two in `data/gnome/app-details` have *App Details* in the menus of GNOME's
+Shell open the Software Center. The Shell shows that entry only where there is
+an `org.gnome.Software.desktop`, and calls `org.gnome.Software` on D-Bus. Both
+are GNOME Software's names, so do not put them in place in the same package as
+the program: a distribution installs them, as
+`/usr/share/applications/org.gnome.Software.desktop` and
+`/usr/share/dbus-1/services/org.gnome.Software.service`, with a package of their
+own that conflicts with GNOME Software. The desktop entry is hidden from menus.
 
 Newer firmware is listed where `fwupd` is installed, which it asks over D-Bus.
 It is optional.

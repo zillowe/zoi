@@ -1,0 +1,10 @@
+# Has GNOME's Shell show "App Details" in the menus of applications, which it
+# does where this file is. It is GNOME Software's name: install this, with the
+# D-Bus file beside it, only where GNOME Software is not installed.
+[Desktop Entry]
+Type=Application
+Name=Software Center
+Exec=zoi-software-center
+Icon=org.zillowe.SoftwareCenter
+Terminal=false
+NoDisplay=true

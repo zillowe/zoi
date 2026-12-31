@@ -11,6 +11,7 @@ pub use crate::model::Origin;
 use crate::model::{Category, Kind, Software};
 use crate::same::plain;
 use crate::snap::{self, Standing};
+use crate::zoi;
 
 /// How many lists a catalogue remembers: the front page has two, and one is
 /// what the user looks at next.
@@ -270,7 +271,8 @@ impl Catalogue {
 
     /// The software with the package name `name` (`btop`, `main/btop` or
     /// `#zoidberg@main/btop`, with a version or without), also by its main
-    /// part (`zoi:main`), as application catalogues name it. A snap is not
+    /// part (`zoi:main`), as application catalogues name it, and any part of
+    /// one with its registry. A snap is not
     /// found by its name alone: it need not be the same software. What
     /// Flatpak has is also found by each ID that it has there.
     #[must_use]
@@ -295,6 +297,8 @@ impl Catalogue {
                     })
                 })
             })
+            // A part that is not listed by itself is on its package's page.
+            .or_else(|| self.get(zoi::whole_package(name)))
     }
 
     /// The application with the ID `id`, or else one that says it goes by
@@ -714,6 +718,10 @@ mod tests {
         assert!(catalogue.get(&format!("{whole}:main")).is_some());
         assert!(catalogue.get(&format!("{whole}:sdk")).is_none());
         assert!(catalogue.named("libreoffice:sdk").is_none());
+        // One that is installed leads to its package.
+        let part = format!("{whole}:sdk");
+        let found = catalogue.named(&part).map(|s| s.source.as_str());
+        assert_eq!(found, Some(whole));
     }
 
     #[test]

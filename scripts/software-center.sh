@@ -137,7 +137,7 @@ appimage() {
   mkdir -p "$dir/usr/bin" "$tools"
   cp -r "$STAGE/share" "$dir/usr/share"
   # Nothing finds these there: it is not installed.
-  rm -r "$dir/usr/share/gnome-shell" "$dir/usr/share/dbus-1"
+  rm -r "$dir"/usr/share/{gnome-shell,dbus-1,doc}
   install -m755 "$STAGE/$NAME" "$dir/usr/bin/$NAME"
   # Beside the program, which looks there first. It uses the system's
   # libflatpak, which fits the system's Flatpak, or says that there is none.
@@ -178,6 +178,9 @@ linux-*)
   # The search in GNOME's overview.
   install -Dm644 -t "$STAGE/share/gnome-shell/search-providers" "$DATA/gnome/$ID.search-provider.ini"
   install -Dm644 -t "$STAGE/share/dbus-1/services" "$DATA/gnome/$ID.SearchProvider.service"
+  # "App Details" in GNOME's menus, which a distribution without GNOME Software
+  # puts in place.
+  install -Dm644 -t "$STAGE/share/doc/$NAME/app-details" "$DATA"/gnome/app-details/org.gnome.Software.{desktop,service}
   # Its update notifications. Not in the AppImage, which is not installed.
   UNITS="$STAGE/lib/systemd/user"
   install -Dm644 -t "$UNITS" "$DATA"/systemd/zoi-software-center-notify.{service,timer}

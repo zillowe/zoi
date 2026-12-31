@@ -1,0 +1,4 @@
+# What GNOME's Shell calls for "App Details": see org.gnome.Software.desktop.
+[D-BUS Service]
+Name=org.gnome.Software
+Exec=/usr/bin/zoi-software-center --serve app-details
