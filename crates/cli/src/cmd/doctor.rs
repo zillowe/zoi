@@ -270,7 +270,7 @@ const CHECKS: &[Check] = &[
         advice: "Your package record file is out of sync with the actual \
                  installation store.",
         run: || {
-            Ok(pkg::doctor::validate_lockfile_integrity()?
+            Ok(pkg::doctor::validate_lockfile_integrity(&unfinished_splits()?)?
                 .into_iter()
                 .map(|package| {
                     Finding::warning(
@@ -335,7 +335,7 @@ const CHECKS: &[Check] = &[
         heading: "Broken dependent links (ghost-dependents)",
         advice: "Run 'zoi doctor --fix ghost-dependents' to prune them.",
         run: || {
-            Ok(pkg::doctor::check_ghost_dependents()?
+            Ok(pkg::doctor::check_ghost_dependents(&unfinished_splits()?)?
                 .into_iter()
                 .map(|(_, parent)| {
                     Finding::warning(
@@ -458,6 +458,18 @@ fn typed(args: &[Cow<'static, str>]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The packages in one piece that were split and are not completely replaced:
+/// they stay on record until the next update finishes that.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn unfinished_splits() -> Result<Vec<pkg::types::InstallManifest>> {
+    Ok(pkg::install::split::lost(
+        &pkg::local::get_installed_packages()?
+    ))
 }
 
 /// The dependencies and libraries that installed packages need and that are
@@ -1006,7 +1018,7 @@ pub fn rebuild_db() -> Result<()> {
 ///
 /// Returns an error if they cannot be looked for or forgotten.
 pub fn prune_dependents() -> Result<()> {
-    let ghosts = pkg::doctor::check_ghost_dependents()?;
+    let ghosts = pkg::doctor::check_ghost_dependents(&unfinished_splits()?)?;
     if ghosts.is_empty() {
         println!("{}", "No ghost dependents found.".green());
         return Ok(());

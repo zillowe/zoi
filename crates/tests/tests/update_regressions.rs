@@ -775,7 +775,7 @@ fn doctor_keeps_dependent_links_uninstall_would_match() {
     }
 
     let mut ghosts: Vec<String> =
-        zoi_package::doctor_system::check_ghost_dependents()
+        zoi_package::doctor_system::check_ghost_dependents(&[])
             .expect("check")
             .into_iter()
             .map(|(_, id)| id)

@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use anyhow::Result;
 use rayon::prelude::*;
 use walkdir::WalkDir;
-use zoi_core::types::{InstallReason, Scope};
+use zoi_core::types::{InstallManifest, InstallReason, Scope};
 use zoi_core::{config, pgp, recorder, sysroot, utils};
 use zoi_resolver::{local, resolve};
 
@@ -250,16 +250,25 @@ pub fn check_pgp_configuration() -> Result<Vec<String>> {
 
 /// Validates that all packages recorded in the lockfile are actually installed.
 ///
-/// Returns a list of names for missing packages.
+/// Returns a list of names for missing packages. Those in one piece that are
+/// not completely split yet, `unfinished`, are meant to be recorded still.
 ///
 /// # Errors
 ///
 /// Returns an error if the lockfile cannot be read.
-pub fn validate_lockfile_integrity() -> Result<Vec<String>> {
+pub fn validate_lockfile_integrity(
+    unfinished: &[InstallManifest]
+) -> Result<Vec<String>> {
     let recorded_packages = recorder::get_recorded_packages()?;
 
     let missing_packages: Vec<String> = recorded_packages
         .into_par_iter()
+        .filter(|record| {
+            record.sub_package.is_some()
+                || !unfinished.iter().any(|whole| {
+                    whole.name == record.name && whole.repo == record.repo
+                })
+        })
         .filter_map(|pkg_record| {
             let manifest = local::is_package_installed(
                 &pkg_record.name,
@@ -350,14 +359,17 @@ pub fn check_orphaned_packages() -> Result<Vec<String>> {
 }
 
 /// Finds "ghost" dependent links (links from packages that are no longer
-/// installed).
+/// installed). Those of packages in one piece that are not completely split
+/// yet, `unfinished`, are needed until they are.
 ///
 /// Returns a list of (path, `parent_id`) pairs for stale dependent links.
 ///
 /// # Errors
 ///
 /// Returns an error if the store directories or dependent files cannot be read.
-pub fn check_ghost_dependents() -> Result<Vec<(PathBuf, String)>> {
+pub fn check_ghost_dependents(
+    unfinished: &[InstallManifest]
+) -> Result<Vec<(PathBuf, String)>> {
     let scopes = [Scope::User, Scope::System, Scope::Project];
     let mut ghost_links = Vec::new();
 
@@ -379,6 +391,7 @@ pub fn check_ghost_dependents() -> Result<Vec<(PathBuf, String)>> {
                                     local::read_dependent(&dep_path)
                                 && !all_installed
                                     .iter()
+                                    .chain(unfinished)
                                     .any(|m| dependent_id_names(&parent_id, m))
                             {
                                 ghost_links.push((dep_path, parent_id));
@@ -398,10 +411,7 @@ pub fn check_ghost_dependents() -> Result<Vec<(PathBuf, String)>> {
 /// `#handle@repo/name` part case-insensitively, the version only when the
 /// link records one (legacy links do not), and the sub-package only when the
 /// link records one (install-graph links drop it).
-fn dependent_id_names(
-    id: &str,
-    manifest: &zoi_core::types::InstallManifest
-) -> bool {
+fn dependent_id_names(id: &str, manifest: &InstallManifest) -> bool {
     // The version separator is the first `@` after the last `/`; the `@`
     // after `#handle` belongs to the prefix.
     let split_pos = if let Some(pos) = id.rfind('/') {

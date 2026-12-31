@@ -531,17 +531,11 @@ fn run_list_names(
             }
         }
     } else {
-        let installed = if completion {
-            crate::pkg::db::list_all_packages("local")?
-        } else {
-            local::get_installed_packages().map(|v| {
-                v.into_iter()
-                    .map(zoi_core::types::InstallManifest::into_package)
-                    .collect()
-            })?
-        };
-
-        for pkg in installed {
+        // From the store: the database still has a package that is not
+        // completely split yet.
+        for mut manifest in local::get_installed_packages()? {
+            let description = std::mem::take(&mut manifest.description);
+            let pkg = manifest.into_package();
             if let Some(type_f) = type_filter
                 && pkg.package_type != type_f
             {
@@ -567,7 +561,7 @@ fn run_list_names(
             };
 
             let entry = if completion {
-                format!("{}:{}", name, pkg.description.replace(':', " "))
+                format!("{}:{}", name, description.replace(':', " "))
             } else {
                 name
             };
