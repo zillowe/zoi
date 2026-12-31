@@ -386,9 +386,12 @@ fn run_command(args: HelperCommand) -> Result<()> {
         }
         HelperCommands::FinishUpgrade(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
-            crate::cmd::update::finish_upgrades_in_store(&serde_json::from_str(
-                &input
-            )?)
+            let work: crate::cmd::update::FinishUpgrade =
+                serde_json::from_str(&input)?;
+            crate::cmd::update::check_system_scope(
+                work.upgrades.iter().flat_map(|(old, new)| [old, new])
+            )?;
+            crate::cmd::update::finish_upgrades_in_store(&work)
         }
         HelperCommands::HandOver(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
@@ -406,6 +409,9 @@ fn run_command(args: HelperCommand) -> Result<()> {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
             let replaced: Vec<crate::pkg::transaction::undo::Replaced> =
                 serde_json::from_str(&input)?;
+            crate::cmd::update::check_system_scope(
+                replaced.iter().flat_map(|(old, restored)| [old, restored])
+            )?;
             crate::pkg::transaction::undo::finish(&replaced)
         }
         // There is nothing to read: the store has it.

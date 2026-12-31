@@ -332,7 +332,8 @@ pub fn activate_services(
 /// # Errors
 ///
 /// Returns an error if the manifest JSON file cannot be read, if the manifest
-/// JSON is invalid, or if the uninstallation process fails.
+/// JSON is invalid or of another scope than the system's, or if the
+/// uninstallation process fails.
 pub fn elevate_uninstall(
     cmd: &crate::cmd::helper::ElevateUninstallCommand
 ) -> Result<()> {
@@ -342,6 +343,7 @@ pub fn elevate_uninstall(
     }
     let content = read_temp_input(&cmd.manifest_json)?;
     let manifest: types::InstallManifest = serde_json::from_str(&content)?;
+    crate::cmd::update::check_system_scope([&manifest])?;
     crate::pkg::uninstall::remove_installed(
         &manifest,
         cmd.activate.as_deref(),
