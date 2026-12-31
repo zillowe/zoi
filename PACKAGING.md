@@ -138,7 +138,8 @@ partitioning and filesystem tools). Install:
 | --- | --- |
 | `target/release/zoios-installer-gui` | `/usr/bin/zoios-installer-gui` |
 | `crates/installer-gui/data/zoios-installer-gui-launch` | `/usr/bin/zoios-installer-gui-launch` (mode 755) |
-| `crates/installer-gui/data/org.zillowe.ZoiosInstaller.desktop.in` | `/usr/share/applications/org.zillowe.ZoiosInstaller.desktop`, with `@DISTRO_NAME@` and `@ICON@` replaced |
+| `crates/installer-gui/data/org.zillowe.ZoiosInstaller.desktop.in` | `/usr/share/applications/org.zillowe.ZoiosInstaller.desktop`, with `@DISTRO_NAME@` replaced |
+| `crates/installer-gui/data/org.zillowe.ZoiosInstaller.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.ZoiosInstaller.svg` |
 | `crates/installer-gui/data/org.zillowe.ZoiosInstaller.metainfo.xml` | `/usr/share/metainfo/org.zillowe.ZoiosInstaller.metainfo.xml` |
 | `man/zoios-installer-gui.adoc`, rendered by `scripts/man.sh` | `/usr/share/man/man8/zoios-installer-gui.8` |
 
@@ -147,7 +148,6 @@ it is not: fill it from the distribution's definition, for example
 
 ```sh
 sed -e 's/@DISTRO_NAME@/Parlex Linux/' \
-    -e 's|@ICON@|/usr/share/pixmaps/parlex-logo-text-dark.svg|' \
     crates/installer-gui/data/org.zillowe.ZoiosInstaller.desktop.in \
     > org.zillowe.ZoiosInstaller.desktop
 ```

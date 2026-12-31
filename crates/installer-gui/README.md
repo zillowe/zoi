@@ -64,7 +64,7 @@ use the same terminal.
 ## Files
 
 `data/` holds what distributions install beside the binary: the launcher,
-the desktop entry template (`@DISTRO_NAME@`, `@ICON@`), named after the
+the desktop entry template (`@DISTRO_NAME@`) and the icon, named after the
 window's application ID `org.zillowe.ZoiosInstaller`, and the AppStream
 metainfo. The man page is `man/zoios-installer-gui.adoc`. See
 [PACKAGING.md](../../PACKAGING.md#the-graphical-installer).

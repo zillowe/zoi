@@ -53,7 +53,7 @@ const SIDEBAR: f32 = 222.;
 static ZOI_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Png,
-        include_bytes!("../../data/icon-128.png").to_vec()
+        include_bytes!("../../data/zoi-logo.png").to_vec()
     ))
 });
 
