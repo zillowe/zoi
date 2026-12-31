@@ -18,7 +18,7 @@ pub use self::security::set_security_only;
 use self::security::{AdvisoryChange, security_only};
 use crate::cmd::{listing, utils as cmd_utils, ux};
 use crate::pkg::install::{pipeline, split};
-use crate::pkg::merge::handle_backup_files;
+use crate::pkg::merge::{carry_to_pieces, handle_backup_files};
 use crate::pkg::uninstall::plan::Installed;
 use crate::pkg::uninstall::unversioned_manifest_source;
 use crate::pkg::{
@@ -1789,7 +1789,13 @@ pub fn finish_upgrades_in_store(work: &FinishUpgrade) -> Result<()> {
             }
             let (old_version_dir, new_version_dir) =
                 version_dirs(old_manifest, new_manifest)?;
-            handle_backup_files(
+            let carry_over =
+                if split::is_piece_of_installed(new_manifest, old_manifest) {
+                    carry_to_pieces
+                } else {
+                    handle_backup_files
+                };
+            carry_over(
                 &old_version_dir,
                 &new_version_dir,
                 backup_files,

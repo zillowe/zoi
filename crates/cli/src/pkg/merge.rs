@@ -65,6 +65,56 @@ fn merge_kept_config(path: &Path, base_path: &Path, name: &str) {
     }
 }
 
+/// The file in the store directory of a build that lists the configuration
+/// files that were carried over to it by [`carry_to_pieces`].
+const CARRIED: &str = "configuration-carried";
+
+/// [`handle_backup_files`] from a package in one piece to the build that is
+/// split. When that is not finished at once, this comes again with the next
+/// sub-packages. A file that was carried over before is left as it is then:
+/// the user may have changed it since.
+///
+/// # Errors
+///
+/// Returns an error as [`handle_backup_files`] does, or if it cannot be noted
+/// which files were carried over.
+pub fn carry_to_pieces(
+    old_version_dir: &Path,
+    new_version_dir: &Path,
+    backup_files: &[String],
+    scope: crate::pkg::types::Scope
+) -> Result<()> {
+    let note = new_version_dir.join(CARRIED);
+    let mut carried = fs::read_to_string(&note).unwrap_or_default();
+    // The same file for both builds is merged only while `.zoinew` is there.
+    let is_in_store = |file: &String| {
+        let place = |dir: &Path| {
+            crate::pkg::utils::expand_placeholders(file, dir, scope)
+                .map(|path| dir.join(path))
+        };
+        Ok::<_, anyhow::Error>(
+            place(old_version_dir)? != place(new_version_dir)?
+        )
+    };
+    let mut files = Vec::new();
+    let before = carried.len();
+    for file in backup_files {
+        if is_in_store(file)? {
+            if carried.lines().any(|line| line == file) {
+                continue;
+            }
+            carried.push_str(file);
+            carried.push('\n');
+        }
+        files.push(file.clone());
+    }
+    handle_backup_files(old_version_dir, new_version_dir, &files, scope)?;
+    if carried.len() > before {
+        fs::write(&note, carried)?;
+    }
+    Ok(())
+}
+
 /// Performs a 3-way merge on configuration files defined in the `backup`
 /// manifest field.
 ///
@@ -229,6 +279,39 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn a_file_is_carried_to_a_split_package_once() {
+        let dir = tempdir().expect("tempdir");
+        let (old, new) = (dir.path().join("1"), dir.path().join("2"));
+        let file = "${pkgstore}/etc/app.conf".to_string();
+        let place = |dir: &Path| dir.join("etc/app.conf");
+        let original =
+            zoi_core::utils::backup_original_path(&old, &place(&old));
+        for (path, content) in [
+            (original, "a = 1\nb = 1\nc = 1\nd = 1\n"),
+            (place(&old), "a = mine\nb = 1\nc = 1\nd = 1\n"),
+            (place(&new), "a = 1\nb = 1\nc = 1\nd = 2\n")
+        ] {
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+        let carry = || {
+            carry_to_pieces(
+                &old,
+                &new,
+                std::slice::from_ref(&file),
+                crate::pkg::types::Scope::User
+            )
+            .expect("carried");
+            fs::read_to_string(place(&new)).expect("read")
+        };
+
+        assert_eq!(carry(), "a = mine\nb = 1\nc = 1\nd = 2\n");
+        // The user changes it before the other sub-packages come.
+        fs::write(place(&new), "a = later\n").expect("write");
+        assert_eq!(carry(), "a = later\n");
+    }
 
     #[test]
     fn kept_config_merges_the_packages_changes_cleanly() {
