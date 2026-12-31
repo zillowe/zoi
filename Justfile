@@ -165,6 +165,17 @@ install:
                 sudo install -d "/usr/lib/systemd/system/multi-user.target.wants" "/usr/lib/systemd/user/graphical-session.target.wants"; \
                 sudo ln -sf "../zoi-snapshot-notice.service" "/usr/lib/systemd/system/multi-user.target.wants/zoi-snapshot-notice.service"; \
                 sudo ln -sf "../zoi-snapshot-notice.service" "/usr/lib/systemd/user/graphical-session.target.wants/zoi-snapshot-notice.service"; \
+                sudo install -Dm 755 "crates/daemon/boot/boot-watch" "/usr/lib/zoi/boot-watch"; \
+                sudo install -Dm 755 "crates/daemon/boot/90zoi-boot/module-setup.sh" "/usr/lib/dracut/modules.d/90zoi-boot/module-setup.sh"; \
+                sudo install -Dm 755 "crates/daemon/boot/zoi-sleep" "/usr/lib/systemd/system-sleep/zoi"; \
+                for unit in watch check good uncounted; do \
+                    sudo install -Dm 644 "crates/daemon/boot/zoi-boot-$unit.service" "/usr/lib/systemd/system/zoi-boot-$unit.service"; \
+                done; \
+                for link in sysinit.target.wants/zoi-boot-watch boot-complete.target.requires/zoi-boot-check multi-user.target.wants/zoi-boot-good \
+                    system-update.target.wants/zoi-boot-uncounted selinux-autorelabel.target.wants/zoi-boot-uncounted rescue.target.wants/zoi-boot-uncounted; do \
+                    sudo install -d "/usr/lib/systemd/system/${link%/*}"; \
+                    sudo ln -sf "../${link##*/}.service" "/usr/lib/systemd/system/$link.service"; \
+                done; \
                 if [ ! -e "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy" ]; then \
                     sudo install -Dm 644 "crates/daemon/org.freedesktop.packagekit.policy" "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; \
                 fi; \
@@ -242,6 +253,9 @@ uninstall:
             "/usr/lib/systemd/system/multi-user.target.wants/zoi-snapshot-notice.service" \
             "/usr/lib/systemd/user/zoi-snapshot-notice.service" \
             "/usr/lib/systemd/user/graphical-session.target.wants/zoi-snapshot-notice.service"; \
+        sudo rm -f /usr/lib/systemd/system/zoi-boot-{watch,check,good,uncounted}.service \
+            /usr/lib/systemd/system/*.{wants,requires}/zoi-boot-{watch,check,good,uncounted}.service; \
+        sudo rm -rf /usr/lib/zoi/boot-watch /usr/lib/dracut/modules.d/90zoi-boot /usr/lib/systemd/system-sleep/zoi; \
         if grep -qs '<vendor>Zoi</vendor>' "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; then \
             sudo rm -f "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; \
         fi; \

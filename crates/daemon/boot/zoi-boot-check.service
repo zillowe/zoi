@@ -1,0 +1,19 @@
+# Whether this start ends with a working system: with its login. It does not
+# wait for multi-user.target, as one slow service there says nothing about it.
+[Unit]
+Description=Check that the login runs
+Documentation=man:zoi(1)
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target
+Before=boot-complete.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/zoi/boot-watch check
+
+[Install]
+RequiredBy=boot-complete.target

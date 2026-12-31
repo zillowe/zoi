@@ -1,0 +1,19 @@
+# Restarts a computer whose start hangs (bootloader({ start_timeout = ... })).
+# Runs in the initramfs, and again in the system.
+[Unit]
+Description=Restart the computer if this start hangs
+Documentation=man:zoi(1)
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+# Limine only: the start is counted here, also with start_timeout = 0.
+ConditionKernelCommandLine=|zoi.boot.step
+ConditionKernelCommandLine=|zoi.boot.timeout
+ConditionPathExists=!/run/zoi/boot-good
+
+[Service]
+ExecStart=/usr/lib/zoi/boot-watch watch
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=sysinit.target

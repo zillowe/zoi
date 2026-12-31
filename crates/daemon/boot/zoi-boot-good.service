@@ -1,0 +1,21 @@
+# Records a start that works, so the next one starts the same system.
+[Unit]
+Description=Record that this start works
+Documentation=man:zoi(1)
+DefaultDependencies=no
+Requires=boot-complete.target
+After=local-fs.target boot-complete.target systemd-bless-boot.service
+Conflicts=shutdown.target
+Before=shutdown.target
+# One of them: also when the file is lost, a start that is watched ends well.
+ConditionPathExists=|/var/lib/zoi/boot-steps.json
+ConditionKernelCommandLine=|zoi.boot.timeout
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/lib/zoi/boot-watch good
+ExecStart=/usr/bin/zoi system boot good
+
+[Install]
+WantedBy=multi-user.target

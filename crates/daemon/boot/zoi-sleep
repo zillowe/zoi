@@ -1,0 +1,7 @@
+#!/bin/sh
+# A hibernated computer goes through its bootloader, which must not count that
+# as a start: the sleeping system has the boot partition mounted. Run by
+# systemd before ("pre") and after ("post") the computer sleeps.
+[ "$2" != suspend ] || exit 0
+/usr/bin/zoi system boot sleep "$1"
+sync

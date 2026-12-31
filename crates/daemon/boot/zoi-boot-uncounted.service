@@ -1,0 +1,25 @@
+# A start that only installs updates or labels files, or that the user asked
+# to end in a rescue shell, is not one that failed.
+[Unit]
+Description=Do not count this start
+Documentation=man:zoi(1)
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target
+Conflicts=shutdown.target
+# Nothing cuts off an update: the watching ends before one starts.
+Wants=system-update-pre.target
+Before=shutdown.target system-update-pre.target zoi-offline-update.service
+Before=packagekit-offline-update.service fwupd-offline-update.service
+# One of them: also when the file is lost, a start that is watched ends well.
+ConditionPathExists=|/var/lib/zoi/boot-steps.json
+ConditionKernelCommandLine=|zoi.boot.timeout
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/lib/zoi/boot-watch good
+ExecStart=/usr/bin/zoi system boot good --uncounted
+
+[Install]
+WantedBy=system-update.target selinux-autorelabel.target rescue.target

@@ -1,0 +1,491 @@
+#!/bin/sh
+# Restarts a computer whose start hangs, and tells whether one went well.
+# Part of Zoi: see "When the system does not start" in Zoi's documentation.
+#
+# The rule: a start is only restarted when it took one of its step's tries.
+# Then every restart uses one up, and only a start that works, the user or a
+# new kernel gives them back: it cannot go on for ever. When that is not
+# certain (nothing counted, no try was left, a file is missing or damaged),
+# nothing here restarts anything: not the watcher, not the hardware's
+# watchdog, not a kernel panic.
+#
+# boot-watch watch    Finds out whether this start took a try (with Limine it
+#                     takes it), and if so, restarts the computer when the
+#                     start makes no progress for the seconds in
+#                     zoi.boot.timeout=. Runs in the initramfs, and again in
+#                     the system.
+# boot-watch counted  Succeeds when this start took a try.
+# boot-watch check    Succeeds once the login has run for ten seconds.
+# boot-watch good     Ends the watching.
+#
+# It only needs what is in every initramfs: a shell and the tools that
+# 90zoi-boot/module-setup.sh lists. The files on the boot partition are
+# described in crates/system/src/steps/limine.rs.
+
+# Another root, for the tests.
+R=${ZOI_BOOT_ROOT:-}
+PAUSE=${ZOI_BOOT_PAUSE:-5}
+HOLD=${ZOI_BOOT_HOLD:-10}
+STOP=zoios-stop
+RUN=$R/run/zoi
+EFIVARS=$R/sys/firmware/efi/efivars
+GUID=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+# systemd's setting for the hardware's watchdog, until the start is good.
+WATCHDOG=$R/run/systemd/system.conf.d/00-zoi.conf
+
+# The value of the kernel parameter $1.
+option() {
+    for word in $(cat "$R/proc/cmdline"); do
+        case "$word" in
+            "$1="*)
+                echo "${word#*=}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+say() {
+    echo "zoi: $1"
+    { echo "<4>zoi: $1" >"$R/dev/kmsg"; } 2>/dev/null
+    { printf '\r\n%s\r\n' "$1" >"$R/dev/console"; } 2>/dev/null
+    return 0
+}
+
+# Writes the line $2 into the file $1, which is whole at every moment.
+put() {
+    echo "$2" >"$1.new" && sync && mv -f "$1.new" "$1"
+}
+
+# The number in the file $1, or $2 (0 unless given).
+number() {
+    n=
+    [ ! -r "$1" ] || read -r n <"$1"
+    case "$n" in
+        '' | *[!0-9]*) echo "${2:-0}" ;;
+        *) echo "$n" ;;
+    esac
+}
+
+# The text of the EFI variable or prepared content in the file $1.
+text() {
+    [ ! -r "$1" ] || tr -d '\0' <"$1"
+}
+
+# Makes the content of the file $2 that of the EFI variable $1.
+set_variable() {
+    variable=$EFIVARS/$1-$GUID
+    [ "$(text "$variable")" != "$(text "$2")" ] || return 0
+    [ ! -e "$variable" ] || chattr -i "$variable" 2>/dev/null
+    # One write of all of it, without emptying it before.
+    cat "$2" 1<>"$variable"
+}
+
+# Whether what Limine is told to start is not Zoi's: the user's own choice
+# (bootctl set-default).
+foreign() {
+    now=$(text "$EFIVARS/LoaderEntryDefault-$GUID")
+    [ -n "$now" ] || return 1
+    for file in "$dir"/*.efi; do
+        [ "$(text "$file")" != "$now" ] || return 1
+    done
+    return 0
+}
+
+# Has Limine start the step $2 next, on the partition mounted at $1.
+start_next() {
+    if [ -d "$EFIVARS" ]; then
+        # Without the variable, the first one starts.
+        if [ "$2" != "$first" ] || [ -e "$EFIVARS/LoaderEntryDefault-$GUID" ]; then
+            set_variable LoaderEntryDefault "$dir/$2.efi" || return 1
+        fi
+    elif [ "$2" != "$expected" ]; then
+        [ -f "$dir/$2.conf" ] || return 1
+        while read -r file; do
+            [ -n "$file" ] || continue
+            cat "$dir/$2.conf" >"$1$file.new" && sync &&
+                mv -f "$1$file.new" "$1$file" || return 1
+        done <"$dir/config"
+    fi
+    if [ "$2" = "$first" ]; then
+        rm -f "$dir/current"
+    elif [ "$2" != "$expected" ] || [ ! -s "$dir/current" ]; then
+        put "$dir/current" "$2"
+    fi
+}
+
+# Has Limine start the first step with tries left next, else the one at which
+# it stops, on the partition mounted at $1.
+choose() {
+    next=$STOP
+    while read -r id; do
+        [ "$id" != "$STOP" ] || break
+        if [ "$(number "$dir/$id.n")" -lt "$tries" ]; then
+            next=$id
+            break
+        fi
+    done <"$dir/steps"
+    start_next "$1" "$next"
+}
+
+# Takes one of the tries of the step $1. Fails when none is left.
+take() {
+    used=$(number "$dir/$1.n")
+    [ "$used" -lt "$tries" ] || return 1
+    put "$dir/$1.n" $((used + 1)) && [ "$(number "$dir/$1.n")" = $((used + 1)) ]
+}
+
+# Counts a start of the step $2 on the boot partition mounted at $1. Fails
+# when it took no try.
+count_in() {
+    dir=$1/zoi-boot
+    [ -s "$dir/steps" ] && [ ! -e "$dir/asleep" ] || return 1
+    tries=$(number "$dir/tries")
+    [ "$tries" -gt 0 ] || return 1
+    first=
+    known=
+    while read -r id; do
+        [ "$id" != "$STOP" ] || break
+        [ -n "$first" ] || first=$id
+        [ "$id" != "$2" ] || known=1
+    done <"$dir/steps"
+    [ -n "$known" ] || return 1
+    ! foreign || return 1
+    # The step that was to start.
+    expected=$first
+    [ ! -s "$dir/current" ] || read -r expected <"$dir/current"
+    if [ -s "$dir/armed" ]; then
+        read -r armed <"$dir/armed"
+        if [ "$armed" = "$2" ]; then
+            # The new kernel got here: from now on it is one like any other.
+            rm -f "$dir/armed"
+            take "$2" && choose "$1"
+            return
+        fi
+        # It did not. When this is the step after it, that uses up a try:
+        # it stopped at once, or something else was started once.
+        [ "$2" != "$expected" ] || take "$armed"
+        if [ "$(number "$dir/$armed.n")" -lt "$tries" ]; then
+            set_variable LoaderEntryOneShot "$dir/$armed.efi"
+            [ "$2" = "$expected" ] && take "$2"
+            return
+        fi
+        rm -f "$dir/armed"
+    fi
+    if [ "$2" != "$expected" ]; then
+        # The user chose it in the menu, or the firmware lost the variable.
+        start_next "$1" "$expected"
+        return 1
+    fi
+    if take "$2"; then
+        choose "$1"
+    else
+        choose "$1"
+        return 1
+    fi
+}
+
+# Counts this start of the step $1, as Limine cannot. Fails when it took no
+# try.
+count() {
+    disk=$(option zoi.boot.disk) || return 1
+    device=$R/dev/disk/by-partuuid/$disk
+    waited=0
+    while [ ! -e "$device" ]; do
+        waited=$((waited + 1))
+        [ "$waited" -le 60 ] || return 1
+        sleep 1
+    done
+    # The initramfs may end now: this is finished first. What is interrupted all
+    # the same is not known, and not done twice.
+    trap '' TERM
+    mount=$RUN/boot
+    mkdir -p "$mount" && : >"$RUN/boot-counting" || return 1
+    # Nothing is written while a hibernated system has it mounted.
+    options=nosuid,nodev,noexec
+    mount -t vfat -o "ro,$options" "$device" "$mount" ||
+        mount -t vfat -o "$options" "$device" "$mount" || return 1
+    [ ! -e "$mount/zoi-boot/asleep" ] &&
+        mount -o "remount,rw,$options" "$mount" &&
+        count_in "$mount" "$1"
+    counted=$?
+    sync
+    umount "$mount"
+    return "$counted"
+}
+
+# Whether systemd-boot took a try for this start: the name of its entry then
+# says how many starts there were (<id>+<left>-<starts>.conf). It is only told
+# after it was written.
+took_a_try() {
+    tries=$(option zoi.boot.tries) || return 1
+    path=$(text "$EFIVARS/LoaderBootCountPath-$GUID")
+    starts=${path##*+}
+    [ "$starts" != "$path" ] || return 1
+    starts=${starts%.*}
+    case "$starts" in *-*) starts=${starts##*-} ;; *) return 1 ;; esac
+    case "$starts" in '' | *[!0-9]*) return 1 ;; esac
+    case "$tries" in '' | *[!0-9]*) return 1 ;; esac
+    [ "$starts" -ge 1 ] && [ "$starts" -le "$tries" ]
+}
+
+# Whether this start took a try.
+counted() {
+    [ ! -e "$RUN/boot-counted" ] || return 0
+    # It was interrupted before it was known.
+    [ ! -e "$RUN/boot-counting" ] || return 1
+    if step=$(option zoi.boot.step); then
+        count "$step"
+        took=$?
+        trap - TERM
+        [ "$took" = 0 ] || return 1
+    elif ! has zoi.boot.counted; then
+        # GRUB only gives that parameter to a start it counted.
+        took_a_try || return 1
+    fi
+    mkdir -p "$RUN" && : >"$RUN/boot-counted"
+}
+
+# Whether the kernel parameter $1 is there.
+has() {
+    for word in $(cat "$R/proc/cmdline"); do
+        [ "$word" != "$1" ] || return 0
+    done
+    return 1
+}
+
+# Whether the user asked for a shell instead of a normal start.
+wants_shell() {
+    for word in $(cat "$R/proc/cmdline"); do
+        case "$word" in
+            rd.break* | init=* | single | s | S | 1 | rescue | emergency | \
+                systemd.unit=rescue* | systemd.unit=emergency*)
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Whether somebody has logged in: then the login works.
+logged_in() {
+    for session in "$R"/run/systemd/sessions/*; do
+        [ -f "$session" ] || continue
+        while read -r line; do
+            case "$line" in CLASS=user*) return 0 ;; esac
+        done <"$session"
+    done
+    return 1
+}
+
+# Whether the start waits for the user, or does what takes as long as it
+# takes: a disk's password, a file system check, labels, updates, a shell.
+waits() {
+    for question in "$R"/run/systemd/ask-password/ask.*; do
+        [ ! -e "$question" ] || return 0
+    done
+    if [ -e "$R/system-update" ] || [ -L "$R/system-update" ] ||
+        [ -e "$R/etc/system-update" ] || [ -L "$R/etc/system-update" ]; then
+        return 0
+    fi
+    for process in "$R"/proc/[0-9]*; do
+        name=
+        { read -r name <"$process/comm"; } 2>/dev/null || continue
+        case "$name" in
+            fsck* | e2fsck | xfs_repair | btrfsck | setfiles | fixfiles | \
+                restorecon | selinux-autorel*)
+                return 0
+                ;;
+            sulogin)
+                # Its child is the shell, after the password.
+                children=
+                { read -r children <"$process/task/${process##*/}/children"; } 2>/dev/null
+                [ -z "$children" ] || return 0
+                ;;
+            sh | bash | dash | ash)
+                case "$(tr '\0' ' ' 2>/dev/null <"$process/cmdline")" in
+                    *' -i '*) return 0 ;;
+                esac
+                ;;
+        esac
+    done
+    return 1
+}
+
+# When a terminal was last typed in, and how much the disks have read and
+# written (in steps of 10 MiB).
+typed() {
+    stat -c %X "$R"/dev/console "$R"/dev/tty[0-9] "$R"/dev/ttyS0 2>/dev/null
+}
+sectors() {
+    total=0
+    while read -r _ _ _ _ _ reads _ _ _ writes _; do
+        total=$((total + reads + writes))
+    done <"$R/proc/diskstats"
+    echo $((total / 20480))
+}
+
+# Whether a unit was started that was not before. One that is started again
+# and again is no progress.
+new_unit() {
+    found=1
+    for unit in "$R"/run/systemd/units/*; do
+        case "$seen" in
+            *" ${unit##*/} "*) ;;
+            *)
+                seen="$seen${unit##*/} "
+                found=0
+                ;;
+        esac
+    done
+    return "$found"
+}
+
+# From now on a kernel panic restarts the computer, and a frozen kernel does
+# when the hardware has a watchdog.
+arm() {
+    if panic=$(option zoi.boot.panic); then
+        echo "$panic" >"$R/proc/sys/kernel/panic"
+    fi
+    seconds=$(option zoi.boot.watchdog) || return 0
+    # One that cannot be stopped again would end a system that works.
+    [ "$(number "$R/sys/class/watchdog/watchdog0/nowayout" no)" = 0 ] || return 0
+    [ ! -e "$WATCHDOG" ] || return 0
+    mkdir -p "${WATCHDOG%/*}" &&
+        printf '[Manager]\nRuntimeWatchdogSec=%s\n' "$seconds" >"$WATCHDOG" &&
+        systemctl daemon-reload
+}
+
+restart() {
+    say "This start makes no progress and counts as failed ($1). The computer restarts."
+    [ -z "${ZOI_BOOT_ROOT:-}" ] || exit 3
+    journalctl --sync 2>/dev/null
+    sync
+    systemctl reboot --force &
+    sleep 30
+    systemctl reboot --force --force &
+    sleep 10
+    echo b >/proc/sysrq-trigger
+}
+
+watch() {
+    ! wants_shell || return 0
+    counted || {
+        echo "This start took no try, so it is not restarted."
+        return 0
+    }
+    limit=$(option zoi.boot.timeout) || return 0
+    case "$limit" in '' | 0 | *[!0-9]*) return 0 ;; esac
+    arm
+    seen=" "
+    new_unit
+    keys=$(typed)
+    disks=$(sectors)
+    idle=0
+    all=0
+    while :; do
+        sleep "$PAUSE"
+        [ ! -e "$RUN/boot-good" ] || return 0
+        ! logged_in || return 0
+        ! waits || {
+            idle=0
+            continue
+        }
+        idle=$((idle + PAUSE))
+        all=$((all + PAUSE))
+        ! new_unit || idle=0
+        now=$(typed)
+        if [ "$now" != "$keys" ]; then
+            keys=$now
+            idle=0
+        fi
+        now=$(sectors)
+        if [ "$now" != "$disks" ]; then
+            disks=$now
+            idle=0
+        fi
+        [ "$idle" -lt "$limit" ] || restart "nothing new for $limit seconds"
+        [ "$all" -lt $((limit * 10)) ] ||
+            restart "not complete after $((limit * 10)) seconds"
+    done
+}
+
+# Nothing restarts the computer any more: what stops the system from now on is
+# not a failed start.
+good() {
+    mkdir -p "$RUN" && : >"$RUN/boot-good"
+    systemctl stop zoi-boot-watch.service 2>/dev/null
+    if panic=$(option zoi.boot.panic) &&
+        [ "$(number "$R/proc/sys/kernel/panic")" = "$panic" ]; then
+        echo 0 >"$R/proc/sys/kernel/panic"
+    fi
+    if [ -e "$WATCHDOG" ]; then
+        rm -f "$WATCHDOG" && systemctl daemon-reload
+    fi
+    return 0
+}
+
+active() {
+    systemctl --quiet is-active "$1"
+}
+
+# Whether the login is there, with what it needs. Says what is not. Other
+# units, slow or failed, do not matter.
+up() {
+    for unit in emergency.target rescue.target; do
+        missing="the normal system (this is $unit)"
+        ! active "$unit" || return 1
+    done
+    for unit in dbus.service systemd-logind.service systemd-user-sessions.service; do
+        missing=$unit
+        active "$unit" || return 1
+    done
+    missing=display-manager.service
+    case "$(systemctl show -p ActiveState -p Job graphical.target)" in
+        *ActiveState=active* | *Job=[1-9]*)
+            if systemctl --quiet cat "$missing" >/dev/null 2>&1; then
+                active "$missing"
+                return
+            fi
+            ;;
+    esac
+    missing="a login on a console or over SSH"
+    logins=$(systemctl list-units --all --plain --no-legend --state=loaded \
+        'getty@*' 'serial-getty@*' 'console-getty.service' 'kmsconvt@*' \
+        'sshd.service' 'sshd.socket' 'ssh.service' 'ssh.socket')
+    # A system made without any.
+    [ -n "$logins" ] || return 0
+    case "$logins" in *' active '*) return 0 ;; esac
+    return 1
+}
+
+# Waits half an hour at most.
+check() {
+    asked=0
+    while :; do
+        if up; then
+            sleep "$HOLD"
+            ! up || return 0
+        fi
+        asked=$((asked + 1))
+        [ "$asked" != 60 ] || say "Still waiting for $missing."
+        [ "$asked" -lt 900 ] || {
+            say "This start does not count as good: $missing does not run."
+            return 1
+        }
+        sleep 2
+    done
+}
+
+case "${1:-}" in
+    watch) watch ;;
+    counted) counted ;;
+    check) check ;;
+    good) good ;;
+    count-in) count_in "$2" "$3" ;;
+    *)
+        echo "usage: boot-watch watch|counted|check|good" >&2
+        exit 2
+        ;;
+esac
