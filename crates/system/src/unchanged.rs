@@ -416,6 +416,19 @@ pub(crate) fn is_current(
         })
 }
 
+/// Whether `output` (a host path), the file of kernel `version`, is the one
+/// recorded in `records`; `None` without a record.
+pub(crate) fn is_recorded(
+    root: &Path,
+    records: &str,
+    version: &str,
+    output: &Path
+) -> Option<bool> {
+    let record = fs::read_to_string(root.join(records).join(version)).ok()?;
+    let hash = record.lines().nth(1)?;
+    Some(blake2b_hex(output).is_ok_and(|current| current == hash))
+}
+
 /// Records in `records` that `output`, the file of kernel `version`, was made
 /// from `inputs`. Without a record it is made again the next time.
 pub(crate) fn record(

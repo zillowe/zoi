@@ -65,6 +65,8 @@ pub mod reboot;
 /// Announcing a new version of the distribution (os-release's
 /// `VERSION_ID`) after the update that brought it.
 pub mod release;
+/// Checking and repairing what a system starts with.
+pub mod repair;
 /// Machine-local secret handling.
 pub mod secret;
 pub mod secure_boot;

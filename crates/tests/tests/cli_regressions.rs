@@ -139,7 +139,7 @@ fn root_is_refused_for_the_devices_firmware() {
 }
 
 #[test]
-fn secure_boot_commands_run_locally_and_take_a_root() {
+fn commands_that_repair_run_locally_and_take_a_root() {
     use zoi::cmd::system::SecureBootSubcommands;
 
     let root = Some(Path::new("/mnt/target"));
@@ -149,7 +149,8 @@ fn secure_boot_commands_run_locally_and_take_a_root() {
         },
         SystemSubcommands::SecureBoot {
             command: SecureBootSubcommands::Sign
-        }
+        },
+        SystemSubcommands::Repair { dry_run: true }
     ] {
         assert!(!zoi::cmd::system::is_daemon_command(&command));
         assert!(check_root_supported(&command, root).is_ok());

@@ -1252,6 +1252,14 @@ each was started without success, what failed last, and what starts at the next
 restart. The counts need root.
 *boot again*:: Forget the failed starts, as root: the newest system is tried
 again at the next restart.
+*repair* [*--dry-run*]:: Check the system, as root, and repair what is damaged
+after asking: interrupted package changes and damaged databases, the files of
+the system's packages with their owners and permissions, the boot files
+(kernels, initramfs, boot menu, bootloader, firmware entry) and the SELinux
+labels. Packages with lost or changed files are installed again. Configuration
+files you changed are only named. With *--root* it works on another system,
+such as one mounted from a live system. *--dry-run* only shows what is wrong.
+The exit code is 0 when nothing is wrong or all was repaired, else 1.
 *kernel list*:: List the kernels in /boot with their size: installed, or kept
 from an earlier update, and which one is running.
 *kernel prune* _VERSION_:: Remove a kernel kept from an earlier update, with

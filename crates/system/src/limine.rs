@@ -167,7 +167,7 @@ pub(crate) fn prune_copies(dir: &Path, text: &str) {
 
 /// Copies `from` to `to` unless they are the same, never leaving half a
 /// file at `to`. Returns whether it was copied.
-fn copy_if_changed(from: &Path, to: &Path) -> Result<bool> {
+pub(crate) fn copy_if_changed(from: &Path, to: &Path) -> Result<bool> {
     if crate::kernel::same_content(from, to) {
         return Ok(false);
     }
@@ -493,10 +493,47 @@ pub fn update_files(
     }
     // Before anything is replaced.
     bios_disk(&installed)?;
-    let disk = replace_stages(&stage, &installed, write_stages)?;
+    let disk =
+        replace_stages(&stage, &installed, |file| write_stages(root, file))?;
     record_current(root, &stage)?;
     updated.push(format!("{} and {disk}", installed.display()));
     Ok(updated)
+}
+
+/// The packaged `limine-bios.sys` of the system under `root`, and the one it
+/// starts from BIOS with, beside `config`; `None` when it does not start from
+/// BIOS.
+pub(crate) fn bios_stage(
+    root: &Path,
+    config: &Path
+) -> Option<(PathBuf, PathBuf)> {
+    let name = "limine-bios.sys";
+    let installed = config.parent()?.join(name);
+    let is_recorded =
+        fs::read_to_string(root.join(FILES_STAMP)).is_ok_and(|stamp| {
+            stamp.lines().any(|l| l.split(' ').next() == Some(name))
+        });
+    let share = root.join(LIMINE_SHARE_DIR.trim_start_matches('/'));
+    (is_recorded || installed.is_file()).then(|| (share.join(name), installed))
+}
+
+/// Puts `stage` in the place of `installed` ([`bios_stage`]) in the system
+/// under `root`. The disk's first stages are only written when they are not
+/// known to be of the same version.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be replaced, or `limine bios-install` fails.
+pub(crate) fn repair_stage(
+    root: &Path,
+    stage: &Path,
+    installed: &Path
+) -> Result<()> {
+    if is_current(root, stage) {
+        return copy_if_changed(stage, installed).map(|_| ());
+    }
+    replace_stages(stage, installed, |file| write_stages(root, file))?;
+    record_current(root, stage)
 }
 
 /// Replaces `installed` with `stage`, both a `limine-bios.sys`, and has
@@ -539,30 +576,26 @@ fn sync_disk(disk: &str) {
 ///
 /// Returns an error if [`write_stages`] does.
 pub(crate) fn install_stages(installed: &Path) -> Result<String> {
-    let disk = write_stages(installed)?;
+    let disk = write_stages(Path::new("/"), installed)?;
     sync_disk(&disk);
     Ok(disk)
 }
 
-/// Writes Limine's BIOS stages to the disk `installed` (its
-/// `limine-bios.sys`) is on, and returns that disk.
+/// Writes the BIOS stages of the Limine in `root` to the disk `installed`
+/// (its `limine-bios.sys`, a host path) is on, and returns that disk.
 ///
 /// # Errors
 ///
 /// Returns an error if the disk cannot be told, or `limine bios-install`
 /// fails.
-fn write_stages(installed: &Path) -> Result<String> {
+fn write_stages(root: &Path, installed: &Path) -> Result<String> {
     let (disk, partition) = bios_disk(installed)?;
     let mut command = Command::new("limine");
     command.arg("bios-install").arg(&disk);
     if let Some(number) = partition {
         command.arg(number.to_string());
     }
-    if !zoi_core::process::outlive_terminal(&mut command)
-        .status()
-        .context("running limine")?
-        .success()
-    {
+    if !crate::kernel::run_in_root(root, &mut command)? {
         bail!(
             "limine bios-install {disk} failed: run it again before the next \
              boot"
@@ -571,9 +604,13 @@ fn write_stages(installed: &Path) -> Result<String> {
     Ok(disk)
 }
 
-/// The disk `file` is on, and the number of its BIOS boot partition when it
-/// has one.
+/// The disk `file` is on, or would be, and the number of its BIOS boot
+/// partition when it has one.
 fn bios_disk(file: &Path) -> Result<(String, Option<u32>)> {
+    let file = file
+        .ancestors()
+        .find(|place| place.exists())
+        .unwrap_or(file);
     let query = |program: &str, args: &[&str]| -> Result<String> {
         let out = Command::new(program)
             .args(args)

@@ -62,6 +62,13 @@ fn starts_live_system(cmdline: &str) -> bool {
     })
 }
 
+/// Whether the running system is a live one: it starts from its medium, and
+/// has no initramfs or boot menu of its own.
+#[must_use]
+pub fn runs_live_system() -> bool {
+    fs::read_to_string("/proc/cmdline").is_ok_and(|c| starts_live_system(&c))
+}
+
 /// A kernel discovered on the filesystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelImage {
@@ -2342,12 +2349,8 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
         return Ok(SyncReport::default());
     }
     let root = system_root();
-    // A live system starts from its medium: it has no initramfs or boot menu
-    // to update, and modules added to it only have to be found.
-    if root == Path::new("/")
-        && std::fs::read_to_string("/proc/cmdline")
-            .is_ok_and(|c| starts_live_system(&c))
-    {
+    // Modules added to a live system only have to be found.
+    if root == Path::new("/") && runs_live_system() {
         let versions = installed_versions(&root)?;
         run_depmod(&root, &versions)?;
         return Ok(SyncReport {
@@ -2577,7 +2580,129 @@ pub fn regenerate_all_in(
     refuse_in_snapshot(root)?;
     let policy =
         crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref());
-    regenerate_with(root, boot, &policy)
+    regenerate_with(root, boot, &policy, None)
+}
+
+/// [`regenerate_all_in`], for [`crate::repair`]: only the initramfs images of
+/// the kernels `broken` are made again, and those that are missing or another
+/// kernel's. One that is whole is known to start, and what a new one would be
+/// made from may be damaged.
+///
+/// # Errors
+///
+/// As [`regenerate_all_in`].
+pub(crate) fn repair_all_in(
+    root: &Path,
+    boot: &BootSettings,
+    broken: &[String]
+) -> Result<SyncReport> {
+    refuse_in_snapshot(root)?;
+    let policy =
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref());
+    regenerate_with(root, boot, &policy, Some(broken))
+}
+
+/// What is wrong with the files of an installed kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KernelDamage {
+    /// The version of the kernel.
+    pub(crate) version: String,
+    /// What, for the user.
+    pub(crate) text: String,
+    /// Whether it is its initramfs that is damaged.
+    pub(crate) initramfs: bool
+}
+
+/// The installed kernels of the system under `root`, also those whose image
+/// is not in `/boot`.
+///
+/// # Errors
+///
+/// Returns an error if the module directory cannot be read.
+pub(crate) fn installed_kernels(root: &Path) -> Result<Vec<String>> {
+    let mut versions = installed_versions(root)?;
+    versions.retain(|version| kernel_image_of(root, version).is_some());
+    Ok(versions)
+}
+
+/// What is wrong with the files of the kernels `versions` of the system under
+/// `root`: their images and initramfs images in `/boot`, and the index of
+/// their modules.
+pub(crate) fn kernel_damage(
+    root: &Path,
+    versions: &[String]
+) -> Vec<KernelDamage> {
+    let mut found = Vec::new();
+    for version in versions {
+        let mut wrong = |text: String, initramfs: bool| {
+            found.push(KernelDamage {
+                version: version.clone(),
+                text,
+                initramfs
+            });
+        };
+        if let Some(shipped) = shipped_image(root, version) {
+            let image = installed_image(root, version);
+            if !same_content(&shipped, &image) {
+                wrong(
+                    format!(
+                        "{} is not the image of kernel {version}",
+                        crate::uki::guest_path(root, &image).display()
+                    ),
+                    false
+                );
+            }
+        }
+        match find_initrd(root, version) {
+            None => wrong(
+                format!("Kernel {version} has no initramfs in /boot"),
+                false
+            ),
+            Some(initrd) if !is_sound(root, version, &initrd) => wrong(
+                format!(
+                    "{}, the initramfs of kernel {version}, is damaged",
+                    crate::uki::guest_path(root, &initrd).display()
+                ),
+                true
+            ),
+            Some(_) => {}
+        }
+        let tree = root.join(MODULES_DIR).join(version);
+        let index = tree.join("modules.dep");
+        if tree.join("kernel").is_dir()
+            && !fs::metadata(index).is_ok_and(|index| index.len() > 0)
+        {
+            wrong(
+                format!("Kernel {version} has no index of its modules"),
+                false
+            );
+        }
+    }
+    found
+}
+
+/// Whether the initramfs `initrd` of kernel `version` is the one Zoi made, or
+/// at least a whole one.
+fn is_sound(root: &Path, version: &str, initrd: &Path) -> bool {
+    crate::unchanged::is_recorded(
+        root,
+        crate::unchanged::INITRAMFS,
+        version,
+        initrd
+    ) == Some(true)
+        || is_whole_initramfs(initrd)
+}
+
+/// Whether the initramfs `image` can be read to its end.
+fn is_whole_initramfs(image: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::initramfs_scan::is_whole(image)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fs::metadata(image).is_ok_and(|image| image.len() > 0)
+    }
 }
 
 /// [`regenerate_all_in`], building every initramfs and unified kernel image
@@ -2671,11 +2796,13 @@ fn protect_menu(
     list_kernels(root, bootloader.as_ref(), boot, &menu)
 }
 
-/// [`regenerate_all_in`] with the Secure Boot policy `policy`.
+/// [`regenerate_all_in`] with the Secure Boot policy `policy`. With `broken`,
+/// as [`repair_all_in`].
 fn regenerate_with(
     root: &Path,
     boot: &BootSettings,
-    policy: &crate::secure_boot::Policy
+    policy: &crate::secure_boot::Policy,
+    broken: Option<&[String]>
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     if boot.problem.is_none() {
@@ -2741,7 +2868,19 @@ fn regenerate_with(
     // --- kernel image and initramfs, per version ---
     let steps: Vec<(&String, InitramfsStep)> = versions
         .iter()
-        .map(|version| (version, initramfs_step(root, version)))
+        .map(|version| {
+            let is_kept = broken.is_some_and(|broken| {
+                !broken.contains(version)
+                    && !changed.contains(version)
+                    && has_own_files(root, version)
+            });
+            let step = if is_kept {
+                InitramfsStep::Keep
+            } else {
+                initramfs_step(root, version)
+            };
+            (version, step)
+        })
         .collect();
     let replaced: Vec<&str> = steps
         .iter()
@@ -2751,8 +2890,9 @@ fn regenerate_with(
         .collect();
     // Only the running system starts with what is made now, and can tell.
     let had_previous = previous_initramfs(root).is_some();
-    let previous =
-        previous_to_keep(root, &replaced).filter(|_| root == Path::new("/"));
+    // One that is broken is not worth keeping.
+    let previous = previous_to_keep(root, &replaced)
+        .filter(|_| root == Path::new("/") && broken.is_none());
     if (signing.is_some() || previous.is_some())
         && let Err(e) = protect_menu(root, boot, &replaced, previous.as_deref())
     {
@@ -4137,6 +4277,55 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn damaged_files_of_a_kernel_are_found() {
+        use crate::initramfs_scan::samples::{CAPABLE, archive};
+
+        let root = temp_root();
+        let root = root.path();
+        let tree = root.join(MODULES_DIR).join("6.12.1");
+        let boot = root.join(BOOT_DIR);
+        fs::create_dir_all(tree.join("kernel")).expect("tree");
+        fs::create_dir_all(&boot).expect("boot");
+        fs::write(tree.join("pkgbase"), "linux\n").expect("pkgbase");
+        fs::write(tree.join("vmlinuz"), bz_image("6.12.1")).expect("image");
+        let versions = installed_kernels(root).expect("kernels");
+        assert_eq!(versions, ["6.12.1"]);
+        let found = || {
+            kernel_damage(root, &versions)
+                .into_iter()
+                .map(|damage| (damage.text, damage.initramfs))
+                .collect::<Vec<_>>()
+        };
+        // Nothing of it is in `/boot`, and it was never indexed.
+        assert_eq!(found().len(), 3, "{:?}", found());
+
+        fs::write(tree.join("modules.dep"), "a.ko:").expect("index");
+        fs::copy(tree.join("vmlinuz"), boot.join("vmlinuz-linux"))
+            .expect("copy");
+        let initrd = boot.join("initramfs-linux.img");
+        let whole = archive(&CAPABLE);
+        fs::write(&initrd, &whole).expect("initramfs");
+        assert_eq!(found(), Vec::new());
+
+        fs::write(&initrd, whole.get(..512).expect("longer")).expect("cut");
+        let damaged = found();
+        assert_eq!(damaged.len(), 1, "{damaged:?}");
+        assert!(damaged.iter().all(|(text, initramfs)| {
+            *initramfs && text.starts_with("/boot/initramfs-linux.img")
+        }));
+        // The one Zoi made is not read through.
+        crate::unchanged::record(
+            root,
+            crate::unchanged::INITRAMFS,
+            "6.12.1",
+            Some("inputs"),
+            &initrd
+        );
+        assert_eq!(found(), Vec::new());
+    }
+
+    #[test]
     #[cfg(unix)]
     fn a_kernel_without_its_initramfs_is_left_out_of_the_menu() {
         // `linux` was upgraded from 6.11 to 6.12, and dracut fails: the
@@ -4160,7 +4349,8 @@ mod tests {
         let report = regenerate_with(
             root.path(),
             &BootSettings::default(),
-            &policy(false)
+            &policy(false),
+            None
         )
         .expect("runs");
         assert!(
@@ -4245,8 +4435,8 @@ mod tests {
             (&BootSettings::default(), policy(true)),
             (&unknown, policy(false))
         ] {
-            let report =
-                regenerate_with(root.path(), boot, &policy).expect("runs");
+            let report = regenerate_with(root.path(), boot, &policy, None)
+                .expect("runs");
             assert!(
                 report.errors.iter().any(|e| e.contains("stay as they are")),
                 "{report:?}"

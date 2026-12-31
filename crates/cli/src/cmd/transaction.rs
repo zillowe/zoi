@@ -385,7 +385,7 @@ fn warn_of_problems(id: &str) {
 /// The transactions an earlier Zoi run started and neither committed nor
 /// rolled back: it was killed, or the machine lost power. Only meaningful
 /// while holding Zoi's lock, so that none belongs to a running process.
-fn interrupted() -> Vec<types::Transaction> {
+pub(crate) fn interrupted() -> Vec<types::Transaction> {
     transaction::interrupted().unwrap_or_else(|e| {
         eprintln!(
             "{} could not look for interrupted transactions: {e:#}",

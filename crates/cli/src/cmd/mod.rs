@@ -95,6 +95,8 @@ pub mod protect;
 pub mod provides;
 /// The `registry` command.
 pub mod registry;
+/// The `system repair` command.
+pub mod repair;
 /// The `repo` command.
 pub mod repo;
 /// The `rollback` command.

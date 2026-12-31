@@ -268,7 +268,7 @@ pub fn prepare_selinux(
 }
 
 /// Whether Zoi runs in a container, whose kernel is not the system's own.
-fn in_container() -> bool {
+pub(crate) fn in_container() -> bool {
     std::env::var_os("container").is_some()
         || [
             "/run/.containerenv",
@@ -313,9 +313,82 @@ pub fn label_snapshot_records(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether every file of the system under `root` should have a label now:
+/// `SELinux` is on there, and the next start will not label them all anyway.
+#[must_use]
+pub fn has_labels(root: &Path) -> bool {
+    let config = crate::apply::read_applied_state(root).config.or_else(|| {
+        crate::config::load_system_lua(root.join("etc/zoi/system.lua")).ok()
+    });
+    let security = config.as_ref().and_then(|c| c.security.as_ref());
+    access_control(root, security) == Some(AccessControl::Selinux)
+        && selinux::file_contexts(root).is_some()
+        && !root.join(AUTORELABEL).exists()
+        && !(root == Path::new("/") && in_container())
+}
+
+/// The files of the system under `root` whose label has another type than its
+/// policy has for them, each with both labels. Types the policy lets anybody
+/// choose, as those of containers' files, are left out.
+///
+/// # Errors
+///
+/// As [`label_every_file`].
+pub fn wrong_labels(root: &Path) -> Result<Vec<String>> {
+    let output = setfiles(root, "/", &["-n", "-v", "-T", "0"])?;
+    let wrong = wrong_labels_in(&String::from_utf8_lossy(&output.stdout));
+    if wrong.is_empty() {
+        succeeded(&output)?;
+    }
+    Ok(wrong)
+}
+
+/// The files `setfiles -n -v` prints that it would label.
+fn wrong_labels_in(printed: &str) -> Vec<String> {
+    printed
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Would relabel "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Gives the files of [`wrong_labels`] the label the policy has for them.
+///
+/// # Errors
+///
+/// As [`label_every_file`].
+pub fn restore_labels(root: &Path) -> Result<()> {
+    succeeded(&setfiles(root, "/", &["-T", "0"])?)
+}
+
 /// Labels the files below `start`, a path inside the system under `root`,
 /// also those on filesystems mounted there.
 fn label_below(root: &Path, start: &str) -> Result<()> {
+    succeeded(&setfiles(root, start, &["-F", "-T", "0"])?)
+}
+
+/// Fails with the last thing `setfiles` said if it did.
+fn succeeded(output: &std::process::Output) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let errors = String::from_utf8_lossy(&output.stderr);
+    Err(anyhow!(
+        "Not every file could be labelled for SELinux: {}",
+        errors
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .unwrap_or("setfiles failed")
+    ))
+}
+
+/// Runs `setfiles` with `options` for the files below `start`, a path inside
+/// the system under `root`, also those on filesystems mounted there.
+fn setfiles(
+    root: &Path,
+    start: &str,
+    options: &[&str]
+) -> Result<std::process::Output> {
     let contexts = selinux::file_contexts(root)
         .ok_or_else(|| anyhow!("no SELinux policy is installed"))?;
     let contexts = Path::new("/").join(contexts.strip_prefix(root)?);
@@ -331,7 +404,7 @@ fn label_below(root: &Path, start: &str) -> Result<()> {
         command.arg(root).arg("setfiles");
         command
     };
-    command.args(["-F", "-T", "0"]);
+    command.args(options);
     let Mounts {
         labelled,
         unlabelled
@@ -361,23 +434,12 @@ fn label_below(root: &Path, start: &str) -> Result<()> {
         let nested = subvolumes_below(root, start, &paths, &left_out, place);
         paths.extend(nested);
     }
-    let output = command
+    command
         .arg(contexts)
         .arg(start)
         .args(paths)
         .output()
-        .context("Failed to run setfiles")?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let errors = String::from_utf8_lossy(&output.stderr);
-    Err(anyhow!(
-        "Not every file could be labelled for SELinux: {}",
-        errors
-            .lines()
-            .rfind(|line| !line.trim().is_empty())
-            .unwrap_or("setfiles failed")
-    ))
+        .context("Failed to run setfiles")
 }
 
 /// The directories `listed` (`fixfiles_exclude_dirs`) says to leave alone when
@@ -541,6 +603,20 @@ fn once_each(
 mod tests {
     use super::*;
     use crate::secure_boot::SecureBootState;
+
+    #[test]
+    fn files_with_a_wrong_label_are_read_from_setfiles() {
+        let printed =
+            "Would relabel /etc/shadow from system_u:object_r:etc_t:s0 to \
+             system_u:object_r:shadow_t:s0\n/etc/a not reset as customized by \
+             admin to system_u:object_r:container_file_t:s0\n";
+        assert_eq!(
+            wrong_labels_in(printed),
+            ["/etc/shadow from system_u:object_r:etc_t:s0 to \
+              system_u:object_r:shadow_t:s0"]
+        );
+        assert_eq!(wrong_labels_in(""), Vec::<String>::new());
+    }
 
     #[test]
     fn apparmor_adds_the_lsm_list_and_lockdown() {

@@ -122,6 +122,14 @@ pub enum SystemSubcommands {
         #[command(subcommand)]
         command: BootSubcommands
     },
+    /// Check the files of packages, the boot files and the `SELinux` labels,
+    /// and repair what is damaged after asking (also of another system, with
+    /// --root)
+    Repair {
+        /// Show what is wrong and what would be done, and change nothing
+        #[arg(long)]
+        dry_run: bool
+    },
     /// List the kernels in /boot, or remove one kept from an earlier update
     Kernel {
         /// Kernel subcommands.
@@ -1058,6 +1066,9 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
             }
         },
         SystemSubcommands::Boot { command } => run_boot(command)?,
+        SystemSubcommands::Repair { dry_run } => {
+            crate::cmd::repair::run(dry_run, yes)?;
+        }
         SystemSubcommands::Kernel { command } => {
             crate::cmd::kernel::run(&command)?;
         }

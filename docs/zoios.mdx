@@ -217,6 +217,33 @@ sudo zoi system boot status
 sudo zoi system boot again && sudo reboot
 ```
 
+### `zoi system repair`
+
+Checks what the system needs to start and work, and repairs what is damaged. It looks at everything first, shows what is wrong and what it would do, and then asks once.
+
+```sh
+sudo zoi system repair            # check, ask, repair
+sudo zoi system repair --dry-run  # only check
+sudo zoi --root /mnt system repair  # a system that does not start, from a live system
+```
+
+It works on these parts, in this order:
+
+1. **Zoi's own records**: package changes that were interrupted are undone or finished, and damaged databases are made again.
+2. **Files of the system's packages**: owners, permissions, capabilities, links and directories are put back as `zoi package restore` does. A package whose files are lost or have other content is installed again in the same version, from the archive cache or its registry. Without a network, a package that is not in the cache stays damaged, and the end names the command that installs it again.
+3. **Boot files**: the kernel images and initramfs images in `/boot`, the index of each kernel's modules, unified kernel images, the boot menu, signatures for [Secure Boot](#secure-boot), the files of systemd-boot, Limine or GRUB themselves, and the firmware's entry for them. An initramfs is made again only when it is missing, damaged or another kernel's. A whole one stays, and a new one takes the place of the old only when it is complete.
+4. **SELinux labels**, if the system uses SELinux: files with another type than the policy has for them get theirs back.
+
+One part that fails does not stop the others. Each is checked again afterwards, and the end lists what was repaired and what was not. The exit code is 0 when nothing is wrong or everything was repaired, and 1 when something is still wrong, when you answer no, and when `--dry-run` finds something.
+
+**Your changes stay.** Configuration files that you changed are only named. One that is missing is brought back. Packages installed for a user or a project are not checked.
+
+**A system that does not start** is repaired from a live system: mount its root and every partition and subvolume of its `/etc/fstab` that holds a part of it (`/boot`, the EFI partition, `/var`), and give that root with `--root`. If one of them is not mounted, Zoi names it and changes nothing. A live system itself and a booted snapshot are not repaired.
+
+**What it cannot repair** it tells you: a missing kernel package or EFI partition, a package installed from a local recipe or archive, and a signed GRUB image whose place is not known. Limine's boot code in the first sectors of a BIOS disk cannot be checked. A damaged initramfs of a kernel that is only kept from an earlier update is not found either. The entries of snapshots are not written with `--root`.
+
+The command needs root, also with `--dry-run`. When it finds nothing wrong and the system still does not start, `zoi system boot regenerate` makes every boot file again.
+
 ### `zoi system kernel`
 
 Works on the kernels in `/boot` of the running system (or of `--root`).
@@ -1215,6 +1242,9 @@ the same.
 turn off each of these. A `panic=` or `systemd.watchdog_sec=` in your
 `kernel_params`, and a `RuntimeWatchdogSec=` in `/etc/systemd/system.conf`, are used
 instead of Zoi's.
+
+If nothing starts any more, start a live system and run
+[`zoi system repair`](#zoi-system-repair) for the installed one.
 
 ### Modules built with DKMS
 

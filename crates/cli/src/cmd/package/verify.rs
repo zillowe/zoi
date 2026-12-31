@@ -11,6 +11,7 @@ use clap::ValueEnum;
 use colored::Colorize;
 use serde_json::json;
 
+use crate::cmd::repair;
 use crate::pkg::install::verify::{self, FileStatus, VerifyStatus};
 use crate::pkg::{local, types};
 
@@ -59,7 +60,7 @@ pub fn run(cmd: &VerifyCommand) -> Result<()> {
     match cmd.target {
         VerifyTarget::Archive => run_archive(cmd),
         VerifyTarget::Installed => {
-            let bad = run_installed(cmd)?;
+            let (bad, of_system) = check_installed(cmd)?;
             if bad > 0 {
                 // On stderr, so JSON output stays whole.
                 eprintln!(
@@ -69,6 +70,12 @@ pub fn run(cmd: &VerifyCommand) -> Result<()> {
                      --force'.",
                     "FAILED".red().bold()
                 );
+                if of_system && let Some(command) = repair::command() {
+                    eprintln!(
+                        "'{command}' does both for the system's packages, and \
+                         checks the boot files too."
+                    );
+                }
                 std::process::exit(1);
             }
             Ok(())
@@ -232,16 +239,27 @@ pub(super) fn installed_packages(
 ///
 /// Returns an error if reading manifests or hashing files fails.
 pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
+    check_installed(cmd).map(|(bad, _)| bad)
+}
+
+/// Does the work of [`run_installed`]. Also returns whether a file of a
+/// package of the system failed.
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+fn check_installed(cmd: &VerifyCommand) -> Result<(usize, bool)> {
     let manifests = installed_packages(&cmd.packages, cmd.scope)?;
 
     if manifests.is_empty() {
         if !cmd.json {
             println!("No installed packages matched.");
         }
-        return Ok(0);
+        return Ok((0, false));
     }
 
     let mut total_bad = 0usize;
+    let mut of_system = false;
     let mut json_reports = Vec::new();
 
     for manifest in &manifests {
@@ -280,11 +298,12 @@ pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
             }
         }
         total_bad += bad;
+        of_system |= bad > 0 && manifest.scope == types::Scope::System;
     }
 
     if cmd.json {
         println!("{}", serde_json::to_string_pretty(&json_reports)?);
     }
 
-    Ok(total_bad)
+    Ok((total_bad, of_system))
 }

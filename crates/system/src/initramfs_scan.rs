@@ -1,5 +1,5 @@
-//! Whether an initramfs can put a throw-away layer over `/`
-//! (`systemd.volatile=overlay`), read from the image itself.
+//! What an initramfs says about itself: whether it can put a throw-away layer
+//! over `/` (`systemd.volatile=overlay`), and whether it is whole.
 //!
 //! Which tool makes them now is no proof: the images kept for old snapshots
 //! may be another one's, or an older version's. An entry that asks for the
@@ -26,6 +26,15 @@ const MAX_LIST: u64 = 1 << 20;
 /// The module of overlayfs, in a module tree and in `modules.builtin`.
 const MODULE: &str = "kernel/fs/overlayfs/overlay.ko";
 
+/// How images start that are packed in a way that is not read here: LZ4, LZO,
+/// bzip2 and LZMA.
+const OTHERS: [&[u8]; 4] = [
+    &[0x02, 0x21, 0x4c, 0x18],
+    &[0x89, b'L', b'Z', b'O'],
+    b"BZh",
+    &[0x5d, 0, 0]
+];
+
 /// What of the throw-away layer an image has.
 #[derive(Default)]
 struct Found {
@@ -34,33 +43,50 @@ struct Found {
     /// The unit that runs the program, which systemd's generator asks for.
     unit: bool,
     /// overlayfs, as a module or in the kernel.
-    module: bool
+    module: bool,
+    /// The program the kernel starts.
+    init: bool,
+    /// Whether the image is read to its end, whatever it has.
+    to_the_end: bool
 }
 
 impl Found {
-    /// Whether nothing is missing.
+    /// Whether nothing is missing, and the rest need not be read.
     fn all(&self) -> bool {
-        self.program && self.unit && self.module
+        self.program && self.unit && self.module && !self.to_the_end
     }
 }
 
 /// Whether the initramfs `image` can put a throw-away layer over `/`; not if
 /// it cannot be read.
 pub(crate) fn can_overlay(image: &Path) -> bool {
-    scan(image).unwrap_or(false)
+    let mut found = Found::default();
+    scan(image, &mut found).is_ok() && found.all()
 }
 
-/// Looks through `image`: cpio archives, of which the last may be compressed.
-fn scan(image: &Path) -> io::Result<bool> {
+/// Whether the initramfs `image` can be read to its end. Not every damage is
+/// found, but one that was cut short or overwritten is. One that is packed in
+/// a way that is not read here counts as whole.
+pub(crate) fn is_whole(image: &Path) -> bool {
+    let mut found = Found {
+        to_the_end: true,
+        ..Found::default()
+    };
+    scan(image, &mut found).is_ok_and(|read| !read || found.init)
+}
+
+/// Looks through `image` for what `found` misses: cpio archives, of which the
+/// last may be compressed. Returns `false` when it is packed in a way that is
+/// not read here.
+fn scan(image: &Path, found: &mut Found) -> io::Result<bool> {
     let mut file = BufReader::with_capacity(1 << 16, File::open(image)?);
-    let mut found = Found::default();
     // The archives with microcode come first, uncompressed.
     while skip_padding(&mut file)? {
         let mut magic = [0_u8; 6];
         file.read_exact(&mut magic)?;
         file.seek_relative(-6)?;
         if is_cpio(&magic) {
-            read_archive(&mut file, &mut found)?;
+            read_archive(&mut file, found)?;
             if found.all() {
                 return Ok(true);
             }
@@ -74,15 +100,18 @@ fn scan(image: &Path) -> io::Result<bool> {
             [0xfd, b'7', b'z', b'X', b'Z', 0] => {
                 Box::new(XzDecoder::new_multi_decoder(file))
             }
-            _ => return Ok(false)
+            _ if OTHERS.iter().any(|other| magic.starts_with(other)) => {
+                return Ok(false);
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into())
         };
         let mut content = BufReader::with_capacity(1 << 16, content);
         while !found.all() && skip_padding(&mut content)? {
-            read_archive(&mut content, &mut found)?;
+            read_archive(&mut content, found)?;
         }
         break;
     }
-    Ok(found.all())
+    Ok(true)
 }
 
 /// Whether `magic` starts a cpio archive of the kind the kernel takes.
@@ -127,6 +156,7 @@ fn read_archive(from: &mut impl Read, found: &mut Found) -> io::Result<()> {
         if name == "TRAILER!!!" {
             return Ok(());
         }
+        found.init |= name.trim_start_matches("./") == "init";
         found.program |= name.ends_with("lib/systemd/systemd-volatile-root");
         found.unit |=
             name.ends_with("lib/systemd/system/systemd-volatile-root.service");
@@ -274,6 +304,39 @@ mod tests {
         assert!(!can(&archive(&files)));
         files.push((list, "kernel/fs/overlayfs/overlay.ko\nkernel/a.ko\n"));
         assert!(can(&archive(&files)));
+    }
+
+    #[test]
+    fn an_image_that_was_cut_short_or_overwritten_is_not_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("initramfs.img");
+        let whole = |bytes: &[u8]| {
+            std::fs::write(&image, bytes).expect("write");
+            is_whole(&image)
+        };
+        let microcode = archive(&[("kernel/x86/microcode/a.bin", "code")]);
+        let main = archive(&CAPABLE);
+        let packed =
+            zstd::stream::encode_all(main.as_slice(), 1).expect("zstd");
+        let both = [microcode, packed].concat();
+        assert!(whole(&main));
+        assert!(whole(&both));
+        for (bytes, length) in [(&main, 512), (&both, both.len() - 20)] {
+            assert!(!whole(bytes.get(..length).expect("longer")));
+        }
+        // Only the microcode is left.
+        assert!(!whole(both.get(..512).expect("longer")));
+        let mut overwritten = both.clone();
+        if let Some(end) = overwritten.last_chunk_mut::<40>() {
+            *end = [0; 40];
+        }
+        assert!(!whole(&overwritten));
+        assert!(!whole(b""));
+        assert!(!whole(&[0; 512]));
+        assert!(!whole(b"anything else"));
+        // LZ4, which is not read here.
+        assert!(whole(&[0x02, 0x21, 0x4c, 0x18, 1, 2, 3, 4]));
+        assert!(!is_whole(&dir.path().join("none.img")));
     }
 
     #[test]

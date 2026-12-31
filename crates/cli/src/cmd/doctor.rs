@@ -841,6 +841,39 @@ fn runs_from_a_snapshot() -> Option<Finding> {
     })
 }
 
+/// Whether `zoi system repair` repairs what `finding` is about: what the
+/// system needs, not what one user has.
+fn is_repaired(finding: &Finding) -> bool {
+    match finding.id {
+        "boot-menu" | "boot-files" | "interrupted" => true,
+        "missing-files" | "damaged-database" => finding
+            .fix
+            .as_ref()
+            .is_some_and(|fix| fix.scope == "system"),
+        _ => false
+    }
+}
+
+/// What to say of `zoi system repair` when it repairs some of `found`: on
+/// `ZoiOS` only.
+fn repair_note(found: &[Finding]) -> Option<Finding> {
+    let command = found
+        .iter()
+        .any(is_repaired)
+        .then(crate::cmd::repair::command)??;
+    Some(
+        Finding::warning(
+            "system-repair",
+            "One command can repair what the system needs to start and work."
+        )
+        .level(Level::Note)
+        .detail(format!(
+            "'{command}' checks the packages' files, the boot files and more, \
+             says what is wrong and asks before it repairs that."
+        ))
+    )
+}
+
 /// The checks this system gets, in order.
 fn checks() -> Vec<&'static Check> {
     let mut checks: Vec<&'static Check> = CHECKS.iter().collect();
@@ -880,6 +913,7 @@ pub fn findings() -> Vec<Finding> {
         }
     }
     found.extend(boot_files_are_old());
+    found.extend(repair_note(&found));
     found
 }
 
@@ -959,6 +993,11 @@ pub fn run() -> Result<()> {
     } else {
         crate::cmd::transaction::warn_interrupted()
     };
+    let mut all = if issues > 0 {
+        interrupted().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for check in checks() {
         println!("\n{} {}...", "->".bold().cyan(), check.doing);
         let found = match (check.run)() {
@@ -983,6 +1022,7 @@ pub fn run() -> Result<()> {
             prune_dependents()?;
             issues -= found.len();
         }
+        all.extend(found);
     }
     if let Some(finding) = boot_files_are_old() {
         issues += 1;
@@ -992,6 +1032,10 @@ pub fn run() -> Result<()> {
             finding.title,
             finding.detail
         );
+        all.push(finding);
+    }
+    if let Some(note) = repair_note(&all) {
+        println!("\n{}: {} {}", "Note".cyan(), note.title, note.detail);
     }
 
     if issues == 0 {
@@ -1064,6 +1108,22 @@ mod tests {
                 "detail": "more"
             })
         );
+    }
+
+    #[test]
+    fn only_what_the_system_needs_is_for_its_repair() {
+        let of = |id, scope| {
+            is_repaired(
+                &Finding::warning(id, "x").fix(Fix { scope, ..REBUILD })
+            )
+        };
+        assert!(is_repaired(&Finding::warning("interrupted", "x")));
+        assert!(of("boot-menu", "system"));
+        assert!(of("missing-files", "system"));
+        assert!(!of("missing-files", "user"));
+        assert!(!of("damaged-database", "user"));
+        assert!(!of("unmet-dependency", "system"));
+        assert_eq!(repair_note(&[]), None);
     }
 
     #[test]

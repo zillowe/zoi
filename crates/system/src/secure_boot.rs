@@ -68,7 +68,7 @@ pub const SBCTL_CERT: &str = "/var/lib/sbctl/keys/db/db.pem";
 const EFI_ARCHES: &[&str] = &["x64", "ia32", "aa64"];
 
 /// Where systemd keeps systemd-boot, inside the system.
-const SYSTEMD_BOOT_DIR: &str = "/usr/lib/systemd/boot/efi";
+pub(crate) const SYSTEMD_BOOT_DIR: &str = "/usr/lib/systemd/boot/efi";
 
 /// Where fwupd keeps its EFI application, inside the system.
 const FWUPD_EFI_DIR: &str = "/usr/lib/fwupd/efi";
@@ -1322,7 +1322,8 @@ pub fn grub_mkstandalone_args(config: &Path, output: &Path) -> Vec<String> {
 /// GRUB's EFI images of the system under `root` on the ESP mounted at `esp`
 /// (a host path): those [`build_grub`] built, else `EFI/<ID>/grub<arch>.efi`
 /// (`ID` from its os-release) and a default-path loader with Zoi's menu.
-/// Another system's GRUB on the same ESP is not among them.
+/// Another system's GRUB on the same ESP is not among them. One Zoi built is
+/// named also when it is gone, so that it is built again.
 #[must_use]
 pub fn grub_images(root: &Path, esp: &Path) -> Vec<PathBuf> {
     let recorded: Vec<PathBuf> =
@@ -1331,7 +1332,7 @@ pub fn grub_images(root: &Path, esp: &Path) -> Vec<PathBuf> {
             .lines()
             .filter_map(|line| line.strip_prefix(GRUB_RECORD_IMAGE))
             .map(|image| root.join(image.trim_start_matches('/')))
-            .filter(|image| image.starts_with(esp) && image.is_file())
+            .filter(|image| image.starts_with(esp))
             .collect();
     if !recorded.is_empty() {
         return recorded;
@@ -1911,6 +1912,12 @@ mod tests {
             0o644
         )
         .expect("record");
+        assert_eq!(
+            grub_images(root.path(), &esp),
+            std::slice::from_ref(&removable)
+        );
+        // Also when it was deleted: it is built again.
+        fs::remove_file(&removable).expect("remove");
         assert_eq!(
             grub_images(root.path(), &esp),
             std::slice::from_ref(&removable)
