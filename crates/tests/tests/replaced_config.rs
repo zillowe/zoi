@@ -3134,6 +3134,69 @@ fn packages_with_archives_of_the_same_name_go_together() {
     are_at("1.1.3");
 }
 
+/// What zoi.lock names is told apart by its repository too, and each package
+/// goes after the one that was chosen for it.
+#[test]
+fn locked_packages_of_the_same_name_are_told_apart() {
+    let fixture = Fixture::new();
+    for (repo, dest) in [("core", TOOL), ("core/python", MODULE)] {
+        let files = [("", dest, repo)];
+        fixture.publish_in(repo, "nftables", "1.1.3", "", "", &files);
+    }
+    fixture.publish("app", "1.0.0", "", "", &[("", LIB, "1")]);
+    let python = format!("#{REGISTRY}@core/python/nftables@1.1.3");
+    let locked = |source: String, direct, needs: &[&str]| {
+        zoi_project::lockfile::FrozenLockPackage {
+            source,
+            revision: "1".to_string(),
+            direct,
+            chosen_options: Vec::new(),
+            chosen_optionals: Vec::new(),
+            dependencies: None,
+            resolved_dependencies: needs
+                .iter()
+                .map(|source| format!("zoi:{source}"))
+                .collect(),
+            git_sha: None
+        }
+    };
+    let packages = [
+        locked(format!("#{REGISTRY}@core/app@1.0.0"), true, &[&python]),
+        locked(format!("#{REGISTRY}@core/nftables@1.1.3"), true, &[]),
+        locked(python.clone(), false, &[])
+    ];
+
+    let (graph, _) = zoi_install::resolver::build_graph_from_locked_packages(
+        &packages,
+        Some(Scope::User),
+        true,
+        true
+    )
+    .expect("graph");
+
+    let mut repos: Vec<&str> = graph
+        .nodes
+        .values()
+        .filter(|node| node.pkg.name == "nftables")
+        .map(|node| node.pkg.repo.as_str())
+        .collect();
+    repos.sort_unstable();
+    assert_eq!(repos, ["core", "core/python"]);
+    let needed: Vec<&str> = graph
+        .adj
+        .get("app@1.0.0")
+        .expect("app")
+        .iter()
+        .filter_map(|id| graph.nodes.get(id))
+        .map(|node| node.pkg.repo.as_str())
+        .collect();
+    assert_eq!(needed, ["core/python"]);
+    for node in graph.nodes.values() {
+        let is_direct = matches!(node.reason, types::InstallReason::Direct);
+        assert_eq!(is_direct, node.pkg.repo == "core", "{}", node.pkg.repo);
+    }
+}
+
 /// An archive that lies loose may be of a package of the same name in another
 /// repository: this is noticed, and it is not installed.
 #[test]

@@ -6,6 +6,7 @@ use pubgrub::{DependencyProvider, Ranges, resolve as pubgrub_resolve};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use zoi_core::autodeps::DetectedDeps;
+use zoi_core::cache::UNNAMED_REGISTRY;
 use zoi_core::progress::Code;
 use zoi_core::types::{self, InstallReason, Package};
 use zoi_deps as dependencies;
@@ -503,13 +504,11 @@ fn leads_to<'a>(
     false
 }
 
-/// Extracts Zoi-specific dependencies from a `DependenciesV2` struct.
-fn extract_zoi_dependencies(deps: &types::DependenciesV2) -> Vec<String> {
+/// The sources of the Zoi packages among the dependencies `deps`.
+fn extract_zoi_dependencies(deps: &[String]) -> Vec<String> {
     let mut zoi_deps = Vec::new();
 
-    // Runtime dependencies only, as the solver does: build dependencies are
-    // installed by the build that needs them, not by an install.
-    for dep_str in &deps.runtime {
+    for dep_str in deps {
         if let Ok(dep) = dependencies::parse_dependency_string(dep_str)
             && dep.manager == "zoi"
         {
@@ -522,6 +521,48 @@ fn extract_zoi_dependencies(deps: &types::DependenciesV2) -> Vec<String> {
         }
     }
     zoi_deps
+}
+
+/// The ID in a graph of the package `name` (with its sub-package `sub`) at
+/// `version`, from `repo` of `registry`. It names the repository when `nodes`
+/// has another one's package of the same name at the same version.
+fn node_id(
+    nodes: &HashMap<String, InstallNode>,
+    registry: &str,
+    repo: &str,
+    name: &str,
+    sub: Option<&str>,
+    version: &str
+) -> String {
+    let id = match sub {
+        Some(sub) => format!("{name}@{version}:{sub}"),
+        None => format!("{name}@{version}")
+    };
+    let is_taken = nodes.get(&id).is_some_and(|other| {
+        other.pkg.repo != repo || other.registry_handle != registry
+    });
+    if is_taken {
+        format!("#{registry}@{repo}/{id}")
+    } else {
+        id
+    }
+}
+
+/// Whether `node` is the package that zoi.lock names as the dependency
+/// `request`. It has one version of each, so that need not be compared.
+fn is_locked_dependency(
+    node: &InstallNode,
+    request: &resolve::PackageRequest
+) -> bool {
+    node.pkg.name.eq_ignore_ascii_case(&request.name)
+        && node.sub_package == request.sub_package
+        && request
+            .repo
+            .as_ref()
+            .is_none_or(|repo| node.pkg.repo.eq_ignore_ascii_case(repo))
+        && request.handle.as_ref().is_none_or(|handle| {
+            node.registry_handle.eq_ignore_ascii_case(handle)
+        })
 }
 
 /// Builds a dependency graph from a list of locked packages.
@@ -587,19 +628,28 @@ pub fn build_graph_from_locked_packages(
         // A sub-package can declare its own binaries and provides.
         pkg.apply_sub_package(request.sub_package.as_deref());
 
-        let pkg_id = if let Some(sub) = &request.sub_package {
-            format!("{}@{}:{}", pkg.name, version_str, sub)
-        } else {
-            format!("{}@{}", pkg.name, version_str)
-        };
+        let registry_handle =
+            handle.unwrap_or_else(|| UNNAMED_REGISTRY.to_string());
+        let pkg_id = node_id(
+            &graph.nodes,
+            &registry_handle,
+            &pkg.repo,
+            &pkg.name,
+            request.sub_package.as_deref(),
+            &version_str
+        );
 
-        let flattened_deps = if let Some(deps) = &locked.dependencies {
-            extract_zoi_dependencies(deps)
-        } else {
-            Vec::new()
-        };
+        // What was chosen for it, else what its recipe asks for at runtime:
+        // build dependencies are installed by the build that needs them.
+        let mut flattened_deps =
+            extract_zoi_dependencies(&locked.resolved_dependencies);
+        if flattened_deps.is_empty()
+            && let Some(deps) = &locked.dependencies
+        {
+            flattened_deps = extract_zoi_dependencies(&deps.runtime);
+        }
 
-        pkg_id_to_locked_deps.insert(pkg_id.clone(), flattened_deps.clone());
+        pkg_id_to_locked_deps.insert(pkg_id.clone(), flattened_deps);
         pkg_id_to_locked_deps_v2
             .insert(pkg_id.clone(), locked.dependencies.clone());
 
@@ -622,8 +672,7 @@ pub fn build_graph_from_locked_packages(
                     }
                 },
                 source: pkg_lua_path.to_string_lossy().to_string(),
-                registry_handle: handle
-                    .unwrap_or_else(|| "zoidberg".to_string()),
+                registry_handle,
                 chosen_options: locked.chosen_options.clone(),
                 chosen_optionals: locked.chosen_optionals.clone(),
                 dependencies: Vec::new(),
@@ -637,20 +686,16 @@ pub fn build_graph_from_locked_packages(
         if let Some(locked_deps) = pkg_id_to_locked_deps.get(pkg_id) {
             for dep_pkg_source in locked_deps {
                 let dep_req = resolve::parse_source_string(dep_pkg_source)?;
-                let dep_version =
-                    dep_req.version_spec.as_deref().unwrap_or_default();
-                let dep_id = if let Some(sub) = dep_req.sub_package {
-                    format!("{}@{}:{}", dep_req.name, dep_version, sub)
-                } else {
-                    format!("{}@{}", dep_req.name, dep_version)
-                };
-
-                if graph.nodes.contains_key(&dep_id) {
-                    children.insert(dep_id.clone());
-                    reverse_deps
-                        .entry(dep_id)
-                        .or_default()
-                        .push(pkg_id.clone());
+                for (dep_id, node) in &graph.nodes {
+                    if dep_id != pkg_id
+                        && is_locked_dependency(node, &dep_req)
+                        && children.insert(dep_id.clone())
+                    {
+                        reverse_deps
+                            .entry(dep_id.clone())
+                            .or_default()
+                            .push(pkg_id.clone());
+                    }
                 }
             }
         }
@@ -1128,7 +1173,7 @@ fn resolve_once(
             repo: resolved.repo_name.unwrap_or_default(),
             registry: resolved
                 .registry_handle
-                .unwrap_or_else(|| "zoidberg".to_string()),
+                .unwrap_or_else(|| UNNAMED_REGISTRY.to_string()),
             explicit_source: matches!(
                 resolved.source_type,
                 zoi_core::types::SourceType::LocalFile
@@ -1285,23 +1330,14 @@ fn resolve_once(
                             );
                     }
 
-                    let pkg_id = if let Some(sub) = &name.sub_package {
-                        format!("{}@{}:{}", pkg.name, version_str, sub)
-                    } else {
-                        format!("{}@{}", pkg.name, version_str)
-                    };
-                    // Another repository can have a package of the same name
-                    // at the same version.
-                    let registry = handle.as_deref().unwrap_or("zoidberg");
-                    let taken = final_nodes.get(&pkg_id).is_some_and(|other| {
-                        other.pkg.repo != pkg.repo
-                            || other.registry_handle != registry
-                    });
-                    let pkg_id = if taken {
-                        format!("#{registry}@{}/{pkg_id}", pkg.repo)
-                    } else {
-                        pkg_id
-                    };
+                    let pkg_id = node_id(
+                        &final_nodes,
+                        handle.as_deref().unwrap_or(UNNAMED_REGISTRY),
+                        &pkg.repo,
+                        &pkg.name,
+                        name.sub_package.as_deref(),
+                        &version_str
+                    );
 
                     let cache_key = (name.clone(), version.clone());
                     let (chosen_options, chosen_optionals, all_req_deps) =
@@ -1333,7 +1369,7 @@ fn resolve_once(
                         reason: InstallReason::Direct,
                         source: pkg_lua_path.to_string_lossy().to_string(),
                         registry_handle: handle
-                            .unwrap_or_else(|| "zoidberg".to_string()),
+                            .unwrap_or_else(|| UNNAMED_REGISTRY.to_string()),
                         chosen_options,
                         chosen_optionals,
                         dependencies: all_req_deps,
