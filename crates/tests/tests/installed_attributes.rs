@@ -617,6 +617,140 @@ fn restore_puts_back_what_it_can() {
     );
 }
 
+/// What the administrator made of a configuration file is no damage, neither
+/// for `verify` nor for `restore`. The same done to another file is.
+#[test]
+fn restore_leaves_configuration_files_as_they_are() {
+    let fixture = Fixture::new();
+    let names = ["both", "linked", "missing", "mode", "text"];
+    let mut content = Content::default();
+    for name in names {
+        content = content
+            .file(&format!("/etc/{name}"), name, 0o644, "root")
+            .file(&format!("/usr/lib/{name}"), name, 0o644, "root");
+    }
+    let backup = names
+        .map(|name| format!("\"${{usrroot}}/etc/{name}\""))
+        .join(", ");
+    fixture.publish(
+        "tool",
+        "1.0.0",
+        &format!("backup = {{ {backup} }},"),
+        content
+    );
+    install(&["tool"]).expect("install");
+
+    // As systemd-resolved wants it; it leads nowhere before the first start.
+    let target = "/run/systemd/resolve/stub-resolv.conf";
+    for dir in ["/etc", "/usr/lib"] {
+        let path = |name: &str| fixture.path(dir).join(name);
+        let chmod = |name: &str| {
+            fs::set_permissions(path(name), fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        };
+        fs::remove_file(path("linked")).expect("remove");
+        symlink(target, path("linked")).expect("link");
+        fs::remove_file(path("missing")).expect("remove");
+        chmod("mode");
+        fs::write(path("text"), "mine").expect("write");
+        fs::write(path("both"), "mine").expect("write");
+        chmod("both");
+    }
+
+    let before = found("tool");
+    let damaged = |found: &[(String, VerifyStatus, bool)]| -> Vec<String> {
+        found
+            .iter()
+            .filter(|(_, _, damage)| *damage)
+            .map(|(path, _, _)| path.clone())
+            .collect()
+    };
+    assert_eq!(before.len(), 10, "{before:?}");
+    assert_eq!(
+        damaged(&before),
+        [
+            "/etc/missing",
+            "/usr/lib/both",
+            "/usr/lib/linked",
+            "/usr/lib/missing",
+            "/usr/lib/mode",
+            "/usr/lib/text"
+        ]
+    );
+
+    let done = restore(&installed("tool")).expect("restore");
+    let paths = |found: &[(String, String)]| -> Vec<String> {
+        found.iter().map(|(path, _)| path.clone()).collect()
+    };
+    assert_eq!(paths(&done.restored), ["/usr/lib/both", "/usr/lib/mode"]);
+    assert!(done.failed.is_empty(), "{done:?}");
+    assert_eq!(
+        paths(&done.damaged),
+        [
+            "/etc/missing",
+            "/usr/lib/both",
+            "/usr/lib/linked",
+            "/usr/lib/missing",
+            "/usr/lib/text"
+        ]
+    );
+    // Both say the same about what is left.
+    assert_eq!(damaged(&found("tool")), paths(&done.damaged));
+
+    assert_eq!(
+        fs::read_link(fixture.path("/etc/linked")).expect("link"),
+        PathBuf::from(target)
+    );
+    assert_eq!(fixture.mode_and_group("/etc/mode").0, 0o600);
+    assert_eq!(fixture.mode_and_group("/etc/both").0, 0o600);
+    for name in ["both", "text"] {
+        let text = fs::read_to_string(fixture.path("/etc").join(name));
+        assert_eq!(text.expect("read"), "mine");
+    }
+}
+
+/// With nothing but changed configuration files, the package is whole.
+#[test]
+fn restore_has_nothing_to_do_for_a_replaced_configuration_file() {
+    let fixture = Fixture::new();
+    fixture.publish(
+        "tool",
+        "1.0.0",
+        "backup = { \"${usrroot}/etc/tool.conf\" },",
+        Content::default().file("/etc/tool.conf", "a = 1", 0o644, "root")
+    );
+    install(&["tool"]).expect("install");
+    fs::remove_file(fixture.path("/etc/tool.conf")).expect("remove");
+    symlink("elsewhere", fixture.path("/etc/tool.conf")).expect("link");
+    let done = restore(&installed("tool")).expect("restore");
+    assert!(done.is_whole() && done.restored.is_empty(), "{done:?}");
+    assert!(found("tool").iter().all(|(_, _, damage)| !damage));
+    cmd::package::restore::restore_all(&[installed("tool")])
+        .expect("nothing is damaged");
+}
+
+/// Nobody chose the group a configuration file has when the install could not
+/// give it the right one.
+#[test]
+fn restore_gives_a_configuration_file_what_the_install_could_not() {
+    if !is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.publish(
+        "tool",
+        "1.0.0",
+        "backup = { \"${usrroot}/etc/tool.conf\" },",
+        Content::default().file("/etc/tool.conf", "a = 1", 0o640, "late")
+    );
+    install(&["tool"]).expect_err("there is no such group");
+    fs::create_dir_all(fixture.path("/etc")).expect("mkdir");
+    fs::write(fixture.path("/etc/group"), "late:x:77:\n").expect("write");
+    let done = restore(&installed("tool")).expect("restore");
+    assert!(done.is_whole(), "{done:?}");
+    assert_eq!(fixture.mode_and_group("/etc/tool.conf"), (0o640, 77));
+}
+
 /// Once the group is there, the program gets its rights.
 #[test]
 fn restore_gives_what_the_install_could_not() {

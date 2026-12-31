@@ -106,7 +106,10 @@ impl Installed<'_> {
 /// of `manifest`, and its links and directories. Changes system files for a
 /// system-scope package, so it runs as root then.
 ///
-/// A configuration file keeps what the user wrote.
+/// A file that is no damage ([`FileStatus::is_damage`], as `zoi package
+/// verify` has it) is left alone: a configuration file keeps the content,
+/// mode and owner it has now, and stays the link somebody made of it. Only
+/// what the install could not give it is given.
 ///
 /// # Errors
 ///
@@ -117,13 +120,22 @@ pub fn restore(manifest: &InstallManifest) -> Result<Restored> {
     let mut done = Restored::default();
     let installed = Installed::of(manifest)?;
     let mut fixed: Vec<PathBuf> = Vec::new();
+    // The install failed to give these what they should have, so nobody chose
+    // what they have now.
+    let is_unset = |tracked: &str| {
+        installed.given().is_some_and(|given| {
+            given.unset.iter().any(|unset| unset == tracked)
+        })
+    };
     for tracked in installed.paths() {
         let path = installed.on_disk(tracked)?;
         let file = installed.check(tracked, true)?;
         let shown = tracked.replace("${usrroot}", "");
-        if file.status != VerifyStatus::Ok
-            && file.status != VerifyStatus::Unverified
-        {
+        let never_given = matches!(
+            file.status,
+            VerifyStatus::Attributes | VerifyStatus::Modified
+        ) && is_unset(tracked);
+        if file.is_damage() || never_given {
             let modified = file.status == VerifyStatus::Modified;
             let attributes_differ = !modified || file.details.len() > 1;
             if attributes_differ {
@@ -143,7 +155,7 @@ pub fn restore(manifest: &InstallManifest) -> Result<Restored> {
                     }
                 }
             }
-            if modified && !file.config {
+            if modified && file.is_damage() {
                 done.damaged.push((shown, "content differs".to_string()));
             }
         }

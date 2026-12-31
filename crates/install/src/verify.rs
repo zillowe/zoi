@@ -70,8 +70,12 @@ pub struct FileStatus {
 }
 
 impl FileStatus {
-    /// Whether the package is damaged by it. A changed configuration file is
-    /// no damage, a missing one is.
+    /// Whether the package is damaged by it. A configuration file with other
+    /// content, another mode or owner, or something else in its place (a
+    /// link, say) is no damage, a missing one is.
+    ///
+    /// What `zoi package verify` fails for and `zoi package restore` puts
+    /// back.
     #[must_use]
     pub fn is_damage(&self) -> bool {
         match self.status {
