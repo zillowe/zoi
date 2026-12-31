@@ -1,0 +1,21 @@
+# Counts this start for Limine, in the initramfs.
+[Unit]
+Description=Count this start
+Documentation=man:zoi(1)
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+ConditionKernelCommandLine=zoi.boot.step
+Conflicts=shutdown.target
+# The initramfs does not end before the count is written.
+Before=shutdown.target initrd-cleanup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/zoi/boot-watch count
+# A disk that does not answer must not hold up the start for ever.
+TimeoutStartSec=2min
+TimeoutStopSec=10
+
+[Install]
+WantedBy=sysinit.target

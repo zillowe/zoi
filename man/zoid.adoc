@@ -424,6 +424,9 @@ from orphaning the files in a home directory.
   first is also how Zoi sees that a snapshot can start with
   `systemd.volatile=overlay`.
 
+`/usr/lib/systemd/system/zoi-boot-count.service`::
+  Counts the start for Limine in the initramfs, which does not end before.
+
 `/usr/lib/systemd/system/zoi-boot-watch.service`::
   Restarts the computer when this start hangs. Also in the initramfs, with
   `/usr/lib/dracut/modules.d/90zoi-boot`.

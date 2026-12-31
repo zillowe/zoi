@@ -502,6 +502,12 @@ mod tests {
         out.status.success()
     }
 
+    /// Makes `dir` the root of an initramfs.
+    fn in_initramfs(dir: &Path) {
+        fs::create_dir_all(dir.join("etc")).expect("dir");
+        fs::write(dir.join("etc/initrd-release"), "").expect("release");
+    }
+
     /// What Limine starts now, by its variables: it erases the one for a
     /// single start.
     fn limine(state: &State) -> String {
@@ -755,6 +761,23 @@ mod tests {
     /// The status `boot-watch` ends with, 3 when it would restart.
     fn watched(dir: &tempfile::TempDir) -> Option<i32> {
         boot_watch(dir.path(), &["watch"]).status.code()
+    }
+
+    /// The initramfs only ends after `zoi-boot-count.service`, so the watching
+    /// there takes no try itself.
+    #[test]
+    fn the_watching_counts_nothing_in_the_initramfs() {
+        let system = starting(
+            &format!("{PARAMS} zoi.boot.step=a zoi.boot.disk=x"),
+            None
+        );
+        in_initramfs(system.path());
+        assert_eq!(watched(&system), Some(0));
+        let run = system.path().join("run/zoi");
+        assert!(!run.join("boot-counting").exists());
+        // It knows of a try that was taken.
+        fs::write(run.join("boot-counted"), "").expect("counted");
+        assert_eq!(watched(&system), Some(3));
     }
 
     /// What `boot-watch` needs of [`crate::steps::watch_params`].

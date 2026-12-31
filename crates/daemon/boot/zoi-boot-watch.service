@@ -6,7 +6,10 @@ Documentation=man:zoi(1)
 DefaultDependencies=no
 Conflicts=shutdown.target
 Before=shutdown.target
-# Limine only: the start is counted here, also with start_timeout = 0.
+# In the initramfs. It says whether this start took a try.
+After=zoi-boot-count.service
+# Limine only: without a count in the initramfs, the start is counted here,
+# also with start_timeout = 0.
 ConditionKernelCommandLine=|zoi.boot.step
 ConditionKernelCommandLine=|zoi.boot.timeout
 ConditionPathExists=!/run/zoi/boot-good

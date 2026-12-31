@@ -21,7 +21,9 @@ installkernel() {
 install() {
     inst_multiple cat chattr mkdir mount mv rm sleep stat sync systemctl tr umount
     inst_simple /usr/lib/zoi/boot-watch
-    inst_simple /usr/lib/systemd/system/zoi-boot-watch.service \
-        "$systemdsystemunitdir/zoi-boot-watch.service"
-    $SYSTEMCTL -q --root "$initdir" add-wants sysinit.target zoi-boot-watch.service
+    local unit
+    for unit in zoi-boot-count.service zoi-boot-watch.service; do
+        inst_simple "/usr/lib/systemd/system/$unit" "$systemdsystemunitdir/$unit"
+        $SYSTEMCTL -q --root "$initdir" add-wants sysinit.target "$unit"
+    done
 }

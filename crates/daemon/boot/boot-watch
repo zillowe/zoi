@@ -9,11 +9,13 @@
 # nothing here restarts anything: not the watcher, not the hardware's
 # watchdog, not a kernel panic.
 #
+# boot-watch count    Takes a try for this start with Limine, which cannot.
+#                     Runs in the initramfs, which does not end before.
 # boot-watch watch    Finds out whether this start took a try (with Limine it
-#                     takes it), and if so, restarts the computer when the
-#                     start makes no progress for the seconds in
-#                     zoi.boot.timeout=. Runs in the initramfs, and again in
-#                     the system.
+#                     takes it when there was no count before), and if so,
+#                     restarts the computer when the start makes no progress
+#                     for the seconds in zoi.boot.timeout=. Runs in the
+#                     initramfs, and again in the system.
 # boot-watch counted  Succeeds when this start took a try.
 # boot-watch check    Succeeds once the login has run for ten seconds.
 # boot-watch good     Ends the watching.
@@ -136,6 +138,11 @@ take() {
     put "$dir/$1.n" $((used + 1)) && [ "$(number "$dir/$1.n")" = $((used + 1)) ]
 }
 
+# Whether this is the initramfs.
+in_initramfs() {
+    [ -e "$R/etc/initrd-release" ]
+}
+
 # Counts a start of the step $2 on the boot partition mounted at $1. Fails
 # when it took no try.
 count_in() {
@@ -186,8 +193,7 @@ count_in() {
     fi
 }
 
-# Counts this start of the step $1, as Limine cannot. Fails when it took no
-# try.
+# Counts this start of the step $1, as Limine cannot. Ends like count_in.
 count() {
     disk=$(option zoi.boot.disk) || return 1
     device=$R/dev/disk/by-partuuid/$disk
@@ -197,10 +203,10 @@ count() {
         [ "$waited" -le 60 ] || return 1
         sleep 1
     done
-    # The initramfs may end now: this is finished first. What is interrupted all
-    # the same is not known, and not done twice.
-    trap '' TERM
     mount=$RUN/boot
+    # What is interrupted (a disk that does not answer) is not known, and not
+    # done twice.
+    trap 'umount -l "$mount" 2>/dev/null; exit 1' TERM
     mkdir -p "$mount" && : >"$RUN/boot-counting" || return 1
     # Nothing is written while a hibernated system has it mounted.
     options=nosuid,nodev,noexec
@@ -212,6 +218,7 @@ count() {
     counted=$?
     sync
     umount "$mount"
+    trap - TERM
     return "$counted"
 }
 
@@ -230,16 +237,18 @@ took_a_try() {
     [ "$starts" -ge 1 ] && [ "$starts" -le "$tries" ]
 }
 
-# Whether this start took a try.
+# Whether this start took a try. With "count" as $1, it may take one in the
+# initramfs.
 counted() {
     [ ! -e "$RUN/boot-counted" ] || return 0
     # It was interrupted before it was known.
     [ ! -e "$RUN/boot-counting" ] || return 1
     if step=$(option zoi.boot.step); then
+        # There, only zoi-boot-count.service: anything else is cut off when
+        # the initramfs ends.
+        [ "${1:-}" = count ] || ! in_initramfs || return 1
         count "$step"
-        took=$?
-        trap - TERM
-        [ "$took" = 0 ] || return 1
+        [ $? = 0 ] || return 1
     elif ! has zoi.boot.counted; then
         # GRUB only gives that parameter to a start it counted.
         took_a_try || return 1
@@ -357,8 +366,9 @@ arm() {
         systemctl daemon-reload
 }
 
+# Restarts the computer, for the reason $1.
 restart() {
-    say "This start makes no progress and counts as failed ($1). The computer restarts."
+    say "$1 The computer restarts."
     [ -z "${ZOI_BOOT_ROOT:-}" ] || exit 3
     journalctl --sync 2>/dev/null
     sync
@@ -367,6 +377,11 @@ restart() {
     systemctl reboot --force --force &
     sleep 10
     echo b >/proc/sysrq-trigger
+}
+
+# Restarts it as this start failed: $1.
+fail() {
+    restart "This start makes no progress and counts as failed ($1)."
 }
 
 watch() {
@@ -405,9 +420,9 @@ watch() {
             disks=$now
             idle=0
         fi
-        [ "$idle" -lt "$limit" ] || restart "nothing new for $limit seconds"
+        [ "$idle" -lt "$limit" ] || fail "nothing new for $limit seconds"
         [ "$all" -lt $((limit * 10)) ] ||
-            restart "not complete after $((limit * 10)) seconds"
+            fail "not complete after $((limit * 10)) seconds"
     done
 }
 
@@ -479,13 +494,14 @@ check() {
 }
 
 case "${1:-}" in
+    count) wants_shell || counted count || echo "This start took no try." ;;
     watch) watch ;;
     counted) counted ;;
     check) check ;;
     good) good ;;
     count-in) count_in "$2" "$3" ;;
     *)
-        echo "usage: boot-watch watch|counted|check|good" >&2
+        echo "usage: boot-watch count|watch|counted|check|good" >&2
         exit 2
         ;;
 esac
