@@ -243,6 +243,9 @@ installs the last of the three systemd files as
 user can still turn it off. Do not where something else tells of updates, as
 Discover and GNOME Software do.
 
+Newer firmware is listed where `fwupd` is installed, which it asks over D-Bus.
+It is optional.
+
 The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
 entry must keep that name. The entry also opens `.flatpakref` and `.flatpakrepo`
 files, and `flatpak+https:` and `appstream:` links, and `.snap` files and

@@ -6,6 +6,7 @@ pub mod chores;
 pub mod details;
 pub mod dialogs;
 pub mod discover;
+pub mod firmware;
 pub mod flatpak;
 pub mod history;
 pub mod home;

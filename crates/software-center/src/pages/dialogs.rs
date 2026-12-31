@@ -438,6 +438,30 @@ impl SoftwareCenter {
             .into_any_element()
     }
 
+    /// Something to know, as sentences.
+    fn render_told(
+        title: String,
+        lines: Vec<String>,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let lines = lines
+            .into_iter()
+            .map(|line| text(line, 14.5, theme::foreground()));
+        sheet(490.)
+            .id("told")
+            .role(Role::AlertDialog)
+            .aria_label(SharedString::from(title.clone()))
+            .child(heading(title, 19.))
+            .child(column().gap(px(8.)).mt(px(10.)).mb(px(20.)).children(lines))
+            .child(buttons().child(
+                button("close", "Close", Look::Primary).on_click(
+                    cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                )
+            ))
+            .test_support()
+            .into_any_element()
+    }
+
     /// What a command printed.
     fn render_output(
         title: String,
@@ -736,6 +760,10 @@ impl SoftwareCenter {
             Dialog::Output { title, log } => {
                 Self::render_output(title, &log, cx)
             }
+            Dialog::Told { title, lines } => {
+                Self::render_told(title, lines, cx)
+            }
+            Dialog::Firmware(id) => self.render_firmware_question(&id, cx)?,
             Dialog::Edit(field) => {
                 if let Takes::Choice(choices) = &field.takes {
                     Self::render_choices(&field, choices, cx)

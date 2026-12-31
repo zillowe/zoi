@@ -1055,7 +1055,7 @@ mod tests {
                         }
                         _ => None
                     },
-                    Said::Line(_) | Said::GoesOn => None
+                    Said::Line(_) | Said::GoesOn | Said::Ask(_) => None
                 })
                 .collect();
             assert_eq!(

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
+use crate::firmware;
 use crate::flatpak::{Installation, Offer, OnDisk, Order, Ref, same};
 use crate::form::Target;
 use crate::snap::{self, Snap};
@@ -609,7 +610,9 @@ pub enum Action {
     /// Something that Flatpak does, not Zoi.
     Flatpak(Order),
     /// Something that snapd does.
-    Snap(snap::Order)
+    Snap(snap::Order),
+    /// Installing newer firmware, which fwupd does.
+    Firmware(firmware::Order)
 }
 
 impl Action {
@@ -626,9 +629,10 @@ impl Action {
                 sources.iter().any(is_one)
             }
             Self::Run(task) => task.args.iter().any(is_one),
-            Self::Undo { .. } | Self::GoBack { .. } | Self::Refresh { .. } => {
-                false
-            }
+            Self::Undo { .. }
+            | Self::GoBack { .. }
+            | Self::Refresh { .. }
+            | Self::Firmware(_) => false,
             Self::Flatpak(_) | Self::Snap(_) => true
         }
     }
@@ -817,7 +821,9 @@ impl Action {
             | Self::Update { scope, .. }
             | Self::Undo { scope, .. }
             | Self::Refresh { scope } => *scope,
-            Self::GoBack { .. } | Self::Snap(_) => Scope::System,
+            Self::GoBack { .. } | Self::Snap(_) | Self::Firmware(_) => {
+                Scope::System
+            }
             Self::Run(task) => task.scope,
             Self::Flatpak(order) => order.change.scope()
         }
@@ -916,6 +922,10 @@ impl Action {
                 args.push("--no-outdated".into());
             }
             Self::Run(task) => args.extend(task.args.iter().cloned()),
+            Self::Firmware(order) => {
+                args.extend(["system", "firmware", "update"].map(String::from));
+                args.push(order.id.clone());
+            }
             // See above.
             Self::Flatpak(_) | Self::Snap(_) => {}
         }

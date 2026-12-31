@@ -444,7 +444,7 @@ impl Watch {
                     ..
                 }
             ),
-            Said::GoesOn => false
+            Said::GoesOn | Said::Ask(_) => false
         };
         match (heard.hearing, said) {
             (Hearing::Warning, _) if goes_on => {

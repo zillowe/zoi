@@ -22,6 +22,7 @@ use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
+use crate::firmware::Finish;
 use crate::flatpak::change::Mark;
 use crate::flatpak::links::{Link, Wish};
 use crate::flatpak::permissions::Sandbox;
@@ -43,6 +44,7 @@ use crate::model::{
 };
 use crate::opening::{self, APPSTREAM, Opening};
 use crate::pages::details::shots::Shots;
+use crate::pages::firmware::Firmware;
 use crate::pages::flatpak::rights::addition;
 use crate::pages::review::listed;
 use crate::pages::settings::set_up_terminal;
@@ -56,7 +58,7 @@ use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
 use crate::upkeep::{self, Place, Upkeep};
 use crate::zoi::{self, Knowledge, Offered, Source};
-use crate::{rights, snap, theme, timer};
+use crate::{firmware, rights, snap, theme, timer};
 
 /// How much of a long list is shown at first, and added at a time.
 pub const PAGE: usize = 60;
@@ -258,6 +260,15 @@ pub enum Dialog {
         /// Its lines.
         log: Vec<String>
     },
+    /// Something to know or to do now.
+    Told {
+        /// What it is about.
+        title: String,
+        /// It, as sentences.
+        lines: Vec<String>
+    },
+    /// Installing newer firmware for the device that fwupd calls this.
+    Firmware(String),
     /// Changing a setting.
     Edit(Field),
     /// Adding something to a file.
@@ -385,7 +396,7 @@ impl Job {
     /// Takes in what Zoi says about it.
     pub fn hear(&mut self, said: Said) {
         match said {
-            Said::Line(line) => self.log.push(line),
+            Said::Line(line) | Said::Ask(line) => self.log.push(line),
             Said::Progress(line) => self.note(&line),
             Said::GoesOn => self.progress.cancelled = false
         }
@@ -493,6 +504,8 @@ pub struct SoftwareCenter {
     flatpak_read: bool,
     /// What is known of snaps.
     pub snaps: Snaps,
+    /// What is known of the devices' firmware.
+    pub firmware: Firmware,
     /// Where it comes from.
     pub sources: Vec<Source>,
     /// The extensions of Zoi on offer.
@@ -687,6 +700,7 @@ impl SoftwareCenter {
             flatpak: Arc::default(),
             flatpak_read: false,
             snaps: Snaps::new(live),
+            firmware: Firmware::default(),
             sources: Vec::new(),
             extensions: Vec::new(),
             updates: Load::Loading,
@@ -927,6 +941,7 @@ impl SoftwareCenter {
         self.look_after(cx);
         self.look_at_flatpak(cx);
         self.look_at_snaps(cx);
+        self.look_at_firmware(false, cx);
         let cache = self.options.cache.clone();
         cx.spawn(async move |this, cx| {
             let (read, personal, reads) = cx
@@ -1201,8 +1216,13 @@ impl SoftwareCenter {
         })
     }
 
-    /// How many updates there are, Zoi's and Flatpak's.
+    /// How many updates there are, of software and of firmware.
     pub fn count_updates(&self) -> usize {
+        self.count_software() + self.firmware.found.offers.len()
+    }
+
+    /// How many updates of software there are, whoever has them.
+    pub fn count_software(&self) -> usize {
         self.updates.ready().map_or(0, Vec::len)
             + self.outdated.count()
             + self.snaps.newer.len()
@@ -1269,6 +1289,9 @@ impl SoftwareCenter {
         self.shots.reset();
         if self.view == View::Settings {
             self.look_at_timer(cx);
+        }
+        if self.view == View::Updates {
+            self.look_at_firmware(true, cx);
         }
         if matches!(self.view, View::Rights(_)) {
             self.rights = Load::Loading;
@@ -2265,6 +2288,9 @@ impl SoftwareCenter {
                     .map_or_else(|| order.name(), |s| s.title.as_str());
                 order.describe(title)
             }
+            Action::Firmware(order) => {
+                format!("Updating the firmware of {}", order.title)
+            }
         }
     }
 
@@ -2395,6 +2421,7 @@ impl SoftwareCenter {
                     | Dialog::Asked { .. }
                     | Dialog::Wanted { .. }
                     | Dialog::Output { .. }
+                    | Dialog::Told { .. }
             )
         ) {
             self.close_dialog(cx);
@@ -2451,6 +2478,9 @@ impl SoftwareCenter {
                 Action::Snap(order) => snapd
                     .ok_or_else(|| anyhow!("Snap is not here any more."))?
                     .carry_out(order, &stopper, &say),
+                Action::Firmware(order) => {
+                    firmware::carry_out(order, &stopper, &say)
+                }
                 action => zoi::run(action, &choices, &stopper, &say)
             }
         });
@@ -2477,10 +2507,8 @@ impl SoftwareCenter {
                 let done = outcome.is_some();
                 let alive = this.update(cx, |this, cx| {
                     if !new.is_empty() {
-                        if let Some(job) = this.jobs.front_mut() {
-                            for said in new {
-                                job.hear(said);
-                            }
+                        for said in new {
+                            this.hear(said);
                         }
                         cx.notify();
                     }
@@ -2498,6 +2526,25 @@ impl SoftwareCenter {
             }
         })
         .detach();
+    }
+
+    /// Takes in what is said about the first job.
+    pub fn hear(&mut self, said: Said) {
+        let Some(job) = self.jobs.front_mut() else {
+            return;
+        };
+        let title = job.title.clone();
+        let asks = match &said {
+            Said::Ask(line) => Some(line.clone()),
+            _ => None
+        };
+        job.hear(said);
+        if let Some(line) = asks {
+            self.over(Dialog::Told {
+                title,
+                lines: vec![line]
+            });
+        }
     }
 
     /// Cancels what is being done, if nothing has been changed yet, or if it
@@ -2559,6 +2606,9 @@ impl SoftwareCenter {
         let mut changed = true;
         if let Some(job) = self.jobs.pop_front() {
             changed = job.changes();
+            if matches!(job.action, Action::Firmware(_)) {
+                self.renew_firmware();
+            }
             match outcome {
                 Ok(printed) => self.done(job, printed),
                 Err(error) => {
@@ -2915,6 +2965,13 @@ impl SoftwareCenter {
                     log: printed
                 });
             }
+            Action::Firmware(order) if !printed.is_empty() => {
+                self.note_firmware(Finish::of(&printed));
+                self.over(Dialog::Told {
+                    title: format!("{} is almost updated", order.title),
+                    lines: printed
+                });
+            }
             Action::Run(task) => match task.purpose {
                 Purpose::Change => {
                     if task.args.first().is_some_and(|arg| arg == "upgrade") {
@@ -3201,6 +3258,7 @@ impl SoftwareCenter {
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
         self.zoi_checked = false;
         self.fetch_lists = true;
+        self.renew_firmware();
         self.start(Action::Refresh { scope: Scope::User }, cx);
     }
 

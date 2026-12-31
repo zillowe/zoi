@@ -17,6 +17,7 @@ pub mod asks;
 pub mod catalogue;
 pub mod config;
 pub mod failure;
+pub mod firmware;
 pub mod flatpak;
 pub mod form;
 #[cfg(target_os = "linux")]

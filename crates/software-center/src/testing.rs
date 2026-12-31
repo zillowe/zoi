@@ -32,6 +32,7 @@ use crate::archive::Archive;
 use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
+use crate::firmware::{Finish, Found as Firmware, Offer as Newer};
 use crate::inside::{At, Copy, Inside, Linked, More, Older};
 use crate::look::{Holder, Holders, Manual};
 use crate::machine::Personal;
@@ -316,6 +317,59 @@ pub fn archive(changes: &Value) -> Archive {
 pub fn plan(center: &mut SoftwareCenter, plan: Planned) {
     if let Some(review) = &mut center.review {
         review.plan = Load::Ready(Some(plan));
+    }
+}
+
+/// Newer firmware: for the computer, and for a mouse whose battery is low.
+#[must_use]
+pub fn firmware() -> Firmware {
+    Firmware {
+        offers: vec![
+            Newer {
+                id: "a45df35ac0e948ee180fe216a5f703f32dda163f".to_string(),
+                title: "System Firmware".to_string(),
+                vendor: "Example Computers".to_string(),
+                from: "1.2.3".to_string(),
+                to: "1.4.0".to_string(),
+                news: "The fans are quieter.\n\n- Starts faster\n- Charges \
+                       docks again"
+                    .to_string(),
+                fixes: vec!["CVE-2026-0001".to_string()],
+                details: "https://example.org/firmware".to_string(),
+                bytes: 18_400_000,
+                seconds: 180,
+                charger: true,
+                finish: Some(Finish::Restart),
+                unlocks: true,
+                grave: vec![
+                    "A disk that the TPM unlocks asks for its passphrase or \
+                     recovery key at the next start: have it at hand before \
+                     you go on."
+                        .to_string(),
+                    "Plug in the power, and leave it plugged in until the \
+                     update is done."
+                        .to_string(),
+                    "The computer has to be restarted to finish it."
+                        .to_string(),
+                ],
+                notes: vec![
+                    "The device may not work while it is updated.".to_string(),
+                ],
+                blocked: None
+            },
+            Newer {
+                id: "b414204b250a1db8ed73e60e1005f8dfe2513dae".to_string(),
+                title: "Wireless Mouse".to_string(),
+                from: "12.0".to_string(),
+                to: "12.1".to_string(),
+                blocked: Some(
+                    "Its battery is too low: 10%, and it needs 30%."
+                        .to_string()
+                ),
+                ..Newer::default()
+            },
+        ],
+        ..Firmware::default()
     }
 }
 

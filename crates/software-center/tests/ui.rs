@@ -29,6 +29,7 @@ use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::asks::Asked;
 use zoi_software_center::config::Config;
+use zoi_software_center::firmware::{Finish, Found as Firmware};
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Returning, Task, Update
@@ -270,6 +271,75 @@ fn everything_is_updated_the_system_first(cx: &mut TestAppContext) {
         opened.actions(cx),
         vec![all(Scope::System), all(Scope::User)]
     );
+}
+
+#[gpui_kit::test]
+fn firmware_is_installed_after_reading_about_it(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let before = opened.read(cx, SoftwareCenter::count_updates);
+    let found = testing::firmware();
+    let order = found.offers.first().expect("an offer").order();
+    opened.update(cx, |c, window, cx| {
+        c.learn_firmware(found, cx);
+        c.go_top(View::Updates, window, cx);
+    });
+    assert_eq!(opened.read(cx, SoftwareCenter::count_updates), before + 2);
+    // Everything else is updated without it.
+    opened.click(cx, "update-all");
+    assert!(
+        opened
+            .actions(cx)
+            .iter()
+            .all(|action| !matches!(action, Action::Firmware(_)))
+    );
+    opened.update(cx, |c, _, _| c.jobs.clear());
+
+    let id = |id: &str| SharedString::from(format!("firmware-{id}"));
+    opened.click(cx, id(&order.id));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [Action::Firmware(order)]);
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+
+    // A device can want something of the user.
+    opened.update(cx, |c, _, _| {
+        c.hear(Said::Ask("Press the button.".to_string()));
+    });
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    assert!(
+        matches!(&dialog, Some(Dialog::Told { lines, .. })
+            if lines == &["Press the button."]),
+        "{dialog:?}"
+    );
+    opened.click(cx, "close");
+
+    // The computer is not restarted: the user is told to.
+    opened.update(cx, |c, _, cx| {
+        c.finish(Ok(vec![Finish::Restart.line().to_string()]), cx);
+        c.learn_firmware(Firmware::default(), cx);
+    });
+    opened.click(cx, "close");
+    assert!(shows(&opened, cx, "firmware-finish".into()));
+    assert!(!shows(&opened, cx, "firmware".into()));
+    assert_eq!(opened.read(cx, SoftwareCenter::count_updates), before);
+}
+
+#[gpui_kit::test]
+fn firmware_waits_for_what_is_in_the_way(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let found = testing::firmware();
+    let mouse = found.offers.last().expect("an offer").id.clone();
+    opened.update(cx, |c, window, cx| {
+        c.learn_firmware(found, cx);
+        c.updates = Load::Ready(Vec::new());
+        c.go_top(View::Updates, window, cx);
+        c.open_dialog(Dialog::Firmware(mouse), window, cx);
+    });
+    assert!(shows(&opened, cx, "look-again".into()));
+    assert!(!shows(&opened, cx, "confirm".into()));
+    // It was unplugged.
+    opened.update(cx, |c, _, cx| c.learn_firmware(Firmware::default(), cx));
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
 }
 
 #[gpui_kit::test]

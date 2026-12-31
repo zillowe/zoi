@@ -53,7 +53,9 @@ pub enum Said {
     /// What it is doing.
     Progress(progress::Line),
     /// It was to be cancelled, but goes on.
-    GoesOn
+    GoesOn,
+    /// The user has to do this now, such as pressing a button on a device.
+    Ask(String)
 }
 
 /// The error of a command that was cancelled: no package is changed.

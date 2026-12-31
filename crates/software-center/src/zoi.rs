@@ -1538,8 +1538,10 @@ fn way(action: &Action, platform: Platform) -> Way {
 /// Whether `action` can be cancelled before it changes packages.
 #[must_use]
 pub fn can_cancel(action: &Action) -> bool {
-    matches!(action, Action::Flatpak(_) | Action::Snap(_))
-        || matches!(way(action, Platform::this()), Way::Signal | Way::Line)
+    matches!(
+        action,
+        Action::Flatpak(_) | Action::Snap(_) | Action::Firmware(_)
+    ) || matches!(way(action, Platform::this()), Way::Signal | Way::Line)
 }
 
 /// The commands `action` takes when done with `choices`, in order, each with
@@ -1702,7 +1704,7 @@ fn ask_first(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(line),
-        Said::Progress(_) | Said::GoesOn => say(said)
+        Said::Progress(_) | Said::GoesOn | Said::Ask(_) => say(said)
     });
     let heard = heard.into_inner().unwrap_or_else(PoisonError::into_inner);
     match result {

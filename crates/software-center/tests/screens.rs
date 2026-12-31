@@ -505,6 +505,21 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         c.updates = Load::Ready(Vec::new());
         c.go_top(View::Updates, window, cx);
     });
+    for (name, asks) in [
+        ("07e-updates-firmware", false),
+        ("07f-firmware-question", true)
+    ] {
+        shots.shot(name, wide, move |c, window, cx| {
+            let found = testing::firmware();
+            let first = found.offers.first().map(|offer| offer.id.clone());
+            c.learn_firmware(found, cx);
+            c.updates = Load::Ready(Vec::new());
+            c.go_top(View::Updates, window, cx);
+            if let Some(id) = first.filter(|_| asks) {
+                c.open_dialog(Dialog::Firmware(id), window, cx);
+            }
+        });
+    }
     shots.shot("08-history", wide, |c, window, cx| {
         c.go_top(View::History, window, cx);
     });

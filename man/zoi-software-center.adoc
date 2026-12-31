@@ -297,6 +297,18 @@ is installed. Snaps cannot be downloaded to be installed later, and what *snapd*
 did is not in History. What other snaps need, such as _core24_, is updated by
 *snapd* only and is not listed.
 
+Updates also lists newer firmware (UEFI, SSDs, docks, mice), on Linux where
+*fwupd* is installed. It is the same as *zoi system firmware* (see *zoi*(1)):
+*fwupd* gets the lists from the makers, which are renewed when they are older
+than a day or so and Zoi is not set to work offline. *Update everything* leaves
+firmware out. Each device is asked about by itself: the window shows what is
+new, and says when the charger has to be plugged in, when the computer has to be
+restarted or shut down to finish it, and when a disk that the TPM unlocks asks
+for its passphrase afterwards. What cannot be installed now is listed with the
+reason. A download can be cancelled, but not what *fwupd* is installing already.
+The window never restarts the computer: until that is done, Updates says that it
+is needed. *zoi system firmware history* lists what was installed before.
+
 Installed also lists what none of the sources in use offers any more. There,
 and in the lists of software, several packages can be selected and removed or
 installed at once.
@@ -519,4 +531,4 @@ See what can be updated::
 == See also
 
 *zoi*(1), *zoi-lua*(5), *zoid*(8), *flatpak*(1),
-*snap*(8)
+*snap*(8), *fwupdmgr*(1)

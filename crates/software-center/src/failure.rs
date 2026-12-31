@@ -253,12 +253,10 @@ impl Failure {
     /// say what it is.
     #[must_use]
     pub fn about(&self) -> Option<&'static str> {
-        // What is known of snapd's is in plain words already.
-        if self
-            .tried
-            .as_ref()
-            .is_some_and(|tried| matches!(tried.action, Action::Snap(_)))
-        {
+        // What is known of snapd's and fwupd's is in plain words already.
+        if self.tried.as_ref().is_some_and(|tried| {
+            matches!(tried.action, Action::Snap(_) | Action::Firmware(_))
+        }) {
             return None;
         }
         let is_flatpaks = self
@@ -422,6 +420,13 @@ impl Failure {
                 {
                     Vec::new()
                 }
+                _ => vec![Step::Again]
+            };
+        }
+        if matches!(tried.action, Action::Firmware(_)) {
+            return match self.code {
+                Some(Code::NotInstalled) => Vec::new(),
+                Some(Code::Offline) => vec![Step::Settings, Step::Again],
                 _ => vec![Step::Again]
             };
         }
@@ -656,6 +661,27 @@ mod tests {
         let said = failed(&install, busy()).said();
         assert!(said.contains("updated already"), "{said}");
         assert!(said.contains("Another program"), "{said}");
+    }
+
+    #[test]
+    fn firmware_is_tried_again_where_that_can_help() {
+        let action = || {
+            Action::Firmware(crate::firmware::Order {
+                id: "a45d".to_string(),
+                title: "Dock".to_string(),
+                to: "2".to_string(),
+                unlocks: false
+            })
+        };
+        for (code, steps) in [
+            (Code::Failed, vec![Step::Again]),
+            (Code::Offline, vec![Step::Settings, Step::Again]),
+            (Code::NotInstalled, Vec::new())
+        ] {
+            let failure = failed(action(), code, "It has a low battery.");
+            assert_eq!(failure.steps(&Around::default()), steps);
+            assert_eq!(failure.about(), None);
+        }
     }
 
     #[test]

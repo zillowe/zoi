@@ -463,6 +463,7 @@ impl SoftwareCenter {
             .chain(&self.unchecked)
             .chain(unasked)
             .chain(&snaps)
+            .chain(&self.firmware.found.unchecked)
             .collect();
         if unchecked.is_empty() {
             return None;
@@ -740,6 +741,21 @@ impl SoftwareCenter {
         ]
     }
 
+    /// `page`, which has no updates of software, below those of firmware:
+    /// neither waits for the other.
+    fn beside_firmware(
+        &self,
+        page: AnyElement,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        column()
+            .gap(px(26.))
+            .children(self.render_firmware_finish())
+            .children(self.render_firmware_offers(cx))
+            .child(page)
+            .into_any_element()
+    }
+
     /// The updates.
     pub fn render_updates(&mut self, cx: &mut Context<Self>) -> AnyElement {
         /// What a snapshot is good for.
@@ -758,27 +774,31 @@ impl SoftwareCenter {
             };
             button("check", label, Look::Plain).disabled(checking)
         };
-        let count = self.count_updates();
+        let count = self.count_software();
         let updates = match &self.updates {
             // Flatpak's do not wait for Zoi's, nor go with them.
             Load::Loading | Load::Failed(_) if count > 0 => Vec::new(),
-            Load::Loading => return loading("Looking for new versions…"),
+            Load::Loading => {
+                return self
+                    .beside_firmware(loading("Looking for new versions…"), cx);
+            }
             Load::Failed(error) => {
-                let error = error.clone();
-                return empty(
+                let page = empty(
                     IconName::RefreshCw,
                     "Could not look for new versions",
-                    &error,
+                    error,
                     Some(again().on_click(
                         cx.listener(|this, _, _, cx| this.check_again(cx))
                     ))
                 );
+                return self.beside_firmware(page, cx);
             }
             Load::Ready(updates) => updates.clone()
         };
         // Not that there are none before that is known.
         if count == 0 && checking {
-            return loading("Looking for new versions…");
+            return self
+                .beside_firmware(loading("Looking for new versions…"), cx);
         }
         let unchecked = self.render_unchecked();
         if count == 0 {
@@ -808,14 +828,20 @@ impl SoftwareCenter {
             } else {
                 empty(
                     IconName::Check,
-                    "Everything is up to date",
+                    if self.firmware.found.offers.is_empty() {
+                        "Everything is up to date"
+                    } else {
+                        "Your software is up to date"
+                    },
                     "New versions show up here.",
                     Some(again)
                 )
             };
             return column()
                 .gap(px(26.))
+                .children(self.render_firmware_finish())
                 .children(unchecked)
+                .children(self.render_firmware_offers(cx))
                 .children(self.render_loose(cx))
                 .children(self.render_new_zoi(cx))
                 .child(page)
@@ -876,6 +902,7 @@ impl SoftwareCenter {
                     ))
                     .children(self.render_choose(updating, cx))
             )
+            .children(self.render_firmware_finish())
             .children(self.render_new_zoi(cx))
             .children(unchecked)
             .children(self.render_loose(cx))
@@ -890,6 +917,7 @@ impl SoftwareCenter {
             })
             .children(self.update_group(&updates, Scope::System, cx))
             .children(self.update_group(&updates, Scope::User, cx))
+            .children(self.render_firmware_offers(cx))
             .when(updates.iter().any(needs_restart), |page| {
                 page.child(notice(
                     "next-restart",
