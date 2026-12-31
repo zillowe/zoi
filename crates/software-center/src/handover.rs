@@ -35,6 +35,8 @@ const TAKEN: &str = "ok\n";
 pub struct Request {
     /// What to show: a package, a file or a link.
     pub show: Option<String>,
+    /// What to search for.
+    pub search: Option<String>,
     /// Whether to show the updates.
     pub updates: bool,
     /// What lets a window come to the front, from the desktop.
@@ -55,6 +57,7 @@ impl Request {
         });
         Self {
             show,
+            search: args.search.clone(),
             updates: args.updates,
             token: std::env::var("XDG_ACTIVATION_TOKEN")
                 .ok()

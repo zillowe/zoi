@@ -136,6 +136,8 @@ appimage() {
 
   mkdir -p "$dir/usr/bin" "$tools"
   cp -r "$STAGE/share" "$dir/usr/share"
+  # Nothing finds these there: it is not installed.
+  rm -r "$dir/usr/share/gnome-shell" "$dir/usr/share/dbus-1"
   install -m755 "$STAGE/$NAME" "$dir/usr/bin/$NAME"
   # Beside the program, which looks there first. It uses the system's
   # libflatpak, which fits the system's Flatpak, or says that there is none.
@@ -173,6 +175,9 @@ linux-*)
   install -Dm644 "$DATA/$ID.metainfo.xml" "$STAGE/share/metainfo/$ID.metainfo.xml"
   install -Dm644 "$DATA/$ID.mime.xml" "$STAGE/share/mime/packages/$ID.xml"
   install -Dm644 "$DATA/$ID.svg" "$STAGE/share/icons/hicolor/scalable/apps/$ID.svg"
+  # The search in GNOME's overview.
+  install -Dm644 -t "$STAGE/share/gnome-shell/search-providers" "$DATA/gnome/$ID.search-provider.ini"
+  install -Dm644 -t "$STAGE/share/dbus-1/services" "$DATA/gnome/$ID.SearchProvider.service"
   # Its update notifications. Not in the AppImage, which is not installed.
   UNITS="$STAGE/lib/systemd/user"
   install -Dm644 -t "$UNITS" "$DATA"/systemd/zoi-software-center-notify.{service,timer}

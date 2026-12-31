@@ -200,7 +200,7 @@ listed in the signed `SHA512SUMS` like every other file:
 
 | File | What it is |
 | --- | --- |
-| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its helper for Flatpak under `libexec/`, its desktop entry, metadata, file type and icon under `share/`, and its systemd units under `lib/` |
+| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its helper for Flatpak under `libexec/`, its desktop entry, metadata, file type, icon and files for GNOME's Shell under `share/`, and its systemd units under `lib/` |
 | `zoi-software-center-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
 | `zoi-software-center_VERSION_{amd64,arm64}.deb`, `zoi-software-center-VERSION.{x86_64,aarch64}.rpm` | packages that depend on `zoi`, and recommend `flatpak` and its library |
 | `zoi-software-center-macos-{amd64,arm64}.zip` | `Software Center.app`, not notarized by Apple |
@@ -230,6 +230,8 @@ setuid: Flatpak asks polkit itself.
 | `crates/software-center/data/org.zillowe.SoftwareCenter.metainfo.xml` | `/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.mime.xml` | `/usr/share/mime/packages/org.zillowe.SoftwareCenter.xml` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg` |
+| `crates/software-center/data/gnome/org.zillowe.SoftwareCenter.search-provider.ini` | `/usr/share/gnome-shell/search-providers/org.zillowe.SoftwareCenter.search-provider.ini` |
+| `crates/software-center/data/gnome/org.zillowe.SoftwareCenter.SearchProvider.service` | `/usr/share/dbus-1/services/org.zillowe.SoftwareCenter.SearchProvider.service` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.service` | `/usr/lib/systemd/user/zoi-software-center-notify.service` |
 | `crates/software-center/data/systemd/zoi-software-center-notify.timer` | `/usr/lib/systemd/user/zoi-software-center-notify.timer` |
 | `crates/software-center/data/systemd/50-zoi-software-center.conf` | `/usr/share/doc/zoi-software-center/50-zoi-software-center.conf` |
@@ -242,6 +244,11 @@ installs the last of the three systemd files as
 `/usr/lib/systemd/user/timers.target.d/50-zoi-software-center.conf` instead; a
 user can still turn it off. Do not where something else tells of updates, as
 Discover and GNOME Software do.
+
+The two files under `data/gnome` have the search in GNOME's overview find
+software that is not installed. Without GNOME they do nothing. The D-Bus file
+starts `/usr/bin/zoi-software-center`; change its `Exec` where the program is
+elsewhere.
 
 Newer firmware is listed where `fwupd` is installed, which it asks over D-Bus.
 It is optional.

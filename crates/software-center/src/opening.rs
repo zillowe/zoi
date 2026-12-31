@@ -95,6 +95,9 @@ impl SoftwareCenter {
         if request.updates {
             self.go_top(View::Updates, window, cx);
         }
+        if let Some(text) = request.search {
+            self.search_for(&text, window, cx);
+        }
         if let Some(show) = request.show {
             self.open_link(Link::read(&show), cx);
             // Otherwise it is looked for once that was read.

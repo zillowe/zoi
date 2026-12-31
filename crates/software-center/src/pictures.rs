@@ -183,6 +183,16 @@ fn obtain(
     Ok(State::Ready { path, palette })
 }
 
+/// The file of `picture`, if it is here already.
+#[cfg(target_os = "linux")]
+pub(crate) fn on_disk(picture: &Picture, cache: &Path) -> Option<PathBuf> {
+    let path = match picture {
+        Picture::File(path) => path.clone(),
+        Picture::Url(url) => cache.join("pictures").join(file_name(url))
+    };
+    is_kept(&path).then_some(path)
+}
+
 /// The file `url` is kept as.
 fn file_name(url: &str) -> String {
     let digest = hash::bytes_digest(url.as_bytes());

@@ -11714,6 +11714,7 @@ dependencies = [
  "wayland-protocols",
  "winresource",
  "yaml_serde",
+ "zbus 6.11.1",
  "zoi-core",
  "zoi-db",
  "zoi-install",

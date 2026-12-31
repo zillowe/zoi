@@ -1390,6 +1390,20 @@ impl SoftwareCenter {
         });
     }
 
+    /// Searches for `text`, as if it was typed on the front page.
+    pub fn search_for(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        self.go_top(View::Discover, window, cx);
+        self.search.update(cx, |search, cx| {
+            search.set_value(text.to_string(), window, cx);
+        });
+        self.searched(text.to_string(), cx);
+    }
+
     /// The search field's text changed.
     fn searched(&mut self, query: String, cx: &mut Context<Self>) {
         if query == self.query {

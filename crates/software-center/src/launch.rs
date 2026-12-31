@@ -39,6 +39,21 @@ pub fn entry(id: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// The desktop entries there are, in lower case and without their ending.
+#[cfg(target_os = "linux")]
+pub(crate) fn entries() -> std::collections::HashSet<String> {
+    directories()
+        .into_iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            name.strip_suffix(".desktop").map(str::to_lowercase)
+        })
+        .collect()
+}
+
 /// The command in a desktop entry, without the places for files.
 #[must_use]
 pub fn command(text: &str) -> Option<Vec<String>> {

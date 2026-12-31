@@ -33,6 +33,8 @@ assets = [
   { source = "data/org.zillowe.SoftwareCenter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.mime.xml", dest = "/usr/share/mime/packages/org.zillowe.SoftwareCenter.xml", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg", mode = "644" },
+  { source = "data/gnome/org.zillowe.SoftwareCenter.search-provider.ini", dest = "/usr/share/gnome-shell/search-providers/org.zillowe.SoftwareCenter.search-provider.ini", mode = "644" },
+  { source = "data/gnome/org.zillowe.SoftwareCenter.SearchProvider.service", dest = "/usr/share/dbus-1/services/org.zillowe.SoftwareCenter.SearchProvider.service", mode = "644" },
   { source = "data/systemd/zoi-software-center-notify.service", dest = "/usr/lib/systemd/user/zoi-software-center-notify.service", mode = "644" },
   { source = "data/systemd/zoi-software-center-notify.timer", dest = "/usr/lib/systemd/user/zoi-software-center-notify.timer", mode = "644" },
   { source = "data/systemd/50-zoi-software-center.conf", dest = "/usr/share/doc/zoi-software-center/50-zoi-software-center.conf", mode = "644" },
@@ -48,6 +50,8 @@ assets = [
   { source = "data/org.zillowe.SoftwareCenter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.mime.xml", dest = "/usr/share/mime/packages/org.zillowe.SoftwareCenter.xml", mode = "644" },
   { source = "data/org.zillowe.SoftwareCenter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg", mode = "644" },
+  { source = "data/gnome/org.zillowe.SoftwareCenter.search-provider.ini", dest = "/usr/share/gnome-shell/search-providers/org.zillowe.SoftwareCenter.search-provider.ini", mode = "644" },
+  { source = "data/gnome/org.zillowe.SoftwareCenter.SearchProvider.service", dest = "/usr/share/dbus-1/services/org.zillowe.SoftwareCenter.SearchProvider.service", mode = "644" },
   { source = "data/systemd/zoi-software-center-notify.service", dest = "/usr/lib/systemd/user/zoi-software-center-notify.service", mode = "644" },
   { source = "data/systemd/zoi-software-center-notify.timer", dest = "/usr/lib/systemd/user/zoi-software-center-notify.timer", mode = "644" },
   { source = "data/systemd/50-zoi-software-center.conf", dest = "/usr/share/doc/zoi-software-center/50-zoi-software-center.conf", mode = "644" },
@@ -124,6 +128,7 @@ libflatpak.workspace = true
 raw-window-handle.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+zbus.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

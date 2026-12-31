@@ -9,7 +9,7 @@ zoi-software-center - find, install, update and undo software with Zoi, graphica
 
 == Synopsis
 
-*zoi-software-center* [*--config* _FILE_] [_PACKAGE_ | _FILE_ | _LINK_ | *--updates* | *--notify*]
+*zoi-software-center* [*--config* _FILE_] [_PACKAGE_ | _FILE_ | _LINK_ | *--search* _TEXT_ | *--updates* | *--notify* | *--serve* _WHAT_]
 
 == Description
 
@@ -417,6 +417,17 @@ it on and off with *systemctl*(1). They do not show it where it is not
 installed, where the administrator masked it, or while *zoi-update-notice.timer*
 is enabled, which shows the updates at login: it does nothing then.
 
+In GNOME, the search in the overview also finds software that is not installed:
+applications and terminal tools of the configured registries, and applications
+of Flatpak's remotes, by their names, summaries and keywords. A result opens its
+page, and the name of the Software Center beside the results opens the window
+with the same search. Only what is on this computer already is searched: the
+lists that *zoi sync* and the Software Center fetched last. What is typed there
+is not sent anywhere, and snaps are not found. Nothing runs in the background
+for it: the session's D-Bus starts the program when something is searched, and it
+ends a minute after the last search. GNOME's settings turn it off, under Search,
+as for any application.
+
 == Options
 
 _PACKAGE_::
@@ -481,6 +492,9 @@ _LINK_::
   this name, given as _snap://NAME_ or as its page _https://snapcraft.io/NAME_.
   A link installs nothing.
 
+*--search* _TEXT_::
+  Search for _TEXT_.
+
 *--updates*::
   Show the updates.
 
@@ -489,6 +503,11 @@ _LINK_::
   without a window. Only on Linux with systemd; the timer runs it. It fails
   when the lists of software could not be fetched and there is nothing new to
   tell, or when no desktop shows notifications.
+
+*--serve* _WHAT_::
+  Only on Linux: answer GNOME's Shell over D-Bus, without a window, until
+  nothing was asked for a minute. The session's bus runs it. _WHAT_ is *search*,
+  the search in the overview.
 
 *--config* _FILE_::
   Use _FILE_ as the distribution's set-up.

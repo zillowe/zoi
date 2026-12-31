@@ -21,6 +21,8 @@ pub mod firmware;
 pub mod flatpak;
 pub mod form;
 #[cfg(target_os = "linux")]
+pub mod gnome;
+#[cfg(target_os = "linux")]
 pub mod handover;
 pub mod inside;
 pub mod launch;
@@ -133,11 +135,29 @@ pub struct Args {
     #[arg(long, conflicts_with = "package")]
     pub updates: bool,
 
+    /// Search for this
+    #[arg(
+        long,
+        value_name = "TEXT",
+        conflicts_with_all = ["package", "updates"]
+    )]
+    pub search: Option<String>,
+
     /// Look for updates and tell of them in a notification, without a
     /// window. The timer zoi-software-center-notify.timer runs it daily
     #[cfg(target_os = "linux")]
-    #[arg(long, conflicts_with_all = ["package", "updates"])]
+    #[arg(long, conflicts_with_all = ["package", "updates", "search"])]
     pub notify: bool,
+
+    /// Answer GNOME's Shell over D-Bus, without a window. The session's bus
+    /// runs it
+    #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        value_name = "WHAT",
+        conflicts_with_all = ["package", "updates", "search", "notify"]
+    )]
+    pub serve: Option<gnome::Service>,
 
     /// The distribution's set-up (default:
     /// /etc/zoi-software-center/config.yaml, else
@@ -181,17 +201,22 @@ pub fn options(args: &Args) -> Result<Options> {
     })
 }
 
-/// Opens the window and runs until it is closed, or only tells of updates.
+/// Opens the window and runs until it is closed, or only tells of updates or
+/// answers GNOME's Shell.
 ///
 /// # Errors
 ///
 /// Returns an error if the set-up cannot be read, or the updates cannot be
-/// told of.
+/// told of, or nothing can be served.
 pub fn run(args: &Args) -> Result<()> {
     let options = options(args)?;
     #[cfg(target_os = "linux")]
     if args.notify {
         return notify::run(&options);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(service) = args.serve {
+        return gnome::serve(service, &options);
     }
     // One with a set-up of its own is a window of its own.
     #[cfg(target_os = "linux")]
@@ -224,6 +249,9 @@ pub fn run(args: &Args) -> Result<()> {
                 let mut center = SoftwareCenter::new(options, window, cx);
                 if args.updates {
                     center.go_top(app::View::Updates, window, cx);
+                }
+                if let Some(text) = &args.search {
+                    center.search_for(text, window, cx);
                 }
                 if let Some(package) = &args.package {
                     let link = flatpak::links::Link::read(package);

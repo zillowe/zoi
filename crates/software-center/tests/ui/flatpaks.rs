@@ -1172,7 +1172,7 @@ fn a_second_start_leads_the_open_window_on(cx: &mut TestAppContext) {
     let ask = |show: Option<&str>, updates| Request {
         show: show.map(ToString::to_string),
         updates,
-        token: None
+        ..Request::default()
     };
     for (what, source) in [
         (
@@ -1192,6 +1192,21 @@ fn a_second_start_leads_the_open_window_on(cx: &mut TestAppContext) {
     });
     assert_eq!(opened.view(cx), View::Updates);
     assert_eq!(opened.read(cx, |c| c.closing), Closing::No);
+    let search = Request {
+        search: Some("krita".to_string()),
+        ..Request::default()
+    };
+    opened.update(cx, |c, window, cx| {
+        c.receive(search.clone(), window, cx);
+        assert_eq!(c.search.read(cx).value(), "krita");
+        // The same again changes nothing.
+        c.receive(search, window, cx);
+    });
+    assert_eq!(opened.view(cx), View::Search);
+    assert_eq!(opened.read(cx, |c| c.query.clone()), "krita");
+    opened.update(cx, |c, window, cx| {
+        c.receive(ask(None, true), window, cx);
+    });
     // One that only starts it again changes nothing.
     opened.update(cx, |c, window, cx| c.receive(ask(None, false), window, cx));
     assert_eq!(opened.view(cx), View::Updates);
