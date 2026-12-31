@@ -88,6 +88,23 @@ impl Installer {
                     self.input(key, &password, hint, true, window, cx);
                 }
             }
+            Page::Tailscale => {
+                let settings = self.config.tailscale.clone();
+                if let Some(draft) = &mut self.draft {
+                    draft.option = usize::from(settings.is_some());
+                }
+                let server = settings
+                    .and_then(|settings| settings.login_server)
+                    .unwrap_or_default();
+                let key =
+                    self.credentials.tailscale_key.clone().unwrap_or_default();
+                for (name, value, hint, secret) in [
+                    ("tailscale-server", &server, "Tailscale's own", false),
+                    ("tailscale-key", &key, "None: open a link", true)
+                ] {
+                    self.input(name, value, hint, secret, window, cx);
+                }
+            }
             Page::Network => {
                 let hostname = self.config.hostname.clone();
                 self.input(
@@ -650,8 +667,72 @@ impl Installer {
                 draft.config.runs_ssh(self.distro()),
                 cx
             ),
+            Page::Tailscale => {
+                let option = draft.option;
+                self.render_tailscale(option, cx)
+            }
             _ => self.render_network(cx)
         }
+    }
+
+    /// The page of Tailscale, with the choice `option`: 1 is on.
+    fn render_tailscale(
+        &self,
+        option: usize,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        use zoios_installer::tailscale::{HELP, KEY_HELP, SERVER_HELP};
+
+        let cards = vec![
+            (
+                0,
+                choice(
+                    "SSH answers every network",
+                    "As far as the firewall lets it."
+                )
+            ),
+            (
+                1,
+                choice(
+                    "Reach this server only through Tailscale",
+                    "SSH answers the computers of your Tailscale network."
+                )
+            ),
+        ];
+        column()
+            .child(Self::heading(
+                "Tailscale",
+                "A private network between your own computers, wherever they \
+                 are."
+            ))
+            .child(
+                choices(
+                    "tailscale",
+                    "Who reaches SSH",
+                    cards,
+                    |i| *i == option,
+                    Self::pick_option,
+                    cx
+                )
+                .mt(px(18.))
+            )
+            .when(option == 1, |page| {
+                page.child(div().mt(px(14.)).child(info_box(HELP)))
+                    .child(
+                        field("Auth key", self.text_field("tailscale-key"))
+                            .mt(px(14.))
+                    )
+                    .child(hint(KEY_HELP))
+                    .child(
+                        field(
+                            "Control server",
+                            self.text_field("tailscale-server")
+                        )
+                        .mt(px(14.))
+                    )
+                    .child(hint(SERVER_HELP))
+            })
+            .into_any_element()
     }
 
     /// The bootloader page.
@@ -1142,6 +1223,38 @@ impl Installer {
                         draft.credentials.mok_password = Some(password);
                     }
                 }
+            }
+            Page::Tailscale => {
+                let server =
+                    self.value("tailscale-server", cx).trim().to_string();
+                let key = self.value("tailscale-key", cx).trim().to_string();
+                let Some(draft) = &mut self.draft else {
+                    return Ok(());
+                };
+                if draft.option == 0 {
+                    draft.config.tailscale = None;
+                    draft.credentials.tailscale_key = None;
+                    return Ok(());
+                }
+                let server = (!server.is_empty()).then_some(server);
+                let key = (!key.is_empty()).then_some(key);
+                let problem = server
+                    .as_deref()
+                    .and_then(zoi_system::tailscale::login_server_problem)
+                    .or_else(|| {
+                        key.as_deref()
+                            .and_then(zoios_installer::tailscale::key_problem)
+                            .map(str::to_string)
+                    });
+                if let Some(problem) = problem {
+                    return Err(format!("{}.", capitalized(&problem)));
+                }
+                draft.config.tailscale =
+                    Some(zoi_system::config::TailscaleConfig {
+                        ssh_only: true,
+                        login_server: server
+                    });
+                draft.credentials.tailscale_key = key;
             }
             Page::Network => {
                 let hostname = self.value("hostname", cx).trim().to_string();

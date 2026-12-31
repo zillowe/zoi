@@ -676,6 +676,11 @@ fn declared_settings(old: &SystemConfig, new: &SystemConfig) -> Vec<Change> {
     };
     let mut changes = value_changes("", &settings(old), &settings(new));
     changes.extend(value_changes("", &mounts(old), &mounts(new)));
+    changes.extend(value_changes(
+        "tailscale",
+        &json(&old.tailscale),
+        &json(&new.tailscale)
+    ));
     changes
 }
 

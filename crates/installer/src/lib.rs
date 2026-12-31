@@ -91,6 +91,7 @@ pub mod stratis;
 pub mod strength;
 /// The new system's `system.lua`.
 pub mod system_lua;
+pub mod tailscale;
 /// The guided, menu-driven installer.
 pub mod tui;
 /// A newer installer from a USB stick.

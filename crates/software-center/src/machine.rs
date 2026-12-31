@@ -436,6 +436,8 @@ pub fn system(now: &Value) -> Vec<Group> {
             text(&["secure_boot", "keys"], "Secure Boot keys", "sbctl, or the folder with db.key and db.pem."),
             make.field(&["secure_boot", "microsoft"], "Keep Microsoft's certificates", "Some graphics cards and other systems need them.", Takes::maybe()),
             make.field(&["secure_boot", "shim"], "Start through shim", "For firmware that keeps its own keys. Your key is confirmed once, at the next start.", Takes::maybe()),
+            make.field(&["tailscale", "ssh_only"], "SSH only through Tailscale", "SSH closes for other networks after the first login through Tailscale.", Takes::Switch),
+            text(&["tailscale", "login_server"], "Tailscale control server", "The address of your own one (Headscale). Empty is Tailscale's."),
         ]),
     ];
 

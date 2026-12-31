@@ -17,7 +17,9 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 
-use crate::config::{AccessControl, KeyboardConfig, SystemConfig};
+use crate::config::{
+    AccessControl, KeyboardConfig, SystemConfig, TailscaleConfig
+};
 use crate::dns::{DNS_FILE, Dns, DnsSetting};
 use crate::plan::Change;
 
@@ -197,6 +199,13 @@ pub fn managed_paths(config: &SystemConfig) -> Vec<String> {
             paths.push(resolv_conf);
         }
     }
+    if let Some(tailscale) = &config.tailscale {
+        paths.extend(
+            crate::tailscale::managed_files(tailscale)
+                .iter()
+                .map(|path| (*path).to_string())
+        );
+    }
     paths
 }
 
@@ -272,12 +281,32 @@ pub fn apply_settings(
         check(apply_dns(&mut w, setting, &mut services));
     }
     access_control_service(&mut w, config, &mut services);
+    if let Some(tailscale) = &config.tailscale {
+        check(apply_tailscale(&mut w, config, tailscale, &mut services));
+    }
     for (name, service) in &config.services {
         services.insert(name.clone(), service.enable);
     }
     report.services = services;
     report.errors = errors;
     report
+}
+
+/// Writes the files of `tailscale({...})`, and adds its services to
+/// `services`.
+fn apply_tailscale(
+    w: &mut Writer,
+    config: &SystemConfig,
+    settings: &TailscaleConfig,
+    services: &mut BTreeMap<String, bool>
+) -> Result<()> {
+    for (path, text) in crate::tailscale::files(w.root, config, settings)? {
+        w.write(path, &text)?;
+    }
+    for service in crate::tailscale::services(settings) {
+        services.insert(service.to_string(), true);
+    }
+    Ok(())
 }
 
 /// Where NTP services list themselves, as `timedatectl set-ntp` reads them

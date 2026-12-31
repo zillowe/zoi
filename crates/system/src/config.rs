@@ -261,6 +261,27 @@ pub struct SecureBootConfig {
     pub shim: Option<bool>
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+/// The `tailscale({...})` block: see [`crate::tailscale`].
+pub struct TailscaleConfig {
+    /// Close SSH for every other network once somebody has logged in through
+    /// Tailscale.
+    #[serde(default)]
+    pub ssh_only: bool,
+    /// The address of another control server than Tailscale's own
+    /// (Headscale).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_server: Option<String>
+}
+
+impl TailscaleConfig {
+    /// The control server that is not Tailscale's own; an empty one is none.
+    #[must_use]
+    pub fn control_server(&self) -> Option<&str> {
+        self.login_server.as_deref().filter(|url| !url.is_empty())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 /// One entry of the `users({...})` block.
 pub struct UserConfig {
@@ -334,6 +355,9 @@ pub struct SystemConfig {
     /// The `secure_boot({...})` block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secure_boot: Option<SecureBootConfig>,
+    /// The `tailscale({...})` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleConfig>,
     /// The Lua source the configuration was read from, kept with each
     /// system generation. `None` for a configuration built in code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,6 +649,26 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
         .set("secure_boot", secure_boot_fn)
         .map_err(|e| anyhow!(e.to_string()))?;
 
+    let tailscale_data = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let tailscale_state = tailscale_data.clone();
+    let tailscale_fn = lua
+        .create_function(move |lua, table: Table| {
+            let mut data = tailscale_state.lock().map_err(|_| {
+                mlua::Error::runtime(
+                    "system.lua configuration state is poisoned"
+                )
+            })?;
+            *data = Some(
+                lua.from_value::<TailscaleConfig>(Value::Table(table))
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+            );
+            Ok(())
+        })
+        .map_err(|e| anyhow!(e.to_string()))?;
+    lua.globals()
+        .set("tailscale", tailscale_fn)
+        .map_err(|e| anyhow!(e.to_string()))?;
+
     lua.load(content)
         .exec()
         .map_err(|e| anyhow!("Failed to execute system.lua: {e}"))?;
@@ -669,6 +713,10 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),
         secure_boot: secure_boot_data
+            .lock()
+            .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
+            .clone(),
+        tailscale: tailscale_data
             .lock()
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),

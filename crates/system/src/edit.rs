@@ -71,6 +71,7 @@ impl File {
                 "bootloader",
                 "security",
                 "secure_boot",
+                "tailscale",
                 "packages",
                 "users",
                 "groups",
@@ -990,8 +991,10 @@ fn find_field<'a>(
 /// last call of a block that is one table, and adds up the others.
 fn block_table(source: &str, block: &str, key: &str) -> Option<Table> {
     let tables = calls(source, block);
-    let adds_up =
-        !matches!(block, "system" | "bootloader" | "security" | "secure_boot");
+    let adds_up = !matches!(
+        block,
+        "system" | "bootloader" | "security" | "secure_boot" | "tailscale"
+    );
     tables
         .iter()
         .rev()

@@ -330,6 +330,7 @@ features:
   limine: ["@core/limine", "@core/efibootmgr"]
   firewalld: ["@main/firewalld"]
   ufw: ["@main/ufw"]
+  tailscale: ["@main/tailscale"]
   sudo: ["@core/sudo"]
   ssh: ["@core/openssh"]
   secureboot: ["@core/sbctl", "@core/sbsigntools"]

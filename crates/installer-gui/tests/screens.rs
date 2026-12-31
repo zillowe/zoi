@@ -371,6 +371,19 @@ fn run(dir: PathBuf) {
         |i, window, cx| i.open_page(Page::Firewall, window, cx)
     );
     shots.shot(
+        "03j-tailscale",
+        options(distro.clone()),
+        InstallConfig {
+            tailscale: Some(zoi_system::config::TailscaleConfig {
+                ssh_only: true,
+                login_server: None
+            }),
+            ..config.clone()
+        },
+        credentials.clone(),
+        |i, window, cx| i.open_page(Page::Tailscale, window, cx)
+    );
+    shots.shot(
         "05-review",
         options(distro.clone()),
         config.clone(),

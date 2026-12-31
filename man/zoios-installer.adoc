@@ -278,7 +278,13 @@ was erased does not come back. Commands of the configuration run again.
   NVMe over TCP disks to attach first, as `iscsi://[user@]host[:port]/target`
   and `nvme://host[:port]/subsystem`; the user's password is
   *network_disk_password* in the credentials), *iscsi_initiator* (optional: the
-  name iSCSI servers know the computer by), *after* (optional: *reboot* or
+  name iSCSI servers know the computer by), *tailscale* (optional: `{"ssh_only":
+  true, "login_server": null}` joins a Tailscale network at the first start and
+  closes SSH for other networks once somebody has logged in through it;
+  *login_server* is another control server, such as Headscale; needs
+  *firewalld*; an auth key is *tailscale_key* in the credentials, and is
+  deleted from the new system once it is used, and without one the computer's
+  screen shows a link), *after* (optional: *reboot* or
   *poweroff*, what the computer does after an installation with *--silent*; the
   guided installers ask instead; not with *recovery_key*, which nobody would
   see) and *autologin* (optional: the user a desktop logs in at every start;
@@ -630,7 +636,8 @@ a file, the installer says how to get one and exits with 1. Its keys:
   *shim* (shim with Microsoft's signature, and mokutil; starting through shim is
   only offered with it),
   *selinux* and *apparmor* (each with its policy; the choice is only offered
-  with one of them), *domain* (joining an Active
+  with one of them), *tailscale* (reaching a system with SSH only through
+  Tailscale; only offered with it and *firewalld*), *domain* (joining an Active
   Directory domain; only offered with it).
 *domain_logins*::
   The command, run inside the new system, that lets the users of a domain it

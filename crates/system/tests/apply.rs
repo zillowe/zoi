@@ -10,7 +10,7 @@ use zoi_system::apply::{
     read_applied_state, write_applied_state
 };
 use zoi_system::config::{
-    KeyboardConfig, ServiceConfig, SystemConfig, UserConfig
+    KeyboardConfig, ServiceConfig, SystemConfig, TailscaleConfig, UserConfig
 };
 use zoi_system::distro::install_system_lua;
 use zoi_system::plan::{ACCOUNTS, BOOT, Kind, SERVICES, SETTINGS};
@@ -65,6 +65,46 @@ fn what_leaves_system_lua_is_undone() {
     let state = read_applied_state(r);
     assert_eq!(state.users, Vec::<String>::new());
     assert_eq!(state.groups, Vec::<String>::new());
+}
+
+/// Whoever applies it may be logged in through Tailscale.
+#[test]
+fn tailscale_stays_on_when_its_block_is_gone() {
+    let root = TempDir::new().expect("root");
+    let r = root.path();
+    let with = SystemConfig {
+        tailscale: Some(TailscaleConfig {
+            ssh_only: true,
+            login_server: None
+        }),
+        ..SystemConfig::default()
+    };
+    let report = zoi_system::settings::apply_settings(r, &with, false);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(r.join("etc/zoi/tailscale.json").exists());
+    assert!(r.join("etc/firewalld/zones/tailscale.xml").exists());
+    for unit in ["tailscaled.service", "zoi-tailscale.service"] {
+        assert_eq!(report.services.get(unit), Some(&true), "{unit}");
+    }
+    let state = AppliedState {
+        config: Some(with),
+        managed: report.managed,
+        services: report.services,
+        ..AppliedState::default()
+    };
+    write_applied_state(r, &state).expect("state");
+
+    let outcome = apply_configuration(r, &SystemConfig::default(), true);
+    assert!(
+        outcome.warnings.iter().any(|w| w.contains("stays on")),
+        "{:?}",
+        outcome.warnings
+    );
+    let changes = &outcome.service_changes;
+    assert!(
+        !changes.iter().any(|c| c.text.contains("tailscaled")),
+        "{changes:?}"
+    );
 }
 
 #[test]

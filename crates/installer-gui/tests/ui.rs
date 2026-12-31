@@ -1291,6 +1291,38 @@ fn zram_can_be_sized_and_reset(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn ssh_only_through_tailscale_can_be_chosen(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Tailscale, window, cx);
+    });
+    opened.click(cx, card("tailscale", 1));
+    opened.update(cx, |i, window, cx| {
+        i.set_value("tailscale-server", "headscale", window, cx);
+        i.set_value("tailscale-key", "tskey-auth-1", window, cx);
+    });
+    opened.click(cx, "done");
+    // The page stays open with an address that is none.
+    opened.read(cx, |i| {
+        assert!(i.notice.is_some());
+        assert_eq!(i.config.tailscale, None);
+    });
+    opened.update(cx, |i, window, cx| {
+        i.set_value("tailscale-server", "", window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        let settings = i.config.tailscale.as_ref().expect("chosen");
+        assert!(settings.ssh_only);
+        assert_eq!(settings.login_server, None);
+        assert_eq!(
+            i.credentials.tailscale_key.as_deref(),
+            Some("tskey-auth-1")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn ufw_can_be_chosen_as_the_firewall(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     opened.update(cx, |i, window, cx| i.open_page(Page::Firewall, window, cx));

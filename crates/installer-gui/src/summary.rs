@@ -55,6 +55,8 @@ pub enum Page {
     BootScreen,
     /// Which firewall.
     Firewall,
+    /// Reaching the system only through Tailscale.
+    Tailscale,
     /// The network and host name.
     Network,
     /// The root account.
@@ -89,6 +91,7 @@ impl Page {
             Self::Hardening => "Privacy & security",
             Self::BootScreen => "Boot screen",
             Self::Firewall => "Firewall",
+            Self::Tailscale => "Tailscale",
             Self::Network => "Network & hostname",
             Self::Root => "Root account",
             Self::Users => "User accounts",
@@ -119,6 +122,7 @@ impl Page {
             Self::Hardening => "tile-hardening",
             Self::BootScreen => "tile-boot-screen",
             Self::Firewall => "tile-firewall",
+            Self::Tailscale => "tile-tailscale",
             Self::Network => "tile-network",
             Self::Root => "tile-root",
             Self::Users => "tile-users",
@@ -137,9 +141,15 @@ pub struct Group {
 }
 
 /// The tiles of the summary, grouped as Anaconda groups its hub, with the
-/// choices this machine and distribution offer (the TUI's menu items).
+/// choices this machine and distribution offer for `config` (the TUI's menu
+/// items).
 #[must_use]
-pub fn groups(distro: &Distro, facts: &Facts, advanced: bool) -> Vec<Group> {
+pub fn groups(
+    config: &InstallConfig,
+    distro: &Distro,
+    facts: &Facts,
+    advanced: bool
+) -> Vec<Group> {
     let mut software = vec![Page::Profile];
     if distro.kernels.len() >= 2 {
         software.push(Page::Kernel);
@@ -163,6 +173,9 @@ pub fn groups(distro: &Distro, facts: &Facts, advanced: bool) -> Vec<Group> {
     }
     if Firewall::offered(distro) {
         system.push(Page::Firewall);
+    }
+    if zoios_installer::tailscale::offered(config, distro) {
+        system.push(Page::Tailscale);
     }
     if !distro.hardening.is_empty() {
         system.push(Page::Hardening);
@@ -393,6 +406,13 @@ pub fn value(
             .map(|s| s.title().to_string())
             .unwrap_or_default(),
         Page::Firewall => config.firewall.name().to_string(),
+        Page::Tailscale => match &config.tailscale {
+            None => "SSH answers every network".to_string(),
+            Some(_) if credentials.tailscale_key.is_some() => {
+                "SSH only through it · joins with a key".to_string()
+            }
+            Some(_) => "SSH only through it · joins with a link".to_string()
+        },
         Page::Network => format!(
             "{} · {}{}",
             config.hostname,

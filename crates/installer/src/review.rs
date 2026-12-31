@@ -1786,6 +1786,25 @@ pub fn review(
             }
         ));
     }
+    if let Some(tailscale) = &config.tailscale {
+        software.push(format!(
+            "Tailscale: joins {} at the first start, with {}{}",
+            tailscale
+                .control_server()
+                .map_or_else(|| "your network".to_string(), String::from),
+            if credentials.tailscale_key.is_some() {
+                "an auth key"
+            } else {
+                "a link shown on the computer's screen"
+            },
+            if tailscale.ssh_only {
+                "; SSH closes for other networks after the first login through \
+                 it"
+            } else {
+                ""
+            }
+        ));
+    }
     software.push(format!(
         "Firmware: {}",
         match config.firmware {

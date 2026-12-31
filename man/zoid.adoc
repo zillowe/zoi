@@ -432,6 +432,11 @@ from orphaning the files in a home directory.
 `/usr/lib/systemd/system/zoi-boot-count.service`::
   Counts the start for Limine in the initramfs, which does not end before.
 
+`/usr/lib/systemd/system/zoi-tailscale.service`::
+  Joins the Tailscale network and, after the first login over SSH through it,
+  closes SSH for other networks in firewalld. Enabled by `tailscale({...})` in
+  system.lua. What it closed is in `/var/lib/zoi/tailscale.json`.
+
 `/usr/lib/systemd/system/zoi-boot-watch.service`::
   Restarts the computer when this start hangs. Also in the initramfs, with
   `/usr/lib/dracut/modules.d/90zoi-boot`.

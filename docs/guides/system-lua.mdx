@@ -293,6 +293,41 @@ Parameters already in `kernel_params` win: an `lsm=`, `apparmor=`, `selinux=` or
 
 ---
 
+### `tailscale(table)`
+
+Reach the computer through [Tailscale](https://tailscale.com), and over SSH only
+through it. Needs the packages `@main/tailscale` and, for `ssh_only`,
+`@main/firewalld`.
+
+| Field          | Type      | Description                                                                                                                                                            |
+| :------------- | :-------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ssh_only`     | `boolean` | Close SSH for every other network once somebody has logged in through Tailscale. Until then it stays open. Cannot be used with ufw. `false` when unset: it only joins. |
+| `login_server` | `string`  | The address of another control server than Tailscale's (Headscale). Optional.                                                                                          |
+
+```lua
+tailscale({
+    ssh_only = true,
+    login_server = "https://headscale.example.org",
+})
+```
+
+This enables `tailscaled.service`, `zoi-tailscale.service` and, with `ssh_only`,
+`firewalld.service`. The computer joins with a link:
+[`sudo zoi system tailscale status`](/docs/zds/zoi/zoios#zoi-system-tailscale)
+shows it. There is no field for an auth key, as `system.lua` is no place for
+secrets.
+
+With `ssh_only`, firewalld can be reloaded once to learn Tailscale's zone. It then
+forgets rules that are not permanent, which `firewall-cmd` adds without `--permanent`.
+If SSH's port is open only by such a rule, keep it first with
+`sudo firewall-cmd --runtime-to-permanent`.
+
+Taking the block out opens SSH where it was open before. `tailscaled.service`
+stays on then, so that nobody who is logged in through it is cut off; turn it off
+in `services({...})`.
+
+---
+
 ### `secure_boot(table)`
 
 UEFI Secure Boot with the machine owner's own keys.

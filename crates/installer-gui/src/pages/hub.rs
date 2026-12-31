@@ -35,6 +35,7 @@ fn page_icon(page: Page) -> IconName {
         Page::Hardening => IconName::EyeOff,
         Page::BootScreen => IconName::Monitor,
         Page::Firewall => IconName::BrickWallShield,
+        Page::Tailscale => IconName::Globe,
         Page::Network => IconName::Network,
         Page::Root => IconName::KeyRound,
         Page::Users => IconName::UserPlus,
@@ -49,7 +50,12 @@ impl Installer {
         cx: &mut Context<Self>
     ) -> (AnyElement, AnyElement) {
         let name = self.distro().name.clone();
-        let groups = summary::groups(self.distro(), &self.facts, self.advanced);
+        let groups = summary::groups(
+            &self.config,
+            self.distro(),
+            &self.facts,
+            self.advanced
+        );
         let mut any_required = false;
         let mut content = column().child(Self::heading(
             "Installation summary",

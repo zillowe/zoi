@@ -1565,6 +1565,8 @@ fn install_steps(
     crate::first_boot::set_up(runner, distro, config, &target)?;
 
     copy_esp(runner, &layout, &target);
+    // After the commands of the configuration, which do not need the key.
+    crate::tailscale::set_up(runner, config, credentials, &layout, &target)?;
 
     if let Some(log) = runner.log_path().map(Path::to_path_buf) {
         let to = in_target(&target, "/var/log/zoios-installer/install.log");

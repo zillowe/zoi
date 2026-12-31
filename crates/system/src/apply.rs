@@ -369,8 +369,20 @@ pub fn apply_configuration(
     settings::unmanage(root, &gone_paths, dry_run, &mut settings_report);
 
     // --- Services ---
+    // While the firewall still runs.
+    outcome
+        .warnings
+        .extend(crate::tailscale::settle(root, config, dry_run));
     let (services, mut undone) =
         services_after(root, &previous, &settings_report.services);
+    if keeps_tailscale(&previous, &services) {
+        let daemon = crate::tailscale::DAEMON;
+        outcome.warnings.push(format!(
+            "Tailscale stays on: to turn it off, set it to {{ enable = false \
+             }} in services({{...}}) or run `sudo systemctl disable --now \
+             {daemon}`"
+        ));
+    }
     let failed = if dry_run {
         crate::service::service_changes(root, &services, &undone).map(
             |changes| {
@@ -477,16 +489,34 @@ pub(crate) fn services_after(
     // systemd-resolved stays while NetworkManager resolves through it (a
     // desktop that once had network = "networkd").
     let keep_resolver = settings::resolver_in_use(root, &services);
+    let keep_tailscale = keeps_tailscale(previous, &services);
+    let stays = |name: &str| {
+        (keep_resolver && name == settings::RESOLVED_SERVICE)
+            || (keep_tailscale && name == crate::tailscale::DAEMON)
+    };
     for (name, enabled) in &previous.services {
-        if *enabled
-            && !services.contains_key(name)
-            && !(keep_resolver && name == settings::RESOLVED_SERVICE)
-        {
+        if *enabled && !services.contains_key(name) && !stays(name) {
             services.insert(name.clone(), false);
             undone.push(name.clone());
         }
     }
     (services, undone)
+}
+
+/// Whether Tailscale, which `previous` turned on, stays on although
+/// `services` no longer asks for it: whoever applies this may be logged in
+/// through it.
+fn keeps_tailscale(
+    previous: &AppliedState,
+    services: &BTreeMap<String, bool>
+) -> bool {
+    let daemon = crate::tailscale::DAEMON;
+    previous
+        .config
+        .as_ref()
+        .is_some_and(|config| config.tailscale.is_some())
+        && previous.services.get(daemon) == Some(&true)
+        && !services.contains_key(daemon)
 }
 
 /// What applying the accounts of `config` would do, those that `previous`

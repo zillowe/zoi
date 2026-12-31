@@ -82,6 +82,7 @@ pub mod snapshot;
 pub mod snapshot_files;
 mod snapshot_menu;
 pub mod steps;
+pub mod tailscale;
 /// Unified kernel images.
 pub mod uki;
 mod unchanged;

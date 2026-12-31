@@ -116,6 +116,12 @@ pub enum SystemSubcommands {
         #[command(subcommand)]
         command: SecureBootSubcommands
     },
+    /// Show whether SSH is only reached through Tailscale, or change it
+    Tailscale {
+        /// Tailscale subcommands.
+        #[command(subcommand)]
+        command: TailscaleSubcommands
+    },
     /// Regenerate the boot files, or boot an entry once
     Boot {
         /// Boot subcommands.
@@ -213,6 +219,22 @@ pub enum SecureBootSubcommands {
     /// Sign the boot chain again: rebuild the unified kernel images and
     /// sign the bootloader's files with the machine's key
     Sign
+}
+
+/// Commands for reaching this computer through Tailscale.
+#[derive(Subcommand, Debug)]
+pub enum TailscaleSubcommands {
+    /// Show the connection, the link to join with if one is needed, and who
+    /// can reach SSH
+    Status,
+    /// Open SSH for every network again
+    Open,
+    /// Close SSH for other networks after the next login through Tailscale
+    Close,
+    /// Join the network and close SSH after a login through it (run by
+    /// zoi-tailscale.service)
+    #[command(hide = true)]
+    Run
 }
 
 /// Commands for the btrfs snapshots of `/`.
@@ -1065,6 +1087,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 println!("{} The boot chain is signed.", "Success:".green());
             }
         },
+        SystemSubcommands::Tailscale { command } => run_tailscale(&command)?,
         SystemSubcommands::Boot { command } => run_boot(command)?,
         SystemSubcommands::Repair { dry_run } => {
             crate::cmd::repair::run(dry_run, yes)?;
@@ -1636,6 +1659,52 @@ fn run_boot(command: BootSubcommands) -> Result<()> {
                 eprintln!("{} {note}", "Warning:".yellow());
             }
         }
+    }
+    Ok(())
+}
+
+/// `zoi system tailscale`: who can reach SSH on the running system.
+///
+/// # Errors
+///
+/// Returns an error if it is not run as root, or the firewall or Tailscale
+/// refuse it.
+fn run_tailscale(command: &TailscaleSubcommands) -> Result<()> {
+    use zoi_system::tailscale::{
+        Installed, close_after_login, open, run, status
+    };
+
+    if !zoi_core::utils::is_effective_root() {
+        return Err(anyhow!("`zoi system tailscale` needs root"));
+    }
+    let root = std::path::Path::new("/");
+    if zoi_system::kernel::system_root() != root {
+        return Err(anyhow!(
+            "--root is not supported for this command: it is about the \
+             running system"
+        ));
+    }
+    match command {
+        TailscaleSubcommands::Status => {
+            for line in status(&Installed, root)? {
+                println!("{line}");
+            }
+        }
+        TailscaleSubcommands::Open => {
+            open(&Installed, root)?;
+            println!(
+                "SSH is open for every network, until `zoi system tailscale \
+                 close`."
+            );
+        }
+        TailscaleSubcommands::Close => {
+            close_after_login(&Installed, root)?;
+            println!(
+                "SSH closes for other networks when somebody is logged in \
+                 through Tailscale. See `zoi system tailscale status`."
+            );
+        }
+        TailscaleSubcommands::Run => run()?
     }
     Ok(())
 }

@@ -1273,6 +1273,13 @@ themselves; *zoi-livepatch.service* loads it at boot, with *--boot*, which
 does nothing after *livepatch disable*.
 *livepatch disable*:: Stop using live patches until *livepatch load*, as
 root.
+*tailscale status*:: Show the connection to Tailscale, the link to join with
+when one is needed, and who can reach SSH, on a computer with `tailscale({
+ssh_only = true })` in its system.lua. The *tailscale* commands need root.
+*tailscale open*:: Open SSH for every network again and leave it open, for
+example from the computer's own console.
+*tailscale close*:: Close SSH for other networks after the next login through
+Tailscale. *zoi-tailscale.service* does that (see *zoid*(8)).
 *firmware list* [*--json*]:: List the devices whose own firmware (UEFI, SSDs,
 docks) fwupd knows. The *firmware* commands work on every Linux system with
 fwupd, and need no root: fwupd asks for a password through polkit where one is

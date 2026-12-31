@@ -181,6 +181,12 @@ pub fn packages(
     if config.domain.is_some() {
         add_all(&mut list, distro.feature("domain"));
     }
+    if let Some(tailscale) = &config.tailscale {
+        add_all(&mut list, distro.feature("tailscale"));
+        if tailscale.ssh_only {
+            add_all(&mut list, distro.feature(Firewall::Firewalld.name()));
+        }
+    }
     if config.first_boot_user || config.users.iter().any(|u| u.sudo) {
         add_all(&mut list, distro.feature("sudo"));
     }
@@ -290,6 +296,14 @@ pub fn services(
         add_all(&mut list, option.services.iter().cloned());
     }
     add_all(&mut list, config.services.iter().cloned());
+    // The server it is about, and the firewall that closes it. `system.lua`
+    // turns Tailscale itself on.
+    if config.tailscale.as_ref().is_some_and(|t| t.ssh_only) {
+        if !list.iter().any(|unit| unit == "sshd") {
+            add_all(&mut list, ["sshd.service".to_string()]);
+        }
+        add_all(&mut list, [Firewall::Firewalld.unit().to_string()]);
+    }
     // Never two firewalls.
     if !config.firewall.is_default() {
         list.retain(|unit| unit != Firewall::default().unit());
@@ -460,6 +474,14 @@ pub fn render(
         extras.secure_boot,
         config.secure_boot.as_ref()
     ));
+    if let Some(tailscale) = &config.tailscale {
+        lua.push_str("tailscale({\n");
+        let _ = writeln!(lua, "\tssh_only = {},", tailscale.ssh_only);
+        if let Some(server) = tailscale.control_server() {
+            let _ = writeln!(lua, "\tlogin_server = {},", lua_string(server));
+        }
+        lua.push_str("})\n\n");
+    }
 
     lua.push_str("packages({\n");
     // `fallback` installs that one, as long as it is set.
@@ -619,6 +641,35 @@ mod tests {
         assert_eq!(boot.efi_dir.as_deref(), Some("/efi"));
         assert_eq!(boot.xbootldr_dir.as_deref(), Some("/boot"));
         assert_eq!(boot.esp_copies, ["UUID=ABCD-1234"]);
+    }
+
+    #[test]
+    fn tailscale_reaches_system_lua_without_its_key() {
+        let distro = Distro::example();
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "minimal");
+        config.tailscale = Some(zoi_system::config::TailscaleConfig {
+            ssh_only: true,
+            login_server: Some("https://headscale.example.org".to_string())
+        });
+        let credentials = Credentials {
+            tailscale_key: Some("tskey-auth-secret".to_string()),
+            ..Credentials::default()
+        };
+        let (layout, extras) = (layout(), Extras::default());
+        let lua = render(&config, &credentials, &distro, &layout, &extras);
+        assert!(!lua.contains("tskey"), "{lua}");
+        let read = zoi_system::config::parse_system_lua(&lua).expect("parse");
+        assert_eq!(read.tailscale, config.tailscale);
+        for unit in ["sshd.service", "firewalld.service"] {
+            assert!(
+                read.services.get(unit).is_some_and(|s| s.enable),
+                "{unit}\n{lua}"
+            );
+        }
+        for package in ["@main/tailscale", "@core/openssh", "@main/firewalld"] {
+            assert!(read.packages.iter().any(|p| p == package), "{lua}");
+        }
     }
 
     /// The `dns` Zoi reads from the `system.lua` of `config`.

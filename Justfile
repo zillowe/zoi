@@ -158,6 +158,7 @@ install:
                 sudo install -m 644 "crates/daemon/zoid.service" "/usr/lib/systemd/system/zoid.service"; \
                 sudo install -Dm 644 "crates/daemon/org.freedesktop.PackageKit.conf" "/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf"; \
                 sudo install -m 644 "crates/daemon/zoi-offline-update.service" "/usr/lib/systemd/system/zoi-offline-update.service"; \
+                sudo install -m 644 "crates/daemon/zoi-tailscale.service" "/usr/lib/systemd/system/zoi-tailscale.service"; \
                 sudo install -d "/usr/lib/systemd/system/system-update.target.wants"; \
                 sudo ln -sf "../zoi-offline-update.service" "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service"; \
                 sudo install -Dm 644 "crates/daemon/zoi-snapshot-notice.service" "/usr/lib/systemd/system/zoi-snapshot-notice.service"; \
@@ -247,7 +248,9 @@ uninstall:
         sudo systemctl disable --now zoid 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoid.service"; \
         sudo rm -f "/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf"; \
+        sudo systemctl disable --now zoi-tailscale 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoi-offline-update.service" \
+            "/usr/lib/systemd/system/zoi-tailscale.service" \
             "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service" \
             "/usr/lib/systemd/system/zoi-snapshot-notice.service" \
             "/usr/lib/systemd/system/multi-user.target.wants/zoi-snapshot-notice.service" \

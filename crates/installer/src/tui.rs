@@ -1016,6 +1016,9 @@ enum Item {
     AppGroups,
     /// Network.
     Network,
+    /// Reaching the system only through Tailscale (when it runs an SSH
+    /// server).
+    Tailscale,
     /// VLANs, bonds and bridges.
     Links,
     /// The proxy.
@@ -1376,6 +1379,7 @@ impl Guided<'_> {
             Item::Network,
             Item::Dns,
             Item::Firewall,
+            Item::Tailscale,
             Item::Packages,
             Item::PackageSource,
             Item::Timezone,
@@ -1415,6 +1419,9 @@ impl Guided<'_> {
         }
         if !Firewall::offered(self.distro) {
             items.retain(|i| *i != Item::Firewall);
+        }
+        if !crate::tailscale::offered(self.config, self.distro) {
+            items.retain(|i| *i != Item::Tailscale);
         }
         if self.advanced {
             if self.distro.features.contains_key("domain") {
@@ -1617,6 +1624,16 @@ impl Guided<'_> {
                 )
             ),
             Item::Firewall => ("Firewall", c.firewall.name().to_string()),
+            Item::Tailscale => (
+                "SSH only through Tailscale",
+                match &c.tailscale {
+                    None => "no".to_string(),
+                    Some(_) if self.credentials.tailscale_key.is_some() => {
+                        "yes, joining with a key".to_string()
+                    }
+                    Some(_) => "yes, joining with a link".to_string()
+                }
+            ),
             Item::Users => (
                 "User accounts",
                 if c.users.is_empty() {
@@ -2452,6 +2469,7 @@ impl Guided<'_> {
                 }
             }
             Item::Domain => self.edit_domain(screen)?,
+            Item::Tailscale => self.edit_tailscale(screen)?,
             Item::NetworkDisks => self.edit_network_disks(screen)?,
             Item::Links => {
                 let mut text = crate::netlink::text(&self.config.links);
@@ -4297,6 +4315,64 @@ impl Guided<'_> {
             computer_ou
         });
         self.credentials.domain_password = Some(password);
+        Ok(())
+    }
+
+    /// Asks whether SSH is only reached through Tailscale, and how the
+    /// computer joins that network.
+    fn edit_tailscale(&mut self, screen: &mut Screen) -> Result<()> {
+        use crate::tailscale::{HELP, KEY_HELP, SERVER_HELP, key_problem};
+
+        let title = "Reach this server only through Tailscale";
+        let options = [
+            "No: SSH answers every network".to_string(),
+            "Yes: SSH answers through Tailscale only".to_string()
+        ];
+        let current = usize::from(self.config.tailscale.is_some());
+        match select(screen, title, HELP, &options, current)? {
+            Some(1) => {}
+            Some(_) => {
+                self.config.tailscale = None;
+                self.credentials.tailscale_key = None;
+                return Ok(());
+            }
+            None => return Ok(())
+        }
+        let mut server = self
+            .config
+            .tailscale
+            .as_ref()
+            .and_then(|t| t.login_server.clone())
+            .unwrap_or_default();
+        let mut help = SERVER_HELP.to_string();
+        loop {
+            let Some(typed) = input(screen, title, &help, &server, false)?
+            else {
+                return Ok(());
+            };
+            server = typed.trim().to_string();
+            match zoi_system::tailscale::login_server_problem(&server) {
+                Some(problem) if !server.is_empty() => help = problem,
+                _ => break
+            }
+        }
+        let old = self.credentials.tailscale_key.clone().unwrap_or_default();
+        let mut help = KEY_HELP;
+        let key = loop {
+            let Some(typed) = input(screen, title, help, &old, true)? else {
+                return Ok(());
+            };
+            let typed = typed.trim().to_string();
+            match key_problem(&typed) {
+                Some(problem) if !typed.is_empty() => help = problem,
+                _ => break typed
+            }
+        };
+        self.config.tailscale = Some(zoi_system::config::TailscaleConfig {
+            ssh_only: true,
+            login_server: (!server.is_empty()).then_some(server)
+        });
+        self.credentials.tailscale_key = (!key.is_empty()).then_some(key);
         Ok(())
     }
 

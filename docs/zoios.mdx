@@ -324,6 +324,24 @@ With `--json`, the commands print one object:
 
 `warnings` has any of `unlock`, `plug-in`, `keep-on`, `keep-connected`, `not-usable`, `community`, `restart` and `shut-down`. `outcome` is `installed`, `already-done` or `failed`, and `finish` is `nothing`, `restart` or `shut-down`. Times are in seconds since 1970, 0 when not known. `update --json` asks nobody, so it needs `--yes`.
 
+### `zoi system tailscale`
+
+Who can reach SSH on a computer with [`tailscale({ ssh_only = true })`](/docs/zds/zoi/guides/system-lua) in its `system.lua`. Needs root.
+
+- **`zoi system tailscale status`**: shows the connection, the link to join with when one is needed, and whether SSH is open for every network. After it closed, it also names what lets other networks in again (a zone somebody opened, a rich rule).
+- **`zoi system tailscale open`**: opens SSH for every network again, where it was open before, and leaves it open.
+- **`zoi system tailscale close`**: closes SSH for other networks after the next login through Tailscale.
+
+`zoi-tailscale.service` does the rest at every start:
+
+1. It joins the network: with the auth key the installer left, which is deleted after that, or with a link on the computer's console. At a login over SSH a message only says that there is a link, as whoever opens it decides whose network the computer joins.
+2. It waits for a login over SSH through Tailscale. Until then SSH stays open for every network, and a message at the console and at every login says so. The login has to last some seconds, and has to come from another computer of the network.
+3. It removes SSH (the service `ssh`, or the server's own port) from every firewalld zone but `tailscale`, which holds the interface `tailscale0`. What it removed is recorded in `/var/lib/zoi/tailscale.json`.
+
+SSH also stays open while the computer's own access to the network expires (Tailscale's "key expiry", 180 days by default): nobody could log in any more then. Turn it off for this computer in the admin console. It is off already for a computer with a tag, which an auth key can give it.
+
+SSH does not open again by itself when Tailscale stops working. The computer's own console (or the serial console of a virtual machine) still lets you in: run `sudo zoi system tailscale open` there.
+
 ### `zoi system secret`
 
 Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
@@ -459,6 +477,7 @@ Good to know:
 - zram and a swap file together, without hibernation: `"swap": "zram-and-file"`, with the file's size in `"swap_size_gib": 8`. zram has the higher priority, so the file is used once zram is full.
 - Whether a btrfs disk is checked once a month: `"btrfs_scrub": false` leaves `btrfs-scrub@-.timer` out. The check reads everything on the filesystem of `/`, in all its subvolumes, with idle priority, and finds silent damage. On one disk it usually cannot repair files; on a btrfs RAID1 it takes the other disk's copy. A `/home` with a filesystem of its own is not part of it: `btrfs-scrub@home.timer` checks that one.
 - `"firewall": "ufw"` installs ufw instead of firewalld, with a distribution that has the features `firewalld` and `ufw`, as Parlex Linux does. It refuses every incoming connection, but SSH when the SSH server is enabled. On the desktops firewalld stays installed, turned off.
+- A system with the SSH server, such as the server profile, can be reached only through Tailscale, with a distribution that has the features `tailscale` and `firewalld`: `"tailscale": {"ssh_only": true}`. Add `"login_server": "https://headscale.example.org"` for a control server of your own. An auth key goes into the credentials as `tailscale_key`; use a one-off key. Without one, the computer's screen shows a link at the first start. SSH stays open for every network until somebody has logged in through Tailscale (see [`zoi system tailscale`](#zoi-system-tailscale)). The key is left for the first start in `/var/cache/zoi-tailscale`, which only root can read and snapshots leave out, and is deleted once it is used. It is not in `system.lua`, the log or a command line.
 - Saved configurations name disks by their link in `/dev/disk/by-id`, which holds the model and serial number: `/dev/sda` can be another disk at the next start. On a computer without that disk nothing is erased, so put its own disk in to use the file there. Any link in `/dev/disk` works, as does a device such as `/dev/nvme0n1`.
 - When an installation stops, `zoios-installer` can go back to the menu with your answers, so you can change one and try again without a restart. In the graphical installer, **Close the disks and go back** leads to the review. The installer first closes what it opened: mounts, encrypted volumes, LVM, RAID arrays and pools. Partitions it added beside other systems are deleted again, but a disk that was erased stays erased. Filesystems you mounted yourself stay mounted.
 - **Save configuration** can write to a USB drive, which it mounts and unmounts itself. It suggests encrypting the credentials there. A drive labelled `ZOIOS-CFG` is found when the installer starts (see [Automatic answers](#automatic-answers)).

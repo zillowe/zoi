@@ -12,7 +12,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use zoi_core::types::SnapshotPolicy;
-use zoi_system::config::AccessControl;
+use zoi_system::config::{AccessControl, TailscaleConfig};
 use zoi_system::dns::Dns;
 
 use crate::distro::Distro;
@@ -206,7 +206,11 @@ pub struct InstallConfig {
     pub access_control: Option<AccessControl>,
     /// The firewall guarding the new system.
     #[serde(default, skip_serializing_if = "Firewall::is_default")]
-    pub firewall: Firewall
+    pub firewall: Firewall,
+    /// Reach the new system through Tailscale, and over SSH only through it
+    /// (see [`crate::tailscale`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleConfig>
 }
 
 /// What the computer does after an installation nobody watches
@@ -1479,7 +1483,11 @@ pub struct Credentials {
     /// The one-time password the new Secure Boot key is confirmed with at the
     /// first start, with [`SecureBootSetup::shim`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mok_password: Option<String>
+    pub mok_password: Option<String>,
+    /// The key that lets the computer into the Tailscale network, with
+    /// [`InstallConfig::tailscale`]. Without one a link does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_key: Option<String>
 }
 
 impl Credentials {
@@ -1570,6 +1578,7 @@ impl InstallConfig {
             drivers: None,
             secure_boot: None,
             firewall: Firewall::default(),
+            tailscale: None,
             recovery_key: false,
             recovery_key_certificate: None,
             access_control: None
@@ -1731,16 +1740,17 @@ impl InstallConfig {
         })
     }
 
-    /// Whether the new system runs an SSH server: its profile's, or one the
-    /// user enables.
+    /// Whether the new system runs an SSH server: its profile's, one the
+    /// user enables, or the one reached through Tailscale.
     #[must_use]
     pub fn runs_ssh(&self, distro: &Distro) -> bool {
-        distro
-            .profile(&self.profile)
-            .into_iter()
-            .flat_map(|p| &p.services)
-            .chain(&self.services)
-            .any(|unit| matches!(unit.as_str(), "sshd.service" | "sshd"))
+        self.tailscale.as_ref().is_some_and(|t| t.ssh_only)
+            || distro
+                .profile(&self.profile)
+                .into_iter()
+                .flat_map(|p| &p.services)
+                .chain(&self.services)
+                .any(|unit| matches!(unit.as_str(), "sshd.service" | "sshd"))
     }
 
     /// Whether somebody can administer the new system: root with a password
@@ -2100,6 +2110,7 @@ impl InstallConfig {
                 self.firewall.name()
             ));
         }
+        problems.extend(crate::tailscale::problems(self, credentials, distro));
         if !self
             .root_ssh_keys
             .iter()

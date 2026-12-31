@@ -1,0 +1,16 @@
+# Joins the Tailscale network, and closes SSH for other networks after the
+# first login through it. Turned on by tailscale({...}) in system.lua.
+[Unit]
+Description=Reach this computer through Tailscale
+Documentation=man:zoi(1)
+Wants=tailscaled.service network-online.target
+After=tailscaled.service firewalld.service network-online.target
+ConditionPathExists=/etc/zoi/tailscale.json
+
+[Service]
+ExecStart=/usr/bin/zoi system tailscale run
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
