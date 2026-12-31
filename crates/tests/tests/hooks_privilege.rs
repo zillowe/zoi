@@ -59,17 +59,15 @@ fn root_ignores_user_and_untrusted_hook_files() {
 
     // As root: the user directory is never consulted, and the system hook is
     // skipped because the test user (not root) owns it.
-    let root_hooks = load_hooks_for_privilege(true).expect("hooks load");
-    let root_names: Vec<String> =
-        root_hooks.iter().map(|h| h.name.clone()).collect();
+    let root_names: Vec<String> = load_hooks_for_privilege(true)
+        .expect("hooks load")
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
     assert!(!root_names.contains(&"fixsec-user-hook".to_string()));
     if cfg!(unix) && !zoi_core::utils::is_effective_root() {
         assert!(!root_names.contains(&"fixsec-system-hook".to_string()));
     }
-    assert!(
-        root_hooks.iter().any(|h| h.is_builtin),
-        "builtin hooks are still available"
-    );
 }
 
 #[test]
@@ -160,7 +158,7 @@ fn hooks_from_signature_verified_packages_are_marked() {
 
 /// A store can hold several versions of a package: the hooks of the one
 /// that is installed run, not those of a version kept for a rollback or left
-/// behind by an uninstall. Nor does a package replace a builtin hook.
+/// behind by an uninstall.
 #[test]
 fn only_the_installed_version_of_a_package_provides_hooks() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -194,9 +192,6 @@ fn only_the_installed_version_of_a_package_provides_hooks() {
     zoi_core::utils::link_latest(&store.join("0000-tool"), "2.0.0-1")
         .expect("latest");
     add("removed", "1.0.0-1", "left-behind-hook");
-    add("fonts", "1.0.0-1", "update-font-cache");
-    zoi_core::utils::link_latest(&store.join("0000-fonts"), "1.0.0-1")
-        .expect("latest");
 
     let hooks = load_hooks_for_privilege(false).expect("hooks load");
     let find = |name: &str| hooks.iter().find(|h| h.name == name);
@@ -205,5 +200,4 @@ fn only_the_installed_version_of_a_package_provides_hooks() {
         Some("from-2.0.0-1")
     );
     assert!(find("left-behind-hook").is_none());
-    assert!(find("update-font-cache").is_some_and(|h| h.is_builtin));
 }

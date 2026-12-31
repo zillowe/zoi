@@ -171,6 +171,37 @@ fn installed(name: &str, files: &[&str]) -> HookTargets {
     }
 }
 
+/// Installs a package with a verified signature into the root, whose hook
+/// `icons` runs `run-icons` when icon themes change.
+fn install_icon_hook() {
+    let manifest: InstallManifest = serde_json::from_str(
+        r#"{ "name": "icon-tools", "version": "1.0.0", "revision": "1",
+            "repo": "core", "repo_type": "official", "registry_handle": "test",
+            "package_type": "package", "description": "test",
+            "reason": "Direct", "scope": "system", "installed_files": [],
+            "signature_verified": true }"#
+    )
+    .expect("manifest");
+    local::write_manifest(&manifest).expect("manifest");
+    let hooks = local::get_package_version_dir(
+        Scope::System,
+        "test",
+        "core",
+        "icon-tools",
+        &manifest.store_version()
+    )
+    .expect("store")
+    .join("hooks");
+    fs::create_dir_all(&hooks).expect("mkdir");
+    fs::write(
+        hooks.join("icons.hook.yaml"),
+        "name: icons\ndescription: test\ntrigger:\n  dirs: \
+         [\"/usr/share/icons\"]\naction:\n  when: PostTransaction\n  exec: \
+         run-icons\n"
+    )
+    .expect("hook");
+}
+
 /// In a pure build, the hooks marked for it that are triggered run once,
 /// without a question and without the host's devices; others do not, nor do
 /// those of the machine. One that fails stops nothing.
@@ -242,7 +273,6 @@ fn a_pure_environment_runs_the_hooks_marked_for_it() {
     let runs = |what: &str| text.matches(what).count();
     assert_eq!(runs("run-a-fails"), 1, "{text}");
     assert_eq!(runs("run-compile"), 1, "{text}");
-    assert_eq!(runs("/usr/bin/ldconfig -r /"), 1, "{text}");
     for other in ["run-unmarked", "run-not-triggered", "run-machine"] {
         assert_eq!(runs(other), 0, "{other}: {text}");
     }
@@ -321,6 +351,8 @@ fn hooks_run_after_the_alternatives_are_set() {
     .expect("manifest");
     local::write_manifest(&manifest).expect("manifest");
 
+    install_icon_hook();
+
     let batch = Batch::open();
     let gcc = installed("gcc", &["/usr/share/icons/a/index.theme"]);
     assert_eq!(batch.add(Scope::User, gcc), Vec::<String>::new());
@@ -339,6 +371,7 @@ fn in_another_root_the_hooks_wait_for_the_transaction() {
     let tmp = tempdir().expect("tempdir");
     let log = fake_bwrap(&mut ctx, tmp.path());
     common::TestContextGuard::set_sysroot(tmp.path().join("root"));
+    install_icon_hook();
     let batch = Batch::open();
 
     after_build_dependencies(
@@ -351,11 +384,7 @@ fn in_another_root_the_hooks_wait_for_the_transaction() {
     assert_eq!(batch.finish(), Vec::<String>::new());
 
     let text = fs::read_to_string(&log).expect("log");
-    assert_eq!(
-        text.matches("gtk-update-icon-cache -q").count(),
-        1,
-        "{text}"
-    );
+    assert_eq!(text.matches("run-icons").count(), 1, "{text}");
     for theme in ["a", "b"] {
         let path = format!("/usr/share/icons/{theme}/index.theme\n");
         assert!(text.contains(&path), "{text}");

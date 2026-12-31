@@ -248,8 +248,8 @@ enum HookSource {
 ///   warning.
 ///
 /// Of a package, only the installed version's hooks are loaded, and they never
-/// replace a builtin hook of the same name; one in the system or user hooks
-/// directory does.
+/// replace a builtin hook of the same name. One in the system hooks directory
+/// replaces either, and one in the user hooks directory replaces them all.
 ///
 /// # Errors
 ///
@@ -283,13 +283,8 @@ fn load_hooks(as_root: bool, pure: bool) -> Result<Vec<GlobalHook>> {
 
     let builtin_names: HashSet<String> = hook_map.keys().cloned().collect();
 
+    // A later hook replaces an earlier one of the same name.
     let mut dirs = Vec::new();
-    if !pure {
-        dirs.push((get_system_hooks_dir()?, HookSource::Configured));
-    }
-    if !as_root && !pure {
-        dirs.push((get_user_hooks_dir()?, HookSource::Configured));
-    }
 
     let store_scopes: &[types::Scope] = if as_root || pure {
         &[types::Scope::System]
@@ -313,6 +308,12 @@ fn load_hooks(as_root: bool, pure: bool) -> Result<Vec<GlobalHook>> {
                     package_signature_verified(&version_dir, as_root);
                 dirs.push((hooks_dir, HookSource::Package { verified }));
             }
+        }
+    }
+    if !pure {
+        dirs.push((get_system_hooks_dir()?, HookSource::Configured));
+        if !as_root {
+            dirs.push((get_user_hooks_dir()?, HookSource::Configured));
         }
     }
 

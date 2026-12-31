@@ -434,15 +434,36 @@ Similar to PGP keys, Zoi can embed global transaction hooks directly into
 the binary. These hooks are YAML files that define system-wide maintenance
 tasks triggered by file modifications.
 
+Zoi brings none at present: they come with the packages of the tools they run
+(see [Hooks for System Caches](#hooks-for-system-caches)).
+
 1. Place your hook definition files (`.hook.yaml`) in the
 `crates/core/src/builtin/hooks/` directory.
 2. Build Zoi as usual.
 
 The build system will automatically embed these hooks.
-They are loaded on every transaction and can be overridden by users in
-`<data-dir>/hooks/` (e.g. `~/.local/share/zoi/hooks/` on Linux;
-see [Storage Locations](https://zillowe.qzz.io/docs/zds/zoi/storage))
-if they use the same name.
+They are loaded on every transaction and never ask for trust. A package's hook
+of the same name does not replace them. One in `/etc/zoi/hooks/` does, and so
+does one of a user in `<data-dir>/hooks/` (e.g. `~/.local/share/zoi/hooks/` on
+Linux; see [Storage Locations](https://zillowe.qzz.io/docs/zds/zoi/storage)).
+
+## Hooks for System Caches
+
+The hooks for these caches come with the packages of the tools they run
+(`${pkgstore}/hooks/`, see
+[Global Transaction Hooks](https://zillowe.qzz.io/docs/zds/zoi/guides/transaction-hooks)).
+A registry that a whole system is installed from has to ship these, or the
+caches get old without a message:
+
+| With the package that has | Runs when these change                             | In pure builds |
+| ------------------------- | -------------------------------------------------- | -------------- |
+| `ldconfig`                | `/usr/lib`, `/etc/ld.so.conf`, `/etc/ld.so.conf.d` | `pure: true`   |
+| `fc-cache`                | `/usr/share/fonts`, `/usr/local/share/fonts`       | no             |
+| `gtk-update-icon-cache`   | `/usr/share/icons`, `/usr/local/share/icons`       | no             |
+| `update-desktop-database` | `/usr/share/applications/*.desktop`                | no             |
+
+Zoidberg has them in `@core/glibc`, `@core/fontconfig`,
+`@main/gnome/gtk4:update-icon-cache` and `@main/desktop-file-utils`.
 
 ## Command-Not-Found Hooks
 

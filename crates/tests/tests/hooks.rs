@@ -8,6 +8,8 @@ use zoi::pkg::hooks::global::{
     get_user_hooks_dir, load_hooks_for_privilege,
     trigger_matches_modified_files
 };
+use zoi_core::types::Scope;
+use zoi_core::utils::{get_store_base_dir, link_latest};
 
 mod common;
 
@@ -186,7 +188,7 @@ fn hook_triggers_match_names_with_a_backslash() {
 
 #[test]
 fn test_hook_placeholder_trigger_matches_placeholder_file() {
-    // Regression test for builtin hooks never firing: manifests record
+    // Regression test for hooks never firing: manifests record
     // `${usrroot}/...` while triggers are placeholder globs.
     let trigger = HookTrigger {
         paths: vec!["${usrroot}/usr/share/fonts/**".to_string()],
@@ -310,8 +312,10 @@ fn test_hook_loading_is_deterministic_by_name() {
     );
 }
 
+/// A hook of the system replaces a package's of the same name, and one of the
+/// user replaces both. Only the package's is trusted for its signature.
 #[test]
-fn test_hook_loading_precedence_and_builtin_flag() {
+fn test_hook_loading_precedence() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir should be created");
     let root = tmp.path().to_path_buf();
@@ -321,60 +325,46 @@ fn test_hook_loading_precedence_and_builtin_flag() {
     ctx.set_env_var("HOME", &home);
     common::TestContextGuard::set_sysroot(root.clone());
 
+    let package_dir = get_store_base_dir(Scope::System)
+        .expect("store dir should exist")
+        .join("0000-fontconfig");
+    let version_dir = package_dir.join("1.0.0-1");
+    let package_hooks_dir = version_dir.join("hooks");
     let user_hooks_dir =
         get_user_hooks_dir().expect("user hooks dir should exist");
     let system_hooks_dir =
         get_system_hooks_dir().expect("system hooks dir should exist");
-    fs::create_dir_all(&user_hooks_dir)
-        .expect("user hooks dir should be created");
-    fs::create_dir_all(&system_hooks_dir)
-        .expect("system hooks dir should be created");
-
-    let hooks = load_unprivileged_hooks();
-    let font_cache_hook = hooks.iter().find(|h| h.name == "update-font-cache");
-    assert!(
-        font_cache_hook.is_some(),
-        "builtin font-cache hook should be present"
-    );
-    assert!(
-        font_cache_hook.expect("unwrap failed").is_builtin,
-        "builtin hook should have is_builtin = true"
-    );
-
+    for dir in [&package_hooks_dir, &user_hooks_dir, &system_hooks_dir] {
+        fs::create_dir_all(dir).expect("hooks dir should be created");
+    }
     fs::write(
-        system_hooks_dir.join("font-cache-override.hook.yaml"),
-        "name: update-font-cache\ndescription: system-override\ntrigger:\n  \
-         paths: [\"*\"]\naction:\n  when: PostTransaction\n  exec: echo \
-         system\n"
+        version_dir.join("manifest.json"),
+        "{\"signature_verified\": true}"
     )
-    .expect("system hook override should write");
+    .expect("manifest should write");
+    link_latest(&package_dir, "1.0.0-1").expect("latest should link");
 
-    let hooks = load_unprivileged_hooks();
-    let font_cache_hook = hooks
-        .iter()
-        .find(|h| h.name == "update-font-cache")
-        .expect("unwrap failed");
-    assert_eq!(font_cache_hook.description, "system-override");
-    assert!(
-        !font_cache_hook.is_builtin,
-        "overridden hook should NOT be marked as builtin"
-    );
+    for (dir, from) in [
+        (&package_hooks_dir, "package"),
+        (&system_hooks_dir, "system"),
+        (&user_hooks_dir, "user")
+    ] {
+        fs::write(
+            dir.join("fonts.hook.yaml"),
+            format!(
+                "name: fc-cache\ndescription: {from}\ntrigger:\n  paths: \
+                 [\"*\"]\naction:\n  when: PostTransaction\n  exec: echo \
+                 {from}\n"
+            )
+        )
+        .expect("hook should write");
 
-    fs::write(
-        user_hooks_dir.join("font-cache-user-override.hook.yaml"),
-        "name: update-font-cache\ndescription: user-override\ntrigger:\n  \
-         paths: [\"*\"]\naction:\n  when: PostTransaction\n  exec: echo user\n"
-    )
-    .expect("user hook override should write");
-
-    let hooks = load_unprivileged_hooks();
-    let font_cache_hook = hooks
-        .iter()
-        .find(|h| h.name == "update-font-cache")
-        .expect("unwrap failed");
-    assert_eq!(font_cache_hook.description, "user-override");
-    assert!(
-        !font_cache_hook.is_builtin,
-        "user overridden hook should NOT be marked as builtin"
-    );
+        let hooks = load_unprivileged_hooks();
+        let found: Vec<(&str, bool)> = hooks
+            .iter()
+            .filter(|h| h.name == "fc-cache")
+            .map(|h| (h.description.as_str(), h.from_verified_package))
+            .collect();
+        assert_eq!(found, [(from, from == "package")]);
+    }
 }

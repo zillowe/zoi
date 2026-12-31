@@ -24,29 +24,24 @@ Hooks are defined using simple YAML files. They can be placed in:
 - **User:** the user data directory under `zoi/hooks/` (ignored when Zoi runs as root, see below)
 - **Extensions:** Distributed via Zoi [Extensions](/docs/zds/zoi/extensions).
 
-### Example: update-icon-cache.hook.yaml
+### Example: fc-cache.hook.yaml
 
 ```yaml
-name: update-icon-cache
-description: Rebuilds GTK icon caches when icon themes are installed or removed.
+name: fc-cache
+description: Updating fontconfig cache...
 platforms: ["linux"]
 trigger:
   # Trigger if any package touches files below these directories.
   # Paths use the same `${usrroot}`, `${usrhome}`, `${pkgstore}` placeholders
   # as `zcp` destinations, so they match installed files exactly.
   dirs:
-    - "${usrroot}/usr/share/icons"
-    - "${usrroot}/usr/local/share/icons"
+    - "${usrroot}/usr/share/fonts"
+    - "${usrroot}/usr/local/share/fonts"
   # Only trigger for these operations
   operation: ["install", "upgrade", "remove"]
 action:
   when: PostTransaction
-  exec: |
-    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-      for dir in /usr/share/icons/* /usr/local/share/icons/*; do
-        [ -d "$dir" ] && [ -f "$dir/index.theme" ] && gtk-update-icon-cache -q -t -f "$dir"
-      done
-    fi
+  exec: /usr/bin/fc-cache -s
 ```
 
 ### Schema Reference
@@ -102,7 +97,7 @@ action:
   exec: "/usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas"
 ```
 
-- Only builtin hooks and hooks bundled with the installed packages run, not those in `/etc/zoi/hooks/` or the user data directory of the machine. Of the builtin hooks, `ldconfig` does.
+- Only builtin hooks and hooks bundled with the packages installed there run, not those in `/etc/zoi/hooks/` or the user data directory of the machine.
 - They run in the same sandbox as the build and are not asked about (see [Hook Trust](#hook-trust)).
 - A hook that fails is reported with a warning, and the build goes on.
 
@@ -140,25 +135,29 @@ This allows hooks to perform scope-specific actions, such as reloading a user-sp
 
 ---
 
-## Builtin Hooks
+## Hooks for System Caches
 
-Zoi ships with several essential builtin hooks for Linux systems:
+Hooks can be [built into Zoi](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/PACKAGING.md#embedding-global-hooks), but it brings none at present. Each comes with the package of the tool it runs, so a system without the tool has no hook for it either. In Zoidberg, these keep the caches that many packages' files belong to:
 
-- **`update-icon-cache`**: Runs `gtk-update-icon-cache` once when files under icon theme directories are modified.
-- **`update-font-cache`**: Runs `fc-cache -s` when fonts are modified.
-- **`update-desktop-database`**: Runs `update-desktop-database -q` when `.desktop` files are modified.
-- **`ldconfig`**: Runs `ldconfig` when shared libraries (`.so` files) are modified.
+| Hook                      | Package                              | Runs                                                                  |
+| :------------------------ | :----------------------------------- | :-------------------------------------------------------------------- |
+| `glibc-ldconfig`          | `@core/glibc`                        | `ldconfig` when libraries change, also in [pure builds](#pure-builds) |
+| `fc-cache`                | `@core/fontconfig`                   | `fc-cache -s` when fonts change                                       |
+| `update-icon-cache`       | `@main/gnome/gtk4:update-icon-cache` | `gtk4-update-icon-cache` for the icon themes that changed             |
+| `update-desktop-database` | `@main/desktop-file-utils`           | `update-desktop-database` when `.desktop` files change                |
+
+A registry for a whole system needs its own for these, see [Packaging](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/PACKAGING.md#hooks-for-system-caches).
 
 ## Hook Trust
 
 Hooks can run arbitrary commands, so the first time a hook runs, Zoi shows its command and asks whether to trust it. The answer is remembered until the hook's command, or its `network` or `shared_tmp`, changes. Two kinds of hooks never ask:
 
-- **Builtin hooks** shipped with Zoi.
+- **Builtin hooks**, if your Zoi has any.
 - **Hooks bundled with a signature-verified package:** the package was downloaded from a registry and its archive signature verified against that registry's trusted keys (recorded as `signature_verified` in its install manifest). Such a hook is as trusted as the package itself, which already runs its own install hooks. Packages installed from a local archive or built from source are not verified and still ask.
 
 ## Overriding Hooks
 
-Zoi follows a hierarchical loading order. If a hook in your user data directory under `zoi/hooks/` has the same **name** as a builtin or system hook, your user hook will take precedence and override the others. This allows you to easily customize or disable standard system behaviors. A hook bundled with a package never replaces a builtin hook.
+Hooks are known by their **name**. One in `/etc/zoi/hooks/` replaces a package's or builtin hook of the same name, and one in your user data directory under `zoi/hooks/` replaces them all. A package's hook never replaces a builtin one. This is how you change what a hook does, or turn it off (with `exec: "true"`). Zoi asks before it runs yours for the first time.
 
 ### Running as root
 

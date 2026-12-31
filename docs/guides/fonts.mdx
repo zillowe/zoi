@@ -56,14 +56,14 @@ end
 
 ## Updating Font Caches (Linux)
 
-On Linux, simply copying font files is often not enough for applications to recognize them immediately. You should use Zoi's built-in **Transaction Hooks** to trigger `fc-cache`.
+On Linux, simply copying font files is often not enough for applications to recognize them immediately. A [transaction hook](/docs/zds/zoi/guides/transaction-hooks) runs `fc-cache` for them.
 
-Zoi includes a built-in hook called `update-font-cache` that automatically runs `fc-cache -s` whenever files are modified under `usr/share/fonts/` or `usr/local/share/fonts/`.
+Zoidberg's `@core/fontconfig` comes with the hook `fc-cache`, which runs `fc-cache -s` once per transaction when files changed under `usr/share/fonts/` or `usr/local/share/fonts/`.
 
 <Callout title="Automatic Integration">
-  If you stage your fonts to `${usrroot}/usr/share/fonts/...`, Zoi will
-  automatically rebuild the font cache at the end of the transaction. No manual
-  script is needed in your `.pkg.lua`.
+  If you stage your fonts to `${usrroot}/usr/share/fonts/...`, the hook updates
+  the font cache at the end of the transaction. No script is needed in your
+  `.pkg.lua`.
 </Callout>
 
 ## Best Practices
