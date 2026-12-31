@@ -627,7 +627,8 @@ parlex-set/
                      (<handle>.zrepo) and its signature (<handle>.zrepo.sig)
   keys/              the registries' public keys (<name>.asc)
   archives/          the package archives (.zpa), with .sig files for those
-                     that do not have their signature inside
+                     that do not have their signature inside; one of the same
+                     name as another package's is in <registry>/<repository>/
 ```
 
 **What is trusted.** Nothing on the stick is trusted as such. `--archives` verifies each registry's snapshot (or its Git clone's signed head) against the keys this machine trusts it by (for Zoidberg, the ones built into Zoi), checks that the set's index was built from that snapshot, and unpacks the snapshot (or checks out the signed commit) into a working database, where the index is made again from it; only keys whose fingerprints the registry is trusted by are imported from `keys/`. Each archive is then verified by its signature as an online install verifies it. The index's archive details (files, sizes, checksums, detected dependencies) come from the set, as they come from the registry's servers online. A registry with authorities is refused when the set has it as a plain directory. A registry the installing machine has not configured is trusted with the keys the set recorded for it, with a warning.

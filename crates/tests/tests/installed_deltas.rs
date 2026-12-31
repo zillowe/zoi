@@ -5,8 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use common::registry::{
-    Build, Registry, archive_cache, empty_cache, install, installed, update,
-    version_of
+    Build, Registry, empty_cache, install, installed, update, version_of
 };
 
 mod common;
@@ -69,7 +68,8 @@ fn update_takes(
     assert_eq!(taken, (deltas, archives), "{asked:?}");
     assert_eq!(version_of("abc").as_deref(), Some(version));
     // Nothing is left of making it.
-    let work = fs::read_dir(archive_cache())
+    let folder = registry.cached("abc", version);
+    let work = fs::read_dir(folder.parent().expect("its folder"))
         .expect("cache")
         .flatten()
         .filter(|entry| entry.path().is_dir())

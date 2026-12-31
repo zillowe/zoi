@@ -282,8 +282,15 @@ fn install(source: &str) {
 
 /// Runs `zoi install -y` for `source` in `scope`.
 fn install_in(source: &str, scope: InstallScope) {
+    try_install(&[source], scope).expect("install");
+}
+
+/// Runs `zoi install -y` for `sources` in `scope`.
+fn try_install(sources: &[&str], scope: InstallScope) -> anyhow::Result<()> {
+    let sources: Vec<String> =
+        sources.iter().map(ToString::to_string).collect();
     cmd::install::run(
-        &[source.to_string()],
+        &sources,
         None,
         false,
         false,
@@ -307,7 +314,7 @@ fn install_in(source: &str, scope: InstallScope) {
         false,
         None
     )
-    .expect("install");
+    .map(|_| ())
 }
 
 /// Runs `zoi update --all -y`.
@@ -2981,26 +2988,29 @@ fn a_package_from_a_git_repository_is_installed() {
 }
 
 /// Two packages of one name, in two repositories and at the same version,
-/// have archives of the same name. In one transaction the second download
-/// takes the place of the first in the cache, after that was checked: this is
-/// noticed, and neither gets the files of the other.
+/// have archives of the same name, and each has a place of its own for it.
+/// They are installed, updated and taken back together.
 #[test]
-fn an_archive_of_another_package_is_not_installed() {
+fn packages_with_archives_of_the_same_name_go_together() {
     let fixture = Fixture::new();
     let platform = zoi_core::utils::get_platform().expect("platform");
-    let file = format!("nftables-1.1.3-1-{platform}.zpa");
-    let cached = zoi_core::cache::get_archive_cache_root()
-        .expect("cache")
-        .join(&file);
-    let mut served = BTreeMap::new();
-    for (repo, dest) in [("core", TOOL), ("core/python", MODULE)] {
-        let files = [("", dest, repo)];
-        fixture.publish_in(repo, "nftables", "1.1.3", "", "", &files);
-        let archive = fs::read(&cached).expect("archive");
-        served.insert(format!("/{repo}/{file}"), archive);
-        fs::remove_file(&cached).expect("remove");
-    }
-    let of_python = served.get(&format!("/core/python/{file}")).cloned();
+    let cache = zoi_core::cache::get_archive_cache_root().expect("cache");
+    let file = |version: &str| format!("nftables-{version}-1-{platform}.zpa");
+    let both = [("core", TOOL), ("core/python", MODULE)];
+    let publish = |version: &str| {
+        both.map(|(repo, dest)| {
+            let content = format!("{repo} {version}");
+            let files = [("", dest, content.as_str())];
+            fixture.publish_in(repo, "nftables", version, "", "", &files);
+            // It is only on the server.
+            let loose = cache.join(file(version));
+            let archive = fs::read(&loose).expect("archive");
+            fs::remove_file(&loose).expect("remove");
+            (format!("/{repo}/{}", file(version)), archive)
+        })
+    };
+    let mut served = BTreeMap::from(publish("1.1.4"));
+    served.extend(publish("1.1.3"));
     let address = serve(served);
     let url = format!(
         "{address}/{{repo}}/{{name}}-{{full_version}}-{{platform}}.zpa"
@@ -3020,62 +3030,42 @@ fn an_archive_of_another_package_is_not_installed() {
     .expect("repo.yaml");
     zoi_core::utils::invalidate_run_caches();
     common::TestContextGuard::set_offline(false);
-    let sources =
-        ["@core/nftables", "@core/python/nftables"].map(str::to_string);
-    let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
-        &sources,
-        Some(Scope::User),
-        true,
-        true,
-        false,
-        None,
-        true,
-        None
-    )
-    .expect("resolves");
-    let plan =
-        zoi_install::plan::create_install_plan(&graph.nodes, None, false)
-            .expect("plan");
-    let prepare = |repo: &str| {
-        let (id, node) = graph
-            .nodes
-            .iter()
-            .find(|(_, node)| node.pkg.repo == repo)
-            .expect("its node");
-        let action = plan.get(id).expect("its action");
-        let prepared = zoi_install::installer::prepare_node(
-            node, action, None, None, false, false
-        )
-        .expect("downloaded and checked");
-        (node, prepared)
-    };
-    let install_it = |(node, prepared): &(
-        &zoi_install::resolver::InstallNode,
-        zoi_install::installer::PreparedNode
-    )| {
-        zoi_install::installer::install_prepared_node(
-            node, prepared, None, true, true, true, false
-        )
+    let are_at = |version: &str| {
+        for (repo, dest) in both {
+            let content = format!("{repo} {version}");
+            assert_eq!(read(dest), Some(content));
+            let folder = zoi_core::cache::archive_folder(REGISTRY, repo);
+            assert!(cache.join(folder).join(file(version)).is_file());
+        }
     };
 
-    let first = prepare("core");
-    let second = prepare("core/python");
+    let sources = ["@core/nftables", "@core/python/nftables"];
+    try_install(&sources, InstallScope::User).expect("both");
+    assert_eq!(ids(false), sources);
+    are_at("1.1.3");
 
-    // The first was right when it was checked, and is the second one now.
-    assert_eq!(first.1.archive_path, second.1.archive_path);
-    assert_eq!(fs::read(&first.1.archive_path).ok(), of_python);
-    // Before anything is changed.
-    let error = zoi_install::file_conflicts::check_prepared(
-        [&first, &second].map(|(node, prepared)| (*node, prepared)),
-        true
-    )
-    .expect_err("one of them is missing");
-    assert!(
-        error.to_string().contains("archives of the same name"),
-        "{error}"
-    );
-    // And by the archive itself, if that was not asked.
-    let error = install_it(&first).expect_err("it is another package");
+    publish("1.1.4");
+    update_all();
+    are_at("1.1.4");
+
+    // Each archive is still there.
+    common::TestContextGuard::set_offline(true);
+    cmd::transaction::undo(None, false, true).expect("undo");
+    are_at("1.1.3");
+}
+
+/// An archive that lies loose may be of a package of the same name in another
+/// repository: this is noticed, and it is not installed.
+#[test]
+fn an_archive_of_another_package_is_not_installed() {
+    let fixture = Fixture::new();
+    for (repo, dest) in [("core", TOOL), ("core/python", MODULE)] {
+        let files = [("", dest, repo)];
+        fixture.publish_in(repo, "nftables", "1.1.3", "", "", &files);
+    }
+
+    let error = try_install(&["@core/nftables"], InstallScope::User)
+        .expect_err("it is another package");
     let error = format!("{error:#}");
     assert!(
         error.contains("of @core/python/nftables, not of @core/nftables"),
@@ -3084,12 +3074,7 @@ fn an_archive_of_another_package_is_not_installed() {
     assert_eq!(installed(), Vec::<String>::new());
     assert_eq!((read(TOOL), read(MODULE)), (None, None));
 
-    // One after the other works, although only one is in the cache.
-    for source in &sources {
-        install(source);
-    }
-    assert_eq!(ids(false), sources);
-    assert_eq!(read(TOOL).as_deref(), Some("core"));
+    install("@core/python/nftables");
     assert_eq!(read(MODULE).as_deref(), Some("core/python"));
 }
 

@@ -409,8 +409,9 @@ fn a_package_installed_during_the_session_is_kept() {
 
 /// Installing a package from the registry's archive.
 fn download() -> InstallAction {
-    InstallAction::DownloadAndInstall(PrebuiltDetails {
+    InstallAction::DownloadAndInstall(Box::new(PrebuiltDetails {
         info: types::PrebuiltInfo {
+            folder: std::path::PathBuf::new(),
             final_url: "https://example.com/tool.zpa".to_string(),
             pgp_url: None,
             hash_url: None,
@@ -421,7 +422,7 @@ fn download() -> InstallAction {
         download_size: 0,
         delta: None,
         installed_size: 0
-    })
+    }))
 }
 
 /// A session with `node`, and whether it has to install it.

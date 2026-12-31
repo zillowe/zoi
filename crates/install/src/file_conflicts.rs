@@ -279,37 +279,6 @@ pub fn check_ahead<'a>(
     Ok(Agreed(()))
 }
 
-/// Refuses `packages` when two of them have the same archive file: the cache
-/// has one place for archives of the same name, and the later download took
-/// that of the other package. One after the other works, as each archive is
-/// checked again before it is used.
-///
-/// # Errors
-///
-/// Returns an error naming two such packages.
-fn refuse_shared_archives(packages: &[(&InstallNode, &Path)]) -> Result<()> {
-    let id = |node: &InstallNode| {
-        zoi_resolver::moved::package_id(&node.pkg.repo, &node.pkg.name, None)
-    };
-    let mut seen: HashMap<&Path, String> = HashMap::new();
-    for (node, archive) in packages {
-        let own = id(node);
-        let first = seen.entry(archive).or_insert_with(|| own.clone());
-        if !first.eq_ignore_ascii_case(&own) {
-            return Err(anyhow!(
-                "{first} and {own} have archives of the same name, {}, and \
-                 cannot be installed together. Nothing was changed. Install \
-                 one of them first, then the other.",
-                archive
-                    .file_name()
-                    .map(std::ffi::OsStr::to_string_lossy)
-                    .unwrap_or_default()
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// What `packages` install, once nothing is in the way or the user agreed to
 /// overwrite it.
 ///
@@ -330,7 +299,6 @@ fn find_agreed<'a>(
             !node.pkg.install_private && !archive.as_os_str().is_empty()
         })
         .collect();
-    refuse_shared_archives(&packages)?;
     let mut incoming = packages
         .par_iter()
         .map(|&(node, archive)| {

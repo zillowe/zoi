@@ -198,12 +198,9 @@ pub fn run(
         }
     }
 
-    if let Ok(archive_cache) = cache::get_archive_cache_root()
-        && let Ok(platform) = zoi_core::utils::get_platform()
-        && let Ok(entries) = fs::read_dir(archive_cache)
-    {
-        for entry in entries.flatten() {
-            let filename = entry.file_name().to_string_lossy().to_string();
+    if let Ok(platform) = zoi_core::utils::get_platform() {
+        let folder = cache::archive_folder(handle, &installed.repo);
+        for filename in cache::cached_names(&folder) {
             if let Some(v_str) = version_from_cached_archive(
                 &filename,
                 &installed.name,

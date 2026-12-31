@@ -215,13 +215,10 @@ pub(crate) fn size_of(dir: &Path) -> u64 {
 /// How many packages were downloaded to `dir`, and the bytes of all its
 /// files: there are notes beside them, and downloads that were stopped.
 fn downloads(dir: &Path) -> (usize, u64) {
-    let packages = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .path()
+    let packages = zoi_core::cache::cached_files(dir)
+        .iter()
+        .filter(|file| {
+            Path::new(&file.name)
                 .extension()
                 .is_some_and(|end| end.eq_ignore_ascii_case("zpa"))
         })
@@ -573,6 +570,19 @@ mod tests {
         let numbers: Vec<u32> =
             snapshots(dir.path()).iter().map(|one| one.number).collect();
         assert_eq!(numbers, [10, 9, 2]);
+    }
+
+    #[test]
+    fn downloads_are_counted_in_their_folders() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let folder = zoi_core::cache::archive_folder("reg", "main/python");
+        fs::create_dir_all(dir.path().join(&folder)).expect("a folder");
+        for file in ["a-1-1.zpa", "a-1-1.zpa.hash"] {
+            fs::write(dir.path().join(&folder).join(file), "12345")
+                .expect("a file");
+        }
+        fs::write(dir.path().join("b-1-1.zpa"), "12345").expect("a file");
+        assert_eq!(downloads(dir.path()), (2, 15));
     }
 
     #[test]

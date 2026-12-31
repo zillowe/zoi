@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 /// Provides thread-safe access to the global list of package search
@@ -23,14 +23,11 @@ pub fn get_pkg_dirs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Checks if an archive exists in any of the configured pkg-dirs.
-/// Returns the path to the archive if found.
-pub fn find_in_pkg_dirs(filename: &str) -> Option<PathBuf> {
-    for dir in get_pkg_dirs() {
-        let path = dir.join(filename);
-        if path.exists() && path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+/// Checks if an archive of a package with the folder `folder`
+/// ([`crate::cache::archive_folder`]) exists in any of the configured
+/// pkg-dirs. Returns the path to the archive if found.
+pub fn find_in_pkg_dirs(folder: &Path, filename: &str) -> Option<PathBuf> {
+    get_pkg_dirs()
+        .iter()
+        .find_map(|dir| crate::cache::archive_in(dir, folder, filename))
 }

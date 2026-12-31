@@ -81,7 +81,7 @@ fn requested_nodes(graph: &DependencyGraph) -> Vec<&InstallNode> {
 pub fn run_one(
     package_source: &str,
     download_type: DownloadType,
-    output_dir: Option<PathBuf>
+    output_dir: Option<&Path>
 ) -> Result<()> {
     println!(
         "{} Resolving package '{}' for download...",
@@ -105,15 +105,6 @@ pub fn run_one(
             "Could not find target package in resolution graph"
         ));
     }
-
-    let to_cache = output_dir.is_none();
-    let dest_dir = match output_dir {
-        Some(dir) => dir,
-        None => cache::get_archive_cache_root()?
-    };
-    std::fs::create_dir_all(&dest_dir).map_err(|e| {
-        anyhow::anyhow!("Cannot create '{}': {e}", dest_dir.display())
-    })?;
 
     // Sub-packages share one source bundle.
     let mut urls = HashSet::new();
@@ -141,21 +132,18 @@ pub fn run_one(
         };
         if urls.insert(info.final_url.clone()) {
             // The synced index can be older than what the registry has.
-            download_file(node, &info, &dest_dir, to_cache).map_err(
-                |error| {
-                    zoi_install::published::after_failed_download(
-                        node, &info, error
-                    )
-                }
-            )?;
+            download_file(node, &info, output_dir).map_err(|error| {
+                zoi_install::published::after_failed_download(
+                    node, &info, error
+                )
+            })?;
         }
     }
     Ok(())
 }
 
-/// Downloads the file at `info`, of the package `node`, into `dest_dir`
-/// (the archive cache with `to_cache`), once it matches its published
-/// checksum.
+/// Downloads the file at `info`, of the package `node`, into `output_dir`
+/// (default: the archive cache), once it matches its published checksum.
 ///
 /// # Errors
 ///
@@ -164,26 +152,35 @@ pub fn run_one(
 fn download_file(
     node: &InstallNode,
     info: &zoi_core::types::PrebuiltInfo,
-    dest_dir: &Path,
-    to_cache: bool
+    output_dir: Option<&Path>
 ) -> Result<()> {
-    let filename = info
-        .final_url
-        .split('/')
-        .next_back()
+    let filename = util::get_filename_from_url(&info.final_url)
         .unwrap_or("package.archive");
-    let dest_path = dest_dir.join(filename);
 
     // The archive cache already holding it is what a download is for (an
     // install verifies it before use).
-    if to_cache && dest_path.is_file() {
+    if output_dir.is_none()
+        && let Some(cached) = cache::cached_archive(&info.folder, filename)
+    {
         println!(
             "{} Already in the cache: {}",
             "::".bold().green(),
-            dest_path.display()
+            cached.display()
         );
         return Ok(());
     }
+    let dest_path = match output_dir {
+        Some(dir) => dir.join(zoi_install::pkg_install::place_among(
+            dir,
+            &info.folder,
+            filename,
+            &node.pkg
+        )),
+        None => cache::get_archive_cache_root()?
+            .join(&info.folder)
+            .join(filename)
+    };
+    make_parent(&dest_path)?;
 
     println!(
         "{} Downloading to: {}",
@@ -213,7 +210,7 @@ fn download_file(
     // an interrupted download is resumed next time instead of being taken
     // for the finished file, and the two share the partial file in the
     // cache.
-    let part_path = dest_dir.join(format!("{filename}.part"));
+    let part_path = dest_path.with_file_name(format!("{filename}.part"));
     let resumed = part_path.exists();
     fetch(info, filename, &part_path, down_size)?;
     if let Some(hash) = &hash {
@@ -251,6 +248,19 @@ fn download_file(
     );
 
     Ok(())
+}
+
+/// Creates the directory that the file `path` goes into.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be created.
+fn make_parent(path: &Path) -> Result<()> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow!("Cannot create '{}': {e}", dir.display()))
 }
 
 /// Whether the finished download at `part_path` matches `hash`. One that
@@ -609,18 +619,28 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
                         },
                         ToString::to_string
                     );
-                copy_into(&archive, &output.join(&name))?;
+                let folder = &details.info.folder;
+                let place = zoi_install::pkg_install::place_among(
+                    &output, folder, &name, &node.pkg
+                );
+                let copy = output.join(&place);
+                make_parent(&copy)?;
+                copy_into(&archive, &copy)?;
                 let signature =
                     zoi_install::installer::sidecar_signature(&archive);
                 let cached_signature = cache::get_archive_cache_root()?
+                    .join(folder)
                     .join(format!("{name}.sig"));
                 for sig in [signature, cached_signature] {
                     if sig.is_file() {
-                        copy_into(&sig, &output.join(format!("{name}.sig")))?;
+                        copy_into(
+                            &sig,
+                            &zoi_install::installer::sidecar_signature(&copy)
+                        )?;
                         break;
                     }
                 }
-                files.push(name);
+                files.push(place.to_string_lossy().into_owned());
             }
             zoi_install::plan::InstallAction::InstallFromArchive(path) => {
                 if let Some(name) = path.file_name() {

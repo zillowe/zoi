@@ -8,7 +8,8 @@ use colored::Colorize;
 
 use crate::pkg::{cache, transaction};
 
-/// Adds files to the local archive cache.
+/// Adds files to the local archive cache. They lie loose in it: only the
+/// package's registry says which repository they are of.
 ///
 /// # Errors
 ///
@@ -289,15 +290,9 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<(usize, u64)> {
 
     let mut count = 0;
     let mut bytes = 0;
-    let mut entries: Vec<_> =
-        fs::read_dir(dir)?.filter_map(Result::ok).collect();
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let filename = entry.file_name().to_string_lossy().to_string();
+    for file in cache::cached_files(dir) {
+        let shown = file.folder.join(&file.name);
+        let path = dir.join(&shown);
         let size = fs::metadata(&path)?.len();
         bytes += size;
         // Notes about the archive next to it.
@@ -316,7 +311,7 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<(usize, u64)> {
         };
         println!(
             "  - {:<40} ({}){note}",
-            filename.cyan(),
+            shown.display().to_string().cyan(),
             crate::pkg::utils::format_bytes(size)
         );
         count += 1;

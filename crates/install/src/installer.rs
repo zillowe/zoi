@@ -151,8 +151,13 @@ fn fetch_archive(
         .as_ref()
         .filter(|p| p.enable);
 
-    let archive_cache_root = cache::get_archive_cache_root()?;
-    fs::create_dir_all(&archive_cache_root)?;
+    // The package's own place in the cache: another repository can have an
+    // archive of the same name.
+    let archive_dir = utils::safe_join(
+        &cache::get_archive_cache_root()?,
+        &details.info.folder
+    )?;
+    fs::create_dir_all(&archive_dir)?;
 
     // `final_url` comes from registry metadata, so it is untrusted input. The
     // helper only returns a value that is a single inert path component;
@@ -177,10 +182,11 @@ fn fetch_archive(
     // Defence in depth: assert the invariant the helper promises, so a future
     // change to that helper cannot silently reintroduce a writable path.
     let cached_archive_path =
-        utils::safe_join(&archive_cache_root, Path::new(archive_filename))?;
+        utils::safe_join(&archive_dir, Path::new(archive_filename))?;
+    let part_path = archive_dir.join(format!("{archive_filename}.part"));
     let sig_filename = format!("{archive_filename}.sig");
     let cached_sig_path =
-        utils::safe_join(&archive_cache_root, Path::new(&sig_filename))?;
+        utils::safe_join(&archive_dir, Path::new(&sig_filename))?;
 
     // Nodes are prepared in parallel, and two of them can need the same
     // archive (a split package requested both bare and as its main
@@ -207,17 +213,19 @@ fn fetch_archive(
     // verified during delta application).
     let mut delta_applied = false;
 
+    // The one that is there, or one that was put into the cache by hand,
+    // which is only read: a download goes to the package's own place.
+    let find_cached =
+        || cache::cached_archive(&details.info.folder, archive_filename);
+
     // Offline there is nothing to fetch it from again.
     let force_redownload = force_redownload
-        && !(zoi_core::offline::is_offline() && cached_archive_path.exists());
+        && !(zoi_core::offline::is_offline() && find_cached().is_some());
     if force_redownload {
         // The archive below is fetched fresh, not resumed. The cached one is
         // only replaced once the new one is there: it can be the last copy
         // of a build the registry no longer has.
-        fs::remove_file(
-            archive_cache_root.join(format!("{archive_filename}.part"))
-        )
-        .ok();
+        fs::remove_file(&part_path).ok();
         if step.is_none() {
             println!(
                 "Re-downloading archive (--force): {}",
@@ -247,9 +255,6 @@ fn fetch_archive(
     // archive invalidates any cached detached signature: cache names carry
     // no revision, so that `.sig` may belong to an earlier build.
     let download_full = || -> Result<PathBuf> {
-        let part_path =
-            archive_cache_root.join(format!("{archive_filename}.part"));
-
         if part_path.exists() && step.is_none() {
             println!("Resuming partial download: {}", part_path.display());
         }
@@ -291,23 +296,19 @@ fn fetch_archive(
     };
 
     let mut from_cache = false;
-    // An archive found in a pkg-dir (an offline package set) brings its
-    // detached signature next to it.
-    let mut pkg_dir_sig: Option<PathBuf> = None;
     let mut archive_path = if let Some(path) =
-        pkgdir::find_in_pkg_dirs(archive_filename)
+        pkgdir::find_in_pkg_dirs(&details.info.folder, archive_filename)
     {
-        pkg_dir_sig = Some(sidecar_signature(&path)).filter(|p| p.is_file());
         if step.is_none() {
             println!("Found archive in pkg-dir: {}", path.display());
         }
         path
-    } else if !force_redownload && cached_archive_path.exists() {
+    } else if let Some(path) = find_cached().filter(|_| !force_redownload) {
         if step.is_none() {
-            println!("Using cached archive: {}", cached_archive_path.display());
+            println!("Using cached archive: {}", path.display());
         }
         from_cache = true;
-        cached_archive_path.clone()
+        path
     } else {
         if zoi_core::offline::is_offline() {
             return Err(Code::Offline.mark(anyhow!(
@@ -352,16 +353,16 @@ fn fetch_archive(
         if delta_applied {
             cached_archive_path.clone()
         } else {
-            match download_full() {
-                Err(e) if force_redownload && cached_archive_path.exists() => {
+            match (download_full(), find_cached()) {
+                (Err(e), Some(path)) if force_redownload => {
                     report(format!(
                         "{} {e:#}. Using the cached archive.",
                         "Warning:".yellow()
                     ));
                     from_cache = true;
-                    cached_archive_path.clone()
+                    path
                 }
-                downloaded => downloaded?
+                (downloaded, _) => downloaded?
             }
         }
     };
@@ -495,10 +496,7 @@ fn fetch_archive(
                     }
                 }
                 fs::remove_file(&cached_archive_path).ok();
-                fs::remove_file(
-                    archive_cache_root.join(format!("{archive_filename}.part"))
-                )
-                .ok();
+                fs::remove_file(&part_path).ok();
                 archive_path = download_full()?;
                 if util::verify_file_hash(&archive_path, &hash, step)? {
                     verified = true;
@@ -515,7 +513,7 @@ fn fetch_archive(
         record.digest = zoi_core::hash::normalize_digest(&hash);
         // For later, when the registry has moved on to another version and
         // there is no connection to ask it for this one's checksum.
-        if archive_path == cached_archive_path
+        if (from_cache || archive_path == cached_archive_path)
             && let Err(e) = fs::write(
                 checksum_note(&archive_path),
                 format!("{}\n", hash.trim().to_lowercase())
@@ -643,8 +641,11 @@ fn fetch_archive(
         && let Some(ref identifiers) = pgp_identifiers
         && !identifiers.is_empty()
     {
-        let sig_path = if let Some(beside) = &pkg_dir_sig {
-            beside.clone()
+        // One from a pkg-dir (an offline package set) or put into the cache
+        // by hand brings its signature next to it.
+        let beside = sidecar_signature(&archive_path);
+        let sig_path = if beside.is_file() {
+            beside
         } else if cached_sig_path.exists() {
             cached_sig_path.clone()
         } else {
@@ -1053,7 +1054,7 @@ fn make_from_deltas(
         }
     }
 
-    // The work dir lives inside `archive_cache_root` so this persist stays on
+    // The work dir is beside `target_path`, so this persist stays on
     // the same filesystem. The copy fallback inside the helper covers
     // exotic mounts; otherwise a cross-device error would be swallowed by
     // the caller's delta fallback and surface as a confusing full `.zpa`

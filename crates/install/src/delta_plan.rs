@@ -173,10 +173,6 @@ pub(crate) fn is_archive(name: &str) -> bool {
 /// Finds the deltas for the packages of one plan. What is the same for all of
 /// them is read once.
 pub(crate) struct Planner {
-    /// The archive cache.
-    cache: PathBuf,
-    /// The archives in it.
-    archives: BTreeSet<String>,
     /// The deltas of each registry that was asked for, by its handle.
     deltas: Mutex<HashMap<String, std::sync::Arc<zoi_db::Deltas>>>,
     /// How many deltas may be applied for a package.
@@ -193,17 +189,7 @@ impl Planner {
         if max_steps == 0 || zoi_core::offline::is_offline() {
             return None;
         }
-        let cache = cache::get_archive_cache_root().ok()?;
-        let archives = std::fs::read_dir(&cache)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| is_archive(name))
-            .collect();
         Some(Self {
-            cache,
-            archives,
             deltas: Mutex::default(),
             max_steps: usize::try_from(max_steps).unwrap_or(usize::MAX),
             memory: zoi_core::memory::budget()
@@ -242,6 +228,8 @@ impl Planner {
                     .or(node.pkg.sub_package.as_deref())
             )
             .map_or_else(String::new, |sub| format!(".{sub}"));
+        let folder =
+            cache::archive_folder(&node.registry_handle, &node.pkg.repo);
         plan_deltas(
             &node.store_version(),
             &chain,
@@ -253,8 +241,8 @@ impl Planner {
                     "{}-{version}-{platform}{suffix}.zpa",
                     node.pkg.name
                 );
-                if self.archives.contains(&name) {
-                    return Some(Start::Archive(self.cache.join(name)));
+                if let Some(path) = cache::cached_archive(&folder, &name) {
+                    return Some(Start::Archive(path));
                 }
                 (with_installed && installed(node, version).is_ok())
                     .then(|| Start::Installed(version.to_string()))

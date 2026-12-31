@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -384,6 +384,7 @@ pub fn find_registry_info_for_package(
         if let Some(pkg_link) = links.next() {
             let mut info =
                 info_from_link(&pkg_link, pkg, version, &platform, is_source);
+            info.folder = cache::archive_folder(registry_handle, &pkg.repo);
             if !is_source {
                 note_indexed(pkg, registry_handle, version, &info);
             }
@@ -450,7 +451,8 @@ fn note_indexed(
     }
 }
 
-/// The archive URLs a registry link names for a package.
+/// The archive URLs a registry link names for a package. The caller, who
+/// knows the registry, sets the folder.
 fn info_from_link(
     pkg_link: &types::PkgLink,
     pkg: &types::Package,
@@ -527,6 +529,7 @@ fn info_from_link(
     let files_url = pkg_link.files.as_ref().map(|url| adjust_sub(resolve(url)));
 
     types::PrebuiltInfo {
+        folder: PathBuf::new(),
         final_url,
         pgp_url,
         hash_url,
@@ -699,6 +702,8 @@ pub fn get_package_sizes(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use zoi_core::types;
 
     use super::{archive_candidate_urls, info_from_link};
@@ -739,6 +744,7 @@ mod tests {
     #[test]
     fn archive_candidates_try_the_main_link_then_its_mirrors() {
         let info = types::PrebuiltInfo {
+            folder: PathBuf::new(),
             final_url: "https://main.example/a.zpa".to_string(),
             pgp_url: None,
             hash_url: None,

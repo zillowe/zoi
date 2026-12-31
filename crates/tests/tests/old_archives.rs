@@ -11,12 +11,11 @@ mod common;
 /// The archives in the cache, as `name-version` or `name-version.sub`, sorted.
 fn cached() -> Vec<String> {
     let platform = zoi_core::utils::get_platform().expect("platform");
-    let mut found: Vec<String> = fs::read_dir(archive_cache())
-        .expect("cache")
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter_map(|name| {
-            let name = name.strip_suffix(".zpa")?;
+    let files = zoi_core::cache::cached_files(&archive_cache());
+    let mut found: Vec<String> = files
+        .into_iter()
+        .filter_map(|file| {
+            let name = file.name.strip_suffix(".zpa")?;
             Some(name.replace(&format!("-1-{platform}"), ""))
         })
         .collect();

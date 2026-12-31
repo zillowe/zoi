@@ -484,7 +484,7 @@ pub fn check_identity(
 /// Checks that the package definition in an archive, `found`, is of the
 /// package that is installed from it, `wanted`. Two packages with the same
 /// name in different repositories can have archives with the same file name,
-/// and share one place in the archive cache.
+/// of which only one can lie loose in a folder of archives.
 ///
 /// A definition that names no repository passes: the registry's path says it
 /// then. For a package from a git repository, which is installed under the

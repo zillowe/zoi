@@ -2412,21 +2412,15 @@ pub fn resolve_package_and_version(
     Ok(resolved)
 }
 
-/// The prebuilt archives of `name` at the full version `full_version` in the
-/// archive cache (`{name}-{full_version}-{platform}[.sub].zpa`): the
+/// The prebuilt archives of `name`, whose archives have the folder `folder`
+/// ([`zoi_core::cache::archive_folder`]), at the full version `full_version`
+/// in the archive cache (`{name}-{full_version}-{platform}[.sub].zpa`): the
 /// `{platform}[.sub]` of each.
-fn cached_builds(name: &str, full_version: &str) -> Vec<String> {
-    let Ok(root) = zoi_core::cache::get_archive_cache_root() else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
+fn cached_builds(folder: &Path, name: &str, full_version: &str) -> Vec<String> {
     let prefix = format!("{name}-{full_version}-");
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let file_name = entry.file_name().to_string_lossy().to_string();
+    zoi_core::cache::cached_names(folder)
+        .into_iter()
+        .filter_map(|file_name| {
             let build =
                 file_name.strip_prefix(&prefix)?.strip_suffix(".zpa")?;
             build
@@ -2436,16 +2430,21 @@ fn cached_builds(name: &str, full_version: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the archive cache holds a prebuilt archive of `name` at the full
-/// version `full_version`, or of one of its sub-packages.
-pub fn cached_build_exists(name: &str, full_version: &str) -> bool {
-    !cached_builds(name, full_version).is_empty()
+/// Whether the archive cache holds a prebuilt archive of `name`, whose
+/// archives have the folder `folder`, at the full version `full_version`, or
+/// of one of its sub-packages.
+pub fn cached_build_exists(
+    folder: &Path,
+    name: &str,
+    full_version: &str
+) -> bool {
+    !cached_builds(folder, name, full_version).is_empty()
 }
 
 /// Whether the archive cache holds `name` at the full version `full_version`
 /// in one piece: that build is from before the package was split.
-fn is_cached_whole(name: &str, full_version: &str) -> bool {
-    let builds = cached_builds(name, full_version);
+fn is_cached_whole(folder: &Path, name: &str, full_version: &str) -> bool {
+    let builds = cached_builds(folder, name, full_version);
     !builds.is_empty() && builds.iter().all(|build| !build.contains('.'))
 }
 
@@ -2548,12 +2547,20 @@ fn resolve_package_and_version_uncached(
     }
     pkg.version = Some(version_string.clone());
 
+    let folder = zoi_core::cache::archive_folder(
+        registry_handle
+            .as_deref()
+            .unwrap_or(zoi_core::cache::UNNAMED_REGISTRY),
+        &pkg.repo
+    );
+
     // An earlier build the registry has moved on from can still be
     // installed from its archive when that is in the cache (as `zoi
     // downgrade` offers it).
     if let Some(revision) = &pin.revision {
         let is_cached = |epoch: u32| {
             cached_build_exists(
+                &folder,
                 &pkg.name,
                 &zoi_core::version::file_version(
                     epoch,
@@ -2609,6 +2616,7 @@ fn resolve_package_and_version_uncached(
             Some(old)
         )
         && cached_builds(
+            &folder,
             &pkg.name,
             &zoi_core::version::file_version(
                 pkg.epoch,
@@ -2626,6 +2634,7 @@ fn resolve_package_and_version_uncached(
         && request.sub_package.is_none()
         && pkg.sub_packages.as_ref().is_some_and(|s| !s.is_empty())
         && is_cached_whole(
+            &folder,
             &pkg.name,
             &zoi_core::version::file_version(
                 pkg.epoch,

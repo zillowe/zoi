@@ -11,6 +11,7 @@ use pubgrub::{Dependencies, DependencyProvider, Ranges};
 use rusqlite::params;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
+use zoi_core::cache::UNNAMED_REGISTRY;
 use zoi_core::types;
 use zoi_db as db;
 use zoi_deps::DepExpr;
@@ -2391,7 +2392,7 @@ impl ZoiDependencyProvider {
             registry: resolved_dep
                 .registry_handle
                 .clone()
-                .unwrap_or_else(|| "zoidberg".to_string()),
+                .unwrap_or_else(|| UNNAMED_REGISTRY.to_string()),
             explicit_source: matches!(
                 resolved_dep.source_type,
                 zoi_core::types::SourceType::LocalFile
@@ -2490,7 +2491,7 @@ impl ZoiDependencyProvider {
         resolved_source.repo_name.unwrap_or_default() == package.repo
             && resolved_source
                 .registry_handle
-                .unwrap_or_else(|| "zoidberg".to_string())
+                .unwrap_or_else(|| UNNAMED_REGISTRY.to_string())
                 == package.registry
     }
 

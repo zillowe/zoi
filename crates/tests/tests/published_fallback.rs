@@ -217,8 +217,9 @@ fn download_node(
         git_sha: None
     };
     let url = format!("{base}/{archive}");
-    let action = InstallAction::DownloadAndInstall(PrebuiltDetails {
+    let action = InstallAction::DownloadAndInstall(Box::new(PrebuiltDetails {
         info: PrebuiltInfo {
+            folder: std::path::PathBuf::new(),
             final_url: url.clone(),
             pgp_url: None,
             hash_url: Some(format!("{url}.hash")),
@@ -229,7 +230,7 @@ fn download_node(
         download_size: 0,
         delta: None,
         installed_size: 0
-    });
+    }));
     (node, action)
 }
 

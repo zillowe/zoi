@@ -145,6 +145,7 @@ fn a_forced_install_keeps_the_cached_archive_it_cannot_replace() {
     };
     let details = zoi_install::plan::PrebuiltDetails {
         info: types::PrebuiltInfo {
+            folder: std::path::PathBuf::new(),
             final_url: "https://example.invalid/tool-1.0.0-1-test.zpa"
                 .to_string(),
             pgp_url: None,

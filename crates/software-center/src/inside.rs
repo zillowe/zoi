@@ -327,16 +327,11 @@ fn older(
             .zip(full(&now))
             .is_some_and(|(build, now)| build < now)
     };
-    let names = |dir: &Path| -> Vec<String> {
-        fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect()
-    };
-    let mut builds: Vec<(String, At)> = names(dir)
+    let mut builds: Vec<(String, At)> = fs::read_dir(dir)
         .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| {
             is_older(name)
                 && local::find_store_manifest(
@@ -354,7 +349,14 @@ fn older(
         zoi_core::cache::get_archive_cache_root().ok()
     };
     let platform = utils::get_platform().unwrap_or_default();
-    for name in downloads.iter().flat_map(|dir| names(dir)) {
+    let folder = zoi_core::cache::archive_folder(
+        &current.registry_handle,
+        &current.repo
+    );
+    for name in downloads
+        .iter()
+        .flat_map(|dir| zoi_core::cache::names_in(dir, &folder))
+    {
         if let Some(build) = build_of_archive(&name, &current.name, &platform)
             && is_older(build)
             && !builds.iter().any(|(known, _)| known == build)

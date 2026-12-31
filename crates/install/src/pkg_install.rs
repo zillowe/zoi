@@ -1046,6 +1046,28 @@ fn parse_definition(
     Ok(metadata)
 }
 
+/// The place in the folder of archives `dir` for the archive `file` of `pkg`,
+/// whose archives have the folder `folder`
+/// ([`zoi_core::cache::archive_folder`]), relative to `dir`. It lies loose,
+/// unless an archive of the same name that is of another package does.
+#[must_use]
+pub fn place_among(
+    dir: &Path,
+    folder: &Path,
+    file: &str,
+    pkg: &types::Package
+) -> PathBuf {
+    let own = folder.join(file);
+    let loose = dir.join(file);
+    if dir.join(&own).is_file()
+        || (loose.is_file() && check_archive(&loose, pkg).is_err())
+    {
+        own
+    } else {
+        PathBuf::from(file)
+    }
+}
+
 /// Checks that `archive` is of the package `wanted`, for an install that does
 /// not read its definition otherwise.
 ///

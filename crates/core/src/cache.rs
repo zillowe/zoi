@@ -1,10 +1,13 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 /// The directory of [`offline_sets_dir`] in the cache.
 const OFFLINE_SETS: &str = "offline-sets";
+
+/// The directory in the archive cache that keeps the sources of builds.
+pub const SOURCES: &str = "sources";
 
 /// Returns the root directory for Zoi's cache.
 ///
@@ -134,6 +137,119 @@ fn remove_cache_root(root: &std::path::Path, dry_run: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// The registry that a package is taken to be from when none is named, such
+/// as for the file of a recipe.
+pub const UNNAMED_REGISTRY: &str = "zoidberg";
+
+/// The folder that archives of the packages in `repo` of `registry` have for
+/// themselves, in the archive cache and in folders of archives:
+/// `<registry>/<repository>`. Packages of the same name in two repositories
+/// can have archives of the same name.
+#[must_use]
+pub fn archive_folder(registry: &str, repo: &str) -> PathBuf {
+    [registry, repo]
+        .iter()
+        .flat_map(|names| names.split(['/', '\\']))
+        // They are from a registry, and must not lead elsewhere.
+        .filter(|name| !matches!(*name, "" | "." | ".."))
+        .map(|name| name.replace(':', "_"))
+        .collect()
+}
+
+/// The registry and the repository that `folder` ([`archive_folder`]) is of,
+/// or `None` if it is of none, as for archives that lie loose.
+#[must_use]
+pub fn folder_owner(folder: &Path) -> Option<(String, String)> {
+    let mut names = folder.components().filter_map(|part| match part {
+        Component::Normal(name) => name.to_str(),
+        _ => None
+    });
+    let registry = names.next()?.to_string();
+    let repo: Vec<&str> = names.collect();
+    (!repo.is_empty()).then(|| (registry, repo.join("/")))
+}
+
+/// Where the archive `file` of a package with the folder `folder`
+/// ([`archive_folder`]) is in `dir`: in that folder, or loose in `dir`, where
+/// the user puts archives.
+#[must_use]
+pub fn archive_in(dir: &Path, folder: &Path, file: &str) -> Option<PathBuf> {
+    [dir.join(folder).join(file), dir.join(file)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Where the archive `file` of a package with the folder `folder` is in the
+/// archive cache, if it is there.
+#[must_use]
+pub fn cached_archive(folder: &Path, file: &str) -> Option<PathBuf> {
+    archive_in(&get_archive_cache_root().ok()?, folder, file)
+}
+
+/// The names of the files in the archive cache that can be of a package with
+/// the folder `folder`: those in it, and those that lie loose.
+#[must_use]
+pub fn cached_names(folder: &Path) -> Vec<String> {
+    get_archive_cache_root()
+        .map(|root| names_in(&root, folder))
+        .unwrap_or_default()
+}
+
+/// [`cached_names`] in the archive cache `dir`, which can be another one than
+/// this user's.
+#[must_use]
+pub fn names_in(dir: &Path, folder: &Path) -> Vec<String> {
+    [dir.join(folder), dir.to_path_buf()]
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// A file of an archive cache.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CachedFile {
+    /// The folder it is in ([`archive_folder`]), empty if it lies loose.
+    pub folder: PathBuf,
+    /// Its name.
+    pub name: String
+}
+
+/// The files of the archive cache `dir`, sorted, without the
+/// [sources](SOURCES) of builds.
+#[must_use]
+pub fn cached_files(dir: &Path) -> Vec<CachedFile> {
+    let mut files = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(dir.join(&folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = folder.join(&name);
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && path != Path::new(SOURCES) => {
+                    folders.push(path);
+                }
+                Ok(kind) if kind.is_file() => files.push(CachedFile {
+                    folder: folder.clone(),
+                    name
+                }),
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 /// Returns the archive cache directories `zoi cache list` shows.
 ///
 /// # Errors
@@ -210,4 +326,69 @@ pub fn clear_archives(dry_run: bool) -> Result<()> {
         println!("Archive cache directory does not exist. Nothing to clean.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        CachedFile, SOURCES, archive_folder, archive_in, cached_files,
+        folder_owner, names_in
+    };
+
+    #[test]
+    fn a_folder_is_of_one_repository_and_leads_nowhere_else() {
+        let folder = archive_folder("zoidberg", "main/python");
+        assert_eq!(folder, Path::new("zoidberg/main/python"));
+        assert_eq!(
+            folder_owner(&folder),
+            Some(("zoidberg".to_string(), "main/python".to_string()))
+        );
+        assert_eq!(folder_owner(Path::new("")), None);
+        assert_eq!(folder_owner(Path::new("zoidberg")), None);
+        for (registry, repo, expected) in [
+            ("..", "/etc/../x", "etc/x"),
+            ("", "git:https://a/b", "git_https_/a/b"),
+            (".", "..\\..", "")
+        ] {
+            assert_eq!(archive_folder(registry, repo), Path::new(expected));
+        }
+    }
+
+    #[test]
+    fn an_archive_of_its_own_folder_comes_before_a_loose_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let folder = archive_folder("reg", "main");
+        fs::create_dir_all(root.join(&folder)).expect("folder");
+        fs::create_dir_all(root.join(SOURCES)).expect("sources");
+        fs::write(root.join(SOURCES).join("sha256-1"), "").expect("write");
+
+        assert_eq!(archive_in(root, &folder, "a.zpa"), None);
+        fs::write(root.join("a.zpa"), "").expect("write");
+        assert_eq!(
+            archive_in(root, &folder, "a.zpa"),
+            Some(root.join("a.zpa"))
+        );
+        let own = root.join(&folder).join("a.zpa");
+        fs::write(&own, "").expect("write");
+        assert_eq!(archive_in(root, &folder, "a.zpa"), Some(own));
+        let other = archive_folder("reg", "extra");
+        assert_eq!(archive_in(root, &other, "a.zpa"), Some(root.join("a.zpa")));
+
+        let expected = [PathBuf::new(), folder].map(|folder| CachedFile {
+            folder,
+            name: "a.zpa".to_string()
+        });
+        assert_eq!(cached_files(root), expected);
+        fs::write(root.join("b.zpa"), "").expect("write");
+        let mut names = names_in(root, &other);
+        names.sort();
+        assert_eq!(names, ["a.zpa", "b.zpa"]);
+        fs::create_dir_all(root.join(&other)).expect("folder");
+        fs::write(root.join(&other).join("c.zpa"), "").expect("write");
+        assert!(names_in(root, &other).contains(&"c.zpa".to_string()));
+    }
 }

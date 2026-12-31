@@ -831,12 +831,12 @@ pub fn last_published_fallback(
         );
         return Some((
             candidate,
-            InstallAction::DownloadAndInstall(PrebuiltDetails {
+            InstallAction::DownloadAndInstall(Box::new(PrebuiltDetails {
                 info,
                 download_size,
                 installed_size,
                 delta: None
-            })
+            }))
         ));
     }
     None

@@ -121,20 +121,22 @@ fn replaced<'a>(
     found
 }
 
-/// The builds of the package `name` that are in use, `rollback` telling
-/// whether packages can be taken back to the version before.
+/// The builds of the package `name` that are in use, of the registry and
+/// repository `owner` or of any, `rollback` telling whether packages can be
+/// taken back to the version before.
 ///
 /// # Errors
 ///
 /// Returns an error if the installed packages cannot be read.
 fn builds_in_use(
+    owner: Option<&(String, String)>,
     name: &str,
     sub: Option<&str>,
     rollback: bool
 ) -> Result<InUse> {
     let request = PackageRequest {
-        handle: None,
-        repo: None,
+        handle: owner.map(|(registry, _)| registry.clone()),
+        repo: owner.map(|(_, repo)| repo.clone()),
         name: name.to_string(),
         sub_package: sub.map(ToString::to_string),
         version_spec: None
@@ -210,40 +212,47 @@ pub fn clean() -> Result<Freed> {
     {
         return Ok(freed);
     }
-    let mut files = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && let Ok(name) = entry.file_name().into_string()
-            && Path::new(&name).extension().is_some_and(|ext| ext == "zpa")
+    // Archives of the same name in two folders are of two packages.
+    let mut folders: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for file in cache::cached_files(&dir) {
+        if Path::new(&file.name)
+            .extension()
+            .is_some_and(|ext| ext == "zpa")
         {
-            files.push(name);
+            folders.entry(file.folder).or_default().push(file.name);
         }
     }
     let platform = utils::get_platform()?;
-    let old = replaced(&files, &platform, |name, sub| {
-        // Unknown is not installed: its archives stay.
-        builds_in_use(name, sub, config.rollback_enabled).unwrap_or_default()
-    });
-    for file in old {
-        let archive = dir.join(file);
-        if added_note(&archive).exists()
-            || !OWN_NOTES
-                .iter()
-                .any(|note| beside(&archive, note).is_file())
-        {
-            continue;
-        }
-        if let Some(bytes) = remove(&archive) {
-            freed.archives += 1;
-            freed.bytes += bytes;
-            for extension in BESIDE {
-                freed.bytes +=
-                    remove(&beside(&archive, extension)).unwrap_or_default();
-            }
+    for (folder, files) in folders {
+        let owner = cache::folder_owner(&folder);
+        let old = replaced(&files, &platform, |name, sub| {
+            // Unknown is not installed: its archives stay.
+            builds_in_use(owner.as_ref(), name, sub, config.rollback_enabled)
+                .unwrap_or_default()
+        });
+        for file in old {
+            delete(&dir.join(&folder).join(file), &mut freed);
         }
     }
     Ok(freed)
+}
+
+/// Deletes `archive` with the files next to it and counts it in `freed`,
+/// unless the user put it there.
+fn delete(archive: &Path, freed: &mut Freed) {
+    if added_note(archive).exists()
+        || !OWN_NOTES.iter().any(|note| beside(archive, note).is_file())
+    {
+        return;
+    }
+    if let Some(bytes) = remove(archive) {
+        freed.archives += 1;
+        freed.bytes += bytes;
+        for extension in BESIDE {
+            freed.bytes +=
+                remove(&beside(archive, extension)).unwrap_or_default();
+        }
+    }
 }
 
 /// Deletes the file `path`. Returns how large it was, if that worked.

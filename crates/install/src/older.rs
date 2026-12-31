@@ -490,8 +490,7 @@ fn is_unpublished(node: &InstallNode) -> bool {
     let Ok(Some(info)) = util::find_prebuilt_info(node) else {
         return false;
     };
-    let is_here = util::get_filename_from_url(&info.final_url)
-        .is_some_and(crate::plan::file_is_here);
+    let is_here = crate::plan::info_is_here(&info);
     answer(
         || format!("unpublished {}", label(node)),
         || {
@@ -516,9 +515,7 @@ enum Availability {
 
 /// Whether the archive `info` can be had.
 fn availability(info: &types::PrebuiltInfo) -> Availability {
-    let is_here = util::get_filename_from_url(&info.final_url)
-        .is_some_and(crate::plan::file_is_here);
-    if is_here {
+    if crate::plan::info_is_here(info) {
         return Availability::Available;
     }
     if zoi_core::offline::is_offline() {
@@ -967,8 +964,9 @@ fn asked_for(
     };
     // The build that stands in for an unpublished one is in the index.
     let known = zoi_db::older_packages(registry).unwrap_or_default();
-    let is_cached = resolve::cached_build_exists(&pkg.name, spec)
-        || is_in_pkg_dir(&pkg, spec, &key);
+    let folder = zoi_core::cache::archive_folder(registry, repo);
+    let is_cached = resolve::cached_build_exists(&folder, &pkg.name, spec)
+        || is_in_pkg_dir(&pkg, &folder, spec, &key);
     let fetch = if is_cached {
         Fetch::Never
     } else {
@@ -1019,18 +1017,22 @@ fn asked_for(
 }
 
 /// Whether an archive of `pkg` (of its sub-package `sub`, unless that is
-/// empty) at the version or full version `spec` is in a `--pkg-dir`.
-fn is_in_pkg_dir(pkg: &types::Package, spec: &str, sub: &str) -> bool {
+/// empty), whose archives have the folder `folder`, is in a `--pkg-dir` at
+/// the version or full version `spec`.
+fn is_in_pkg_dir(
+    pkg: &types::Package,
+    folder: &Path,
+    spec: &str,
+    sub: &str
+) -> bool {
     let Ok(platform) = zoi_core::utils::get_platform() else {
         return false;
     };
     let dot = if sub.is_empty() { "" } else { "." };
     let own = zoi_core::version::file_version(pkg.epoch, spec, &pkg.revision);
     [spec, &own].iter().any(|version| {
-        crate::plan::file_is_here(&format!(
-            "{}-{version}-{platform}{dot}{sub}.zpa",
-            pkg.name
-        ))
+        let file = format!("{}-{version}-{platform}{dot}{sub}.zpa", pkg.name);
+        crate::plan::file_is_here(folder, &file)
     })
 }
 

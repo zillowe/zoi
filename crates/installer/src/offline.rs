@@ -15,6 +15,7 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
+use zoi_core::cache;
 
 use crate::run::Runner;
 
@@ -102,16 +103,33 @@ fn archives_of(dir: &Path) -> PathBuf {
     }
 }
 
-/// The `.zpa` archives in `dir`.
-fn count_archives(dir: &Path) -> usize {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("zpa"))
+/// How many `.zpa` archives the folder of archives `dir` has: those that lie
+/// loose, and those in the folders of repositories
+/// ([`cache::archive_folder`]). Nobody made `dir` for archives unless `is_set`:
+/// then it only counts as such a folder with loose ones, which are there
+/// before any of the others, and nothing below it is read otherwise.
+fn count_archives(dir: &Path, is_set: bool) -> usize {
+    let is_archive = |name: &str| {
+        Path::new(name)
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("zpa"))
+    };
+    let has_loose = || {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| is_archive(&entry.file_name().to_string_lossy()))
+    };
+    if !is_set && !has_loose() {
+        return 0;
+    }
+    cache::cached_files(dir)
+        .iter()
+        .filter(|file| {
+            is_archive(&file.name)
+                && (file.folder.as_os_str().is_empty()
+                    || cache::folder_owner(&file.folder).is_some())
         })
         .count()
 }
@@ -123,7 +141,8 @@ pub fn inspect(dir: &Path) -> Option<Candidate> {
     let manifest = fs::read_to_string(dir.join(MANIFEST_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<ManifestSummary>(&text).ok());
-    let archive_count = count_archives(&archives_of(dir));
+    let archives = archives_of(dir);
+    let archive_count = count_archives(&archives, archives != dir);
     (manifest.is_some() || archive_count > 0).then(|| Candidate {
         path: dir.to_path_buf(),
         manifest,
@@ -441,6 +460,29 @@ mod tests {
         );
         assert!(check(set, "linux-amd64").is_ok());
         assert!(check(set, "linux-arm64").is_err());
+    }
+
+    /// Two packages can have archives of the same name: the second is in the
+    /// folder of its repository.
+    #[test]
+    fn archives_in_the_folders_of_repositories_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (set, loose) = (dir.path().join("set"), dir.path().join("loose"));
+        make_set(&set, &["a-1-1.zpa"]);
+        let folder = cache::archive_folder("zoidberg", "main/python");
+        for archives in [set.join("archives"), loose.clone()] {
+            let folder = archives.join(&folder);
+            fs::create_dir_all(&folder).expect("folder");
+            for file in ["a-1-1.zpa", "a-1-1.zpa.sig"] {
+                fs::write(folder.join(file), "x").expect("file");
+            }
+        }
+        let count = |dir| inspect(dir).map_or(0, |found| found.archive_count);
+        assert_eq!(count(&set), 2);
+        // Nothing lies loose: another folder that has archives deep in it.
+        assert_eq!(count(&loose), 0);
+        fs::write(loose.join("b-1-1.zpa"), "x").expect("zpa");
+        assert_eq!(count(&loose), 2);
     }
 
     #[test]

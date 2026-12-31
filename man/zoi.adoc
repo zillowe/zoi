@@ -781,6 +781,9 @@ something could not be checked.
 After an update, archives that newer ones took the place of are deleted,
 except the one *rollback* needs (*clean_old_archives* in the configuration).
 +
+Downloaded archives are in the folder _<registry>/<repository>/_ of the cache.
+Added ones lie loose in it, and are used when that has no such archive.
++
 *add* _FILES_...:: Add .zpa archives to the cache, to stay until it is
 cleared. *clear*, *clean*
 [*--dry-run*]:: Clear the entire cache, and the packages kept from *exec* and

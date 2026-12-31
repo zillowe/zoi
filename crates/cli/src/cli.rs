@@ -2643,7 +2643,7 @@ fn run_command_line() -> anyhow::Result<()> {
                         cmd::download::run_one(
                             package,
                             download_type,
-                            output_dir.clone()
+                            output_dir.as_deref()
                         )?;
                     }
                     Ok(())

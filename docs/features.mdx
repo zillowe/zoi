@@ -235,7 +235,7 @@ These options can be used with any command:
 - `-v`, `--version`: Print detailed version information.
 - `--root <DIR>`: Operate on a different root directory (sysroot).
 - `--offline`: Do not attempt to connect to the network.
-- `--pkg-dir <DIR>`: Additional directory to search for `.zpa` archives.
+- `--pkg-dir <DIR>`: Additional directory to search for `.zpa` archives: in its folder `<registry>/<repository>/` for the package, then loose in the directory.
 - `--overwrite <GLOB>`: Let packages overwrite files matching this pattern that belong to another package or to none, without asking. Repeatable. The pattern is matched against the whole path inside the root, with or without its leading `/`, and `*` also matches `/`: `--overwrite '/usr/share/man/*'`, or `--overwrite '*'` for everything. See [File conflicts](#file-conflicts).
 - `--accept-advisory <ID>`: Install packages with this known security problem without asking. Repeatable; `all` accepts every one. `-y` does not: without this option the command fails before anything is changed, and names the packages and the IDs. It never overrides a policy that [blocks vulnerable packages](/docs/zds/zoi/guides/security-policy#security-advisory-enforcement). See [Security advisories](/docs/zds/zoi/guides/security-advisories#security-warnings-during-installation).
 - `--archives <DIR>`: Install offline from an [offline package set](/docs/zds/zoi/zoios#offline-installation) (or a folder of `.zpa` archives): implies `--offline`, uses the set's verified registries as the package database, and lists every missing package before installing anything.
@@ -394,6 +394,8 @@ Downloads the binary archive (`.zpa`) or source bundle (`.zsa`) of packages with
 - `--platform <PLATFORM>`: Only this machine's platform is supported for now.
 - `--scope <user|system>`: The scope to resolve for.
 - `--db <DIR>`: Resolve with the [offline package set](/docs/zds/zoi/zoios#offline-installation) at `DIR`, download into its `archives/` directory, and record the archives in its manifest.
+
+In the output directory, archives lie loose. When one of the same name is there already that is of another package (two repositories have a package of the same name and version), the new one goes into the folder `<registry>/<repository>/`, where `--archives` and `--pkg-dir` find it.
 
 For a split package, the archive of every sub-package its `main_subs` lists is downloaded; name one (`foo:bin`) to get only that. A download that does not match the checksum the registry publishes is deleted and reported as an error.
 

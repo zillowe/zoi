@@ -237,10 +237,13 @@ impl Registry {
     }
 
     /// The cached archive of `name` (or `name:sub`) at `version`, which need
-    /// not be there.
+    /// not be there. Its directory is.
     pub(crate) fn cached(&self, name: &str, version: &str) -> PathBuf {
         let archive = self.archive(name, version);
-        archive_cache().join(archive.file_name().expect("name"))
+        let folder = zoi_core::cache::archive_folder(REGISTRY, "main");
+        let dir = archive_cache().join(folder);
+        fs::create_dir_all(&dir).expect("its folder");
+        dir.join(archive.file_name().expect("name"))
     }
 
     /// Publishes the archive of `build` of `name` (or `name:sub`) at
@@ -427,14 +430,10 @@ pub(crate) fn archive_cache() -> PathBuf {
 
 /// Deletes everything in the archive cache: as root, it is that of all tests.
 pub(crate) fn empty_cache() {
-    for entry in fs::read_dir(archive_cache())
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if entry.path().is_file() {
-            fs::remove_file(entry.path()).expect("remove");
-        }
+    let cache = archive_cache();
+    for file in zoi_core::cache::cached_files(&cache) {
+        fs::remove_file(cache.join(file.folder).join(file.name))
+            .expect("remove");
     }
 }
 

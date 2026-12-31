@@ -216,7 +216,7 @@ impl SourceStore {
     /// Opens the store, creating its directory.
     fn open() -> Result<Self> {
         let cached = zoi_core::cache::get_archive_cache_root()
-            .map(|root| root.join("sources"))
+            .map(|root| root.join(zoi_core::cache::SOURCES))
             .ok()
             .filter(|dir| fs::create_dir_all(dir).is_ok());
         if let Some(dir) = cached {

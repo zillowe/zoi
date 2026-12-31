@@ -1728,6 +1728,7 @@ fn an_older_archive_is_verified_by_its_own_signature() {
     };
     let details = zoi_install::plan::PrebuiltDetails {
         info: types::PrebuiltInfo {
+            folder: std::path::PathBuf::new(),
             hash_url: Some(format!("{url}.hash")),
             pgp_url: Some(format!("{url}.sig")),
             final_url: url,

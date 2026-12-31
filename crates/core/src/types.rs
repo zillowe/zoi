@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -3346,6 +3347,9 @@ impl RepoConfig {
 /// Information about a pre-built package.
 #[derive(Debug, Clone)]
 pub struct PrebuiltInfo {
+    /// The folder of its repository, in the archive cache and in folders of
+    /// archives ([`crate::cache::archive_folder`]).
+    pub folder: PathBuf,
     /// The final download URL for the package archive.
     pub final_url: String,
     /// Optional URL for the PGP signature.

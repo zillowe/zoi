@@ -215,8 +215,7 @@ fn a_download_takes_the_last_published_build() {
 
     let registry = waiting();
     let out = tempfile::tempdir().expect("tempdir");
-    run_one("abc", DownloadType::Archive, Some(out.path().to_path_buf()))
-        .expect("download");
+    run_one("abc", DownloadType::Archive, Some(out.path())).expect("download");
     let name = registry.archive("abc", "1.19");
     let name = name.file_name().expect("name");
     assert!(out.path().join(name).is_file(), "{}", name.display());

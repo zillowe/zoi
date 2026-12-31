@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -39,7 +39,7 @@ impl PrebuiltDetails {
 #[derive(Clone)]
 pub enum InstallAction {
     /// Download the pre-built archive and install it.
-    DownloadAndInstall(PrebuiltDetails),
+    DownloadAndInstall(Box<PrebuiltDetails>),
     /// Install from a local archive file.
     InstallFromArchive(PathBuf),
     /// Build the package from source and install it.
@@ -108,9 +108,8 @@ pub fn create_install_plan<S: std::hash::BuildHasher + Sync>(
 ) -> Result<HashMap<String, InstallAction>> {
     let planner = Planner::new();
     let decide = |(id, node): (&String, &InstallNode)| {
-        let is_archive = std::path::Path::new(&node.source)
-            .extension()
-            .is_some_and(|ext| {
+        let is_archive =
+            Path::new(&node.source).extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("zpa")
                     || ext.eq_ignore_ascii_case("zsa")
             });
@@ -165,7 +164,7 @@ pub fn create_install_plan<S: std::hash::BuildHasher + Sync>(
                         .as_ref()
                         .and_then(|planner| planner.plan(node, down_size));
                 }
-                InstallAction::DownloadAndInstall(details)
+                InstallAction::DownloadAndInstall(Box::new(details))
             }
             Ok(None) => InstallAction::BuildAndInstall,
             Err(e) => {
@@ -190,13 +189,13 @@ pub fn archive_file_name(details: &PrebuiltDetails) -> Option<&str> {
 }
 
 /// What an offline install of `plan` (over `nodes`) lacks, one line per
-/// package, sorted: archives `available` does not have, and packages with no
+/// package, sorted: archives that are not `available`, and packages with no
 /// archive, which would have to be built from source.
 #[must_use]
 pub fn missing_offline_with<S: std::hash::BuildHasher>(
     nodes: &HashMap<String, InstallNode, S>,
     plan: &HashMap<String, InstallAction, S>,
-    available: impl Fn(&str) -> bool
+    available: impl Fn(&PrebuiltDetails) -> bool
 ) -> Vec<String> {
     let mut missing: Vec<String> = plan
         .iter()
@@ -215,7 +214,7 @@ pub fn missing_offline_with<S: std::hash::BuildHasher>(
             match action {
                 InstallAction::DownloadAndInstall(details) => {
                     let file = archive_file_name(details)?;
-                    (!available(file)).then(|| format!("{name} ({file})"))
+                    (!available(details)).then(|| format!("{name} ({file})"))
                 }
                 InstallAction::BuildAndInstall => Some(format!(
                     "{name} (no pre-built archive: it would be built from \
@@ -236,7 +235,7 @@ pub fn missing_offline<S: std::hash::BuildHasher>(
     nodes: &HashMap<String, InstallNode, S>,
     plan: &HashMap<String, InstallAction, S>
 ) -> Vec<String> {
-    missing_offline_with(nodes, plan, file_is_here)
+    missing_offline_with(nodes, plan, archive_is_here)
 }
 
 /// The bytes of the archives a plan needs.
@@ -293,27 +292,32 @@ impl DownloadSize {
 /// downloaded again if that is possible; one in a pkg-dir never is.
 #[must_use]
 pub fn reuses_archive(details: &PrebuiltDetails, fresh: bool) -> bool {
+    if !fresh || zoi_core::offline::is_offline() {
+        return archive_is_here(details);
+    }
     archive_file_name(details).is_some_and(|file| {
-        if fresh && !zoi_core::offline::is_offline() {
-            zoi_core::pkgdir::find_in_pkg_dirs(file).is_some()
-        } else {
-            file_is_here(file)
-        }
+        zoi_core::pkgdir::find_in_pkg_dirs(&details.info.folder, file).is_some()
     })
 }
 
-/// Whether the archive `file` is in a pkg-dir or the archive cache.
-pub(crate) fn file_is_here(file: &str) -> bool {
-    zoi_core::pkgdir::find_in_pkg_dirs(file).is_some()
-        || zoi_core::cache::get_archive_cache_root()
-            .is_ok_and(|cache| cache.join(file).is_file())
+/// Whether the archive `file` of a package with the folder `folder`
+/// ([`zoi_core::cache::archive_folder`]) is in a pkg-dir or the archive cache.
+pub(crate) fn file_is_here(folder: &Path, file: &str) -> bool {
+    zoi_core::pkgdir::find_in_pkg_dirs(folder, file).is_some()
+        || zoi_core::cache::cached_archive(folder, file).is_some()
+}
+
+/// Whether the archive `info` names is in a pkg-dir or the archive cache.
+pub(crate) fn info_is_here(info: &types::PrebuiltInfo) -> bool {
+    util::get_filename_from_url(&info.final_url)
+        .is_some_and(|file| file_is_here(&info.folder, file))
 }
 
 /// Whether the archive `details` downloads is in a pkg-dir or the archive
 /// cache already.
 #[must_use]
 pub fn archive_is_here(details: &PrebuiltDetails) -> bool {
-    archive_file_name(details).is_some_and(file_is_here)
+    info_is_here(&details.info)
 }
 
 #[cfg(test)]
@@ -346,8 +350,9 @@ mod tests {
 
     /// Downloading `file`.
     fn download(file: &str) -> InstallAction {
-        InstallAction::DownloadAndInstall(PrebuiltDetails {
+        InstallAction::DownloadAndInstall(Box::new(PrebuiltDetails {
             info: types::PrebuiltInfo {
+                folder: PathBuf::new(),
                 final_url: format!("https://example.invalid/pkgs/{file}"),
                 pgp_url: None,
                 hash_url: None,
@@ -358,7 +363,7 @@ mod tests {
             download_size: 0,
             installed_size: 0,
             delta: None
-        })
+        }))
     }
 
     #[test]
@@ -372,8 +377,10 @@ mod tests {
             ("b".to_string(), download("b-1.0-1-linux-amd64.zpa")),
             ("c".to_string(), InstallAction::BuildAndInstall)
         ]);
-        let missing =
-            missing_offline_with(&nodes, &plan, |file| file.starts_with("a-"));
+        let missing = missing_offline_with(&nodes, &plan, |details| {
+            archive_file_name(details)
+                .is_some_and(|file| file.starts_with("a-"))
+        });
         assert_eq!(
             missing,
             [
