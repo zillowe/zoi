@@ -223,7 +223,9 @@ was erased does not come back. Commands of the configuration run again.
   Every answer but secrets: *version* (1), *distro* (the distribution id it was
   made for; a mismatch is warned about), *hostname*, *timezone*, *locale*,
   *keymap*, *ntp* (default true), *disk*, *bootloader*, *kernel* (a kernel the
-  distribution offers, by name; default its own), *swap* (*zram*, the default;
+  distribution offers, by name; default its own), *fallback_kernel* (another
+  of them, started when that one does not start, or *none*; default the
+  profile's; left out, with a warning, when it cannot be installed), *swap* (*zram*, the default;
   *file*; *zram-and-file*, whose file is used once zram is full; or *none*),
   *swap_size_gib* (the swap file's size; default as much as the RAM, 1 to 8
   GiB), *zram* (optional: `{"size_gib": 4, "algorithm": "lz4"}`, how much memory
@@ -567,6 +569,8 @@ a file, the installer says how to get one and exits with 1. Its keys:
   user picks one (unset: systemd-boot on UEFI, GRUB on BIOS). It yields
   when it cannot boot the machine: systemd-boot needs UEFI, an encrypted
   disk gets systemd-boot (UEFI) or Limine (BIOS) instead of GRUB.
+  *fallback_kernel* names one of *kernels*, started when the first kernel does
+  not start: `bootloader({ fallback = ... })` in _system.lua_ (unset: none).
   *screenshots* is a list of
   `{image, caption}`, pictures of what the profile installs (WebP, PNG or
   JPEG files on the live system), which the graphical installer shows.
@@ -608,7 +612,8 @@ a file, the installer says how to get one and exits with 1. Its keys:
   With more than one, the menu has a *Kernel* choice. The first package is
   the kernel itself. Sub-packages of the default kernel's that *features*,
   *drivers* or profiles name (`@core/linux:zfs`) are taken from the chosen
-  kernel (`@core/linux/hardened:zfs`), which has to have them too.
+  kernel (`@core/linux/hardened:zfs`), which has to have them too, and from
+  the fallback kernel.
 *default_kernel*::
   The kernel chosen unless another is picked (else the first).
 *features*::

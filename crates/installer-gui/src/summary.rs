@@ -293,7 +293,10 @@ pub fn value(
                         format!("{} ({})", k.name, k.description)
                     }
                 }
-            )
+            ) + &config
+                .fallback_kernel(distro)
+                .map(|k| format!(" · fallback: {}", k.name))
+                .unwrap_or_default()
         }
         Page::Packages => list(&config.packages),
         Page::Source => config.offline_packages.as_ref().map_or_else(

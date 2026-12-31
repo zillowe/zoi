@@ -8,7 +8,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
     Window, div, px
 };
-use zoios_installer::config::Firmware;
+use zoios_installer::config::{Firmware, NO_FALLBACK};
 
 use crate::app::{Installer, Screen};
 use crate::pages::grid;
@@ -216,15 +216,26 @@ impl Installer {
                     .distro()
                     .chosen_kernel(draft.config.kernel.as_deref())
                     .map(|k| k.name.clone());
-                let cards = self
-                    .distro()
-                    .kernels
-                    .iter()
-                    .map(|k| {
+                let fallback = draft
+                    .config
+                    .fallback_kernel(self.distro())
+                    .map_or(NO_FALLBACK, |k| k.name.as_str())
+                    .to_string();
+                let kernels = || {
+                    self.distro().kernels.iter().map(|k| {
                         let name = k.name.clone();
                         (name.clone(), choice(name, k.description.clone()))
                     })
-                    .collect();
+                };
+                let cards = kernels().collect();
+                let fallbacks = std::iter::once((
+                    NO_FALLBACK.to_string(),
+                    choice("None", "Only the kernel above")
+                ))
+                .chain(
+                    kernels().filter(|(name, _)| Some(name) != chosen.as_ref())
+                )
+                .collect();
                 column()
                     .child(Self::heading(
                         "Kernel",
@@ -240,6 +251,31 @@ impl Installer {
                                 |this, name, cx| {
                                     if let Some(draft) = &mut this.draft {
                                         draft.config.kernel = Some(name);
+                                    }
+                                    cx.notify();
+                                },
+                                cx
+                            ),
+                            2
+                        )
+                        .mt(px(18.))
+                    )
+                    .child(div().mt(px(24.)).child(Self::heading(
+                        "Fallback kernel",
+                        "A second kernel, started by itself when the first \
+                         one does not start."
+                    )))
+                    .child(
+                        columns(
+                            choices(
+                                "fallback-kernel",
+                                "Fallback kernel",
+                                fallbacks,
+                                |name| *name == fallback,
+                                |this, name, cx| {
+                                    if let Some(draft) = &mut this.draft {
+                                        draft.config.fallback_kernel =
+                                            Some(name);
                                     }
                                     cx.notify();
                                 },

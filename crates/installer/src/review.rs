@@ -1581,6 +1581,12 @@ pub fn review(
             }
         ));
     }
+    if let Some(kernel) = config.fallback_kernel(distro) {
+        boot.push(format!(
+            "Fallback kernel: {}, started when that one does not start",
+            kernel.name
+        ));
+    }
     sections.push(Section {
         title: "Boot".to_string(),
         lines: boot

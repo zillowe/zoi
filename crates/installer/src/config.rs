@@ -58,6 +58,10 @@ pub struct InstallConfig {
     /// the distribution's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
+    /// The kernel started when that one does not start, by name, or
+    /// [`NO_FALLBACK`] (default: the profile's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_kernel: Option<String>,
     /// Swap.
     #[serde(default)]
     pub swap: Swap,
@@ -1054,6 +1058,9 @@ impl Filesystem {
     }
 }
 
+/// The `fallback_kernel` of a system that has none.
+pub const NO_FALLBACK: &str = "none";
+
 /// A bootloader the installer can set up.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -1508,6 +1515,7 @@ impl InstallConfig {
             disk: None,
             bootloader: None,
             kernel: None,
+            fallback_kernel: None,
             swap: Swap::default(),
             swap_size_gib: None,
             zram: None,
@@ -1599,6 +1607,23 @@ impl InstallConfig {
             .filter(|g| self.app_groups.contains(&g.name))
             .map(|g| g.title().to_string())
             .collect()
+    }
+
+    /// The kernel started when the chosen one does not start: as
+    /// configured, else the profile's. `None` when it is turned off, or the
+    /// same as the chosen kernel.
+    #[must_use]
+    pub fn fallback_kernel<'a>(
+        &self,
+        distro: &'a Distro
+    ) -> Option<&'a crate::distro::Kernel> {
+        let name = self.fallback_kernel.as_deref().or_else(|| {
+            distro.profile(&self.profile)?.fallback_kernel.as_deref()
+        })?;
+        let chosen = distro.chosen_kernel(self.kernel.as_deref());
+        distro
+            .kernel(name)
+            .filter(|kernel| chosen.is_none_or(|c| c.name != kernel.name))
     }
 
     /// The bootloader the installers set up unless one is chosen:
@@ -2236,6 +2261,18 @@ impl InstallConfig {
             && distro.kernel(kernel).is_none()
         {
             problems.push(format!("there is no kernel '{kernel}'"));
+        }
+        if let Some(kernel) = &self.fallback_kernel
+            && kernel != NO_FALLBACK
+        {
+            if distro.kernel(kernel).is_none() {
+                problems.push(format!("there is no kernel '{kernel}'"));
+            } else if self.fallback_kernel(distro).is_none() {
+                problems.push(format!(
+                    "the fallback kernel is the kernel itself ('{kernel}'): \
+                     choose another, or '{NO_FALLBACK}'"
+                ));
+            }
         }
         problems.extend(crate::netlink::problem(&self.links));
         if !self.links.is_empty() && self.network == Network::None {

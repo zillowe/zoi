@@ -24,7 +24,7 @@ use zoi_system::config::AccessControl;
 
 use crate::config::{
     CONFIG_FILE, Credentials, DiskConfig, Filesystem, Firewall, InstallConfig,
-    Network
+    NO_FALLBACK, Network
 };
 use crate::disk::{self, Layout};
 use crate::distro::Distro;
@@ -857,12 +857,17 @@ pub(crate) fn defaulted_access_control_checked(
     ))
 }
 
-/// Leaves out the application groups, the privacy and security options and
-/// the boot screen chosen in `config` whose packages are not `available`: the
-/// registries, or an offline package set, may not carry them (yet). Returns the
-/// configuration without them, and what to tell about each; `None` when
-/// there are none, or when not even the distribution's own packages are
-/// found, as nothing is known about the others then.
+/// What the fallback `kernel` is called in a message.
+fn fallback_title(kernel: &crate::distro::Kernel) -> String {
+    format!("The fallback kernel {}", kernel.name)
+}
+
+/// Leaves out the application groups, the privacy and security options, the
+/// boot screen and the fallback kernel of `config` whose packages are not
+/// `available`: the registries, or an offline package set, may not carry them
+/// (yet). Returns the configuration without them, and what to tell about each;
+/// `None` when there are none, or when not even the distribution's own packages
+/// are found, as nothing is known about the others then.
 pub(crate) fn without_unpublished(
     distro: &Distro,
     config: &InstallConfig,
@@ -898,6 +903,12 @@ pub(crate) fn without_unpublished(
     {
         fewer.boot_screen = None;
         tell(screen.title(), &package);
+    }
+    if let Some(kernel) = config.fallback_kernel(distro)
+        && let Some(package) = missing(&kernel.packages)
+    {
+        fewer.fallback_kernel = Some(NO_FALLBACK.to_string());
+        tell(&fallback_title(kernel), &package);
     }
     (!left_out.is_empty() && missing(&distro.base_packages).is_none())
         .then_some((fewer, left_out))
@@ -960,15 +971,17 @@ enum Optional {
     /// A privacy and security option.
     Hardening,
     /// A boot screen other than the profile's.
-    Screen
+    Screen,
+    /// The fallback kernel.
+    Fallback
 }
 
 /// Finds out what of `config` can be installed, before anything is erased:
 /// `check` tells why the packages of a configuration cannot be, or `None`.
 ///
 /// Returns `None` if all of it can. Else the application groups, the
-/// privacy and security options and the boot screen chosen (for the
-/// profile's) that cannot are left out, and with
+/// privacy and security options, the boot screen chosen (for the
+/// profile's) and the fallback kernel that cannot are left out, and with
 /// `defaulted` (nobody asked for its access control) that is replaced by the
 /// distribution's next; returned with what to tell about each.
 ///
@@ -997,6 +1010,11 @@ fn without_uninstallable(
     if screen.is_some() {
         fewer.boot_screen = None;
     }
+    let fallback = config.fallback_kernel(distro);
+    if fallback.is_some() {
+        fewer.fallback_kernel = Some(NO_FALLBACK.to_string());
+    }
+    let fallback_title = fallback.map(fallback_title).unwrap_or_default();
     let mut left_out = Vec::new();
     if let Some(first) = check(&fewer)? {
         let current = config.access_control(distro);
@@ -1039,12 +1057,20 @@ fn without_uninstallable(
         .map(|option| (Optional::Hardening, &option.name, option.title()));
     let screen =
         screen.map(|screen| (Optional::Screen, &screen.name, screen.title()));
-    for (kind, name, title) in screen.into_iter().chain(groups).chain(options) {
+    let fallback = fallback
+        .map(|k| (Optional::Fallback, &k.name, fallback_title.as_str()));
+    for (kind, name, title) in fallback
+        .into_iter()
+        .chain(screen)
+        .chain(groups)
+        .chain(options)
+    {
         let mut more = fewer.clone();
         match kind {
             Optional::Group => more.app_groups.push(name.clone()),
             Optional::Hardening => more.hardening.push(name.clone()),
-            Optional::Screen => more.boot_screen = Some(name.clone())
+            Optional::Screen => more.boot_screen = Some(name.clone()),
+            Optional::Fallback => more.fallback_kernel = Some(name.clone())
         }
         match check(&more)? {
             None => fewer = more,

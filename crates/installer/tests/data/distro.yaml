@@ -62,6 +62,7 @@ profiles:
     boot_screen: plymouth
     boot_menu: hidden
     bootloader: limine
+    fallback_kernel: linux-lts
     packages:
       - "@main/example/desktop:plasma"
     screenshots:
@@ -96,6 +97,7 @@ profiles:
     boot_screen: plymouth
     boot_menu: hidden
     bootloader: limine
+    fallback_kernel: linux-lts
     packages:
       - "@main/example/desktop:gnome"
     screenshots:
@@ -299,6 +301,9 @@ kernels:
   - name: linux-hardened
     description: The Linux kernel with more protection against attacks, a little slower
     packages: ["@core/linux/hardened"]
+  - name: linux-lts
+    description: An older Linux kernel that only gets fixes
+    packages: ["@core/linux/lts"]
 default_kernel: linux
 
 features:

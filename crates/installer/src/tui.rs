@@ -992,6 +992,8 @@ enum Item {
     BootScreen,
     /// Kernel (when the distribution offers several).
     Kernel,
+    /// The kernel started when that one does not start.
+    FallbackKernel,
     /// Host name.
     Hostname,
     /// The root account: its password and SSH keys.
@@ -1363,6 +1365,7 @@ impl Guided<'_> {
             Item::Hardening,
             Item::BootScreen,
             Item::Kernel,
+            Item::FallbackKernel,
             Item::Hostname,
             Item::Root,
             Item::Users,
@@ -1388,7 +1391,7 @@ impl Guided<'_> {
             items.retain(|i| *i != Item::AppGroups);
         }
         if self.distro.kernels.len() < 2 {
-            items.retain(|i| *i != Item::Kernel);
+            items.retain(|i| !matches!(i, Item::Kernel | Item::FallbackKernel));
         }
         if !self.uefi || !self.distro.features.contains_key("secureboot") {
             items.retain(|i| *i != Item::SecureBoot);
@@ -1590,6 +1593,11 @@ impl Guided<'_> {
                 self.distro
                     .chosen_kernel(c.kernel.as_deref())
                     .map_or_else(unset, |k| k.name.clone())
+            ),
+            Item::FallbackKernel => (
+                "Fallback kernel",
+                c.fallback_kernel(self.distro)
+                    .map_or_else(|| "none".to_string(), |k| k.name.clone())
             ),
             Item::Hostname => ("Hostname", c.hostname.clone()),
             Item::Root => (
@@ -2082,6 +2090,41 @@ impl Guided<'_> {
                     && let Some(kernel) = kernels.get(i)
                 {
                     self.config.kernel = Some(kernel.name.clone());
+                }
+            }
+            Item::FallbackKernel => {
+                let kernel = self
+                    .distro
+                    .chosen_kernel(self.config.kernel.as_deref())
+                    .map(|k| k.name.as_str());
+                let mut names = vec![crate::config::NO_FALLBACK];
+                names.extend(
+                    self.distro
+                        .kernels
+                        .iter()
+                        .map(|k| k.name.as_str())
+                        .filter(|name| Some(*name) != kernel)
+                );
+                let options: Vec<String> =
+                    names.iter().map(ToString::to_string).collect();
+                let chosen = self
+                    .config
+                    .fallback_kernel(self.distro)
+                    .map(|k| k.name.as_str());
+                let current = names
+                    .iter()
+                    .position(|name| Some(*name) == chosen)
+                    .unwrap_or(0);
+                if let Some(i) = select(
+                    screen,
+                    "Fallback kernel",
+                    "A second kernel, started by itself when the first one \
+                     does not start.",
+                    &options,
+                    current
+                )? && let Some(name) = names.get(i)
+                {
+                    self.config.fallback_kernel = Some((*name).to_string());
                 }
             }
             Item::Hostname => {

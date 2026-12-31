@@ -209,10 +209,23 @@ pub fn packages(
     for option in config.hardening_chosen(distro) {
         add_all(&mut list, option.packages.iter().cloned());
     }
-    // Drivers built with the kernel (ZFS, NVIDIA's) come from the one chosen.
+    // Drivers built with the kernel (ZFS, NVIDIA's) come from the one chosen,
+    // and the fallback kernel needs its own as well.
+    let mut fallback = Vec::new();
+    if let Some(kernel) = config.fallback_kernel(distro) {
+        add_all(&mut fallback, kernel.packages.iter().cloned());
+        add_all(
+            &mut fallback,
+            list.iter()
+                .map(|p| (p, distro.for_kernel(p, Some(&kernel.name))))
+                .filter(|(package, own)| *package != own)
+                .map(|(_, own)| own)
+        );
+    }
     for package in &mut list {
         *package = distro.for_kernel(package, config.kernel.as_deref());
     }
+    add_all(&mut list, fallback);
     add_all(&mut list, config.packages.iter().cloned());
     list
 }
@@ -381,6 +394,11 @@ pub fn render(
     }
     lua.push_str("})\n\n");
 
+    let fallback = config
+        .bootloader
+        .as_ref()
+        .and_then(|_| config.fallback_kernel(distro))
+        .and_then(|kernel| kernel.packages.first().cloned());
     if let Some(boot) = &config.bootloader {
         lua.push_str("bootloader({\n");
         let _ = writeln!(
@@ -421,6 +439,9 @@ pub fn render(
         if boot.uki || secure_uki {
             lua.push_str("\tuki = true,\n");
         }
+        if let Some(package) = &fallback {
+            let _ = writeln!(lua, "\tfallback = {},", lua_string(package));
+        }
         lua.push_str("})\n\n");
     }
 
@@ -438,7 +459,11 @@ pub fn render(
     ));
 
     lua.push_str("packages({\n");
-    for package in packages(config, distro, layout, extras) {
+    // `fallback` installs that one, as long as it is set.
+    for package in packages(config, distro, layout, extras)
+        .into_iter()
+        .filter(|p| Some(p) != fallback.as_ref() || config.packages.contains(p))
+    {
         let _ = writeln!(lua, "\t{},", lua_string(&package));
     }
     lua.push_str("})\n\n");
@@ -777,6 +802,58 @@ mod tests {
         let root = read.users.get("root").expect("root");
         assert_eq!(root.password_hash, None);
         assert_eq!(root.ssh_keys, Some(config.root_ssh_keys));
+    }
+
+    #[test]
+    fn the_fallback_kernel_reaches_system_lua() {
+        let distro = Distro::example();
+        let lts = "@core/linux/lts".to_string();
+        let read = |config: &InstallConfig| {
+            let extras = Extras {
+                detected_drivers: vec!["@core/linux:nvidia-open".to_string()],
+                ..Default::default()
+            };
+            let lua = render(
+                config,
+                &Credentials::default(),
+                &distro,
+                &layout(),
+                &extras
+            );
+            let listed = lua
+                .split_once("packages({")
+                .is_some_and(|(_, list)| list.contains("\"@core/linux/lts\","));
+            // Only the kernel itself is: removing `fallback` removes the
+            // other.
+            let chosen = config.kernel.as_deref() == Some("linux-lts");
+            assert_eq!(listed, chosen, "{lua}");
+            let system =
+                zoi_system::config::parse_system_lua(&lua).expect("parse");
+            let boot = system.bootloader.expect("bootloader");
+            (boot.fallback, system.packages)
+        };
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "server");
+        config.bootloader = Some(config.default_bootloader(&distro, true));
+        assert_eq!(read(&config).0, None, "off on servers");
+
+        config.choose_profile(&distro, "plasma");
+        let (fallback, packages) = read(&config);
+        assert_eq!(fallback.as_ref(), Some(&lts));
+        for wanted in [lts.as_str(), "@core/linux/lts:nvidia-open"] {
+            assert!(packages.iter().any(|p| p == wanted), "{packages:?}");
+        }
+
+        // Turned off, or no different from the kernel itself.
+        config.fallback_kernel = Some("none".to_string());
+        let (fallback, packages) = read(&config);
+        assert_eq!(fallback, None);
+        assert!(!packages.contains(&lts), "{packages:?}");
+        config.fallback_kernel = None;
+        config.kernel = Some("linux-lts".to_string());
+        assert_eq!(read(&config).0, None);
+        config.fallback_kernel = Some("linux-hardened".to_string());
+        assert_eq!(read(&config).0.as_deref(), Some("@core/linux/hardened"));
     }
 
     #[test]

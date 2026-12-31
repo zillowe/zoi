@@ -144,6 +144,11 @@ pub struct Profile {
     /// see [`crate::config::Bootloader::default_for`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootloader: Option<crate::config::Bootloader>,
+    /// The second kernel its systems get unless the user chooses otherwise
+    /// (one of [`Distro::kernels`], by name), started when the first does
+    /// not start (unset: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_kernel: Option<String>,
     /// Pictures of the systems it installs (a desktop), which the graphical
     /// installer shows. Those missing on the live system are left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
