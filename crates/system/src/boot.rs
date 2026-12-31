@@ -2661,6 +2661,7 @@ impl Limine {
         let text = compose("");
         self.write_config(&text, spare.as_deref())?;
         self.prune_theme(&text);
+        self.state().forget_lost_default(&text)?;
         self.write_state(&steps, spare.as_deref(), |path| {
             // The menu waits: with BIOS, the user confirms what starts.
             compose(&format!("timeout: no\nquiet: no\ndefault_entry: {path}\n"))
@@ -3233,7 +3234,11 @@ impl BootloaderManager for Limine {
     }
 
     fn forget_counts(&self, ids: Option<&[String]>) -> Result<()> {
-        self.state().forget(ids)
+        let state = self.state();
+        if let Some(menu) = read_existing(&self.readable_config())? {
+            state.forget_lost_default(&menu)?;
+        }
+        state.forget(ids)
     }
 
     fn waits_for(&self, id: &str) -> bool {

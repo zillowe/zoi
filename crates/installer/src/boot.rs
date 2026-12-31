@@ -950,6 +950,14 @@ pub fn install(
             // A reinstallation keeps the ESP: the old system's menu goes.
             if !runner.dry_run() {
                 zoi_system::boot::remove_limine_config(&config)?;
+                // And what the firmware remembers of it.
+                if !boot.removable
+                    && let Some(variables) =
+                        zoi_system::limine::LoaderVariables::of_this_machine()
+                    && let Err(e) = variables.clear_entries()
+                {
+                    runner.note(&format!("the old default stays: {e:#}"));
+                }
             }
             let limine = Limine::new(&config, Some(timeout))
                 .with_root(target)

@@ -673,8 +673,7 @@ pub(crate) fn remove_leftovers(root: &Path) -> Result<()> {
         && let Some(variables) =
             crate::limine::LoaderVariables::of_this_machine()
     {
-        variables.clear("LoaderEntryOneShot")?;
-        variables.clear("LoaderEntryDefault")?;
+        variables.clear_entries()?;
     }
     let mut files = vec![trial];
     for unit in [

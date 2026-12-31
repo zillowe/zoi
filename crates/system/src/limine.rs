@@ -313,6 +313,16 @@ impl LoaderVariables {
         }
     }
 
+    /// Forgets which entries were to start, once and always.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a variable cannot be removed.
+    pub fn clear_entries(&self) -> Result<()> {
+        self.clear("LoaderEntryOneShot")?;
+        self.clear("LoaderEntryDefault")
+    }
+
     /// Makes only the next boot start the entry titled `title`.
     ///
     /// # Errors
@@ -345,6 +355,41 @@ pub fn entry_path(title: &str) -> Result<String> {
         path.push(c);
     }
     Ok(path)
+}
+
+/// Whether `value`, of `LoaderEntryDefault`, names an entry of the menu in the
+/// `limine.conf` `text`. Limine takes the path of an entry there, and its id:
+/// the path with `.` for `/` and `-` for all it does not allow. Both may end in
+/// a number, where several entries have the same name.
+#[must_use]
+pub fn names_entry(text: &str, value: &str) -> bool {
+    let plain = |s: &str| -> String {
+        s.trim_start_matches('/')
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect()
+    };
+    let without_number = value
+        .rsplit_once(['-', '#'])
+        .filter(|(_, end)| {
+            !end.is_empty() && end.chars().all(|c| c.is_ascii_digit())
+        })
+        .map(|(start, _)| plain(start));
+    let value = plain(value);
+    // The titles of the entry and of the directories it is in.
+    let mut path: Vec<String> = Vec::new();
+    text.lines().map(str::trim).any(|line| {
+        let title = line.trim_start_matches('/');
+        let depth = line.len() - title.len();
+        if depth == 0 {
+            return false;
+        }
+        let title = title.strip_prefix('+').unwrap_or(title).trim();
+        path.truncate(depth - 1);
+        path.push(title.replace(['/', '\\', '#'], "--"));
+        let entry = plain(&path.join("/"));
+        entry == value || Some(entry) == without_number
+    })
 }
 
 /// The version the running kernel names itself (`uname -r`).
@@ -624,6 +669,34 @@ mod tests {
         prune_copies(&dir, &lines);
         assert!(!dir.join("old.png").exists());
         assert!(dir.join(&copy).exists());
+    }
+
+    #[test]
+    fn an_entry_is_named_by_its_path_or_its_id() {
+        let menu = "/Linux 7.3.1-2 (a/b)\n    path: x\n/+Snapshots\n  \
+                    //Number 3\n//Number 3\n/Windows\n";
+        for value in [
+            "Linux 7.3.1-2 (a\\/b)",
+            "Linux-7.3.1-2--a-.b-",
+            "Snapshots/Number 3",
+            "Snapshots.Number-3",
+            "Snapshots/Number 3#1",
+            "Snapshots.Number-3-2",
+            "Windows"
+        ] {
+            assert!(names_entry(menu, value), "{value}");
+        }
+        for value in [
+            "",
+            "Linux 7.3.1-1 (a\\/b)",
+            "Number 3",
+            "Windows/Number 3",
+            "Snapshots.Number-4",
+            "windows"
+        ] {
+            assert!(!names_entry(menu, value), "{value}");
+        }
+        assert!(!names_entry("", "Windows"));
     }
 
     #[test]

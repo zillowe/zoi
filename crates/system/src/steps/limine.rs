@@ -22,7 +22,9 @@
 //!
 //! The variables are only written when a kernel is new or a start failed.
 //! `LoaderEntryDefault` with something else than one of the `.efi` files is the
-//! user's (`bootctl set-default`): it stays, and nothing is counted.
+//! user's (`bootctl set-default`): it stays, and nothing is counted. When it
+//! names no entry of the menu, such as one of a system that was here before,
+//! it is nobody's: Zoi removes it when it writes the menu, and at a good start.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -203,6 +205,23 @@ impl State {
             .filter(|path| path.extension().is_some_and(|end| end == "efi"))
             .filter_map(|path| fs::read(path).ok())
             .any(|data| LoaderVariables::text(&data).as_ref() == Some(&now))
+    }
+
+    /// Forgets what was to start when that is not Zoi's, and names no entry of
+    /// the menu in the `limine.conf` `menu`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the variable cannot be removed.
+    pub fn forget_lost_default(&self, menu: &str) -> Result<()> {
+        if let Some(variables) = &self.variables
+            && let Some(now) = variables.get(DEFAULT_VARIABLE)
+            && self.is_foreign()
+            && !crate::limine::names_entry(menu, &now)
+        {
+            variables.clear(DEFAULT_VARIABLE)?;
+        }
+        Ok(())
     }
 
     /// Nothing is counted any more: the first entry starts.
@@ -728,6 +747,26 @@ mod tests {
         assert_eq!(used(&state), [2, 1]);
         assert!(!state.waits_for("a"));
         assert_eq!(limine(&state), "b");
+    }
+
+    #[test]
+    fn what_an_earlier_system_was_to_start_is_forgotten() {
+        let (dir, state) = partition(true);
+        let menu = "timeout: 3\n/+Parlex\n//Linux 7.3.1\n/Windows\n";
+        let variables = state.variables.as_ref().expect("variables");
+        let set = |value: &str| {
+            variables
+                .set_content(DEFAULT_VARIABLE, &LoaderVariables::content(value))
+                .expect("set");
+            state.forget_lost_default(menu).expect("forget");
+            default(&state)
+        };
+        // The user's choice, and Zoi's.
+        assert_eq!(set("Windows").as_deref(), Some("Windows"));
+        assert!(!start(dir.path(), "a"));
+        assert_eq!(set("Parlex/b").as_deref(), Some("Parlex/b"));
+        assert_eq!(set("Parlex/Linux 6.1.0"), None);
+        assert!(start(dir.path(), "a"));
     }
 
     #[test]

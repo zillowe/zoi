@@ -1195,7 +1195,8 @@ the same.
   `GRUB_DEFAULT` other than `0` in `/etc/default/grub` (`saved`: once something is
   saved), `default_entry` or `remember_last_entry` in `limine.conf`, and `default` or
   `preferred` in systemd-boot's `loader.conf`. With Limine this is also so after
-  `bootctl set-default`.
+  `bootctl set-default`, as long as the menu has that entry. Zoi removes a default
+  that names none, which an earlier installation can leave in the firmware.
 - Only snapshots start by themselves whose system has this check too
   (`zoi-boot-good.service`). Others can be chosen in the menu.
 - To have an unattended computer with several kernels never stop at the menu, turn
