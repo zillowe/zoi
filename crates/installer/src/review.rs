@@ -407,6 +407,13 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
     if let Some(setup) = &config.secure_boot {
         use zoi_system::secure_boot::SecureBootState;
         match machine.secure_boot {
+            SecureBootState::Unsupported => {}
+            _ if setup.shim => found.push(Finding::warning(
+                "Secure Boot: somebody has to be in front of this computer at \
+                 its first start, to confirm the new system's key with the \
+                 one-time password"
+                    .to_string()
+            )),
             SecureBootState::Enabled => found.push(Finding::warning(format!(
                 "Secure Boot: {}",
                 crate::secureboot::foreign_keys_advice(machine.secure_boot)
@@ -1982,6 +1989,23 @@ mod tests {
         let found = preflight(&config, &machine);
         assert!(!has_errors(&found));
         assert!(found.iter().any(|f| f.text.contains("will not start")));
+    }
+
+    #[test]
+    fn shim_needs_somebody_at_the_first_start() {
+        let (_, mut config, mut machine) = setup();
+        machine.secure_boot = zoi_system::secure_boot::SecureBootState::Enabled;
+        config.secure_boot = Some(crate::config::SecureBootSetup {
+            shim: true,
+            ..Default::default()
+        });
+        let found = preflight(&config, &machine);
+        let all: Vec<&str> = found.iter().map(|f| f.text.as_str()).collect();
+        assert!(
+            all.iter().any(|t| t.contains("at its first start")),
+            "{all:?}"
+        );
+        assert!(!all.iter().any(|t| t.contains("will not start")), "{all:?}");
     }
 
     #[test]

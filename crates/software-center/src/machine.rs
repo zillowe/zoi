@@ -435,6 +435,7 @@ pub fn system(now: &Value) -> Vec<Group> {
             make.field(&["secure_boot", "enabled"], "Sign for Secure Boot", "On, a file that cannot be signed is an error.", Takes::maybe()),
             text(&["secure_boot", "keys"], "Secure Boot keys", "sbctl, or the folder with db.key and db.pem."),
             make.field(&["secure_boot", "microsoft"], "Keep Microsoft's certificates", "Some graphics cards and other systems need them.", Takes::maybe()),
+            make.field(&["secure_boot", "shim"], "Start through shim", "For firmware that keeps its own keys. Your key is confirmed once, at the next start.", Takes::maybe()),
         ]),
     ];
 

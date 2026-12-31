@@ -333,6 +333,8 @@ features:
   sudo: ["@core/sudo"]
   ssh: ["@core/openssh"]
   secureboot: ["@core/sbctl", "@core/sbsigntools"]
+  # Secure Boot with the firmware's own keys.
+  shim: ["@core/shim-signed", "@core/mokutil"]
   selinux: ["@core/selinux-policy", "@core/policycoreutils", "@core/policycoreutils:python"]
   apparmor: ["@core/apparmor", "@core/apparmor:profiles"]
   iscsi: ["@core/open-iscsi"]

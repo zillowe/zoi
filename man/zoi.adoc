@@ -1302,6 +1302,7 @@ kept as master.key.bak.
 disabled, setup mode, not supported), whether the boot chain is signed and
 whether that is required, the signing key (sbctl's
 /var/lib/sbctl/keys/db/db.key by default), the running LSMs and lockdown,
+whether the bootloader starts through shim and shim knows the key,
 and each boot file that has to be signed, with its signature.
 Without root, the parts only root can read are named as such.
 *secure-boot sign*:: Sign the boot chain again (as root): rebuild the

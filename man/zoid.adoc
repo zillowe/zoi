@@ -234,8 +234,13 @@ Zoidberg's dracut hook leaves the work to it. The pipeline is:
   application is signed into `fwupd<arch>.efi.signed`. Signing uses
   *systemd-sbsign*, *sbctl sign* or *sbsign*. Files signed by their vendor
   are left as they are. When Secure Boot is enforced every signing failure
-  is an error. A transaction that only replaces systemd-boot, fwupd, GRUB or
-  Limine signs them again.
+  is an error. A transaction that only replaces systemd-boot, fwupd, GRUB, shim or
+  Limine signs them again. With `shim = true`, or where it is set up already, shim
+  and MokManager are put on the ESP beside *systemd-boot* or GRUB (for
+  systemd-boot with a copy of it as `grubx64.efi`, which shim starts), the
+  certificate goes to `MOK.cer` there and `/var/lib/zoi/secure-boot/mok.cer`,
+  and `/var/etc/fwupd/fwupd.conf` has fwupd use shim. A key shim does not know
+  while Secure Boot is on is a warning.
 
 For a system in another root (`zoi --root`, `zoi system distro build`) every
 step, the bootloader included, works inside that root; the host's bootloader

@@ -327,7 +327,7 @@ disk and puts _/home_ on it (one partition, the same filesystem and encryption;
 not with *separate_home*). *unlock* (with *encrypt*) is *passphrase* (the
 default), *tpm2* or *fido2*: *systemd-cryptenroll* enrolls this machine's TPM2
 (sealed to PCR 7, the Secure Boot state: once the bootloader is installed, or,
-when Secure Boot keys were enrolled during the installation, at the first boot
+when Secure Boot keys were enrolled or given to shim during the installation, at the first boot
 with Secure Boot on, by _zoios-tpm2-enroll.service_ with a one-time key file on
 the encrypted root) or a FIDO2 key in each LUKS volume, the passphrase staying
 as a fallback, and the kernel command line gets
@@ -357,7 +357,13 @@ hashed and enrolled), and fwupd. The new system's _system.lua_ gets
 *secure_boot({...})*, with `enabled = true` when the keys were enrolled. With
 Secure Boot on with other keys (the manufacturer's) the keys are only made: the
 system starts once Secure Boot is turned off, or once the keys are enrolled from
-setup mode (*sbctl enroll-keys --microsoft*). *recovery_key* (default false;
+setup mode (*sbctl enroll-keys --microsoft*). With `{"shim": true}` the firmware's
+keys stay and it starts the system through shim, a loader Microsoft signed
+(offered when the distribution has a *shim* feature; with systemd-boot and GRUB,
+not Limine, which shim refuses as it has no _.sbat_ section): *mokutil --import*
+gives shim the new key, and somebody in front of the computer confirms it at the
+first start in MokManager with the one-time password, *mok_password* in the
+credentials (8 to 64 ASCII letters and digits). *recovery_key* (default false;
 with an encrypted disk) also makes a recovery key with *systemd-cryptenroll*(1):
 a long random passphrase, shown once when the installation is done (a silent
 installation prints it), and neither logged nor stored.
@@ -621,6 +627,8 @@ a file, the installer says how to get one and exits with 1. Its keys:
   *xfs*, *f2fs*, *zfs* and *stratis* (only offered with them), *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *firewalld* and *ufw* (the choice is only offered with both), *sudo*, *ssh* (installed when
   *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
+  *shim* (shim with Microsoft's signature, and mokutil; starting through shim is
+  only offered with it),
   *selinux* and *apparmor* (each with its policy; the choice is only offered
   with one of them), *domain* (joining an Active
   Directory domain; only offered with it).

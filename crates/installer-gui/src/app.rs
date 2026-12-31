@@ -380,6 +380,8 @@ fn field_name(key: &str) -> Option<&'static str> {
         "domain-user" => "User joining the domain",
         "domain-password" => "Password of the user joining the domain",
         "domain-ou" => "Organizational unit",
+        "mok-pass1" => "One-time password",
+        "mok-pass2" => "Repeat the one-time password",
         "root1" => "Root password",
         "root2" => "Repeat the root password",
         "user-name" => "User name",

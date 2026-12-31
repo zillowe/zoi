@@ -1042,13 +1042,41 @@ fn secure_boot_is_only_set_up_when_chosen(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn shim_asks_for_a_one_time_password(cx: &mut TestAppContext) {
+    let mut facts = testing::facts();
+    facts.secure_boot = zoi_system::secure_boot::SecureBootState::Enabled;
+    let (mut config, credentials) = testing::complete(&distro());
+    config.secure_boot = None;
+    let opened = open(cx, options(false), facts, config, credentials);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::SecureBoot, window, cx);
+    });
+    opened.click(cx, card("secure-boot", 1));
+    opened.click(cx, "done");
+    // The page stays open without one.
+    opened.read(cx, |i| {
+        assert!(i.notice.is_some());
+        assert_eq!(i.config.secure_boot, None);
+    });
+    opened.update(cx, |i, window, cx| {
+        i.set_value("mok-pass1", "24681357", window, cx);
+        i.set_value("mok-pass2", "24681357", window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert!(i.config.secure_boot.is_some_and(|s| s.shim));
+        assert_eq!(i.credentials.mok_password.as_deref(), Some("24681357"));
+    });
+}
+
+#[gpui_kit::test]
 fn a_configurations_secure_boot_is_kept(cx: &mut TestAppContext) {
     // Firmware with keys: enrolling is not among the choices.
     let mut facts = testing::facts();
     facts.secure_boot = zoi_system::secure_boot::SecureBootState::Disabled;
     let asked = Some(SecureBootSetup {
-        enroll: true,
-        microsoft: false
+        microsoft: false,
+        ..SecureBootSetup::default()
     });
     let config = InstallConfig {
         secure_boot: asked,

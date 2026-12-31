@@ -253,7 +253,12 @@ pub struct SecureBootConfig {
     /// and other systems). Used when the keys are enrolled
     /// (`sbctl enroll-keys --microsoft`); defaults to true.
     #[serde(default)]
-    pub microsoft: Option<bool>
+    pub microsoft: Option<bool>,
+    /// Start the boot loader through shim, for firmware that keeps its
+    /// manufacturer's keys: see [`crate::shim`]. Unset keeps shim current
+    /// where it is set up.
+    #[serde(default)]
+    pub shim: Option<bool>
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

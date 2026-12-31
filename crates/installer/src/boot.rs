@@ -312,6 +312,38 @@ fn sign_boot_files(
     Ok(())
 }
 
+/// Puts shim on the ESP at `esp` (a host path) to start `loader`, signed with
+/// `key`, and has fwupd use it ([`zoi_system::shim`]).
+fn place_shim(
+    runner: &mut Runner,
+    target: &Path,
+    key: &SigningKey,
+    loader: Loader,
+    esp: &Path
+) -> Result<()> {
+    use zoi_system::shim;
+
+    runner.stage("Installing shim, which starts the bootloader");
+    if runner.dry_run() {
+        runner.note(&format!(
+            "would put {} and MokManager on {} to start {loader:?}",
+            shim::SHIM,
+            esp.display()
+        ));
+        return Ok(());
+    }
+    let placed = shim::place(target, loader, esp, key)
+        .context("installing shim on the EFI system partition")?;
+    for file in &placed.written {
+        runner.note(&format!("wrote {file}"));
+    }
+    for note in &placed.notes {
+        runner.note(note);
+    }
+    shim::set_up_fwupd(target).context("setting up fwupd for shim")?;
+    Ok(())
+}
+
 /// The disk a partition is on and its number (`/dev/sda1` -> `/dev/sda`,
 /// 1).
 fn disk_and_number(partition: &str) -> Option<(String, u32)> {
@@ -444,6 +476,16 @@ fn efi_boot_entry(
     )
 }
 
+/// What the firmware starts for GRUB, as a path on the ESP: with `shim`, that.
+fn grub_loader(distro: &Distro, shim: bool) -> String {
+    let name = if shim {
+        zoi_system::shim::SHIM
+    } else {
+        "grubx64.efi"
+    };
+    format!("\\EFI\\{}\\{name}", distro.id)
+}
+
 /// Adds EFI boot entries for the copies of the EFI system partition on a
 /// mirror's other disks. systemd-boot needs none: it is also where firmware
 /// looks on a disk by itself. The new system starts from the first disk
@@ -454,11 +496,12 @@ fn add_copies_entries(
     target: &Path,
     layout: &Layout,
     distro: &Distro,
-    kind: Bootloader
+    kind: Bootloader,
+    shim: bool
 ) {
     let loader = match kind {
         Bootloader::SystemdBoot => return,
-        Bootloader::Grub => format!("\\EFI\\{}\\grubx64.efi", distro.id),
+        Bootloader::Grub => grub_loader(distro, shim),
         Bootloader::Limine => "\\EFI\\limine\\BOOTX64.EFI".to_string()
     };
     for (i, copy) in layout.esp_copies.iter().enumerate().rev() {
@@ -483,7 +526,9 @@ fn add_copies_entries(
 /// and GRUB's own image built standalone with a menu chainloading them
 /// inside it (GRUB verifies no configuration read from disk), signed with
 /// `key` ([`zoi_system::secure_boot::build_grub`]), at GRUB's place on the
-/// ESP mounted at `esp` (or the removable-media path).
+/// ESP mounted at `esp` (or the removable-media path). With `shim`, that
+/// starts GRUB.
+#[allow(clippy::too_many_arguments)]
 fn install_signed_grub(
     runner: &mut Runner,
     zoi: &str,
@@ -494,13 +539,19 @@ fn install_signed_grub(
     kernel_params: &str,
     key: &SigningKey,
     esp: &str,
-    grub: &Grub2
+    grub: &Grub2,
+    shim: bool
 ) -> Result<()> {
     let esp_dir = target.join(esp.trim_start_matches('/'));
     let dir = esp_dir.join(zoi_system::uki::UKI_DIR);
     let built =
         write_ukis(runner, target, kernel_params, &dir, Some(key), grub)?;
-    let image = if boot.removable {
+    let image = if boot.removable && shim {
+        // shim is what the firmware finds there.
+        esp_dir
+            .join("EFI/BOOT")
+            .join(zoi_system::shim::SECOND_STAGE)
+    } else if boot.removable {
         esp_dir.join("EFI/BOOT/BOOTX64.EFI")
     } else {
         esp_dir.join("EFI").join(&distro.id).join("grubx64.efi")
@@ -544,8 +595,11 @@ fn install_signed_grub(
              GRUB's signed image only lists this system's kernels"
         );
     }
+    if shim {
+        place_shim(runner, target, key, Loader::Grub, &esp_dir)?;
+    }
     if !boot.removable {
-        let loader = format!("\\EFI\\{}\\grubx64.efi", distro.id);
+        let loader = grub_loader(distro, shim);
         efi_boot_entry(runner, zoi, target, layout, &distro.name, &loader)?;
     }
     // fwupd's EFI application.
@@ -557,8 +611,9 @@ fn install_signed_grub(
 /// see [`crate::secureboot`]) the bootloader's files are signed with it
 /// before they are installed, systemd-boot and GRUB boot signed unified
 /// kernel images (GRUB chainloads them), and Limine's configuration is
-/// hashed and enrolled. With `menu_hidden` the menu is hidden while nothing
-/// has failed ([`zoi_system::steps`]).
+/// hashed and enrolled. With `shim` too, the firmware starts that, and it the
+/// bootloader ([`zoi_system::shim`]). With `menu_hidden` the menu is hidden
+/// while nothing has failed ([`zoi_system::steps`]).
 ///
 /// # Errors
 ///
@@ -574,6 +629,7 @@ pub fn install(
     kernel_params: &str,
     uefi: bool,
     signing: Option<&SigningKey>,
+    shim: bool,
     menu_hidden: bool
 ) -> Result<()> {
     let target_str = target.to_string_lossy().into_owned();
@@ -612,7 +668,9 @@ pub fn install(
     runner.stage(&format!("Installing {}", boot.kind.label()));
     // Before the first disk's entry, which then comes before them.
     if uefi && !boot.removable {
-        add_copies_entries(runner, zoi, target, layout, distro, boot.kind);
+        add_copies_entries(
+            runner, zoi, target, layout, distro, boot.kind, shim
+        );
     }
     let timeout = boot.timeout.unwrap_or(3);
     let esp = layout.esp.as_deref();
@@ -649,6 +707,15 @@ pub fn install(
                 )?;
             }
             in_target(runner, zoi, target, "bootctl", &args)?;
+            let esp_dir = target.join(esp.trim_start_matches('/'));
+            if let Some(key) = signing.filter(|_| shim) {
+                place_shim(runner, target, key, Loader::SystemdBoot, &esp_dir)?;
+            }
+            let started = if shim {
+                zoi_system::shim::SHIM
+            } else {
+                "systemd-bootx64.efi"
+            };
             // Firmware also finds systemd-boot by itself, as BOOTX64.EFI, but
             // starts another system's entry first.
             if !boot.removable
@@ -658,14 +725,13 @@ pub fn install(
                     target,
                     layout,
                     "Linux Boot Manager",
-                    "\\EFI\\systemd\\systemd-bootx64.efi"
+                    &format!("\\EFI\\systemd\\{started}")
                 )
             {
                 runner.warn(&format!(
                     "the firmware has no boot entry for systemd-boot: {e:#}"
                 ));
             }
-            let esp_dir = target.join(esp.trim_start_matches('/'));
             let boot_dir = layout.xbootldr.as_ref().map_or_else(
                 || esp_dir.clone(),
                 |x| target.join(x.trim_start_matches('/'))
@@ -761,7 +827,8 @@ pub fn install(
                     kernel_params,
                     key,
                     esp,
-                    &grub
+                    &grub,
+                    shim
                 )?;
             } else {
                 let args: Vec<String> = match (esp, &layout.boot_disk) {
@@ -1122,6 +1189,7 @@ mod tests {
             "rw",
             true,
             None,
+            false,
             true
         )
         .expect("systemd-boot");
@@ -1150,6 +1218,7 @@ mod tests {
             "rw",
             true,
             None,
+            false,
             false
         )
         .expect("grub");
@@ -1169,6 +1238,7 @@ mod tests {
             "rw",
             true,
             None,
+            false,
             true
         )
         .expect("limine");

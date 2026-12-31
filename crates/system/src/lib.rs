@@ -76,6 +76,7 @@ pub mod service;
 /// Hostname, time zone, locales, keyboard, clock sync, networking and
 /// fstab from `system.lua`.
 pub mod settings;
+pub mod shim;
 pub mod snapshot;
 #[cfg(target_os = "linux")]
 pub mod snapshot_files;

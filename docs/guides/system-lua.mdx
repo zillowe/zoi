@@ -279,7 +279,7 @@ does not work under lockdown, and
 [modules built with DKMS](/docs/zds/zoi/zoios#modules-built-with-dkms) need a key
 the kernel trusts.
 
-Parlex's kernels since `7.3.10.parlex.2` lock themselves down under Secure Boot
+Parlex's kernels lock themselves down under Secure Boot
 (`CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT=y`), as Fedora's do, so `"auto"` adds
 nothing to their command line. For other kernels it adds `lockdown=integrity`.
 
@@ -302,6 +302,7 @@ UEFI Secure Boot with the machine owner's own keys.
 | `enabled`   | `boolean` | `true`: Secure Boot is enforced, so the boot chain must be signed (a missing key or a failed signature is an error on the running system). `false`: never sign. Optional: sign when a key is present, and require it when the firmware enforces Secure Boot. |
 | `keys`      | `string`  | `"sbctl"` (the default): sbctl's db key, `/var/lib/sbctl/keys/db/db.key` and `db.pem`. Otherwise a directory holding `db.key` and `db.pem` (or `db.crt`).                                                                                                    |
 | `microsoft` | `boolean` | Enroll Microsoft's certificates beside the owner's (graphics card option ROMs and Windows need them). Used when the keys are enrolled; `true` when unset.                                                                                                    |
+| `shim`      | `boolean` | Start the bootloader [through shim](/docs/zds/zoi/zoios#through-shim), for firmware that keeps its manufacturer's keys. With `systemd-boot` and GRUB on UEFI, not Limine; needs `@core/shim-signed`. When unset, shim is kept current where it is set up.    |
 
 ```lua
 secure_boot({
@@ -314,7 +315,10 @@ secure_boot({
 The keys are made and enrolled with sbctl, with the firmware in setup mode (its
 own keys cleared in its settings): `sbctl create-keys`, then
 `sbctl enroll-keys --microsoft`. The installers do this when you choose so and the
-firmware is in setup mode.
+firmware is in setup mode. With `shim` the firmware's keys stay, and the same key
+is confirmed once in shim's MokManager: the pipeline puts shim and MokManager on
+the EFI partition and the certificate at `/var/lib/zoi/secure-boot/mok.cer`, for
+`mokutil --import`.
 
 What the kernel pipeline then signs, so the firmware verifies every step:
 

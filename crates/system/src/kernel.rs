@@ -2206,6 +2206,8 @@ pub struct SyncReport {
     pub modules_built: Vec<String>,
     /// Boot files signed for Secure Boot (paths inside the system).
     pub signed: Vec<String>,
+    /// Files put on the EFI partition for shim (paths inside the system).
+    pub shim: Vec<String>,
     /// Kernels a bootloader entry was installed for.
     pub boot_entries: Vec<String>,
     /// Bootloader that received the entries, when one was found.
@@ -2227,6 +2229,7 @@ impl SyncReport {
             && self.depmod_rebuilt.is_empty()
             && self.modules_built.is_empty()
             && self.signed.is_empty()
+            && self.shim.is_empty()
             && self.boot_entries.is_empty()
     }
 
@@ -2243,6 +2246,9 @@ impl SyncReport {
         }
         for file in &self.signed {
             println!("{} Signed {file} for Secure Boot", "::".blue());
+        }
+        for file in &self.shim {
+            println!("{} Wrote {file} for shim", "::".blue());
         }
         for version in &self.boot_entries {
             println!("{} Boot entry installed for {version}", "::".blue());
@@ -3491,7 +3497,8 @@ fn sign_boot_chain(root: &Path, boot: &BootSettings, report: &mut SyncReport) {
 /// Signs the bootloader's files and fwupd's with `key`
 /// ([`crate::secure_boot::signing_plan`]), enrolls and signs Limine's
 /// configuration, and on the running system has `bootctl` install a newly
-/// signed systemd-boot. Failures are errors when `required` (Secure Boot
+/// signed systemd-boot, and brings what shim starts up to date
+/// ([`crate::shim`]). Failures are errors when `required` (Secure Boot
 /// enforced), warnings otherwise.
 fn sign_boot_chain_with(
     root: &Path,
@@ -3552,6 +3559,21 @@ fn sign_boot_chain_with(
                     .to_string()
             );
         }
+    }
+    // Last: shim starts a copy of what is on the EFI partition now.
+    let wanted = boot.secure_boot.as_ref().and_then(|s| s.shim) == Some(true);
+    match crate::shim::refresh(root, loader, esp.as_deref(), key, wanted) {
+        Ok(Some(placed)) => {
+            report.shim.extend(placed.written);
+            if root == Path::new("/") {
+                report.warnings.extend(crate::shim::missing_key_warning(
+                    secure_boot::firmware_state(),
+                    key
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => problem(format!("Secure Boot: shim: {e:#}"))
     }
 }
 

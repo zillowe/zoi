@@ -15,7 +15,7 @@ use zoios_installer::{netlink, secureboot};
 
 use crate::app::Installer;
 use crate::pages::section;
-use crate::summary::Page;
+use crate::summary::{Page, capitalized};
 use crate::theme;
 use crate::widgets::{
     button, check_row, choice, choices, column, columns, field, hint, info_box,
@@ -73,11 +73,19 @@ impl Installer {
                 );
             }
             Page::SecureBoot => {
-                let choices = secureboot::choices(self.facts.secure_boot);
+                let choices = self.secure_boot_choices();
                 let option =
                     secureboot::chosen(&choices, self.config.secure_boot);
                 if let Some(draft) = &mut self.draft {
                     draft.option = option;
+                }
+                let password =
+                    self.credentials.mok_password.clone().unwrap_or_default();
+                for (key, hint) in [
+                    ("mok-pass1", "8 or more digits"),
+                    ("mok-pass2", "The same again")
+                ] {
+                    self.input(key, &password, hint, true, window, cx);
                 }
             }
             Page::Network => {
@@ -540,7 +548,14 @@ impl Installer {
             Page::SecureBoot => {
                 let state = self.facts.secure_boot;
                 let option = draft.option;
-                let cards = secureboot::choices(state)
+                let shim =
+                    secureboot::ShimOffer::new(&self.config, self.distro());
+                let offered = self.secure_boot_choices();
+                let through_shim = offered
+                    .get(option)
+                    .and_then(|c| c.setup)
+                    .is_some_and(|s| s.shim);
+                let cards = offered
                     .into_iter()
                     .enumerate()
                     .map(|(i, c)| (i, choice(c.title, c.description)))
@@ -561,7 +576,7 @@ impl Installer {
                     .child(
                         div()
                             .mt(px(14.))
-                            .child(info_box(secureboot::advice(state)))
+                            .child(info_box(secureboot::advice(state, shim)))
                     )
                     .child(
                         choices(
@@ -574,6 +589,22 @@ impl Installer {
                         )
                         .mt(px(14.))
                     )
+                    .when(through_shim, |page| {
+                        page.child(
+                            row()
+                                .mt(px(14.))
+                                .gap(px(12.))
+                                .child(div().flex_1().child(field(
+                                    "One-time password",
+                                    self.text_field("mok-pass1")
+                                )))
+                                .child(div().flex_1().child(field(
+                                    "Repeat it",
+                                    self.text_field("mok-pass2")
+                                )))
+                        )
+                        .child(hint(secureboot::MOK_PASSWORD_HELP))
+                    })
                     .into_any_element()
             }
             Page::AccessControl => {
@@ -1015,6 +1046,14 @@ impl Installer {
             .into_any_element()
     }
 
+    /// The ways to set up Secure Boot on this machine.
+    fn secure_boot_choices(&self) -> Vec<secureboot::Choice> {
+        secureboot::choices(
+            self.facts.secure_boot,
+            secureboot::ShimOffer::new(&self.config, self.distro())
+        )
+    }
+
     /// Keeps a system page.
     ///
     /// # Errors
@@ -1077,7 +1116,9 @@ impl Installer {
                 }
             }
             Page::SecureBoot => {
-                let choices = secureboot::choices(self.facts.secure_boot);
+                let choices = self.secure_boot_choices();
+                let password = self.value("mok-pass1", cx);
+                let again = self.value("mok-pass2", cx);
                 if let Some(draft) = &mut self.draft {
                     let current =
                         secureboot::chosen(&choices, draft.config.secure_boot);
@@ -1085,6 +1126,20 @@ impl Installer {
                     if draft.option != current {
                         draft.config.secure_boot =
                             choices.get(draft.option).and_then(|c| c.setup);
+                    }
+                    draft.credentials.mok_password = None;
+                    if draft.config.secure_boot.is_some_and(|s| s.shim) {
+                        if let Some(problem) =
+                            secureboot::mok_password_problem(&password)
+                        {
+                            return Err(format!("{}.", capitalized(problem)));
+                        }
+                        if password != again {
+                            return Err("The one-time passwords are not the \
+                                        same."
+                                .to_string());
+                        }
+                        draft.credentials.mok_password = Some(password);
                     }
                 }
             }

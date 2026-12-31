@@ -3461,11 +3461,12 @@ impl Guided<'_> {
         use crate::secureboot;
 
         let state = zoi_system::secure_boot::firmware_state();
-        let choices = secureboot::choices(state);
+        let shim = secureboot::ShimOffer::new(self.config, self.distro);
+        let choices = secureboot::choices(state, shim);
         let help = format!(
             "The firmware's Secure Boot: {}. {}",
             state.label(),
-            secureboot::advice(state)
+            secureboot::advice(state, shim)
         );
         let names: Vec<String> =
             choices.iter().map(|c| c.title.to_string()).collect();
@@ -3485,7 +3486,30 @@ impl Guided<'_> {
         {
             self.config.secure_boot = choice.setup;
         }
-        Ok(())
+        if self.config.secure_boot.is_none_or(|s| !s.shim) {
+            self.credentials.mok_password = None;
+            return Ok(());
+        }
+        // Typed twice, as a mistake only shows at the first start.
+        let mut help = secureboot::MOK_PASSWORD_HELP;
+        loop {
+            let title = "One-time password for the key";
+            let Some(password) = input(screen, title, help, "", true)? else {
+                return Ok(());
+            };
+            if let Some(problem) = secureboot::mok_password_problem(&password) {
+                help = problem;
+                continue;
+            }
+            match input(screen, title, "The same again.", "", true)? {
+                None => return Ok(()),
+                Some(again) if again == password => {
+                    self.credentials.mok_password = Some(password);
+                    return Ok(());
+                }
+                Some(_) => help = "They were not the same. Type it again."
+            }
+        }
     }
 
     /// Asks what else unlocks the disk, of what the distribution supports

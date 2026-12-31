@@ -398,13 +398,13 @@ What it does (with the default target, `/mnt`):
 1. Partitions a whole disk, or (UEFI, GPT) installs beside the systems already on one: into its largest free space, sharing its EFI system partition (with a 1 GiB XBOOTLDR `/boot` when the ESP is small, as Windows makes them, or holds another system's kernels), never formatting or moving their partitions (nor resizing them, unless you have [one shrunk](#making-room-beside-other-systems)), and listing their boot loaders in the new boot menu. A whole disk gets a GPT (an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes or (with `--advanced`) as LVM logical volumes in the volume group `zoios`, also inside LUKS, across several disks as mdadm RAID1, RAID0 or RAID10 or as btrfs RAID1, optionally with `/home` on a disk of its own, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`, zstd compression unless turned off, and the [snapshot](#snapshots) policy you choose written to the new system's `/etc/zoi/config.yaml`), XFS or F2FS filesystems. Or you partition by hand: **Partition manually (cfdisk)** says exactly which partitions to make for your machine and choices (ESP or BIOS boot, root, optional home and swap, an XBOOTLDR `/boot` beside a small ESP, and what to leave alone beside another system), runs cfdisk, reads the table again, guesses each partition's use from its type, checks the layout, and lists in the review which partitions are formatted and which are kept (plain filesystems, with optional LUKS on `/`). Or it installs again over a system of the same distribution and keeps `/home`: the partitions stay, only the system's own btrfs subvolumes are replaced (or `/` is formatted beside a separate `/home` partition), an encrypted disk is opened with its passphrase, and users with a home there get its UID and GID back. Or it uses filesystems you partitioned and mounted at `/mnt` yourself.
 2. Writes the new system's `/etc/zoi/system.lua` from your answers (each user's groups: `wheel` for sudo, and any others you list, such as `video` or `docker`), with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap (and `zswap.enabled=0` on the kernel command line, so pages are not compressed twice; or a swap file: `/swapfile`, or on btrfs `/swap/swapfile` in an `@swap` subvolume that snapshots leave out), network files, and the Wi-Fi networks iwd knows on the live system.
 3. Runs `zoi system distro build` into `/mnt`.
-4. With Secure Boot chosen, makes the new system's keys with sbctl (`sbctl create-keys`). When the firmware is in setup mode, they are enrolled once the signed bootloader is installed (`sbctl enroll-keys`, with Microsoft's certificates unless turned off). If the firmware refuses them, the installation goes on without Secure Boot and says how to enroll them later.
+4. With Secure Boot chosen, makes the new system's keys with sbctl (`sbctl create-keys`). When the firmware is in setup mode, they are enrolled once the signed bootloader is installed (`sbctl enroll-keys`, with Microsoft's certificates unless turned off). If the firmware refuses them, the installation goes on without Secure Boot and says how to enroll them later. With shim, the key is given to it with `mokutil --import` instead.
 5. Generates the initramfs and installs the bootloader from inside the new system (with systemd-boot, optionally booting [unified kernel images](/docs/zds/zoi/guides/system-lua) that Zoi rebuilds on every update): systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses). With Secure Boot everything is signed before it is installed: systemd-boot boots signed unified kernel images, GRUB is built standalone with a menu chainloading them, and Limine's configuration is hashed and enrolled (see [Secure Boot](#secure-boot)). Unless you choose one, the bootloader is the profile's: Parlex Linux's desktop profiles (`plasma`, `gnome`) use Limine, with an encrypted disk too; the other profiles get systemd-boot on UEFI and, on BIOS, GRUB, or Limine when the disk is encrypted, as GRUB cannot read `/boot` inside it.
-6. Seals the LUKS volumes to the TPM2, when chosen: last, because PCR 7 measures the Secure Boot keys. When keys were just enrolled, PCR 7 only measures them from the next boot, so the seal is made at the first boot with Secure Boot on, by `zoios-tpm2-enroll.service` with a one-time key kept on the encrypted root and removed afterwards; until then the passphrase unlocks the disk.
+6. Seals the LUKS volumes to the TPM2, when chosen: last, because PCR 7 measures the Secure Boot keys. When keys were just enrolled, or shim was given one, PCR 7 only measures them from the next boot, so the seal is made at the first boot with Secure Boot on, by `zoios-tpm2-enroll.service` with a one-time key kept on the encrypted root and removed afterwards; until then the passphrase unlocks the disk.
 7. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu). Its `pre_commands` run in the live system before anything is changed.
 8. On btrfs, takes a [snapshot](#snapshots) of the finished system.
 
-The **Secure Boot** step shows the firmware's state. **No Secure Boot** is chosen unless you change it: the system does not need Secure Boot. A configuration with `"secure_boot"` is followed as it is. In setup mode (its keys cleared in the firmware settings) the step also offers to make this machine's keys and enroll them, with Microsoft's (so graphics card option ROMs and Windows keep starting) or without (`sbctl` refuses that, and the system starts with Secure Boot off, when it cannot tell whether an option ROM needs Microsoft's); the system is then verified from the first boot (turn Secure Boot on in the firmware if it does not turn on by itself). Only signed systems start then, which protects against a changed boot loader or kernel; in return the kernel is locked down, and hibernation does not work. With Secure Boot already on with the manufacturer's keys, the installer cannot sign for them: it can still make keys and sign the system, but the system only starts once Secure Boot is turned off, or the firmware is put in setup mode and `sbctl enroll-keys --microsoft` is run in the installed system. **AppArmor** is enforced by default on distributions that package it (the `apparmor` feature), with kernel lockdown when Secure Boot is on.
+The **Secure Boot** step shows the firmware's state. **No Secure Boot** is chosen unless you change it: the system does not need Secure Boot. A configuration with `"secure_boot"` is followed as it is. In setup mode (its keys cleared in the firmware settings) the step also offers to make this machine's keys and enroll them, with Microsoft's (so graphics card option ROMs and Windows keep starting) or without (`sbctl` refuses that, and the system starts with Secure Boot off, when it cannot tell whether an option ROM needs Microsoft's); the system is then verified from the first boot (turn Secure Boot on in the firmware if it does not turn on by itself). Only signed systems start then, which protects against a changed boot loader or kernel; in return the kernel is locked down, and hibernation does not work. Firmware that keeps the manufacturer's keys can start the system [through shim](#through-shim), with systemd-boot or GRUB: Secure Boot stays on, and you confirm this system's key once at the first start, with a one-time password. Otherwise the installer cannot sign for those keys: it can still make keys and sign the system, but the system only starts once Secure Boot is turned off, or the firmware is put in setup mode and `sbctl enroll-keys --microsoft` is run in the installed system. In a configuration, shim is `"secure_boot": {"shim": true}` with the password as `mok_password` in the credentials; somebody still has to be at the first start. **AppArmor** is enforced by default on distributions that package it (the `apparmor` feature), with kernel lockdown when Secure Boot is on.
 
 An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. When the distribution definition declares `tpm2` or `fido2` features, the disk can also be unlocked by the machine's TPM2 (sealed to PCR 7) or a FIDO2 key, enrolled with `systemd-cryptenroll`; the passphrase stays as a fallback. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, readable by root only and copied into the new system. It has the configuration's own commands by number only, as they may hold a password.
 
@@ -1273,8 +1273,8 @@ a warning.
   sets them.
 
 **With Secure Boot.** While Secure Boot is on, Parlex's kernels only load modules
-signed with a key they trust, whatever their command line says. Parlex's kernels
-since `7.3.10.parlex.2` trust the keys in the firmware's `db`
+signed with a key they trust, whatever their command line says. They trust the
+keys in the firmware's `db` and those confirmed in shim
 (`CONFIG_MODULE_SIG_PLATFORM_KEYRING=y`), and so the modules Zoi signs with the
 machine's key. For a kernel that does not, Zoi leaves the module out, with a
 warning, and the kernel uses its own, unless `/etc/dkms/framework.conf` names a
@@ -1302,7 +1302,7 @@ step the firmware starts:
   boot it unverified. systemd-boot itself is signed into
   `systemd-boot<arch>.efi.signed`, which `bootctl` installs, again whenever
   systemd updates it.
-- **GRUB** is built standalone (`grub-mkstandalone`, with SBAT and without shim)
+- **GRUB** is built standalone (`grub-mkstandalone`, with SBAT)
   with its menu inside the signed image, because GRUB verifies no configuration
   it reads from disk. The menu chainloads the signed unified kernel images on
   the ESP, so the firmware verifies them, and the image has no `linux` command.
@@ -1332,7 +1332,61 @@ loads and hibernation works. With systemd-boot and
 GRUB, snapshot boot entries start a separate kernel and initramfs, so they do not
 boot under Secure Boot, except the one that undoes the last
 [rollback](#snapshots), which is a signed image.
-`zoi system secure-boot status` shows what is signed.
+`zoi system secure-boot status` shows what is signed, and whether shim is set up
+and knows the key.
+
+#### Through shim
+
+Many computers only have their manufacturer's keys, and clearing those is not
+always possible or wanted. There the system can start through
+[shim](https://github.com/rhboot/shim), a small loader Microsoft signed: the
+firmware starts shim, and shim starts what is signed with a key the owner
+confirmed once. The firmware's own keys stay, and Windows is not affected.
+
+Both installers offer it (**Keep the firmware's keys and start through shim**).
+They make the machine's key, sign the system with it and ask for a one-time
+password. At the first start a blue screen, MokManager, waits two minutes:
+choose **Enroll MOK**, **Continue** and **Yes**, type the password, and restart.
+Somebody has to be in front of the computer for that, which is what keeps a
+program from adding a key by itself. MokManager has a US keyboard layout, so
+use digits for the password. It is not kept.
+
+- shim starts **systemd-boot** and **GRUB**. It cannot start **Limine**: shim
+  only starts loaders with an `.sbat` section, by which versions with a known
+  hole are refused, and Limine has none.
+- Kernels and [modules built with DKMS](#modules-built-with-dkms) are signed with
+  the same key, so there is nothing more to confirm after updates.
+- shim starts a loader named `grubx64.efi` beside it. With systemd-boot that is a
+  copy of the signed systemd-boot, which the kernel pipeline keeps current.
+- fwupd is told to start its EFI application through shim too
+  (`DisableShimForSecureBoot=false` in `/var/etc/fwupd/fwupd.conf`). This needs a
+  boot entry of the system's own: GRUB installed for removable media has none.
+
+If you missed the blue screen, the system does not start while Secure Boot is
+on. shim then shows MokManager again: choose **Enroll key from disk** and the file
+`MOK.cer` on the EFI partition. Or turn Secure Boot off, start the system, and
+run:
+
+```sh
+sudo mokutil --import /var/lib/zoi/secure-boot/mok.cer
+```
+
+To set shim up on an installed system, make a key if there is none
+(`sudo sbctl create-keys`), put `secure_boot({ shim = true })` and the packages
+`@core/shim-signed` and `@core/mokutil` into `system.lua`, and then, with the disk
+and the number of the EFI partition of your computer:
+
+```sh
+sudo zoi system apply
+sudo zoi system secure-boot sign
+# GRUB: \EFI\<ID>\shimx64.efi, with the ID of /etc/os-release
+sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 \
+    --label "Parlex Linux" --loader '\EFI\systemd\shimx64.efi'
+sudo mokutil --import /var/lib/zoi/secure-boot/mok.cer
+```
+
+Setting `shim` to `false` later leaves its files in place, and Zoi keeps them
+current as long as they are there.
 
 ## Users and Groups
 

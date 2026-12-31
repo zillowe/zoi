@@ -38,6 +38,9 @@
 //! a key is present and follows the firmware. On the running system with
 //! Secure Boot enforced, signing is required: a missing key and every
 //! signing failure are errors.
+//!
+//! Firmware that keeps its manufacturer's keys starts all this through shim,
+//! see [`crate::shim`].
 
 use std::fs;
 use std::io::Read as _;
@@ -1344,6 +1347,11 @@ pub fn grub_images(root: &Path, esp: &Path) -> Vec<PathBuf> {
         .map(|id| efi_files(&esp.join("EFI").join(id), "grub"))
         .unwrap_or_default();
     images.extend(fallback_loaders(esp, GRUB_CONFIG_TITLE.as_bytes()));
+    // On removable media shim is the default loader, and GRUB beside it.
+    let behind_shim = esp.join("EFI/BOOT").join(crate::shim::SECOND_STAGE);
+    if file_contains(&behind_shim, GRUB_CONFIG_TITLE.as_bytes()) {
+        images.push(behind_shim);
+    }
     if images.is_empty() && !has_grub_directory(esp) {
         // Installed for removable media, before it was signed. With another
         // system's GRUB on the ESP it could be that one's.
@@ -1507,7 +1515,7 @@ pub fn esp_dir(root: &Path, efi_dir: Option<&str>) -> Option<PathBuf> {
 
 /// Whether a transaction that changed `modified_files` replaced a boot
 /// binary that is signed: systemd-boot, fwupd's EFI application, Limine's
-/// executables or what GRUB's image is built from.
+/// executables, what GRUB's image is built from, or shim.
 #[must_use]
 pub fn transaction_touched_boot_binaries(modified_files: &[String]) -> bool {
     modified_files.iter().any(|file| {
@@ -1516,7 +1524,8 @@ pub fn transaction_touched_boot_binaries(modified_files: &[String]) -> bool {
             SYSTEMD_BOOT_DIR,
             FWUPD_EFI_DIR,
             LIMINE_SHARE_DIR,
-            GRUB_PLATFORM_DIR
+            GRUB_PLATFORM_DIR,
+            crate::shim::SHARE_DIR
         ]
         .iter()
         .any(|dir| file.contains(&format!("{dir}/")))
@@ -2062,6 +2071,10 @@ mod tests {
         assert!(transaction_touched_boot_binaries(&["/usr/lib/grub/\
                                                      x86_64-efi/chain.mod"
             .to_string()]));
+        assert!(transaction_touched_boot_binaries(&["/usr/share/\
+                                                     shim-signed/shimx64.\
+                                                     efi"
+        .to_string()]));
         assert!(!transaction_touched_boot_binaries(&["/usr/lib/systemd/\
                                                       systemd"
             .to_string()]));

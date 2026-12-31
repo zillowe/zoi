@@ -608,7 +608,7 @@ fn seal_tpm2(
         .iter()
         .map(|v| format!("/dev/disk/by-uuid/{}", v.uuid))
         .collect();
-    if secure_boot != crate::secureboot::Plan::CreateAndEnroll {
+    if !secure_boot.changes_measurements() {
         for device in &devices {
             let mut args = vec!["--unlock-key-file=/dev/stdin"];
             args.extend_from_slice(crate::config::Unlock::Tpm2.enroll_args());
@@ -1529,6 +1529,7 @@ fn install_steps(
         &cmdline,
         options.uefi,
         signing.as_ref(),
+        secure_boot == crate::secureboot::Plan::Shim,
         distro
             .profile(&config.profile)
             .is_some_and(crate::distro::Profile::hides_boot_menu)
@@ -1539,6 +1540,13 @@ fn install_steps(
         &target,
         secure_boot,
         config.secure_boot.as_ref()
+    );
+    crate::secureboot::import_into_shim(
+        runner,
+        zoi,
+        &target,
+        secure_boot,
+        credentials.mok_password.as_deref()
     );
     seal_tpm2(runner, &layout, credentials, &target, secure_boot)?;
 
@@ -2308,7 +2316,7 @@ esac
         });
         config.secure_boot = Some(crate::config::SecureBootSetup {
             enroll: false,
-            microsoft: true
+            ..Default::default()
         });
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
@@ -2344,6 +2352,42 @@ esac
             assert!(log.contains(step), "{step}\n{log}");
         }
         assert!(!log.contains("grub-install"), "{log}");
+        assert!(!log.contains("--run 'sbctl enroll-keys"), "{log}");
+
+        // With the firmware's own keys, shim is what it starts.
+        config.secure_boot = Some(crate::config::SecureBootSetup {
+            shim: true,
+            ..Default::default()
+        });
+        let credentials = Credentials {
+            mok_password: Some("24681357".to_string()),
+            ..credentials
+        };
+        let mut runner = Runner::new(true, Some(&dir.path().join("shim")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi: true,
+                secure_boot: zoi_system::secure_boot::SecureBootState::Enabled,
+                security: None
+            }
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("shim/install.log"))
+            .expect("log");
+        for step in [
+            "mokutil --import /var/lib/zoi/secure-boot/mok.cer",
+            "mokutil --timeout 120",
+            r"\\\\EFI\\\\example\\\\shimx64.efi"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("24681357"), "{log}");
         assert!(!log.contains("--run 'sbctl enroll-keys"), "{log}");
     }
 

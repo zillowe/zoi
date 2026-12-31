@@ -16,6 +16,10 @@
 //! what PCR 7 measures from the next boot on, so a seal made now would not
 //! open then: after an enrollment the seal is made at the first boot with
 //! Secure Boot on ([`first_boot_tpm2_unit`]).
+//!
+//! On firmware whose keys stay, the system can start through shim instead
+//! ([`zoi_system::shim`]): the key is given to shim with `mokutil --import`,
+//! and confirmed once at the first start with a password chosen here.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -23,7 +27,8 @@ use std::path::Path;
 use anyhow::Result;
 use zoi_system::secure_boot::{SecureBootState, SigningKey};
 
-use crate::config::SecureBootSetup;
+use crate::config::{Bootloader, InstallConfig, SecureBootSetup};
+use crate::distro::Distro;
 use crate::run::Runner;
 
 /// What the installation does about Secure Boot.
@@ -39,7 +44,10 @@ pub enum Plan {
     /// alone (enrolled later, from setup mode).
     CreateKeys,
     /// Make keys, enroll them into the firmware (in setup mode), and sign.
-    CreateAndEnroll
+    CreateAndEnroll,
+    /// Make keys, sign, and start through shim, which asks for the key at the
+    /// first start; the firmware's keys are left alone.
+    Shim
 }
 
 impl Plan {
@@ -52,6 +60,7 @@ impl Plan {
         match (setup, state) {
             (None, _) => Self::Off,
             (Some(_), SecureBootState::Unsupported) => Self::Unsupported,
+            (Some(setup), _) if setup.shim => Self::Shim,
             (Some(setup), SecureBootState::SetupMode) if setup.enroll => {
                 Self::CreateAndEnroll
             }
@@ -62,7 +71,14 @@ impl Plan {
     /// Whether the boot chain is signed.
     #[must_use]
     pub fn signs(self) -> bool {
-        matches!(self, Self::CreateKeys | Self::CreateAndEnroll)
+        matches!(self, Self::CreateKeys | Self::CreateAndEnroll | Self::Shim)
+    }
+
+    /// Whether the TPM2 measures other keys from the next start on, so that a
+    /// seal made during the installation would not open.
+    #[must_use]
+    pub fn changes_measurements(self) -> bool {
+        matches!(self, Self::CreateAndEnroll | Self::Shim)
     }
 
     /// What it does, in a few words for a menu.
@@ -72,7 +88,8 @@ impl Plan {
             Self::Off => "off",
             Self::Unsupported => "not supported by the firmware",
             Self::CreateKeys => "own keys, signed (enrolled later)",
-            Self::CreateAndEnroll => "own keys, enrolled and signed"
+            Self::CreateAndEnroll => "own keys, enrolled and signed",
+            Self::Shim => "own key through shim, confirmed at the first start"
         }
     }
 
@@ -88,6 +105,12 @@ impl Plan {
                                       firmware is in setup mode), the boot \
                                       chain signed: Secure Boot verifies the \
                                       system from the first boot"
+                .to_string(),
+            Self::Shim => "a new key made and the boot chain signed with it, \
+                           started through shim: Secure Boot can stay on with \
+                           the firmware's own keys. At the first start \
+                           somebody in front of the computer confirms the key \
+                           with the one-time password"
                 .to_string(),
             Self::CreateKeys => format!(
                 "new keys made and the boot chain signed, but not enrolled: {}",
@@ -108,11 +131,76 @@ pub struct Choice {
     pub setup: Option<SecureBootSetup>
 }
 
-/// The ways to set up Secure Boot on firmware in `state`. The first is the
-/// default: a system does not need Secure Boot.
+/// Whether starting through shim can be chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShimOffer {
+    /// The distribution does not have it.
+    Unknown,
+    /// It can.
+    Offered,
+    /// Not with the bootloader that is chosen, for this reason.
+    Refused(&'static str)
+}
+
+impl ShimOffer {
+    /// Whether `config` can have it, with what `distro` packages.
+    #[must_use]
+    pub fn new(config: &InstallConfig, distro: &Distro) -> Self {
+        if !distro.features.contains_key("shim") {
+            return Self::Unknown;
+        }
+        config
+            .bootloader
+            .as_ref()
+            .and_then(|boot| zoi_system::shim::why_not(loader(boot.kind)))
+            .map_or(Self::Offered, Self::Refused)
+    }
+}
+
+/// What the kernel pipeline calls the bootloader `kind`.
+fn loader(kind: Bootloader) -> zoi_system::secure_boot::Loader {
+    zoi_system::secure_boot::Loader::from_name(kind.system_lua_type())
+}
+
+/// What is wrong with `password` as the one-time password for shim's key: it
+/// is typed before any keyboard layout is loaded, on a US one.
 #[must_use]
-pub fn choices(state: SecureBootState) -> Vec<Choice> {
-    let setup = |enroll, microsoft| Some(SecureBootSetup { enroll, microsoft });
+pub fn mok_password_problem(password: &str) -> Option<&'static str> {
+    if password.is_empty() {
+        Some(
+            "Secure Boot through shim needs a one-time password, to confirm \
+             the key at the first start"
+        )
+    } else if !(8..=64).contains(&password.len())
+        || !password.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        Some(
+            "the one-time password for shim has to be 8 to 64 letters without \
+             accents and digits: it is typed with a US keyboard layout"
+        )
+    } else {
+        None
+    }
+}
+
+/// What to say when asking for the one-time password.
+pub const MOK_PASSWORD_HELP: &str =
+    "At the first start a blue screen (MokManager) waits two minutes for you: \
+     choose \"Enroll MOK\", then \"Continue\" and \"Yes\", and type this \
+     password. It is used once. The keyboard has the US layout there, so 8 or \
+     more digits are the safest.";
+
+/// The ways to set up Secure Boot on firmware in `state`, with `shim` where it
+/// is offered. The first is the default: a system does not need Secure Boot.
+#[must_use]
+pub fn choices(state: SecureBootState, shim: ShimOffer) -> Vec<Choice> {
+    let setup = |enroll, microsoft| {
+        Some(SecureBootSetup {
+            enroll,
+            microsoft,
+            shim: false
+        })
+    };
     let mut choices = vec![Choice {
         title: "No Secure Boot",
         description: "The system is not signed.",
@@ -128,6 +216,16 @@ pub fn choices(state: SecureBootState) -> Vec<Choice> {
             title: "Make keys and enroll only them",
             description: "No Microsoft certificates.",
             setup: setup(true, false)
+        });
+    }
+    if shim == ShimOffer::Offered && state != SecureBootState::Unsupported {
+        choices.push(Choice {
+            title: "Keep the firmware's keys and start through shim",
+            description: "Confirm this system's key once, at the first start.",
+            setup: Some(SecureBootSetup {
+                shim: true,
+                ..SecureBootSetup::default()
+            })
         });
     }
     choices.push(Choice {
@@ -147,16 +245,40 @@ pub fn chosen(choices: &[Choice], setup: Option<SecureBootSetup>) -> usize {
         .iter()
         .position(|choice| choice.setup == setup)
         .or_else(|| {
+            let kind = |setup: Option<SecureBootSetup>| setup.map(|s| s.shim);
             choices
                 .iter()
-                .position(|choice| choice.setup.is_some() == setup.is_some())
+                .position(|choice| kind(choice.setup) == kind(setup))
         })
         .unwrap_or(0)
 }
 
-/// What to know before choosing, on firmware in `state`.
+/// What to know before choosing, on firmware in `state`, with `shim` offered or
+/// not.
 #[must_use]
-pub fn advice(state: SecureBootState) -> String {
+pub fn advice(state: SecureBootState, shim: ShimOffer) -> String {
+    let own = advice_for_own_keys(state);
+    if state == SecureBootState::Unsupported {
+        return own;
+    }
+    match shim {
+        ShimOffer::Unknown => own,
+        ShimOffer::Offered if state == SecureBootState::SetupMode => own,
+        ShimOffer::Offered => format!(
+            "The system runs without Secure Boot too. To keep it on with the \
+             firmware's own keys, start through shim, a loader Microsoft \
+             signed: somebody confirms this system's key once, in front of \
+             the computer. {own}"
+        ),
+        ShimOffer::Refused(why) => format!(
+            "{own} Secure Boot with the firmware's own keys needs another \
+             bootloader, systemd-boot or GRUB: {why}."
+        )
+    }
+}
+
+/// What to know about enrolling keys into firmware in `state`.
+fn advice_for_own_keys(state: SecureBootState) -> String {
     if state == SecureBootState::SetupMode {
         return "The system runs without Secure Boot too. No keys are \
                 enrolled, so this machine's own can be: then only signed \
@@ -198,7 +320,8 @@ pub fn foreign_keys_advice(state: SecureBootState) -> &'static str {
 
 /// The `secure_boot({...})` block of the new system's `system.lua`;
 /// empty when the boot chain is not signed. With the keys enrolled
-/// signing is required; otherwise it follows the firmware.
+/// signing is required; otherwise it follows the firmware, also with shim,
+/// which starts the system with Secure Boot on or off.
 #[must_use]
 pub fn system_lua_block(plan: Plan, setup: Option<&SecureBootSetup>) -> String {
     if !plan.signs() {
@@ -209,6 +332,10 @@ pub fn system_lua_block(plan: Plan, setup: Option<&SecureBootSetup>) -> String {
         lua.push_str("\tenabled = true,\n");
     }
     lua.push_str("\tkeys = \"sbctl\",\n");
+    if plan == Plan::Shim {
+        lua.push_str("\tshim = true,\n})\n\n");
+        return lua;
+    }
     let microsoft = setup.is_none_or(|s| s.microsoft);
     let _ = writeln!(lua, "\tmicrosoft = {microsoft},");
     lua.push_str("})\n\n");
@@ -314,6 +441,64 @@ pub fn enroll_keys(
     }
 }
 
+/// How long `MokManager` waits at the first start, in seconds. It is 10 unless
+/// it is told otherwise, which is over before the screen is on.
+const MOK_WAIT: &str = "120";
+
+/// Asks shim to take the new system's key at the first start, with
+/// [`Plan::Shim`]. `password` confirms it there. When that fails the
+/// installation goes on: the system starts with Secure Boot off, and what to
+/// do is told, as is what to do at the first start.
+pub fn import_into_shim(
+    runner: &mut Runner,
+    zoi: &str,
+    target: &Path,
+    plan: Plan,
+    password: Option<&str>
+) {
+    if plan != Plan::Shim {
+        return;
+    }
+    runner.stage("Asking shim to take the new key");
+    let certificate = zoi_system::shim::CERTIFICATE;
+    let command =
+        crate::run::command_line("mokutil", &["--import", certificate]);
+    let password = password.unwrap_or_default();
+    // It asks for it twice.
+    let imported = runner.run_with_secret(
+        zoi,
+        &[
+            "system",
+            "distro",
+            "chroot",
+            &target.to_string_lossy(),
+            "--run",
+            &command
+        ],
+        &format!("{password}\n{password}\n")
+    );
+    if let Err(e) = imported {
+        runner.warn(&format!(
+            "the key was not given to shim ({e:#}). The new system starts \
+             with Secure Boot off; to turn it on, start it and {}",
+            zoi_system::shim::enroll_advice()
+        ));
+        return;
+    }
+    // Only its comfort: 10 seconds are enough for who waits for it.
+    if let Err(e) =
+        in_target(runner, zoi, target, "mokutil", &["--timeout", MOK_WAIT])
+    {
+        runner.note(&format!("MokManager only waits 10 seconds: {e:#}"));
+    }
+    runner.warn(
+        "at the first start, confirm this system's key: within two minutes, \
+         press a key on the blue screen (MokManager), choose \"Enroll MOK\", \
+         \"Continue\" and \"Yes\", type the one-time password and restart. \
+         Until then the system does not start with Secure Boot on"
+    );
+}
+
 /// Warns that the firmware did not take the keys, as `error` of `sbctl` with
 /// `args` says, and tells how to enroll them later. It is shown again when the
 /// installation is done.
@@ -400,27 +585,106 @@ mod tests {
         use SecureBootState as S;
 
         for state in [S::SetupMode, S::Enabled, S::Disabled, S::Unsupported] {
-            let choices = choices(state);
+            let choices = choices(state, ShimOffer::Offered);
             assert_eq!(chosen(&choices, None), 0, "{state:?}");
             assert_eq!(choices.first().map(|c| c.setup), Some(None));
             // Enrolling is offered in setup mode only.
             assert_eq!(
-                choices.iter().any(|c| c.setup.is_some_and(|s| s.enroll)),
+                choices
+                    .iter()
+                    .filter_map(|c| c.setup)
+                    .any(|s| s.enroll && !s.shim),
                 state == S::SetupMode
             );
             // A configuration that asks for keys is shown as one.
             let setup = Some(SecureBootSetup::default());
             let shown = choices.get(chosen(&choices, setup));
-            assert!(shown.is_some_and(|c| c.setup.is_some()), "{state:?}");
+            assert!(
+                shown.and_then(|c| c.setup).is_some_and(|shown| !shown.shim),
+                "{state:?}"
+            );
         }
         assert_eq!(
-            choices(S::SetupMode).get(1).and_then(|choice| choice.setup),
+            choices(S::SetupMode, ShimOffer::Unknown)
+                .get(1)
+                .and_then(|choice| choice.setup),
             Some(SecureBootSetup::default())
         );
-        let told = advice(S::SetupMode);
+        let told = advice(S::SetupMode, ShimOffer::Unknown);
         for part in ["only signed", "locked down", "hibernation"] {
             assert!(told.contains(part), "{told}");
         }
+    }
+
+    #[test]
+    fn shim_is_offered_where_it_starts_the_loader() {
+        use SecureBootState as S;
+
+        let distro = Distro::example();
+        let mut config = InstallConfig::defaults(&distro);
+        let mut offer = |kind| {
+            config.bootloader = Some(crate::config::BootloaderConfig {
+                kind,
+                removable: false,
+                timeout: None,
+                uki: false
+            });
+            ShimOffer::new(&config, &distro)
+        };
+        assert_eq!(offer(Bootloader::SystemdBoot), ShimOffer::Offered);
+        assert_eq!(offer(Bootloader::Grub), ShimOffer::Offered);
+        let limine = offer(Bootloader::Limine);
+        let has = |state, offer| {
+            choices(state, offer)
+                .iter()
+                .any(|c| c.setup.is_some_and(|s| s.shim))
+        };
+        assert!(has(S::Enabled, ShimOffer::Offered));
+        assert!(has(S::Disabled, ShimOffer::Offered));
+        assert!(!has(S::Unsupported, ShimOffer::Offered));
+        assert!(!has(S::Enabled, limine));
+        assert!(!has(S::Enabled, ShimOffer::Unknown));
+        let told = advice(S::Enabled, limine);
+        assert!(told.contains("cannot start Limine"), "{told}");
+        let setup = SecureBootSetup {
+            shim: true,
+            ..SecureBootSetup::default()
+        };
+        assert_eq!(Plan::new(Some(&setup), S::SetupMode), Plan::Shim);
+        assert_eq!(Plan::new(Some(&setup), S::Enabled), Plan::Shim);
+        assert_eq!(Plan::new(Some(&setup), S::Unsupported), Plan::Unsupported);
+        assert!(Plan::Shim.signs() && Plan::Shim.changes_measurements());
+    }
+
+    #[test]
+    fn the_one_time_password_can_be_typed_on_a_us_keyboard() {
+        assert_eq!(mok_password_problem("12345678"), None);
+        assert_eq!(mok_password_problem("Abcdefg9"), None);
+        for bad in ["", "1234567", "pass word1", "pässword1", "a-b-c-d-e"] {
+            assert!(mok_password_problem(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_to_do_at_the_first_start_is_told_at_the_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(dir.path()));
+        import_into_shim(
+            &mut runner,
+            "zoi",
+            Path::new("/mnt"),
+            Plan::Shim,
+            Some("24681357")
+        );
+        assert!(
+            runner.warnings().iter().any(|w| w.contains("Enroll MOK")),
+            "{:?}",
+            runner.warnings()
+        );
+        let log = std::fs::read_to_string(dir.path().join("install.log"))
+            .expect("log");
+        assert!(log.contains("mokutil --import"), "{log}");
+        assert!(!log.contains("24681357"), "{log}");
     }
 
     #[test]
@@ -430,7 +694,7 @@ mod tests {
         let setup = SecureBootSetup::default();
         let no_enroll = SecureBootSetup {
             enroll: false,
-            microsoft: true
+            ..setup
         };
         assert_eq!(Plan::new(None, S::SetupMode), Plan::Off);
         assert_eq!(
@@ -456,8 +720,8 @@ mod tests {
         let mut runner = Runner::silent();
         tell_refused(&mut runner, &error, &args, None);
         let own = SecureBootSetup {
-            enroll: true,
-            microsoft: false
+            microsoft: false,
+            ..SecureBootSetup::default()
         };
         tell_refused(&mut runner, &error, &args, Some(&own));
         let [usual, own] = runner.warnings() else {
@@ -478,12 +742,16 @@ mod tests {
         assert!(enrolled.contains("enabled = true"), "{enrolled}");
         assert!(enrolled.contains("microsoft = true"), "{enrolled}");
         let setup = SecureBootSetup {
-            enroll: true,
-            microsoft: false
+            microsoft: false,
+            ..SecureBootSetup::default()
         };
         let later = system_lua_block(Plan::CreateKeys, Some(&setup));
         assert!(!later.contains("enabled"), "{later}");
         assert!(later.contains("microsoft = false"), "{later}");
+        assert_eq!(
+            system_lua_block(Plan::Shim, Some(&setup)),
+            "secure_boot({\n\tkeys = \"sbctl\",\n\tshim = true,\n})\n\n"
+        );
         assert_eq!(system_lua_block(Plan::Off, None), "");
     }
 

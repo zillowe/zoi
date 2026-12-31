@@ -243,14 +243,21 @@ pub struct SecureBootSetup {
     /// Enroll Microsoft's certificates too (`--microsoft`): option ROMs
     /// (graphics cards, network boot) and Windows need them.
     #[serde(default = "yes")]
-    pub microsoft: bool
+    pub microsoft: bool,
+    /// Start through shim, which firmware with its manufacturer's keys
+    /// starts, and have the new key confirmed at the first start
+    /// ([`zoi_system::shim`]). The firmware's own keys stay, so `enroll` and
+    /// `microsoft` do nothing then.
+    #[serde(default)]
+    pub shim: bool
 }
 
 impl Default for SecureBootSetup {
     fn default() -> Self {
         Self {
             enroll: true,
-            microsoft: true
+            microsoft: true,
+            shim: false
         }
     }
 }
@@ -1468,7 +1475,11 @@ pub struct Credentials {
     pub domain_password: Option<String>,
     /// The password of the user names in [`InstallConfig::network_disks`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_disk_password: Option<String>
+    pub network_disk_password: Option<String>,
+    /// The one-time password the new Secure Boot key is confirmed with at the
+    /// first start, with [`SecureBootSetup::shim`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mok_password: Option<String>
 }
 
 impl Credentials {
@@ -1757,6 +1768,30 @@ impl InstallConfig {
         self.swap.has_file() || self.hibernate
     }
 
+    /// Why the system cannot be started through shim.
+    fn shim_problems(
+        &self,
+        credentials: &Credentials,
+        distro: &Distro
+    ) -> Vec<String> {
+        use crate::secureboot::{ShimOffer, mok_password_problem};
+
+        let mut problems = Vec::new();
+        match ShimOffer::new(self, distro) {
+            ShimOffer::Unknown => problems.push(format!(
+                "{} does not support Secure Boot through shim (its definition \
+                 has no 'shim' feature)",
+                distro.name
+            )),
+            ShimOffer::Refused(why) => problems
+                .push(format!("{why}: choose another bootloader, or no shim")),
+            ShimOffer::Offered => {}
+        }
+        let password = credentials.mok_password.as_deref().unwrap_or_default();
+        problems.extend(mok_password_problem(password).map(str::to_string));
+        problems
+    }
+
     /// The time zone, locale, keymap and services that cannot be the name of
     /// one. Whether this system has the first three is checked apart
     /// ([`crate::review::Machine::with_disk_details`]).
@@ -1991,6 +2026,9 @@ impl InstallConfig {
                     distro.name
                 ));
             }
+        }
+        if self.secure_boot.is_some_and(|s| s.shim) {
+            problems.extend(self.shim_problems(credentials, distro));
         }
         if let Some(chosen) = self.access_control
             && chosen != AccessControl::Off
@@ -2882,8 +2920,8 @@ mod tests {
         assert_eq!(
             read.secure_boot,
             Some(SecureBootSetup {
-                enroll: true,
-                microsoft: false
+                microsoft: false,
+                ..SecureBootSetup::default()
             })
         );
         assert_eq!(read.access_control(&distro), AccessControl::Off);
@@ -2904,6 +2942,35 @@ mod tests {
         let all = config.problems(&credentials, &distro, true).join("\n");
         assert!(all.contains("does not support Secure Boot"), "{all}");
         assert!(all.contains("does not package AppArmor"), "{all}");
+    }
+
+    #[test]
+    fn shim_needs_a_loader_it_starts_and_a_password() {
+        let mut distro = Distro::example();
+        let (mut config, mut credentials) = complete(&distro);
+        let setup: SecureBootSetup =
+            serde_json::from_str(r#"{"shim": true}"#).expect("parses");
+        config.secure_boot = Some(setup);
+        let boot = |kind| {
+            Some(BootloaderConfig {
+                kind,
+                removable: false,
+                timeout: None,
+                uki: false
+            })
+        };
+        config.bootloader = boot(Bootloader::Limine);
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("shim cannot start Limine"), "{all}");
+        assert!(all.contains("one-time password"), "{all}");
+        config.bootloader = boot(Bootloader::Grub);
+        credentials.mok_password = Some("12345678".to_string());
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(!all.contains("shim"), "{all}");
+        assert!(!all.contains("password"), "{all}");
+        distro.features.remove("shim");
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("no 'shim' feature"), "{all}");
     }
 
     /// Parlex Linux had a `development` profile once: its answer files

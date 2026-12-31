@@ -26,6 +26,7 @@ use crate::menu_check::Stops;
 use crate::secure_boot::{
     self, LIMINE_SHARE_DIR, Loader, Policy, SYSTEMD_BOOT_DIR, Signature
 };
+use crate::shim;
 use crate::uki::guest_path;
 
 /// The mount points a system starts from or keeps its packages on.
@@ -168,7 +169,10 @@ struct Place<'a> {
     /// Its EFI system partition (a host path).
     esp: Option<PathBuf>,
     /// Whether its boot files are signed for Secure Boot.
-    signed: bool
+    signed: bool,
+    /// Whether `secure_boot({ shim = true })` has it start through shim. It
+    /// also does where shim is set up already.
+    shim: bool
 }
 
 /// Checks what the system under `root` starts with. `None` when nothing does:
@@ -231,7 +235,10 @@ pub fn check_boot(root: &Path) -> Option<BootCheck> {
                 efi_dir,
                 esp: secure_boot::esp_dir(root, efi_dir)
                     .or_else(|| mounted_esp(root)),
-                signed: policy.sign
+                signed: policy.sign,
+                shim: policy.sign
+                    && boot.secure_boot.as_ref().and_then(|s| s.shim)
+                        == Some(true)
             };
             check_loader(
                 &place,
@@ -321,13 +328,17 @@ fn check_loader(place: &Place<'_>, loader: Loader, check: &mut BootCheck) {
     let (Some(esp), Some(started)) = (&place.esp, started) else {
         return;
     };
-    let default = esp.join("EFI/BOOT").join(efi_name("BOOT"));
+    let with_shim = shim::why_not(loader).is_none()
+        && (place.shim || shim::is_beside(&started));
+    let Some(started) = program_for_entry(esp, &started, with_shim) else {
+        return;
+    };
     // The firmware starts the default loader without an entry, unless it has
     // one for another system. The running system has just been started, so
     // only another one is taken to need it for that.
-    let is_enough = place.root == Path::new("/")
-        && image_damage(&default, marker).is_none();
-    if started == default || is_enough {
+    if place.root == Path::new("/")
+        && has_default_loader(esp, marker, with_shim)
+    {
         return;
     }
     if let Some(entry) = missing_entry(place, loader, esp, &started) {
@@ -339,6 +350,37 @@ fn check_loader(place: &Place<'_>, loader: Loader, check: &mut BootCheck) {
             Fix::Entry(entry)
         ));
     }
+}
+
+/// The program on the EFI system partition `esp` the firmware needs an entry
+/// for to start the loader `own`: with `with_shim` shim beside it, as the
+/// firmware may not know the key `own` is signed with. `None` when it needs
+/// none, as it starts what is in `EFI/BOOT` by itself.
+fn program_for_entry(
+    esp: &Path,
+    own: &Path,
+    with_shim: bool
+) -> Option<PathBuf> {
+    if !with_shim {
+        let default = esp.join("EFI/BOOT").join(efi_name("BOOT"));
+        return (own != default).then(|| own.to_path_buf());
+    }
+    let dir = own.parent()?;
+    (!shim::is_default_directory(esp, dir)).then(|| dir.join(shim::SHIM))
+}
+
+/// Whether what the firmware starts from `EFI/BOOT` on the EFI system
+/// partition `esp` is the loader with `marker` in it: with `with_shim`, shim
+/// with that loader beside it.
+fn has_default_loader(esp: &Path, marker: &[u8], with_shim: bool) -> bool {
+    let default = esp.join("EFI/BOOT").join(efi_name("BOOT"));
+    if !with_shim {
+        return image_damage(&default, marker).is_none();
+    }
+    let behind = default.with_file_name(shim::SECOND_STAGE);
+    shim::is_beside(&behind)
+        && image_damage(&default, b"").is_none()
+        && image_damage(&behind, marker).is_none()
 }
 
 /// How files on an EFI system partition name this computer's architecture.
@@ -855,10 +897,16 @@ fn missing_entry(
 }
 
 /// Whether `listing` (what `efibootmgr -v` prints) has an entry for a program
-/// in the directory of `program` on the partition `uuid`.
+/// in the directory of `program` on the partition `uuid`. For shim it has to
+/// be shim itself: the firmware may refuse the loader beside it.
 fn has_entry(listing: &str, uuid: &str, program: &str) -> bool {
     let program = program.to_ascii_lowercase();
     let dir = program.rfind('\\').and_then(|end| program.get(..=end));
+    let wanted = if program.ends_with(&format!("\\{}", shim::SHIM)) {
+        Some(program.as_str())
+    } else {
+        dir
+    };
     let uuid = uuid.to_ascii_lowercase();
     listing.lines().any(|line| {
         let line = line.to_ascii_lowercase();
@@ -868,7 +916,7 @@ fn has_entry(listing: &str, uuid: &str, program: &str) -> bool {
             .is_some_and(|n| n.chars().all(|c| c.is_ascii_hexdigit()));
         is_entry
             && line.contains(&uuid)
-            && dir.is_some_and(|dir| line.contains(dir))
+            && wanted.is_some_and(|wanted| line.contains(wanted))
     })
 }
 
@@ -1128,7 +1176,8 @@ mod tests {
             root,
             efi_dir: Some("/boot"),
             esp: Some(root.join("boot")),
-            signed: false
+            signed: false,
+            shim: false
         }
     }
 
@@ -1296,6 +1345,101 @@ mod tests {
         assert!(has_entry(listing, uuid, own));
         assert!(!has_entry(listing, uuid, "\\EFI\\limine\\BOOTX64.EFI"));
         assert!(!has_entry("", uuid, own));
+        // The firmware may not start the loader beside shim.
+        let shim = "\\EFI\\systemd\\shimx64.efi";
+        assert!(!has_entry(listing, uuid, shim));
+        let listing =
+            listing.replace("systemd\\systemd-bootx64", "systemd\\shimx64");
+        assert!(has_entry(&listing, uuid, shim));
+    }
+
+    /// The program that needs an entry of the firmware to start `loader` of
+    /// the system under `root`, whose `EFI/BOOT` can start it if `default`.
+    fn needed(root: &Path, loader: Loader, default: bool) -> Option<PathBuf> {
+        let mut check = BootCheck::default();
+        let (place, esp) = (place(root), root.join("boot"));
+        let (own, marker) = if loader == Loader::Grub {
+            (check_grub(&place, &mut check), &b"GRUB"[..])
+        } else {
+            (check_systemd_boot(&place, &mut check), &b"systemd-boot"[..])
+        };
+        let own = own.expect("a loader");
+        let with_shim = shim::is_beside(&own);
+        assert_eq!(has_default_loader(&esp, marker, with_shim), default);
+        let program = program_for_entry(&esp, &own, with_shim)?;
+        Some(program.strip_prefix(esp).expect("on it").to_path_buf())
+    }
+
+    #[test]
+    fn systemd_boot_behind_shim_is_started_by_shim() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let loader = program("systemd-boot", (0, 0));
+        let other = program("shim", (0, 0));
+        let own = "boot/EFI/systemd";
+        write(root, &format!("{own}/systemd-bootx64.efi"), &loader);
+        let needed = |default| needed(root, Loader::SystemdBoot, default);
+        let plain = Some(PathBuf::from("EFI/systemd/systemd-bootx64.efi"));
+        assert_eq!(needed(false), plain);
+        write(root, "boot/EFI/BOOT/BOOTX64.EFI", &loader);
+        assert_eq!(needed(true), plain);
+
+        // The firmware may refuse a default loader without shim.
+        write(root, &format!("{own}/mmx64.efi"), &other);
+        let shim = Some(PathBuf::from("EFI/systemd/shimx64.efi"));
+        assert_eq!(needed(false), shim);
+        write(root, "boot/EFI/BOOT/BOOTX64.EFI", &other);
+        write(root, "boot/EFI/BOOT/mmx64.efi", &other);
+        // Another system's.
+        write(root, "boot/EFI/BOOT/grubx64.efi", program("GRUB", (0, 0)));
+        assert_eq!(needed(false), shim);
+        write(root, "boot/EFI/BOOT/grubx64.efi", &loader);
+        assert_eq!(needed(true), shim);
+
+        // It is set up here, even when the loader is gone.
+        fs::remove_file(root.join(own).join("systemd-bootx64.efi"))
+            .expect("remove");
+        assert_eq!(needed(true), shim);
+    }
+
+    #[test]
+    fn grub_behind_shim_is_started_by_shim() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        write(root, "etc/os-release", "ID=parlex\n");
+        write(root, "boot/grub/x86_64-efi/normal.mod", "module");
+        let grub = program("GRUB", (0, 0));
+        write(root, "boot/EFI/parlex/grubx64.efi", &grub);
+        let needed = |default| needed(root, Loader::Grub, default);
+        assert_eq!(
+            needed(false),
+            Some(PathBuf::from("EFI/parlex/grubx64.efi"))
+        );
+        write(root, "boot/EFI/parlex/mmx64.efi", "MokManager");
+        assert_eq!(
+            needed(false),
+            Some(PathBuf::from("EFI/parlex/shimx64.efi"))
+        );
+    }
+
+    #[test]
+    fn a_removable_grub_needs_no_entry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        write(root, "etc/os-release", "ID=parlex\n");
+        write(root, "boot/grub/x86_64-efi/normal.mod", "module");
+        let grub = program("GRUB", (0, 0));
+        write(root, "boot/EFI/BOOT/BOOTX64.EFI", &grub);
+        let needed = |default| needed(root, Loader::Grub, default);
+        assert_eq!(needed(true), None);
+
+        // shim is the default loader, and GRUB, which Zoi built, beside it.
+        write(root, "boot/EFI/BOOT/grubx64.efi", &grub);
+        write(root, "boot/EFI/BOOT/BOOTX64.EFI", program("shim", (0, 0)));
+        write(root, "boot/EFI/BOOT/mmx64.efi", "MokManager");
+        let record = "image /boot/EFI/BOOT/grubx64.efi\n";
+        write(root, "var/lib/zoi/secure-boot/grub-images", record);
+        assert_eq!(needed(true), None);
     }
 
     #[test]

@@ -2032,6 +2032,45 @@ fn print_build_summary(
     println!("{pkg_list}\n");
 }
 
+/// Prints whether the bootloader starts through shim, and whether shim knows
+/// the key.
+fn print_shim_status(
+    root: &std::path::Path,
+    loader: zoi_system::secure_boot::Loader,
+    esp: &std::path::Path,
+    policy: &zoi_system::secure_boot::Policy
+) {
+    use zoi_system::shim::{self, KeyState};
+
+    if !shim::is_placed(root, loader, esp) {
+        println!("{} not set up", "Shim:".bold());
+        return;
+    }
+    let state = policy.key.as_ref().map(|key| shim::key_state(root, key));
+    println!("{} set up", "Shim:".bold());
+    match state {
+        Some(Ok(state)) => {
+            let label = match state {
+                KeyState::Enrolled => state.label().green(),
+                KeyState::Waiting => state.label().yellow(),
+                KeyState::Missing => state.label().red()
+            };
+            println!("{} {label}", "Key in shim:".bold());
+            if state == KeyState::Missing {
+                println!(
+                    "{} to enroll it, {}",
+                    "Note:".yellow(),
+                    shim::enroll_advice()
+                );
+            }
+        }
+        Some(Err(e)) => {
+            println!("{} not known: {e:#}", "Key in shim:".bold());
+        }
+        None => {}
+    }
+}
+
 /// Prints `zoi system secure-boot status`: the firmware's state, the
 /// signing policy and key, the LSMs running, and each boot file that has
 /// to be signed under Secure Boot.
@@ -2131,6 +2170,9 @@ fn print_secure_boot_status() {
         .and_then(|b| b.uki_dir())
         .into_iter()
         .collect();
+    if !hidden && let Some(esp) = &esp {
+        print_shim_status(&root, loader, esp, &policy);
+    }
     let mut files =
         secure_boot::boot_files(&root, loader, esp.as_deref(), &uki_dirs);
     if hidden {

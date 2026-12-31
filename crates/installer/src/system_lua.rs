@@ -138,6 +138,9 @@ pub fn packages(
     if signs {
         add_all(&mut list, distro.feature("secureboot"));
     }
+    if extras.secure_boot == crate::secureboot::Plan::Shim {
+        add_all(&mut list, distro.feature("shim"));
+    }
     add_all(
         &mut list,
         distro.feature(config.access_control(distro).name())
