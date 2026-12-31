@@ -410,6 +410,82 @@ fn install_with(
     )
 }
 
+/// A post-upgrade hook that fails leaves the new version installed, and runs
+/// with each update until it works.
+#[test]
+#[cfg(unix)]
+fn a_failed_post_upgrade_hook_runs_again() {
+    let f = Fixture::new(true);
+    // Hooks are skipped in a target without a shell. The configuration is
+    // inside it.
+    let config = config::read_user_config().expect("config");
+    zoi_core::sysroot::clear_sysroot();
+    config::write_user_config(&config).expect("config");
+    f.installed_with("tool", &[]);
+    let root = f.tmp.path();
+    let (ready, ran) = (root.join("ready"), root.join("ran"));
+    let hooks = format!(
+        "}})\nhooks({{ shared_tmp = true, post_upgrade = {{ \"echo x >> '{}'; \
+         test -e '{}'\" }} }})\nlocal _ = ({{",
+        ran.display(),
+        ready.display()
+    );
+    f.publish("tool", "2.0.0", &hooks, &[]);
+    let archive = Fixture::cache_archive("tool", "2.0.0");
+    Fixture::publish_hash("tool", &checksum(&archive));
+    let runs = || {
+        fs::read_to_string(&ran).map_or(0, |content| content.lines().count())
+    };
+
+    let named = ["tool".to_string()];
+    let update_if = |names: &[String], yes, dry_run| {
+        cmd::update::run_scoped(
+            Some(Scope::User),
+            names.is_empty(),
+            names,
+            yes,
+            dry_run,
+            false,
+            false,
+            false,
+            false
+        )
+    };
+    let update = |names: &[String], dry_run| update_if(names, true, dry_run);
+
+    let error = update(&[], false).expect_err("the hook fails").to_string();
+    assert!(
+        error.contains("zoi update --scope user @core/tool"),
+        "{error}"
+    );
+    assert_eq!(version_of("tool").as_deref(), Some("2.0.0"));
+    assert_eq!(runs(), 1);
+
+    // There is nothing to update, but the hook is left.
+    let error = update(&[], false).expect_err("it fails again").to_string();
+    assert!(error.contains("tool"), "{error}");
+    assert_eq!(runs(), 2);
+
+    // Who says no to the update of another package wants nothing to run.
+    f.installed_with("other", &[]);
+    f.publish_update("other");
+    let both = vec!["tool".to_string(), "other".to_string()];
+    for names in [Vec::new(), both] {
+        update_if(&names, false, false).expect("refused");
+        assert_eq!(version_of("other").as_deref(), Some("1.0.0"));
+        assert_eq!(runs(), 2);
+    }
+
+    fs::write(&ready, "").expect("write");
+    update(&named, true).expect("a dry run");
+    assert_eq!(runs(), 2, "a dry run runs no hook");
+    update(&named, false).expect("the hook works now");
+    assert_eq!(runs(), 3);
+
+    update(&[], false).expect("nothing is left");
+    assert_eq!(runs(), 3);
+}
+
 /// The lockfile an install into the user scope writes.
 fn user_lock() -> PathBuf {
     zoi_core::utils::get_user_state_dir()

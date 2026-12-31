@@ -277,7 +277,9 @@ their install reason (a dependency stays a dependency), and dependencies the
 new version adds are recorded in the transaction, so rolling it back removes
 them too. Ctrl-C rolls the upgrade back as well, as in *install*. The
 package's *pre_upgrade* and *post_upgrade* hooks run around the
-upgrade. Packages locked to a version or forbidden (*pin*) are skipped,
+upgrade. When *post_upgrade* fails, the package stays upgraded, and the next
+*update* of it or of everything runs the hook again until it works. Packages
+locked to a version or forbidden (*pin*) are skipped,
 whichever way they are named; one held to a range only when the new version
 is outside it. While the newest build of a package is not published yet, its
 last published one is taken if that is newer than the installed one, and the
@@ -746,7 +748,8 @@ instead of a delta patch.
   what it lists.
 +
 It also names installed packages of which files are missing; *package verify*
-checks what is in the files.
+checks what is in the files. It lists packages whose *post_upgrade* hook
+failed in an update.
 +
 *--rebuild-db*:: Instead, write your database of installed packages and
 their files anew from the package store, and those of registries that are

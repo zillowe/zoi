@@ -895,7 +895,7 @@ The following hooks are available, executed at different stages:
 - `pre_install`: Before the package's files are installed, on its first installation only.
 - `post_install`: After the package's files are installed and binaries are linked, on its first installation only.
 - `pre_upgrade`: Before an existing version of the package is upgraded (an upgrade or reinstall runs these instead of the install hooks, so `post_install` commands such as `useradd` need not be idempotent).
-- `post_upgrade`: After the package has been successfully upgraded to a new version.
+- `post_upgrade`: After the package has been successfully upgraded to a new version. If it fails, the next `zoi update` runs all of its commands again, so they have to be safe to repeat.
 - `pre_remove`: Before the package's files are removed.
 - `post_remove`: After the package's files have been removed.
 

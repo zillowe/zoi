@@ -94,6 +94,11 @@ pub enum HelperCommands {
     #[command(hide = true)]
     PostUpgradeHooks(InputJsonCommand),
 
+    /// Internal: Run the post-upgrade hooks of system packages again that
+    /// failed, as root
+    #[command(hide = true)]
+    FailedHooks(InputJsonCommand),
+
     /// Internal: Clear away the system builds an undone transaction
     /// replaced, as root
     #[command(hide = true)]
@@ -420,11 +425,17 @@ fn run_command(args: HelperCommand) -> Result<()> {
         }
         HelperCommands::PostUpgradeHooks(cmd) => {
             let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
-            let hooks: crate::pkg::types::Hooks = serde_json::from_str(&input)?;
-            crate::pkg::hooks::run_hooks(
-                &hooks,
-                crate::pkg::hooks::HookType::PostUpgrade,
-                crate::pkg::types::Scope::System
+            let work: crate::cmd::failed_hooks::PostUpgrade =
+                serde_json::from_str(&input)?;
+            crate::cmd::update::check_system_scope([&work.manifest])?;
+            crate::cmd::failed_hooks::run(&work.hooks, &work.manifest)
+        }
+        HelperCommands::FailedHooks(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            crate::cmd::failed_hooks::run_again_as_root(
+                &serde_json::from_str::<Vec<crate::pkg::types::InstallManifest>>(
+                    &input
+                )?
             )
         }
         HelperCommands::SnapshotPre(cmd) => {

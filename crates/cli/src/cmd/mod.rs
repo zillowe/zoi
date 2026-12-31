@@ -41,6 +41,8 @@ pub mod ephemeral;
 pub mod exec;
 /// The `extension` command.
 pub mod extension;
+/// Post-upgrade hooks that failed, and running them again.
+pub mod failed_hooks;
 /// The `files` command.
 pub mod files;
 /// The `system firmware` command.

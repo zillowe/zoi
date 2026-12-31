@@ -370,6 +370,13 @@ const CHECKS: &[Check] = &[
         run: || Ok(open_hooks())
     },
     Check {
+        doing: "Checking for hooks that failed",
+        good: "The hooks of all updates worked.",
+        heading: "Packages whose post-upgrade hook failed",
+        advice: "",
+        run: failed_hooks
+    },
+    Check {
         doing: "Checking for registry drift",
         good: "No registry drift detected.",
         heading: "Local .pkg.lua files differ from database hash",
@@ -699,6 +706,43 @@ fn missing_tools() -> Vec<Finding> {
         .line(format!("{} (recommended): {without}.", tool.yellow()))
     });
     essential.chain(recommended).collect()
+}
+
+/// The packages whose post-upgrade hook has yet to work.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn failed_hooks() -> Result<Vec<Finding>> {
+    Ok(crate::cmd::failed_hooks::marked(None)?
+        .iter()
+        .map(|manifest| {
+            let command: Vec<Cow<'static, str>> =
+                crate::cmd::failed_hooks::command(manifest)
+                    .into_iter()
+                    .map(Cow::Owned)
+                    .collect();
+            let typed = typed(&command);
+            let title = format!(
+                "{} is updated, but its post-upgrade hook failed.",
+                manifest.name
+            );
+            Finding::warning("failed-hook", title.clone())
+                .level(Level::Error)
+                .detail(format!("This runs it again: zoi {typed}"))
+                .fix(Fix {
+                    id: "failed-hook",
+                    scope: if manifest.scope == pkg::types::Scope::System {
+                        "system"
+                    } else {
+                        "user"
+                    },
+                    about: "Run the hook again",
+                    command: Cow::Owned(command)
+                })
+                .line(format!("{title}\n      zoi {typed}"))
+        })
+        .collect())
 }
 
 /// Whether hooks run with more than they need.

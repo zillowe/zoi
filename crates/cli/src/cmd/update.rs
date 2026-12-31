@@ -35,8 +35,10 @@ mod security;
 enum UpdateOutcome {
     /// The package was upgraded to a newer version.
     Updated,
-    /// Nothing changed (already up to date, pinned, dry run, or aborted).
-    Skipped
+    /// Nothing changed (already up to date, pinned, or a dry run).
+    Skipped,
+    /// The user did not want it.
+    Refused
 }
 
 /// The packages a registry replaces and retires, read once per update.
@@ -690,7 +692,7 @@ fn hand_over(
 /// # Errors
 ///
 /// Returns an error if one of `manifests` is of another scope.
-fn check_system_scope<'a>(
+pub(crate) fn check_system_scope<'a>(
     manifests: impl IntoIterator<Item = &'a types::InstallManifest>
 ) -> Result<()> {
     for manifest in manifests {
@@ -1634,17 +1636,17 @@ fn finish_upgrades(
     let escalate = upgrades.iter().any(|(_, new)| {
         zoi_core::utils::system_scope_needs_escalation(new.scope)
     });
-    if escalate {
+    let finished = if escalate {
         crate::pkg::helper::run_helper_as_root(
             "finish-upgrade",
             &FinishUpgrade {
                 write_reasons: true,
                 ..store_work
             }
-        )?;
+        )
     } else {
-        finish_upgrades_in_store(&store_work)?;
-    }
+        finish_upgrades_in_store(&store_work)
+    };
 
     for (old_manifest, new_manifest) in upgrades {
         if let Ok(conn) = db::open_connection("local") {
@@ -1658,7 +1660,12 @@ fn finish_upgrades(
             );
         }
     }
-    Ok(())
+    finished.map_err(|e| match upgrades.first() {
+        Some((_, new)) => {
+            anyhow!("{e:#}{}", crate::cmd::failed_hooks::advice(new))
+        }
+        None => e
+    })
 }
 
 /// Finishes the upgrades of the interrupted `transaction`, whose packages are
@@ -1764,6 +1771,10 @@ pub fn finish_upgrades_in_store(work: &FinishUpgrade) -> Result<()> {
         }
         return Ok(());
     }
+    // Until the hook, which comes last, has worked.
+    if let Some((_, new_manifest)) = work.upgrades.first() {
+        crate::cmd::failed_hooks::mark(work.hooks.as_ref(), new_manifest)?;
+    }
     for (old_manifest, new_manifest) in &work.upgrades {
         if work.write_reasons {
             write_install_reason(new_manifest, &old_manifest.reason);
@@ -1801,11 +1812,7 @@ pub fn finish_upgrades_in_store(work: &FinishUpgrade) -> Result<()> {
     )?;
 
     if let Some(hooks) = &work.hooks {
-        hooks::run_hooks(
-            hooks,
-            hooks::HookType::PostUpgrade,
-            new_manifest.scope
-        )?;
+        crate::cmd::failed_hooks::run(hooks, new_manifest)?;
     }
     Ok(())
 }
@@ -1816,7 +1823,7 @@ pub fn finish_upgrades_in_store(work: &FinishUpgrade) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if a hook fails.
-fn run_pre_upgrade_hooks(
+pub(crate) fn run_pre_upgrade_hooks(
     hooks: &types::Hooks,
     scope: types::Scope
 ) -> Result<()> {
@@ -1915,6 +1922,8 @@ pub(crate) fn refuse_outdated(
 ///   vulnerabilities.
 /// - Cleanup: Automatically removes old versions after a successful upgrade (if
 ///   rollbacks are not required).
+/// - Failed hooks: Runs the post-upgrade hooks again that failed in an earlier
+///   update ([`crate::cmd::failed_hooks`]).
 ///
 /// Per-package failures are printed inline as they happen; a single summary
 /// with the aggregated counts is printed at the end.
@@ -1971,6 +1980,11 @@ pub fn run_scoped(
     }
     // An update lists what is installed several times.
     let _kept_manifests = local::keep_manifests();
+    let hooks_left = if plan_json || download_only() {
+        Vec::new()
+    } else {
+        failed_hooks_of(scope, (!all).then_some(package_names))?
+    };
     // Packages that were moved, renamed or retired are dealt with first, so
     // the update below sees their replacements.
     // They are no security updates.
@@ -1985,8 +1999,9 @@ pub fn run_scoped(
         )?
     };
 
+    let mut is_agreed = true;
     if all {
-        run_update_all_logic(
+        is_agreed = run_update_all_logic(
             scope,
             yes,
             dry_run,
@@ -2006,14 +2021,28 @@ pub fn run_scoped(
         let names = names_after_moves(package_names, &moves, scope, yes)?;
         // Nothing is left when all of them were dealt with.
         if !names.is_empty() || package_names.is_empty() {
-            run_update_targeted(
+            is_agreed = run_update_targeted(
                 scope, &names, yes, dry_run, explain, plan_json, verbose
             )?;
         }
     }
+    let ran_again = if dry_run {
+        for manifest in &hooks_left {
+            println!(
+                "Would run the post-upgrade hook of {} again, which failed.",
+                manifest.name.cyan()
+            );
+        }
+        Ok(())
+    } else if is_agreed {
+        crate::cmd::failed_hooks::run_again(&hooks_left)
+    } else {
+        // Who said no wants nothing to run. They stay for the next update.
+        Ok(())
+    };
     let moves = moves.problems;
     if moves.is_empty() {
-        Ok(())
+        ran_again
     } else {
         Err(anyhow!(
             "{} moved or obsolete package(s) could not be dealt with:\n  {}",
@@ -2023,8 +2052,29 @@ pub fn run_scoped(
     }
 }
 
+/// The installed packages of `scope` among `names` (all without any) whose
+/// post-upgrade hook failed in an earlier update.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn failed_hooks_of(
+    scope: Option<types::Scope>,
+    names: Option<&[String]>
+) -> Result<Vec<types::InstallManifest>> {
+    let mut marked = crate::cmd::failed_hooks::marked(scope)?;
+    if let Some(names) = names {
+        let requests: Vec<_> = names
+            .iter()
+            .filter_map(|name| resolve::parse_source_string(name).ok())
+            .collect();
+        marked.retain(|m| requests.iter().any(|r| names_package(r, m)));
+    }
+    Ok(marked)
+}
+
 /// Updates the packages named on the command line, each in a transaction of
-/// its own.
+/// its own. Returns whether the user agreed to every update.
 ///
 /// # Errors
 ///
@@ -2038,7 +2088,7 @@ fn run_update_targeted(
     explain: bool,
     plan_json: bool,
     verbose: bool
-) -> Result<()> {
+) -> Result<bool> {
     if plan_json && !dry_run {
         return Err(anyhow!("--plan-json requires --dry-run"));
     }
@@ -2065,6 +2115,7 @@ fn run_update_targeted(
     let mut succeeded = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut is_agreed = true;
 
     // Each package is upgraded in a transaction of its own; the global
     // hooks, alternatives and kernel steps run once for all of them, after
@@ -2096,6 +2147,10 @@ fn run_update_targeted(
         ) {
             Ok(UpdateOutcome::Updated) => succeeded += 1,
             Ok(UpdateOutcome::Skipped) => skipped += 1,
+            Ok(UpdateOutcome::Refused) => {
+                skipped += 1;
+                is_agreed = false;
+            }
             Err(e) => {
                 eprintln!(
                     "{}: Failed to update '{}': {}",
@@ -2142,7 +2197,7 @@ fn run_update_targeted(
             &problems
         ));
     }
-    Ok(())
+    Ok(is_agreed)
 }
 
 /// Whether `request` names an installed package that came from a local
@@ -3115,7 +3170,7 @@ fn run_update_single_logic(
     }
 
     if !crate::utils::confirm_command(UPDATE_QUESTION, yes)? {
-        return Ok(UpdateOutcome::Skipped);
+        return Ok(UpdateOutcome::Refused);
     }
 
     perform_transaction(
@@ -3826,7 +3881,7 @@ pub fn plan_all(
 /// own (with its sub-packages, the daemon among them), and the new Zoi is
 /// re-executed with the same arguments to update the rest: the rest of the
 /// update then runs with the new Zoi's code, keys built into it, and boot
-/// setup. The user is asked once, for everything.
+/// setup. The user is asked once, for everything. Returns whether they agreed.
 fn run_update_all_logic(
     scope: Option<types::Scope>,
     yes: bool,
@@ -3835,10 +3890,11 @@ fn run_update_all_logic(
     plan_json: bool,
     verbose: bool,
     interactive: bool
-) -> Result<()> {
+) -> Result<bool> {
     if plan_json {
         let plan = plan_all(scope, dry_run, interactive)?;
-        return ux::emit_plan_json_v1("update", plan);
+        ux::emit_plan_json_v1("update", plan)?;
+        return Ok(true);
     }
     // A Zoi that something else upgraded finds the old one's shims.
     if !dry_run && let Ok(program) = zoi_core::utils::shim_target() {
@@ -3873,7 +3929,8 @@ fn run_update_all_logic(
         if !dry_run {
             left_out.finish_replaced();
         }
-        return nothing_to_update(scope, dry_run, state);
+        nothing_to_update(scope, dry_run, state)?;
+        return Ok(true);
     }
 
     if interactive && !dry_run {
@@ -3894,7 +3951,7 @@ fn run_update_all_logic(
 
         if selected.is_empty() {
             println!("No packages selected.");
-            return Ok(());
+            return Ok(false);
         }
 
         let selected_set: HashSet<usize> = selected.into_iter().collect();
@@ -3962,7 +4019,8 @@ fn run_update_all_logic(
         if !dry_run {
             left_out.finish_replaced();
         }
-        return nothing_to_update(scope, dry_run, state);
+        nothing_to_update(scope, dry_run, state)?;
+        return Ok(true);
     }
 
     let dependencies = resolved.new_dependencies();
@@ -4050,15 +4108,16 @@ fn run_update_all_logic(
             "\n{} Dry-run: upgrade plan above would be executed.",
             "::".bold().yellow()
         );
-        return Ok(());
+        return Ok(true);
     }
 
     if download_only() {
-        return download_upgrades(&resolved.groups, yes);
+        download_upgrades(&resolved.groups, yes)?;
+        return Ok(true);
     }
 
     if !crate::utils::confirm_command(UPDATE_QUESTION, yes)? {
-        return Ok(());
+        return Ok(false);
     }
 
     let skipped = left_out.count() + resolved.held_back.len();
@@ -4111,7 +4170,7 @@ fn run_update_all_logic(
         rest.print_held_back();
         apply_upgrades(&rest.groups, yes, skipped, None, verbose)?;
         forget_notice();
-        return Ok(());
+        return Ok(true);
     }
     // The run before the update of Zoi itself took the snapshot of `/`.
     let snapshot = approved.is_none().then_some(UPDATE_ALL);
@@ -4121,7 +4180,7 @@ fn run_update_all_logic(
     apply_upgrades(&resolved.groups, unasked, skipped, snapshot, verbose)?;
     forget_notice();
     left_out.finish_replaced();
-    Ok(())
+    Ok(true)
 }
 
 /// Takes back the notice that there are updates, unless some are left.

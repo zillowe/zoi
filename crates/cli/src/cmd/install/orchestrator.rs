@@ -318,7 +318,7 @@ fn install_with_upgrade_hooks(
         .as_ref()
         .filter(|_| !pkg.install_private && previous.is_some());
     if let Some(hooks) = upgrade_hooks {
-        run_upgrade_hooks(hooks, zoi_hooks::HookType::PreUpgrade, pkg.scope)?;
+        crate::cmd::update::run_pre_upgrade_hooks(hooks, pkg.scope)?;
     }
     let node = &match &previous {
         // Only what stands for the whole package was asked for with it.
@@ -357,7 +357,7 @@ fn install_with_upgrade_hooks(
     }
     record(finished_operation(previous, manifest.clone()))?;
     if let Some(hooks) = upgrade_hooks {
-        run_upgrade_hooks(hooks, zoi_hooks::HookType::PostUpgrade, pkg.scope)?;
+        crate::cmd::failed_hooks::run_after_install(hooks, &manifest)?;
     }
     Ok(manifest)
 }
@@ -396,28 +396,6 @@ fn finished_operation(
         None => types::TransactionOperation::Install {
             manifest: Box::new(manifest)
         }
-    }
-}
-
-/// Runs upgrade hooks, as root through `zoi helper` for a system package
-/// installed without root.
-///
-/// # Errors
-///
-/// Returns an error if a hook fails.
-fn run_upgrade_hooks(
-    hooks: &types::Hooks,
-    hook_type: zoi_hooks::HookType,
-    scope: types::Scope
-) -> Result<()> {
-    if zoi_core::utils::system_scope_needs_escalation(scope) {
-        let helper = match hook_type {
-            zoi_hooks::HookType::PostUpgrade => "post-upgrade-hooks",
-            _ => "pre-upgrade-hooks"
-        };
-        crate::pkg::helper::run_helper_as_root(helper, hooks)
-    } else {
-        zoi_hooks::run_hooks(hooks, hook_type, scope)
     }
 }
 
