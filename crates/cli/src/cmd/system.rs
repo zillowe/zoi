@@ -173,9 +173,27 @@ pub enum BootSubcommands {
         /// Kernel version (6.12.1-1) or entry id (zoios-6.12.1-1)
         entry: String
     },
-    /// Make the running kernel the default if it was on trial (Limine).
-    /// zoi-limine-boot-success.service runs it at boot
-    Confirm
+    /// Show which kernels and snapshots start by themselves, which failed,
+    /// and what starts next
+    Status,
+    /// Start the newest system again after it failed, from the next restart
+    Again,
+    /// Record that this start works (run by zoi-boot-good.service)
+    #[command(hide = true)]
+    Good {
+        /// It neither works nor failed: it only installs updates, or ends in
+        /// a rescue shell (run by zoi-boot-uncounted.service)
+        #[arg(long)]
+        uncounted: bool
+    },
+    /// Count nothing while the computer hibernates (run by systemd before and
+    /// after it sleeps)
+    #[command(hide = true)]
+    Sleep {
+        /// Before or after
+        #[arg(value_parser = ["pre", "post"])]
+        when: String
+    }
 }
 
 /// Commands for UEFI Secure Boot.
@@ -1522,22 +1540,31 @@ pub fn new_transactions(
         .collect()
 }
 
-/// `zoi system boot`: regenerates the boot files, or sets a one-shot boot
-/// entry, for the running system (or `--root`).
+/// `zoi system boot`: regenerates the boot files, sets a one-shot boot entry,
+/// or tells and changes what starts, for the running system (or `--root`).
 ///
 /// # Errors
 ///
-/// Returns an error if not run as root, or the boot files could not all be
-/// written.
+/// Returns an error if a change is not made as root, or the boot files could
+/// not all be written.
 fn run_boot(command: BootSubcommands) -> Result<()> {
+    if matches!(command, BootSubcommands::Status) {
+        return print_boot_status(&zoi_system::kernel::system_root());
+    }
     if !zoi_core::utils::is_effective_root() {
         return Err(anyhow!("changing the boot files needs root"));
     }
-    // `confirm` runs at every start, where waiting could make it fail.
-    let _lock = if matches!(command, BootSubcommands::Confirm) {
-        None
-    } else {
-        Some(crate::cmd::kernel::boot_lock()?)
+    // `good` runs at every start, where it must not wait or fail: the boot
+    // files are only tidied up when nobody else changes them. `again` is for a
+    // system that runs from a snapshot, too, and nothing holds up `sleep`.
+    let lock = match command {
+        BootSubcommands::Good { .. } if !zoi_core::lock::is_held() => {
+            crate::cmd::kernel::boot_lock().ok()
+        }
+        BootSubcommands::Good { .. }
+        | BootSubcommands::Sleep { .. }
+        | BootSubcommands::Again => None,
+        _ => Some(crate::cmd::kernel::boot_lock()?)
     };
     let root = zoi_system::kernel::system_root();
     let boot = zoi_system::kernel::configured_boot(&root);
@@ -1574,7 +1601,26 @@ fn run_boot(command: BootSubcommands) -> Result<()> {
             )?;
             println!("{} {done}", "Success:".green());
         }
-        BootSubcommands::Confirm => confirm_boot(&root)?
+        BootSubcommands::Status => {}
+        BootSubcommands::Again => {
+            zoi_system::steps::try_again(&root)?;
+            println!(
+                "{} The newest system starts again at the next restart.",
+                "Success:".green()
+            );
+        }
+        BootSubcommands::Sleep { when } => {
+            zoi_system::steps::sleep(&root, when == "pre")?;
+        }
+        BootSubcommands::Good { uncounted: true } => {
+            zoi_system::steps::uncounted(&root)?;
+        }
+        BootSubcommands::Good { uncounted: false } => {
+            for note in zoi_system::steps::started_well(&root, lock.is_some())?
+            {
+                eprintln!("{} {note}", "Warning:".yellow());
+            }
+        }
     }
     Ok(())
 }
@@ -1686,95 +1732,72 @@ fn print_livepatch_status(status: &zoi_system::livepatch::Status) {
     }
 }
 
-/// `zoi system boot confirm`: ends a new kernel's trial with Limine, or with
-/// BIOS the time its hidden menu is shown for it, and deletes the previous
-/// initramfs once a new one has started.
+/// `zoi system boot status`: what starts by itself in the system under `root`,
+/// what of it failed, and what starts next.
 ///
 /// # Errors
 ///
-/// Returns an error if there is neither, or the default entry or the menu
-/// cannot be changed.
-fn confirm_boot(root: &std::path::Path) -> Result<()> {
-    use zoi_system::kernel::{NewInitramfs, confirm_new_initramfs};
-    use zoi_system::limine::{LoaderVariables, Trial, confirm, running_kernel};
+/// Returns an error if there is no bootloader.
+fn print_boot_status(root: &std::path::Path) -> Result<()> {
+    use zoi_system::steps;
 
-    let running = running_kernel()
-        .ok_or_else(|| anyhow!("cannot tell which kernel is running"))?;
-    let read = |file: &str| std::fs::read_to_string(file).unwrap_or_default();
-    let (initramfs, notes) = confirm_new_initramfs(
-        root,
-        &running,
-        &read("/proc/cmdline"),
-        read("/proc/sys/kernel/random/boot_id").trim()
-    )?;
-    match &initramfs {
-        NewInitramfs::None => {}
-        NewInitramfs::Waiting => println!(
-            "The previous initramfs is kept until the new one has started."
-        ),
-        NewInitramfs::PreviousStarted(version) => {
-            eprintln!(
-                "{} the system started with the previous initramfs of \
-                 {version}. If the new one does not start, fix what it is \
-                 made from (a driver, dracut's settings) and run 'sudo zoi \
-                 system boot regenerate'. Both stay in the boot menu until a \
-                 new one has started.",
-                "Warning:".yellow()
-            );
-            // It says nothing about a kernel that was to be tried, either.
-            return Ok(());
+    let tries = steps::settings(root).tries;
+    if let Some(failure) = steps::recorded_failure(root) {
+        for line in crate::cmd::snapshot::failure_lines(root, &failure) {
+            println!("{line}");
         }
-        NewInitramfs::Works(version) => println!(
-            "{} the new initramfs started: the previous one of {version} is \
-             deleted.",
-            "Success:".green()
-        )
+        println!();
     }
-    for note in notes {
-        eprintln!("{} {note}", "Warning:".yellow());
-    }
-    if zoi_system::limine::menu_shown_for(root).is_some() {
-        let (trial, notes) =
-            zoi_system::kernel::confirm_shown_menu(root, &running)?;
-        match trial {
-            Trial::None => println!(
-                "The boot menu is shown until the new kernel has started."
-            ),
-            Trial::Booted(version) => println!(
-                "{} {version} started: the boot menu is hidden again.",
-                "Success:".green()
-            ),
-            Trial::Failed(version) => eprintln!(
-                "{} the new kernel {version} did not start: the boot menu is \
-                 shown for 5 seconds until it does.",
-                "Warning:".yellow()
-            )
-        }
-        for note in notes {
-            eprintln!("{} {note}", "Warning:".yellow());
-        }
+    if tries == 0 {
+        println!(
+            "Starts are not counted (tries = 0 in system.lua): the first \
+             entry of the boot menu always starts."
+        );
         return Ok(());
     }
-    let Some(variables) = LoaderVariables::of_this_machine() else {
-        if initramfs != NewInitramfs::None {
-            return Ok(());
-        }
-        return Err(anyhow!(
-            "only machines started with UEFI try a new kernel"
-        ));
-    };
-    match confirm(root, &variables, &running)? {
-        Trial::None => println!("No kernel is on trial."),
-        Trial::Booted(version) => println!(
-            "{} {version} booted and is the default now.",
-            "Success:".green()
-        ),
-        Trial::Failed(version) => eprintln!(
-            "{} the new kernel {version} did not boot: {running} stays the \
-             default. 'zoi system boot once {version}' tries it again.",
-            "Warning:".yellow()
-        )
+    if !zoi_core::utils::is_effective_root() {
+        println!("Run this as root to see how each one started.");
+        return Ok(());
     }
+    let counts = steps::counts(root)?;
+    if counts.is_empty() {
+        println!(
+            "Starts are not counted here: the bootloader has no place to \
+             write that down, or your own settings say what starts."
+        );
+        return Ok(());
+    }
+    if counts.len() == 1 {
+        println!(
+            "Starts are not counted: there is nothing else to start, so {} \
+             always starts.",
+            counts
+                .first()
+                .map(|count| steps::describe(root, &count.id))
+                .unwrap_or_default()
+        );
+        return Ok(());
+    }
+    println!("{}", "Started by itself, in this order:".bold());
+    let mut next = None;
+    for count in &counts {
+        let what = steps::describe(root, &count.id);
+        let state = match count.used {
+            0 => String::new(),
+            1 => "1 start that was not completed".to_string(),
+            n => format!("{n} starts that were not completed")
+        };
+        println!("  {what:<44} {state}");
+        if next.is_none() && count.used < tries {
+            next = Some(what);
+        }
+    }
+    println!(
+        "{} {}",
+        "At the next restart:".bold(),
+        next.unwrap_or_else(|| "the boot menu waits for you".to_string())
+    );
+    println!("Each is tried {tries} time(s) before the next one.");
     Ok(())
 }
 

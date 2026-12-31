@@ -1,10 +1,10 @@
-# Tells at login that the system runs from a snapshot. A snapshot with this
+# Tells at login that the system runs from a snapshot, or that a kernel or the
+# newest system did not start. A snapshot with this
 # unit is also started with a throw-away layer over it, if its initramfs can
 # make one: see "Booting a snapshot" in docs/zoios.mdx.
 [Unit]
-Description=Notice that the system runs from a snapshot
+Description=Notice of failed starts and of a system that runs from a snapshot
 Documentation=man:zoi(1)
-ConditionKernelCommandLine=systemd.volatile=overlay
 Before=systemd-user-sessions.service
 
 [Service]

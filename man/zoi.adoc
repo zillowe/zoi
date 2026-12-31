@@ -1242,12 +1242,13 @@ an entry id such as zoios-6.12.1-1) at the next boot only. GRUB gets
 *next_entry* in the environment file of its boot state (ZOI_GRUBENV in
 /etc/zoi/grub-boot-state, which GRUB can clear even when /boot is on
 btrfs), systemd-boot *bootctl set-oneshot*, Limine on UEFI the EFI
-variable *LoaderEntryOneShot*. Both accept *--root* (*once*: GRUB only).
-*boot confirm*:: Make the running kernel the default if it was on trial
-with Limine, which tries a new kernel once, or, on BIOS, hide the menu again
-that is shown until a changed kernel has started. Also deletes the previous
-initramfs, which Limine's menu lists until a new one has started; run at boot by
-*zoi-limine-boot-success.service*.
+variable *LoaderEntryOneShot*. Both accept *--root* (*once*: GRUB only). With
+GRUB and Limine such a start is not counted.
+*boot status*:: Show which kernels and snapshots start by themselves, how often
+each was started without success, what failed last, and what starts at the next
+restart. The counts need root.
+*boot again*:: Forget the failed starts, as root: the newest system is tried
+again at the next restart.
 *kernel list*:: List the kernels in /boot with their size: installed, or kept
 from an earlier update, and which one is running.
 *kernel prune* _VERSION_:: Remove a kernel kept from an earlier update, with

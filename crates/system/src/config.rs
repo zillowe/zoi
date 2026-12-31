@@ -85,12 +85,24 @@ pub struct BootloaderConfig {
     /// [`BootMenu::Hidden`], shown on a key press and after a failed boot.
     #[serde(default)]
     pub menu: Option<BootMenu>,
-    /// How many times systemd-boot tries a new kernel's entry before it
-    /// falls back to the previous one (Boot Loader Specification boot
-    /// counting). Unset is 3; 0 turns boot counting off. Limine tries once,
-    /// unless it is 0.
+    /// A second kernel, by its package, which starts when the normal one
+    /// does not. Installed as long as it is named here. Unset (or `"none"`)
+    /// is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    /// How often each kernel and snapshot is tried before the next one starts
+    /// ([`crate::steps`]). Unset is [`DEFAULT_BOOT_TRIES`]; with 0 nothing is
+    /// counted, and the same entry always starts.
     #[serde(default)]
     pub tries: Option<u32>,
+    /// How many of the newest snapshots start, one after the other, when no
+    /// kernel does. Unset is [`DEFAULT_FALLBACK_SNAPSHOTS`]; 0 is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_snapshots: Option<u32>,
+    /// Seconds without progress after which a start counts as failed and the
+    /// computer restarts. Unset is [`DEFAULT_START_TIMEOUT`]; 0 never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timeout: Option<u32>,
     /// Limine's theme, a directory in [`crate::limine::THEMES_DIR`]. Unset
     /// is the installed one, empty none.
     #[serde(default)]
@@ -102,8 +114,17 @@ pub struct BootloaderConfig {
     pub esp_copies: Vec<String>
 }
 
-/// Default number of boot counting tries of a new systemd-boot entry.
-pub const DEFAULT_BOOT_TRIES: u32 = 3;
+/// How often each kernel and snapshot is tried by default.
+pub const DEFAULT_BOOT_TRIES: u32 = 2;
+
+/// The most that can be asked for.
+const MOST_BOOT_TRIES: u32 = 9;
+
+/// How many snapshots start by themselves by default.
+pub const DEFAULT_FALLBACK_SNAPSHOTS: u32 = 3;
+
+/// Seconds without progress after which a start fails by default.
+pub const DEFAULT_START_TIMEOUT: u32 = 180;
 
 impl BootloaderConfig {
     /// Whether the boot menu is hidden.
@@ -112,12 +133,22 @@ impl BootloaderConfig {
         self.menu == Some(BootMenu::Hidden)
     }
 
-    /// The boot counting tries of a new entry, `None` when it is off.
+    /// The package of the fallback kernel, if there is one.
+    #[must_use]
+    pub fn fallback_package(&self) -> Option<&str> {
+        self.fallback
+            .as_deref()
+            .map(str::trim)
+            .filter(|package| !matches!(*package, "" | "none"))
+    }
+
+    /// How often each kernel and snapshot is tried, `None` when nothing is
+    /// counted.
     #[must_use]
     pub fn boot_tries(&self) -> Option<u32> {
         match self.tries.unwrap_or(DEFAULT_BOOT_TRIES) {
             0 => None,
-            tries => Some(tries)
+            tries => Some(tries.min(MOST_BOOT_TRIES))
         }
     }
 }
@@ -132,8 +163,7 @@ pub enum BootMenu {
     #[default]
     Visible,
     /// Not shown unless a key is pressed (Esc, Shift or Space while the
-    /// firmware hands over), or the previous boot failed: systemd-boot's
-    /// `timeout menu-hidden`, GRUB's `menu_auto_hide`.
+    /// firmware hands over), or no start is left to try.
     Hidden
 }
 
@@ -594,7 +624,7 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
         .exec()
         .map_err(|e| anyhow!("Failed to execute system.lua: {e}"))?;
 
-    Ok(SystemConfig {
+    let mut config = SystemConfig {
         allow_lockout: false,
         run: None,
         system: system_data
@@ -638,5 +668,17 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),
         source: Some(content.to_string())
-    })
+    };
+    // The fallback kernel is installed as long as it is named.
+    let fallback = config
+        .bootloader
+        .as_ref()
+        .and_then(BootloaderConfig::fallback_package)
+        .map(str::to_string);
+    if let Some(package) = fallback
+        && !config.packages.contains(&package)
+    {
+        config.packages.push(package);
+    }
+    Ok(config)
 }

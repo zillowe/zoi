@@ -12,7 +12,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use zoi_system::boot::{BootEntry, BootloaderManager, Limine, SystemdBoot};
+use zoi_system::boot::{
+    BootEntry, BootloaderManager, Grub2, Limine, SystemdBoot
+};
 use zoi_system::secure_boot::{Loader, SigningKey};
 
 use crate::config::{Bootloader, BootloaderConfig};
@@ -163,12 +165,19 @@ pub fn grub_defaults(existing: &str, values: &[(&str, String)]) -> String {
     text
 }
 
+/// The kernels of the new system in the order of its boot menu, the one that
+/// starts last.
+fn menu_kernels(target: &Path) -> Result<Vec<zoi_system::kernel::KernelImage>> {
+    let mut kernels = zoi_system::kernel::discover_kernels(target)?;
+    zoi_system::steps::order_kernels(target, &mut kernels, |k| &k.version);
+    Ok(kernels)
+}
+
 /// Writes a boot entry for each kernel in the new system with `manager`
 /// (whose entries go to `place`, for the log).
 fn write_entries(
     runner: &mut Runner,
     target: &Path,
-    distro: &Distro,
     kernel_params: &str,
     manager: &dyn BootloaderManager,
     place: &Path
@@ -182,7 +191,7 @@ fn write_entries(
         ));
         return Ok(());
     }
-    let kernels = zoi_system::kernel::discover_kernels(target)?;
+    let kernels = menu_kernels(target)?;
     // Without an entry the bootloader has nothing to boot: an installation
     // that would leave the disk unbootable fails here instead.
     if kernels.is_empty() {
@@ -194,12 +203,7 @@ fn write_entries(
     }
     let entries = kernels
         .iter()
-        .map(|kernel| {
-            BootEntry::from_kernel(kernel, kernel_params).map(|mut e| {
-                e.label = Some(format!("{} {}", distro.name, kernel.version));
-                e
-            })
-        })
+        .map(|kernel| BootEntry::from_kernel(kernel, kernel_params))
         .collect::<Result<Vec<_>>>()?;
     let written = manager
         .install_entries(&entries)
@@ -212,14 +216,15 @@ fn write_entries(
 }
 
 /// Builds a unified kernel image per kernel in the new system into `dir`
-/// (`<ESP>/EFI/Linux`), as Zoi's kernel pipeline does on every update.
+/// (`<ESP>/EFI/Linux`), as Zoi's kernel pipeline does on every update, for
+/// the bootloader of `manager`.
 fn write_ukis(
     runner: &mut Runner,
     target: &Path,
     kernel_params: &str,
     dir: &Path,
     signing: Option<&SigningKey>,
-    tries: Option<u32>
+    manager: &dyn BootloaderManager
 ) -> Result<Vec<String>> {
     runner.stage("Building the unified kernel images");
     if runner.dry_run() {
@@ -246,7 +251,7 @@ fn write_ukis(
         }
         return Ok(vec!["<version>".to_string()]);
     }
-    let kernels = zoi_system::kernel::discover_kernels(target)?;
+    let kernels = menu_kernels(target)?;
     if kernels.iter().all(|k| k.initrd.is_none()) {
         anyhow::bail!(
             "found no kernel with an initramfs in {}/boot to build a unified \
@@ -260,7 +265,7 @@ fn write_ukis(
         kernel_params,
         dir,
         signing,
-        tries
+        &manager.image_steps(kernel_params)
     )?;
     for version in &built {
         runner.note(&format!(
@@ -488,13 +493,13 @@ fn install_signed_grub(
     distro: &Distro,
     kernel_params: &str,
     key: &SigningKey,
-    esp: &str
+    esp: &str,
+    grub: &Grub2
 ) -> Result<()> {
     let esp_dir = target.join(esp.trim_start_matches('/'));
     let dir = esp_dir.join(zoi_system::uki::UKI_DIR);
-    // GRUB chainloads them by name: no boot counter.
     let built =
-        write_ukis(runner, target, kernel_params, &dir, Some(key), None)?;
+        write_ukis(runner, target, kernel_params, &dir, Some(key), grub)?;
     let image = if boot.removable {
         esp_dir.join("EFI/BOOT/BOOTX64.EFI")
     } else {
@@ -518,16 +523,11 @@ fn install_signed_grub(
             .map(|v| (v.clone(), dir.join(zoi_system::uki::uki_name(v))))
             .collect();
         // The entries the menu is made from again on kernel updates.
-        SystemdBoot::new(target.join("boot/loader/entries"))
-            .with_root(target)
+        SystemdBoot::for_grub(target)
             .install_efi_entries(&images)
             .context("writing the boot entries")?;
-        let entries =
-            zoi_system::boot::grub_image_entries(target, &built, &dir);
-        let config = zoi_system::secure_boot::grub_config(
-            &entries,
-            boot.timeout.unwrap_or(3)
-        );
+        grub.write_scripts().context("writing GRUB's settings")?;
+        let config = grub.embedded_config(&built, &dir);
         let done = zoi_system::secure_boot::build_grub(
             target,
             key,
@@ -557,9 +557,8 @@ fn install_signed_grub(
 /// see [`crate::secureboot`]) the bootloader's files are signed with it
 /// before they are installed, systemd-boot and GRUB boot signed unified
 /// kernel images (GRUB chainloads them), and Limine's configuration is
-/// hashed and enrolled. systemd-boot counts the boots of each new entry
-/// (see [`zoi_system::boot::counted_name`]); with `menu_hidden` its menu,
-/// Limine's, and GRUB's while boots succeed, is hidden.
+/// hashed and enrolled. With `menu_hidden` the menu is hidden while nothing
+/// has failed ([`zoi_system::steps`]).
 ///
 /// # Errors
 ///
@@ -617,6 +616,11 @@ pub fn install(
     }
     let timeout = boot.timeout.unwrap_or(3);
     let esp = layout.esp.as_deref();
+    let configured = zoi_system::kernel::configured_boot(target).bootloader;
+    if !runner.dry_run() {
+        zoi_system::steps::record_settings(target, configured.as_ref())
+            .context("recording what the computer starts")?;
+    }
     match boot.kind {
         Bootloader::SystemdBoot => {
             let esp = esp.unwrap_or("/boot");
@@ -678,27 +682,32 @@ pub fn install(
                 ),
                 0o644
             )?;
-            // Each kernel's entry is tried this many times before
-            // systemd-boot falls back (Boot Loader Specification boot
-            // counting); systemd-bless-boot marks a good boot.
-            let tries = Some(zoi_system::config::DEFAULT_BOOT_TRIES);
+            let manager = SystemdBoot::new(boot_dir.join("loader/entries"))
+                .with_root(target)
+                .with_loader_dir(esp_dir.join("loader"))
+                .as_loader(configured.as_ref())
+                .with_menu_hidden(menu_hidden)
+                .with_timeout(Some(timeout));
             if boot.uki || signing.is_some() {
-                write_ukis(
+                let built = write_ukis(
                     runner,
                     target,
                     kernel_params,
                     &boot_dir.join(zoi_system::uki::UKI_DIR),
                     signing,
-                    tries
+                    &manager
                 )?;
+                if !runner.dry_run() {
+                    manager
+                        .install_uki_entries(&built)
+                        .context("writing the boot menu")?;
+                }
             } else {
                 write_entries(
                     runner,
                     target,
-                    distro,
                     kernel_params,
-                    &SystemdBoot::new(boot_dir.join("loader/entries"))
-                        .with_tries(tries),
+                    &manager,
                     &boot_dir.join("loader/entries")
                 )?;
             }
@@ -732,6 +741,15 @@ pub fn install(
                 0o644
             )?;
             let entries_dir = target.join("boot/loader/entries");
+            let grub_d = target.join("etc/grub.d");
+            let grub = Grub2::new(&grub_d, "/boot/grub/grub.cfg")
+                .with_root(target)
+                .with_timeout(Some(timeout))
+                .with_menu_hidden(menu_hidden)
+                .with_efi_dir(
+                    esp.map(|e| target.join(e.trim_start_matches('/')))
+                )
+                .with_signing(signing.cloned());
             if let (Some(key), Some(esp)) = (signing, esp) {
                 install_signed_grub(
                     runner,
@@ -742,7 +760,8 @@ pub fn install(
                     distro,
                     kernel_params,
                     key,
-                    esp
+                    esp,
+                    &grub
                 )?;
             } else {
                 let args: Vec<String> = match (esp, &layout.boot_disk) {
@@ -785,50 +804,32 @@ pub fn install(
                 write_entries(
                     runner,
                     target,
-                    distro,
                     kernel_params,
                     &SystemdBoot::for_grub(target),
                     &entries_dir
                 )?;
             }
-            let grub_d = target.join("etc/grub.d");
-            runner.write(
-                &grub_d.join(zoi_system::boot::GRUB_SCRIPT_NAME),
-                &zoi_system::boot::grub_script(),
-                0o755
-            )?;
-            // Whether boots succeed, in an environment file GRUB can write
-            // (its grubenv, or one on the ESP when /boot is on btrfs, LVM
-            // or RAID): a failed boot shows the menu next time.
-            if runner.dry_run() {
-                runner.note(&format!(
-                    "would keep GRUB's boot state ({}), enable {}{}",
-                    zoi_system::boot::GRUB_BOOT_STATE,
-                    zoi_system::boot::GRUB_BOOT_SUCCESS_UNIT,
-                    if menu_hidden {
-                        " and hide the menu while boots succeed"
-                    } else {
-                        ""
-                    }
-                ));
-            } else {
-                let esp_dir =
-                    esp.map(|e| target.join(e.trim_start_matches('/')));
-                match zoi_system::boot::install_grub_boot_state(
-                    target,
-                    &target.join("boot/grub"),
-                    esp_dir.as_deref(),
-                    menu_hidden
-                )? {
-                    Some(env) => runner.note(&format!(
-                        "GRUB's boot state is kept in {}",
-                        env.display()
-                    )),
-                    None => runner.note(
-                        "GRUB cannot write a file to record whether a boot \
-                         succeeded here (/boot on btrfs, LVM or RAID without \
-                         an EFI system partition), so its menu always shows"
+            // The script listing the entries, and how failed starts are
+            // counted, in an environment file GRUB can write.
+            runner.note(&format!(
+                "write {}, and turn off GRUB's own 10_linux",
+                grub_d.join(zoi_system::boot::GRUB_SCRIPT_NAME).display()
+            ));
+            if !runner.dry_run() {
+                grub.write_scripts().context("writing GRUB's settings")?;
+                if !target
+                    .join(
+                        zoi_system::boot::GRUB_BOOT_STATE
+                            .trim_start_matches('/')
                     )
+                    .exists()
+                {
+                    runner.note(
+                        "GRUB cannot write a file to record a start that \
+                         failed here (/boot on btrfs, LVM or RAID without an \
+                         EFI system partition), so its menu always shows and \
+                         nothing else starts by itself"
+                    );
                 }
             }
             // Other systems' loaders on the shared ESP, chainloaded.
@@ -849,10 +850,6 @@ pub fn install(
                     ),
                     0o755
                 )?;
-            }
-            runner.note("disable /etc/grub.d/10_linux");
-            if !runner.dry_run() {
-                zoi_system::boot::disable_grub_linux_script(&grub_d)?;
             }
             in_target(
                 runner,
@@ -958,14 +955,7 @@ pub fn install(
                 .with_root(target)
                 .with_menu_hidden(menu_hidden)
                 .with_signing(signing.cloned());
-            write_entries(
-                runner,
-                target,
-                distro,
-                kernel_params,
-                &limine,
-                &config
-            )?;
+            write_entries(runner, target, kernel_params, &limine, &config)?;
             // The keys are enrolled next: the firmware then starts nothing
             // unsigned.
             let binary = config.with_file_name("BOOTX64.EFI");

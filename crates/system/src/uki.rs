@@ -31,6 +31,21 @@ use crate::kernel::KernelImage;
 /// Prefix of the image file names Zoi owns in `EFI/Linux`.
 pub const UKI_PREFIX: &str = "zoios-";
 
+/// What is special about the image of a kernel the computer starts by itself
+/// ([`crate::steps`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageSteps {
+    /// Kernel parameters after those every kernel gets.
+    pub params: String,
+    /// The parameters of a start that was counted, where the menu says which
+    /// one was (GRUB): the image has a second command line with these, its
+    /// profile 1. Empty when there is none.
+    pub counted: String,
+    /// How often it is tried, in the name of its file. `None` when the
+    /// bootloader does not count there.
+    pub tries: Option<u32>
+}
+
 /// Where the images go, under the partition systemd-boot reads.
 pub const UKI_DIR: &str = "EFI/Linux";
 
@@ -76,6 +91,18 @@ pub fn ukify_args(
     args
 }
 
+/// The `ukify` arguments building into `output` (a path inside the system) a
+/// second profile for an image, whose command line is `cmdline`: the stub
+/// takes that one when it is started with `@1`, also under Secure Boot.
+fn profile_args(cmdline: &str, output: &Path) -> Vec<String> {
+    vec![
+        "build".to_string(),
+        "--profile=ID=counted".to_string(),
+        format!("--cmdline={cmdline}"),
+        format!("--output={}", output.display()),
+    ]
+}
+
 /// Signs the image just built at `image` (a host path under `root`) with
 /// `signing`, unless `ukify`'s own configuration made it do that.
 ///
@@ -108,13 +135,11 @@ pub(crate) fn sign_image(
 /// with the same command line and key is kept. Returns the versions there is
 /// an image of.
 ///
-/// With `tries` (systemd-boot's boot counting) a new or changed image is
-/// named `zoios-<version>+<tries>.efi`; an image identical to the one
-/// there keeps that one's name and so its boot counter (or its blessing).
-///
-/// The last of `kernels` is the default. systemd-boot takes the newest image,
-/// so when that is another one, the others say in their `os-release` that they
-/// come later.
+/// The last of `kernels` is the default. Those the computer starts by itself
+/// are made as `steps` says; with tries, a new or changed image is named
+/// `zoios-<version>+<tries>.efi`, and one identical to the one there keeps
+/// that one's name and so its boot counter. Each image has its title and
+/// place in the menu in its `os-release`.
 ///
 /// # Errors
 ///
@@ -126,7 +151,7 @@ pub fn build_ukis(
     cmdline: &str,
     dir: &Path,
     signing: Option<&SigningKey>,
-    tries: Option<u32>
+    steps: &ImageSteps
 ) -> Result<Vec<String>> {
     if !crate::kernel::has_binary(root, "ukify") {
         bail!(
@@ -140,8 +165,7 @@ pub fn build_ukis(
     })?;
     let versions: Vec<&str> =
         kernels.iter().map(|k| k.version.as_str()).collect();
-    let later = crate::boot::has_newer_than_default(&versions)
-        .then(|| later_os_release(root));
+    let started = crate::steps::kernel_steps(root, &versions);
     let mut built = Vec::new();
     for kernel in kernels {
         let Some(initrd) = &kernel.initrd else {
@@ -149,23 +173,49 @@ pub fn build_ukis(
         };
         let name = uki_name(&kernel.version);
         let partial = dir.join(format!("{name}.new"));
+        let is_step = started.contains(&kernel.version);
+        let second = (is_step && !steps.counted.is_empty())
+            .then(|| crate::steps::with_params(cmdline, &steps.counted));
+        let cmdline = if is_step {
+            crate::steps::with_params(cmdline, &steps.params)
+        } else {
+            cmdline.to_string()
+        };
+        let profile =
+            dir.join(format!("{UKI_PREFIX}{}.profile.efi.new", kernel.version));
+        let profile_args = second
+            .map(|cmdline| profile_args(&cmdline, &guest_path(root, &profile)));
         let mut args = ukify_args(
             &guest_path(root, &kernel.image),
             &guest_path(root, initrd),
-            cmdline,
+            &cmdline,
             &kernel.version,
             &guest_path(root, &partial)
         );
-        if let Some(text) = &later
-            && versions.last() != Some(&kernel.version.as_str())
-        {
-            args.push(format!("--os-release={text}"));
+        args.push(format!(
+            "--os-release={}",
+            os_release(
+                root,
+                crate::steps::kernel_sort_key(root, &kernel.version, &versions),
+                &crate::boot::kernel_title(root, &kernel.version)
+            )
+        ));
+        if profile_args.is_some() {
+            args.push(format!(
+                "--join-profile={}",
+                guest_path(root, &profile).display()
+            ));
         }
+        let all_args: Vec<String> = args
+            .iter()
+            .chain(profile_args.iter().flatten())
+            .cloned()
+            .collect();
         let inputs = crate::unchanged::image_inputs(
             root,
             &kernel.image,
             initrd,
-            &args,
+            &all_args,
             signing
         );
         if image_is_current(root, dir, &kernel.version, inputs.as_deref()) {
@@ -182,15 +232,22 @@ pub fn build_ukis(
             "::".bold().blue(),
             kernel.version
         );
-        let mut command = Command::new("ukify");
-        command.args(&args);
-        if !crate::kernel::run_in_root(root, &mut command)? {
+        let ukify = |args: &[String]| {
+            crate::kernel::run_in_root(root, Command::new("ukify").args(args))
+        };
+        let done = match &profile_args {
+            Some(first) => ukify(first)? && ukify(&args)?,
+            None => ukify(&args)?
+        };
+        let _ = fs::remove_file(&profile);
+        if !done {
             let _ = fs::remove_file(&partial);
             bail!("ukify failed for kernel {}", kernel.version);
         }
         sign_image(root, signing, &partial).inspect_err(|_| {
             let _ = fs::remove_file(&partial);
         })?;
+        let tries = steps.tries.filter(|_| is_step);
         let image = install_image(dir, &partial, &kernel.version, tries)?;
         crate::unchanged::record(
             root,
@@ -204,29 +261,22 @@ pub fn build_ukis(
     Ok(built)
 }
 
-/// The `os-release` of the system under `root` for the image of a kernel that
-/// is listed after the default one, though newer: with another `IMAGE_ID`,
-/// which systemd-boot sorts by before the version. Snapshots
-/// (`ID=zz-snapshot`) still come after it.
-fn later_os_release(root: &Path) -> String {
+/// The `os-release` of the system under `root` for an image: systemd-boot
+/// takes its `title` from `PRETTY_NAME`, and sorts by `IMAGE_ID`, the
+/// `sort_key`, before anything else.
+fn os_release(root: &Path, sort_key: &str, title: &str) -> String {
     let text = ["etc/os-release", "usr/lib/os-release"]
         .iter()
         .find_map(|file| fs::read_to_string(root.join(file)).ok())
         .unwrap_or_default();
-    let value = |key: &str| {
-        text.lines()
-            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
-            .map(|value| value.trim_matches(['"', '\'']).to_string())
-            .filter(|value| !value.is_empty())
-    };
-    let id = value("IMAGE_ID")
-        .or_else(|| value("ID"))
-        .unwrap_or_else(|| "linux".to_string());
     let mut lines: Vec<&str> = text
         .lines()
-        .filter(|line| !line.trim().starts_with("IMAGE_ID="))
+        .filter(|line| {
+            let line = line.trim();
+            !line.starts_with("IMAGE_ID=") && !line.starts_with("PRETTY_NAME=")
+        })
         .collect();
-    let own = format!("IMAGE_ID={id}-other\n");
+    let own = format!("IMAGE_ID={sort_key}\nPRETTY_NAME=\"{title}\"\n");
     lines.push(&own);
     lines.join("\n")
 }
@@ -394,22 +444,18 @@ mod tests {
     }
 
     #[test]
-    fn a_later_image_has_another_sort_key() {
+    fn an_image_has_its_own_title_and_place() {
         let root = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(root.path().join("etc")).expect("etc");
-        let write = |text: &str| {
-            fs::write(root.path().join("etc/os-release"), text)
-                .expect("os-release");
-            later_os_release(root.path())
-        };
+        fs::write(
+            root.path().join("etc/os-release"),
+            "ID=parlex\nIMAGE_ID=\"desk\"\nPRETTY_NAME=\"Parlex 1\"\n"
+        )
+        .expect("os-release");
         assert_eq!(
-            write("NAME=\"Parlex Linux\"\nID=parlex\nVERSION_ID=1\n"),
-            "NAME=\"Parlex \
-             Linux\"\nID=parlex\nVERSION_ID=1\nIMAGE_ID=parlex-other\n"
-        );
-        assert_eq!(
-            write("ID=parlex\nIMAGE_ID=\"desk\"\n"),
-            "ID=parlex\nIMAGE_ID=desk-other\n"
+            os_release(root.path(), "zoios-1", "Parlex 6.18 (fallback kernel)"),
+            "ID=parlex\nIMAGE_ID=zoios-1\nPRETTY_NAME=\"Parlex 6.18 (fallback \
+             kernel)\"\n"
         );
     }
 

@@ -90,16 +90,19 @@ Use `"network"` on such machines; `resolvectl status` shows what is in use.
 
 Configures the system bootloader.
 
-| Field          | Type      | Description                                                                                                                                                                                                            |
-| :------------- | :-------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `type`         | `string`  | `"systemd-boot"`, `"grub2"` or `"limine"`. Optional: when unset the bootloader is detected.                                                                                                                            |
-| `efi_dir`      | `string`  | Where the EFI system partition (or Limine's FAT `/boot`) is mounted, e.g. `"/boot"` or `"/boot/efi"`. Optional: probed when unset.                                                                                     |
-| `timeout`      | `number`  | Boot menu timeout in seconds. Optional: when unset the bootloader's own setting is kept.                                                                                                                               |
-| `uki`          | `boolean` | Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot`, or GRUB on UEFI). Optional: `false` when unset, but always on under Secure Boot (see [`secure_boot`](#secure_boottable)). |
-| `xbootldr_dir` | `string`  | Where an extended boot loader partition (XBOOTLDR) is mounted, e.g. `"/boot"` (`systemd-boot` only). Optional.                                                                                                         |
-| `menu`         | `string`  | `"visible"` (the default) or `"hidden"`: shown only on a key press, or after a boot that failed (see below).                                                                                                           |
-| `tries`        | `number`  | `systemd-boot` boot counting: how many times a new kernel's entry is tried before the previous kernel boots instead. Optional: 3; 0 turns it off. Limine on UEFI tries it once, unless this is 0.                      |
-| `theme`        | `string`  | Limine's theme, a directory in `/usr/share/limine/themes`; `""` for none. Optional: the first one installed by name.                                                                                                   |
+| Field                | Type      | Description                                                                                                                                                                                                            |
+| :------------------- | :-------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`               | `string`  | `"systemd-boot"`, `"grub2"` or `"limine"`. Optional: when unset the bootloader is detected.                                                                                                                            |
+| `efi_dir`            | `string`  | Where the EFI system partition (or Limine's FAT `/boot`) is mounted, e.g. `"/boot"` or `"/boot/efi"`. Optional: probed when unset.                                                                                     |
+| `timeout`            | `number`  | Boot menu timeout in seconds. Optional: when unset the bootloader's own setting is kept.                                                                                                                               |
+| `uki`                | `boolean` | Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot`, or GRUB on UEFI). Optional: `false` when unset, but always on under Secure Boot (see [`secure_boot`](#secure_boottable)). |
+| `xbootldr_dir`       | `string`  | Where an extended boot loader partition (XBOOTLDR) is mounted, e.g. `"/boot"` (`systemd-boot` only). Optional.                                                                                                         |
+| `menu`               | `string`  | `"visible"` (the default) or `"hidden"`: shown only on a key press, or when nothing is left to start (see below).                                                                                                      |
+| `fallback`           | `string`  | A second kernel, by its package, that starts when the normal one does not (see [below](#a-fallback-kernel)). Optional: none.                                                                                           |
+| `tries`              | `number`  | How often each kernel and snapshot is tried before the next one starts, up to 9. Optional: 2; with 0 nothing is counted and the first entry always starts.                                                             |
+| `fallback_snapshots` | `number`  | How many of the newest snapshots start, one after the other, when no kernel does. Optional: 3; 0 is none.                                                                                                              |
+| `start_timeout`      | `number`  | Seconds without progress after which a start counts as failed and the computer restarts. Optional: 180; 0 turns this, the watchdog and the restart after a panic off.                                                  |
+| `theme`              | `string`  | Limine's theme, a directory in `/usr/share/limine/themes`; `""` for none. Optional: the first one installed by name.                                                                                                   |
 
 ```lua
 bootloader({
@@ -148,16 +151,8 @@ a system shares a small ESP with another one (Windows makes 100 MB ones), as
 other settings in those files are kept. `loader.conf` also gets
 `auto-firmware yes`, the entry rebooting into the firmware's setup.
 
-`menu = "hidden"` (what `zoios-installer`'s desktop profiles set) writes
-`timeout menu-hidden` for `systemd-boot`: holding or pressing a key at start
-shows the menu, and an entry that fails its `tries` falls back to the previous
-kernel by itself. For GRUB it sets `menu_auto_hide=1` in the GRUB environment
-file holding the boot state (as Fedora does): the menu is hidden while the
-previous boot succeeded (Esc or Shift shows it) and shown, with `timeout`, after
-one that did not. `zoi-grub-boot-success.service` marks a boot successful once
-the system reached its default target; where GRUB cannot write any file (BIOS
-with `/boot` on btrfs, LVM or RAID) the menu always shows. For Limine it writes
-`quiet: yes` and `timeout: 1`: any key pressed in that second shows the menu.
+`menu = "hidden"` (what `zoios-installer`'s desktop profiles set) hides the menu
+while nothing has failed; a key held or pressed at start shows it.
 See [Bootloaders and Kernels](/docs/zds/zoi/zoios#bootloaders-and-kernels).
 
 The block is used by `zoi system apply`, `zoi system rollback`,
@@ -190,6 +185,35 @@ bootloader({
     uki = true,
 })
 ```
+
+#### A fallback kernel
+
+`fallback` names the package of a second kernel, such as one with long-term
+support:
+
+```lua
+bootloader({
+    fallback = "@core/linux/lts",
+})
+```
+
+- It is installed as long as it is named here; it need not be in `packages` as
+  well. Removing the setting removes it, unless `packages` has it too.
+- It is second in the menu, as "Parlex Linux 6.18.2-1 (fallback kernel)", and never
+  the default while the normal kernel is installed and starts, whatever its version
+  is. It starts by itself when the normal one [does not
+  start](/docs/zds/zoi/zoios#when-the-system-does-not-start), or when you choose it.
+- It is updated like any kernel. Its previous version stays in the menu until the
+  new one has started well once, or the normal kernel has in the version that is
+  installed now. So an update that breaks both kernels leaves one that has worked.
+  It does not count for [`kernel_retention`](/docs/zds/zoi/config); with
+  `kernel_retention: 0` no previous version is kept.
+- Drivers that come with a kernel need its own packages, such as
+  `@core/linux/lts:nvidia-open`.
+- `/boot` needs room for it, often 50 to 200 MiB, and as much again during an update.
+
+`zoios-installer` sets it when the installation has a [fallback
+kernel](/docs/zds/zoi/zoios#installing-with-zoios-installer).
 
 ---
 

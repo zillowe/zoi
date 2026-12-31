@@ -26,23 +26,9 @@ pub const THEME_COPY_DIR: &str = "theme";
 /// The options of a theme that name a file.
 const FILE_OPTIONS: [&str; 2] = ["wallpaper", "term_font"];
 
-/// The kernel being tried, and the title of the one to go back to: a line
-/// each.
-const TRIAL_FILE: &str = "var/lib/zoi/limine-trial";
-
-/// The line added to it once the kernel is known not to have booted.
-const TRIAL_FAILED: &str = "failed";
-
-/// The line of a kernel for which the hidden menu is shown until it has
-/// started, where Limine has no variables to try it once (BIOS).
-const MENU_SHOWN: &str = "menu shown";
-
 /// The BLAKE2B hashes of the Limine files the boot partition's were made
 /// from.
 const FILES_STAMP: &str = "var/lib/zoi/limine-files";
-
-/// The unit confirming that a kernel on trial booted.
-pub const CONFIRM_UNIT: &str = "zoi-limine-boot-success.service";
 
 /// The vendor GUID of the Boot Loader Interface's variables.
 const LOADER_GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
@@ -252,18 +238,54 @@ impl LoaderVariables {
         }
     }
 
-    /// Sets the variable `name` to the text `value`.
+    /// What a variable with the text `value` holds, with its attributes before
+    /// it, as efivarfs has it.
+    #[must_use]
+    pub fn content(value: &str) -> Vec<u8> {
+        let mut data = EFI_ATTRIBUTES.to_le_bytes().to_vec();
+        for unit in value.encode_utf16().chain([0]) {
+            data.extend(unit.to_le_bytes());
+        }
+        data
+    }
+
+    /// Whether the variable `name` is set.
+    #[must_use]
+    pub fn is_set(&self, name: &str) -> bool {
+        self.file(name).exists()
+    }
+
+    /// The text of the variable `name`, when it is set.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<String> {
+        Self::text(&fs::read(self.file(name)).ok()?)
+    }
+
+    /// The text in `data`, what a variable holds ([`Self::content`]).
+    pub(crate) fn text(data: &[u8]) -> Option<String> {
+        let units: Vec<u16> = data
+            .get(4..)?
+            .as_chunks()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        String::from_utf16(&units).ok()
+    }
+
+    /// Makes `data` ([`Self::content`]) that of the variable `name`. One that
+    /// is the same already is not written: the firmware's memory wears.
     ///
     /// # Errors
     ///
     /// Returns an error if it cannot be written.
-    pub fn set(&self, name: &str, value: &str) -> Result<()> {
+    pub fn set_content(&self, name: &str, data: &[u8]) -> Result<()> {
         use std::io::Write as _;
 
         let file = self.file(name);
-        let mut data = EFI_ATTRIBUTES.to_le_bytes().to_vec();
-        for unit in value.encode_utf16().chain([0]) {
-            data.extend(unit.to_le_bytes());
+        if fs::read(&file).is_ok_and(|current| current == data) {
+            return Ok(());
         }
         Self::unprotect(&file);
         // A variable is set by a single write of all of it.
@@ -272,7 +294,7 @@ impl LoaderVariables {
             .create(true)
             .truncate(false)
             .open(&file)
-            .and_then(|mut f| f.write_all(&data))
+            .and_then(|mut f| f.write_all(data))
             .with_context(|| format!("setting the EFI variable {name}"))
     }
 
@@ -298,7 +320,10 @@ impl LoaderVariables {
     /// Returns an error if Limine cannot find such a title through the
     /// variable, or it cannot be set.
     pub fn boot_once(&self, title: &str) -> Result<()> {
-        self.set("LoaderEntryOneShot", &entry_path(title)?)
+        self.set_content(
+            "LoaderEntryOneShot",
+            &Self::content(&entry_path(title)?)
+        )
     }
 }
 
@@ -331,224 +356,11 @@ pub fn running_kernel() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Whether the first of `titles` (version and menu title), the default, is
-/// new since `before` (versions) and gets a trial, with the `running`
-/// kernel to go back to. Returns the titles to try and to go back to.
-#[must_use]
-pub fn trial<'a>(
-    before: &[String],
-    titles: &'a [(String, String)],
-    running: &str
-) -> Option<(&'a str, &'a str)> {
-    let (default, title) = titles.first()?;
-    if default == running || before.is_empty() || before.contains(default) {
-        return None;
-    }
-    let (_, fallback) = titles.iter().find(|(v, _)| v == running)?;
-    Some((title, fallback))
-}
-
-/// Tries the kernel `version` titled `title` at the next boot: the boots
-/// after it start `fallback`, unless [`confirm`] finds that it booted.
-///
-/// # Errors
-///
-/// Returns an error if a variable or file cannot be written.
-pub fn start_trial(
-    root: &Path,
-    variables: &LoaderVariables,
-    version: &str,
-    title: &str,
-    fallback: &str
-) -> Result<()> {
-    let record = root.join(TRIAL_FILE);
-    if let Some(parent) = record.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    install_confirm_unit(root)?;
-    // On the disk before the variables: without it, a kernel that boots
-    // would never become the default.
-    zoi_core::atomic::write(
-        &record,
-        format!("{version}\n{fallback}\n"),
-        0o644
-    )?;
-    // The way back comes first: a failure in between is harmless.
-    variables.set("LoaderEntryDefault", &entry_path(fallback)?)?;
-    variables.boot_once(title)
-}
-
-/// Whether kernel `version` was tried and is known not to have booted.
-#[must_use]
-pub fn trial_failed(root: &Path, version: &str) -> bool {
-    fs::read_to_string(root.join(TRIAL_FILE)).is_ok_and(|text| {
-        text.lines().next() == Some(version)
-            && text.lines().any(|line| line == TRIAL_FAILED)
-    })
-}
-
-/// What became of a kernel on trial.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trial {
-    /// None was on trial, or its failure was already told.
-    None,
-    /// It booted, and is the default now.
-    Booted(String),
-    /// It is not the running one: this kernel stays the default.
-    Failed(String)
-}
-
-/// Judges a trial by `running`, the kernel that booted. A failed one is
-/// told once, and stays recorded: started again and booting, it becomes the
-/// default after all.
-///
-/// # Errors
-///
-/// Returns an error if the variable or the record cannot be changed.
-pub fn confirm(
-    root: &Path,
-    variables: &LoaderVariables,
-    running: &str
-) -> Result<Trial> {
-    let record = root.join(TRIAL_FILE);
-    let Ok(text) = fs::read_to_string(&record) else {
-        return Ok(Trial::None);
-    };
-    let version = text.lines().next().unwrap_or_default().to_string();
-    if version == running {
-        variables.clear("LoaderEntryDefault")?;
-        fs::remove_file(&record)
-            .with_context(|| format!("removing {}", record.display()))?;
-        return Ok(Trial::Booted(version));
-    }
-    if text.lines().any(|line| line == TRIAL_FAILED) {
-        return Ok(Trial::None);
-    }
-    zoi_core::atomic::write(&record, format!("{text}{TRIAL_FAILED}\n"), 0o644)?;
-    Ok(Trial::Failed(version))
-}
-
 /// This boot, as the kernel names it.
 pub(crate) fn boot_id() -> String {
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|id| id.trim().to_string())
         .unwrap_or_default()
-}
-
-/// Has the hidden menu shown until the kernel `version`, whose files changed
-/// during the boot `boot`, has started ([`confirm_shown`]). `limine.conf` is
-/// for the caller to write.
-///
-/// # Errors
-///
-/// Returns an error if a file cannot be written.
-pub(crate) fn show_menu_until(
-    root: &Path,
-    version: &str,
-    boot: &str
-) -> Result<()> {
-    install_confirm_unit(root)?;
-    zoi_core::atomic::write(
-        &root.join(TRIAL_FILE),
-        format!("{version}\n{MENU_SHOWN}\nboot {boot}\n"),
-        0o644
-    )
-}
-
-/// The kernel the hidden menu is shown for, if it is.
-#[must_use]
-pub fn menu_shown_for(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join(TRIAL_FILE)).ok()?;
-    let mut lines = text.lines();
-    let version = lines.next()?.to_string();
-    lines.any(|line| line == MENU_SHOWN).then_some(version)
-}
-
-/// Hides the menu again at the next write of `limine.conf`.
-///
-/// # Errors
-///
-/// Returns an error if the record cannot be removed.
-pub(crate) fn hide_menu(root: &Path) -> Result<()> {
-    let record = root.join(TRIAL_FILE);
-    fs::remove_file(&record)
-        .with_context(|| format!("removing {}", record.display()))
-}
-
-/// Judges a kernel the menu is shown for by `running`, the kernel that
-/// started in the boot `boot`, as [`confirm`] does. The boot in which its
-/// files changed says nothing about them. [`Trial::Booted`] leaves the record
-/// for [`hide_menu`].
-///
-/// # Errors
-///
-/// Returns an error if the record cannot be changed.
-pub(crate) fn confirm_shown(
-    root: &Path,
-    running: &str,
-    boot: &str
-) -> Result<Trial> {
-    let Some(version) = menu_shown_for(root) else {
-        return Ok(Trial::None);
-    };
-    let record = root.join(TRIAL_FILE);
-    let text = fs::read_to_string(&record)
-        .with_context(|| format!("reading {}", record.display()))?;
-    if text.lines().any(|line| line == format!("boot {boot}")) {
-        return Ok(Trial::None);
-    }
-    if version == running {
-        return Ok(Trial::Booted(version));
-    }
-    if text.lines().any(|line| line == TRIAL_FAILED) {
-        return Ok(Trial::None);
-    }
-    zoi_core::atomic::write(&record, format!("{text}{TRIAL_FAILED}\n"), 0o644)?;
-    Ok(Trial::Failed(version))
-}
-
-/// The unit running `zoi system boot confirm` once the system is up.
-#[must_use]
-pub fn confirm_unit() -> String {
-    // One string a line: a formatter that wraps them must not split a "\n".
-    [
-        "# Written by Zoi: makes a new kernel the default once it has booted.",
-        "[Unit]",
-        "Description=Confirm that the new kernel booted",
-        "After=multi-user.target graphical.target boot-complete.target",
-        // One of them.
-        &format!("ConditionPathExists=|/{TRIAL_FILE}"),
-        &format!("ConditionPathExists=|/{}", crate::kernel::PREVIOUS_FILE),
-        "",
-        "[Service]",
-        "Type=oneshot",
-        "ExecStart=/usr/bin/zoi system boot confirm",
-        "",
-        "[Install]",
-        "WantedBy=multi-user.target",
-        ""
-    ]
-    .join("\n")
-}
-
-/// Writes and enables [`CONFIRM_UNIT`] in the system under `root`.
-pub(crate) fn install_confirm_unit(root: &Path) -> Result<()> {
-    let units = root.join("etc/systemd/system");
-    let wants = units.join("multi-user.target.wants");
-    fs::create_dir_all(&wants)
-        .with_context(|| format!("creating {}", wants.display()))?;
-    let unit = units.join(CONFIRM_UNIT);
-    zoi_core::atomic::write(&unit, confirm_unit(), 0o644)?;
-    let link = wants.join(CONFIRM_UNIT);
-    if link.symlink_metadata().is_err() {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(
-            Path::new("/etc/systemd/system").join(CONFIRM_UNIT),
-            &link
-        )
-        .with_context(|| format!("enabling {CONFIRM_UNIT}"))?;
-    }
-    Ok(())
 }
 
 /// Whether the boot partition's copy of the packaged file `pristine` is
@@ -825,106 +637,13 @@ mod tests {
             data, b"\x07\0\0\0A\0 \0\\\0#\x001\0\0\0",
             "attributes, then the escaped title"
         );
+        assert_eq!(
+            variables.get("LoaderEntryOneShot").as_deref(),
+            Some("A \\#1")
+        );
         variables.clear("LoaderEntryOneShot").expect("clear");
         variables.clear("LoaderEntryOneShot").expect("clear again");
         assert!(variables.boot_once("Pärlex").is_err());
-    }
-
-    #[test]
-    fn only_a_new_kernel_is_tried_with_the_running_one_to_go_back_to() {
-        let titles = [("7.2-1", "P 7.2-1"), ("7.1-1", "P 7.1-1")]
-            .map(|(v, t)| (v.to_string(), t.to_string()));
-        let before = ["7.1-1".to_string()];
-        assert_eq!(
-            trial(&before, &titles, "7.1-1"),
-            Some(("P 7.2-1", "P 7.1-1"))
-        );
-        // Not new, no way back, the first installation.
-        assert_eq!(trial(&["7.2-1".to_string()], &titles, "7.1-1"), None);
-        assert_eq!(trial(&before, &titles, "7.2-1"), None);
-        assert_eq!(trial(&before, &titles, "6.0-1"), None);
-        assert_eq!(trial(&[], &titles, "7.1-1"), None);
-    }
-
-    #[test]
-    fn a_trial_ends_with_the_kernel_that_booted() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let vars = tempfile::tempdir().expect("temp dir");
-        let variables = LoaderVariables::in_dir(vars.path());
-        let start = || {
-            start_trial(root.path(), &variables, "7.2-1", "P 7.2", "P 7.1")
-                .expect("trial");
-        };
-        assert_eq!(
-            confirm(root.path(), &variables, "7.1-1").expect("none"),
-            Trial::None
-        );
-        start();
-        assert!(variables.file("LoaderEntryOneShot").is_file());
-        assert_eq!(
-            confirm(root.path(), &variables, "7.2-1").expect("booted"),
-            Trial::Booted("7.2-1".to_string())
-        );
-        assert!(!variables.file("LoaderEntryDefault").exists());
-        start();
-        assert_eq!(
-            confirm(root.path(), &variables, "7.1-1").expect("failed"),
-            Trial::Failed("7.2-1".to_string())
-        );
-        // It is not tried again by itself.
-        assert!(trial_failed(root.path(), "7.2-1"));
-        assert!(!trial_failed(root.path(), "7.3-1"));
-        // The kernel that works stays the default.
-        assert!(variables.file("LoaderEntryDefault").is_file());
-        // Told once; started again and booting, it is the default.
-        assert_eq!(
-            confirm(root.path(), &variables, "7.1-1").expect("told"),
-            Trial::None
-        );
-        assert_eq!(
-            confirm(root.path(), &variables, "7.2-1").expect("later"),
-            Trial::Booted("7.2-1".to_string())
-        );
-        assert!(!variables.file("LoaderEntryDefault").exists());
-        assert!(!root.path().join(TRIAL_FILE).exists());
-        let unit = root.path().join("etc/systemd/system").join(CONFIRM_UNIT);
-        let unit = fs::read_to_string(unit).expect("unit");
-        assert!(
-            unit.contains("ConditionPathExists=|/var/lib/zoi/limine-trial\n"),
-            "{unit}"
-        );
-        assert!(unit.contains("\n\n[Service]\nType=oneshot\n"), "{unit}");
-    }
-
-    #[test]
-    fn a_shown_menu_waits_for_its_kernel_to_start() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let root = dir.path();
-        let judge = |running: &str, boot: &str| {
-            confirm_shown(root, running, boot).expect("judged")
-        };
-        assert_eq!(judge("7.2-1", "a"), Trial::None);
-        show_menu_until(root, "7.2-1", "a").expect("shown");
-        assert_eq!(menu_shown_for(root).as_deref(), Some("7.2-1"));
-        let unit = root.join("etc/systemd/system").join(CONFIRM_UNIT);
-        assert!(unit.is_file());
-        // Only its initramfs changed: it runs, but did not start with it.
-        assert_eq!(judge("7.2-1", "a"), Trial::None);
-        // Another one started. Told once, and the menu stays.
-        assert_eq!(judge("7.1-1", "b"), Trial::Failed("7.2-1".to_string()));
-        assert_eq!(judge("7.1-1", "c"), Trial::None);
-        assert_eq!(menu_shown_for(root).as_deref(), Some("7.2-1"));
-        assert_eq!(judge("7.2-1", "d"), Trial::Booted("7.2-1".to_string()));
-        hide_menu(root).expect("hidden");
-        assert_eq!(menu_shown_for(root), None);
-
-        // A trial with EFI variables is none of these.
-        let vars = tempfile::tempdir().expect("temp dir");
-        let variables = LoaderVariables::in_dir(vars.path());
-        start_trial(root, &variables, "7.3-1", "P 7.3", "P 7.2")
-            .expect("trial");
-        assert_eq!(menu_shown_for(root), None);
-        assert_eq!(judge("7.3-1", "e"), Trial::None);
     }
 
     #[test]

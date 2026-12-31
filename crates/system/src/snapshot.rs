@@ -753,7 +753,7 @@ fn boot_kernels(root: &Path) -> Vec<KernelImage> {
             modules: None
         });
     }
-    crate::kernel::sort_for_menu(root, &mut kernels, |k| &k.version);
+    crate::steps::order_kernels(root, &mut kernels, |k| &k.version);
     kernels
 }
 
@@ -797,6 +797,22 @@ fn rootflags_subvolume(cmdline: &str) -> Option<String> {
         .flat_map(|flags| flags.split(','))
         .find_map(|flag| flag.strip_prefix("subvol="))
         .map(|s| s.trim_matches('/').to_string())
+}
+
+/// The number of the snapshot that `cmdline` starts.
+#[must_use]
+pub fn booted_snapshot_in(cmdline: &str) -> Option<u32> {
+    snapshot_number(&rootflags_subvolume(cmdline)?)
+}
+
+/// The number of the snapshot that is the subvolume `path`
+/// (`@snapshots/12/snapshot`).
+fn snapshot_number(path: &str) -> Option<u32> {
+    let mut parts = path.rsplit('/');
+    if parts.next() != Some(SNAPSHOT_SUBVOLUME) {
+        return None;
+    }
+    parts.next()?.parse().ok()
 }
 
 /// The subvolume below the throw-away layer that `cmdline` asks for.
@@ -1206,7 +1222,7 @@ impl<'a> SnapshotManager<'a> {
             boot_kernels(source)
         };
         kernels.retain(|k| crate::kernel::has_modules(source, &k.version));
-        crate::kernel::sort_for_menu(source, &mut kernels, |k| &k.version);
+        crate::steps::order_kernels(source, &mut kernels, |k| &k.version);
         kernels
     }
 

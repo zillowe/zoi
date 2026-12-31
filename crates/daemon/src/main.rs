@@ -543,7 +543,14 @@ fn rollback_snapshot(
         }
         let cmdline =
             zoi_system::kernel::configured_boot(Path::new("/")).cmdline;
-        let outcome = manager.rollback(number, &cmdline, force)?;
+        let mut outcome = manager.rollback(number, &cmdline, force)?;
+        // What failed before says nothing about the new root.
+        if let Err(e) = zoi_system::steps::try_again(Path::new("/")) {
+            outcome.notes.push(format!(
+                "the failed starts are not forgotten ({e:#}): run 'sudo zoi \
+                 system boot again'"
+            ));
+        }
         let what = generation.map_or_else(
             || format!("snapshot {number}"),
             |(id, _)| format!("generation {id} (snapshot {number})")

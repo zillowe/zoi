@@ -208,23 +208,20 @@ Zoidberg's dracut hook leaves the work to it. The pipeline is:
   made from has changed (the record is in `/var/lib/zoi/initramfs`).
 - Write a boot entry per installed and retained kernel to *systemd-boot*,
   *grub2* or *limine*, as configured by the `bootloader({...})` block
-  (`type`, `efi_dir`, `timeout`, `menu`, `tries`) of the configuration
+  (`type`, `efi_dir`, `timeout`, `menu`, `fallback`, `tries`,
+  `fallback_snapshots`, `start_timeout`) of the configuration
   last applied (or of
   `/etc/zoi/system.lua`), or detected from the filesystem, with the kernel
   command line of `kernel_params` and `security({...})` (*lsm=* with
   SELinux or AppArmor, or *apparmor=0*, and *lockdown=*). With `uki = true` (with
   *systemd-boot*, or GRUB on UEFI), build a unified kernel image per kernel
   with *ukify* instead, into `EFI/Linux/zoios-<version>.efi` on the ESP, and
-  delete the images of kernels that are gone. *systemd-boot* counts the
-  boots of each new or changed entry or image (`zoios-<version>+3.conf`,
-  the Boot Loader Specification's boot counting): one that fails its tries
-  is skipped for the previous kernel, and *systemd-bless-boot* marks a good
-  boot. GRUB's menu is made by Zoi's `/etc/grub.d/15_zoios`, which finds
+  delete the images of kernels that are gone.
+  GRUB's menu is made by Zoi's `/etc/grub.d/15_zoios`, which finds
   each kernel's filesystem as `10_linux` does (on btrfs, inside the root
   subvolume), adds `GRUB_CMDLINE_LINUX` and `GRUB_CMDLINE_LINUX_DEFAULT`,
-  and keeps the boot state in a GRUB environment file
-  (`/etc/zoi/grub-boot-state` names it; *zoi-grub-boot-success.service*
-  marks a good boot), so a failed boot shows a hidden menu.
+  and counts the starts in the GRUB environment file that
+  `/etc/zoi/grub-boot-state` names. See *FAILED STARTS*.
 - Sign the boot chain for UEFI Secure Boot (the `secure_boot({...})` block):
   when a key is present (sbctl's `/var/lib/sbctl/keys/db/db.key` and
   `db.pem`, or those in a directory given as `keys`), and
@@ -249,14 +246,39 @@ Several kernels are kept bootable at once. Before an upgrade (`zoi update`, or
 and initramfs are copied to `/boot/zoi-retained/<version>/`, where the
 bootloader reads kernels, and its module tree is kept in `/var/lib/zoi/kernels`
 and put back at `/usr/lib/modules/<version>` (marked `.zoi-retained`) once the
-upgrade is done. The menu starts the newest installed kernel, also after a
-downgrade, when a kept one is newer. A bad kernel update can be recovered from
-by selecting an earlier entry at the next boot (or, with *systemd-boot*,
-automatically). The number kept is controlled by the `kernel_retention` setting,
+upgrade is done. The menu starts the newest installed kernel that is not the
+fallback kernel, also after a downgrade, when a kept one is newer. A bad kernel update can be recovered from
+by selecting an earlier entry at the next boot, or by itself (see *FAILED
+STARTS*). The number kept is controlled by the `kernel_retention` setting,
 and defaults to three; a pruned kernel's files and entries go, never those of
 the running one. The menu starts the copies from before the upgrade changes a
 file, and the upgrade does not start when `/boot` or the EFI system partition
-has no room for it (*zoi system kernel prune*).
+has no room for it (*zoi system kernel prune*). The fallback kernel's previous
+version is kept besides those, until it or the normal kernel has started well with
+its new version.
+
+== Failed starts
+
+Each start of the menu's first entries is counted: the normal kernel, the fallback
+kernel (or else the previous one), and the newest snapshots. One that was started
+`tries` times without a login is left out, so the next one starts. After the last
+one the menu stays open. When there is only one, nothing is counted and it always
+starts. What the user chooses starts whatever its count is. The counts are in the names of
+*systemd-boot*'s entries, in GRUB's environment file, or in `zoi-boot/` on
+Limine's boot partition. *zoi system boot status* shows them, *zoi system boot
+again* forgets them.
+
+`/usr/lib/zoi/boot-watch` restarts a computer whose start makes no progress for
+`start_timeout` seconds, in the initramfs of *dracut* and in the system. It does so
+only when this start used up a try, and otherwise leaves it alone: so a computer
+cannot restart for ever. The same holds for a kernel panic and the hardware's
+watchdog, which it turns on. For Limine it also counts the start. The parameters
+`zoi.boot.tries=`, `zoi.boot.timeout=`, `zoi.boot.watchdog=`, `zoi.boot.panic=`,
+`zoi.boot.counted` (from GRUB), `zoi.boot.step=` and `zoi.boot.disk=` (for Limine)
+and `panic=` in an entry are for this. After a good start all of it is off.
+
+While the computer hibernates, nothing is counted and the bootloader writes nothing
+(`/usr/lib/systemd/system-sleep/zoi`).
 
 == Declarative system state
 
@@ -397,10 +419,28 @@ from orphaning the files in a home directory.
   `system-update.target.wants`.
 
 `/usr/lib/systemd/system/zoi-snapshot-notice.service`, `/usr/lib/systemd/user/zoi-snapshot-notice.service`::
-  Tell that the system runs from a snapshot: at login on a console
+  Tell what did not start, and that the system runs from a snapshot: at login
   (`/run/motd.d/10-zoi-snapshot`) and in a notification on the desktop. The
   first is also how Zoi sees that a snapshot can start with
   `systemd.volatile=overlay`.
+
+`/usr/lib/systemd/system/zoi-boot-watch.service`::
+  Restarts the computer when this start hangs. Also in the initramfs, with
+  `/usr/lib/dracut/modules.d/90zoi-boot`.
+
+`/usr/lib/systemd/system/zoi-boot-check.service`, `zoi-boot-good.service`::
+  Check that the login runs, before `boot-complete.target`, and record a good
+  start after it.
+
+`/usr/lib/systemd/system/zoi-boot-uncounted.service`::
+  Does not count a start that installs offline updates, labels files or ends in
+  a rescue shell.
+
+`/usr/lib/systemd/system-sleep/zoi`::
+  Has the bootloader count nothing while the computer hibernates.
+
+`/var/lib/zoi/boot-steps.json`, `/var/lib/zoi/boot-failed.json`::
+  The settings the boot files were written with, and what did not start last.
 
 `/var/lib/zoi/offline-update.json`::
   The prepared offline update: package ids, sources, whether it is every

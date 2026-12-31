@@ -269,26 +269,10 @@ fn compare_run(left: &str, right: &str) -> Ordering {
     }
 }
 
-/// Sorts `kernels` of the system under `root` as a boot menu has them, read
-/// from the bottom: oldest first, and last the one the menu starts, the newest
-/// that is installed. After a downgrade, the newer kernel that is kept from
-/// before is not it.
-pub(crate) fn sort_for_menu<T>(
-    root: &Path,
-    kernels: &mut [T],
-    version: impl Fn(&T) -> &str
-) {
-    kernels.sort_by(|a, b| compare_kernel_versions(version(a), version(b)));
-    let default = kernels.iter().rposition(|k| is_installed(root, version(k)));
-    if let Some(newer) = default.and_then(|at| kernels.get_mut(at..)) {
-        newer.rotate_left(1);
-    }
-}
-
 /// Whether kernel `version` is installed in the system under `root`, not only
 /// kept from before an update. Its `/boot` can be a partition that is mounted
 /// elsewhere (`root` is a snapshot): the module tree says so then.
-fn is_installed(root: &Path, version: &str) -> bool {
+pub(crate) fn is_installed(root: &Path, version: &str) -> bool {
     kernel_image_of(root, version).is_some()
         || (has_modules(root, version)
             && !is_restored_tree(&root.join(MODULES_DIR).join(version)))
@@ -971,6 +955,19 @@ pub const RETAINED_MARKER: &str = ".zoi-retained";
 /// not.
 const NOT_RESTORED: &[&str] = &["pkgbase", "vmlinuz"];
 
+/// The file beside a retained kernel's image with the `pkgbase` it had.
+const RETAINED_PKGBASE: &str = "pkgbase";
+
+/// What the package of kernel `version` calls itself (`linux-lts`), also when
+/// the kernel is only kept from before an update.
+pub(crate) fn pkgbase_of(root: &Path, version: &str) -> Option<String> {
+    kernel_pkgbase(root, version).or_else(|| {
+        let file = retained_boot_dir(root, version).join(RETAINED_PKGBASE);
+        let pkgbase = fs::read_to_string(file).ok()?.trim().to_string();
+        (!pkgbase.is_empty()).then_some(pkgbase)
+    })
+}
+
 /// The modification time of `path`, in seconds since the Unix epoch.
 fn modified_at(path: &Path) -> u64 {
     fs::metadata(path)
@@ -1038,6 +1035,37 @@ fn retained_as_kernel_image(
     }
 }
 
+/// Deletes the previous version of the fallback kernel once the kernel
+/// `running` has started well, when it is the installed version of that or of
+/// the normal kernel: until then, an update that breaks both would leave none
+/// that is known to start. Returns what else is worth telling.
+///
+/// # Errors
+///
+/// Returns an error if the menu cannot be written: it is still kept then.
+pub fn settle_fallback(root: &Path, running: &str) -> Result<Vec<String>> {
+    let settings = crate::steps::settings(root);
+    if settings.fallback.is_none() || !is_installed(root, running) {
+        return Ok(Vec::new());
+    }
+    let kept = previous_initramfs(root).map(|kept| kept.version);
+    let old: Vec<String> = retained_kernels(root)
+        .into_iter()
+        .map(|kernel| kernel.version)
+        .filter(|version| {
+            crate::steps::is_fallback(root, &settings, version)
+                && Some(version) != kept.as_ref()
+                && !is_installed(root, version)
+        })
+        .collect();
+    if old.is_empty() {
+        return Ok(Vec::new());
+    }
+    let boot = menu_settings(root)?;
+    drop_kernels(root, &boot, &old)?;
+    Ok(copy_checked_esp(root, &boot))
+}
+
 /// Prepares an upgrade of the kernel, before any file is removed: checks
 /// that `/boot` (and the EFI partition) has room for it, copies the installed
 /// kernels to where the upgrade does not reach them, has the boot menu start
@@ -1059,7 +1087,6 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
     let root = system_root();
     let root = root.as_path();
     refuse_in_snapshot(root)?;
-    let running = running_kernel_of(root);
     let boot = configured_boot(root);
     check_menu_can_be_written(root, &boot)?;
     let to_copy: Vec<KernelImage> = if limit == 0 {
@@ -1075,8 +1102,7 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
     if let Err(e) = fits() {
         // The kernels over the limit go anyway: now rather than later when
         // that makes the room.
-        let victims =
-            retention_victims(&retained_kernels(root), limit, &running);
+        let victims = retention_victims(root, limit);
         if limit == 0 || victims.is_empty() {
             return Err(e);
         }
@@ -1087,7 +1113,7 @@ pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let retained = copy_current_kernels(root)?;
-    let victims = retention_victims(&retained_kernels(root), limit, &running);
+    let victims = retention_victims(root, limit);
     // Without a bootloader, that may not work, and there is no menu.
     if let Ok(settings) = menu_settings(root) {
         let menu = menu_of_copies(root, &victims)?;
@@ -1145,8 +1171,7 @@ pub fn retain_current_kernels_in(
         return Ok(Vec::new());
     }
     let retained = copy_current_kernels(root)?;
-    let running = running_kernel_of(root);
-    for version in retention_victims(&retained_kernels(root), limit, &running) {
+    for version in retention_victims(root, limit) {
         remove_retained_files(root, &version);
         println!("{} Pruned retained kernel {version}", "::".dimmed());
     }
@@ -1160,10 +1185,33 @@ fn running_kernel_of(root: &Path) -> Option<String> {
         .flatten()
 }
 
-/// The versions of `retained` (oldest first) to drop so `limit` kernels
-/// stay, the one about to be installed included: the oldest, but never
-/// `running`, which is the one kernel known to boot this machine.
-fn retention_victims(
+/// The retained kernels of the system under `root` to drop during an update,
+/// so `limit` kernels stay, the one about to be installed included: the
+/// oldest, but never the running one, which is known to boot this machine.
+///
+/// The fallback kernel does not take their place. Of its earlier versions the
+/// oldest stays, the one installed when the system last started well: whatever
+/// was installed since has not proved itself ([`settle_fallback`]).
+fn retention_victims(root: &Path, limit: u32) -> Vec<String> {
+    let settings = crate::steps::settings(root);
+    let running = running_kernel_of(root);
+    let (fallbacks, others): (Vec<_>, Vec<_>) = retained_kernels(root)
+        .into_iter()
+        .partition(|k| crate::steps::is_fallback(root, &settings, &k.version));
+    let mut victims = victims_over(&others, limit, &running);
+    victims.extend(
+        fallbacks
+            .into_iter()
+            .map(|kernel| kernel.version)
+            .skip(1)
+            .filter(|version| Some(version) != running.as_ref())
+    );
+    victims
+}
+
+/// The versions of `retained` (oldest first) over `limit`, without `running`:
+/// see [`retention_victims`].
+fn victims_over(
     retained: &[RetainedKernel],
     limit: u32,
     running: &Option<String>
@@ -1240,9 +1288,11 @@ fn copy_boot_files(
     // The initramfs is copied too, and it is large. Retaining it is still
     // the right trade: a fallback kernel without its initramfs cannot mount
     // a root filesystem, so it would be useless precisely when needed.
+    let pkgbase = kernel.modules.as_ref().map(|tree| tree.join("pkgbase"));
     let files = [
         (Some(&kernel.image), "vmlinuz"),
-        (kernel.initrd.as_ref(), "initramfs.img")
+        (kernel.initrd.as_ref(), "initramfs.img"),
+        (pkgbase.as_ref().filter(|p| p.is_file()), RETAINED_PKGBASE)
     ];
     for (from, name) in files {
         let Some(from) = from else { continue };
@@ -1347,7 +1397,6 @@ fn record_previous(
         format!("boot {}", crate::limine::boot_id()),
     ];
     lines.extend(new.iter().map(|version| format!("new {version}")));
-    crate::limine::install_confirm_unit(root)?;
     zoi_core::atomic::write(&record, lines.join("\n") + "\n", 0o644)
 }
 
@@ -1908,7 +1957,7 @@ fn bootable_kernels_except(
         kernels.push(retained_as_kernel_image(root, &retained));
     }
 
-    sort_for_menu(root, &mut kernels, |k| &k.version);
+    crate::steps::order_kernels(root, &mut kernels, |k| &k.version);
     Ok(kernels)
 }
 
@@ -2629,6 +2678,9 @@ fn regenerate_with(
     policy: &crate::secure_boot::Policy
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
+    if boot.problem.is_none() {
+        crate::steps::record_settings(root, boot.bootloader.as_ref())?;
+    }
     // The kernels the transaction replaced get their modules back where
     // they boot from. Before `depmod`: what it left of the old tree is
     // still there, and it would index that as a kernel without modules.
@@ -2781,17 +2833,12 @@ fn regenerate_with(
                 // The menu must not get to the disk before what it names,
                 // also what packages and their hooks wrote.
                 zoi_core::atomic::sync_filesystems(&[root.join(BOOT_DIR)]);
-                let default = menu
-                    .iter()
-                    .rfind(|kernel| kernel.initrd.is_some())
-                    .map(|kernel| kernel.version.as_str());
-                if let Some(default) = default
-                    && let Err(e) = bootloader
-                        .kernels_changed(&report.initramfs_rebuilt, default)
+                if let Err(e) =
+                    bootloader.kernels_changed(&report.initramfs_rebuilt)
                 {
                     report.warnings.push(format!(
-                        "The boot menu stays hidden at the first start of \
-                         kernel {default}: {e:#}"
+                        "The starts of the changed kernels that failed are \
+                         not forgotten: {e:#}"
                     ));
                 }
                 written = write_menu(
@@ -2926,15 +2973,15 @@ fn copy_esp(
 }
 
 /// The version of the boot setup [`regenerate_all_in`] writes: the
-/// bootloader entries and their names (boot counting), GRUB's script and
-/// boot state (`/etc/zoi/grub-boot-state`, `zoi-grub-boot-success.service`,
-/// the `grubenv` variables), `loader.conf`. Raised whenever a Zoi release
-/// changes any of them, so a machine updated to it gets them even when the
-/// update does not touch a kernel.
+/// bootloader entries, their names and order, how their starts are counted
+/// ([`crate::steps`]), GRUB's script and `loader.conf`. Raised whenever a Zoi
+/// release changes any of them, so a machine updated to it gets them even when
+/// the update does not touch a kernel.
 ///
 /// 1: boot counting, GRUB's boot state and one-shot entry, menu ids.
 /// 2: Limine's newest kernel first, its theme and hidden menu.
-pub const BOOT_SETUP_VERSION: u32 = 2;
+/// 3: every start is counted, with every bootloader.
+pub const BOOT_SETUP_VERSION: u32 = 3;
 
 /// The file, relative to the system root, recording the
 /// [`BOOT_SETUP_VERSION`] the boot files were last written with.
@@ -2990,37 +3037,6 @@ pub fn refresh_boot_setup(root: &Path) -> Option<Result<SyncReport>> {
         "::".bold().blue()
     );
     Some(rebuild_all_in(root, &configured_boot(root)))
-}
-
-/// Ends the time Limine's hidden menu is shown for a changed kernel when
-/// `running`, which started, is that kernel: writes `limine.conf` again, and
-/// its copies on a mirror's other disks. Returns what became of the kernel,
-/// and what else is worth telling.
-///
-/// # Errors
-///
-/// Returns an error if a file cannot be written. The menu is then still
-/// shown, and the next start tries again.
-pub fn confirm_shown_menu(
-    root: &Path,
-    running: &str
-) -> Result<(crate::limine::Trial, Vec<String>)> {
-    use crate::limine::{Trial, boot_id, confirm_shown, hide_menu};
-
-    let trial = confirm_shown(root, running, &boot_id())?;
-    let Trial::Booted(version) = &trial else {
-        return Ok((trial, Vec::new()));
-    };
-    let boot = menu_settings(root)?;
-    let bootloader =
-        crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())?;
-    hide_menu(root)?;
-    if let Err(e) = bootloader.refresh() {
-        crate::limine::show_menu_until(root, version, "")?;
-        return Err(e.context("The boot menu could not be hidden again"));
-    }
-    let notes = copy_checked_esp(root, &boot);
-    Ok((trial, notes))
 }
 
 /// Brings Limine's own files up to its package
@@ -3166,6 +3182,9 @@ pub(crate) fn write_menu(
 ) -> bool {
     let cmdline = boot.cmdline.as_str();
     report.bootloader = Some(bootloader.name().to_string());
+    if let Err(e) = crate::steps::remove_leftovers(root) {
+        report.warnings.push(format!("{e:#}"));
+    }
     let configured = bootloader_wants_uki(boot.bootloader.as_ref());
     let loader = crate::secure_boot::Loader::from_name(bootloader.name());
     let secure = signing.is_some() && loader.boots_ukis();
@@ -3195,7 +3214,7 @@ pub(crate) fn write_menu(
             cmdline,
             dir,
             signing,
-            bootloader.boot_tries()
+            &bootloader.image_steps(cmdline)
         )
         .and_then(|built| {
             if built.is_empty() {
@@ -3934,12 +3953,12 @@ mod tests {
     #[test]
     fn the_running_kernel_is_never_a_victim() {
         let kernels = [retained("6.1"), retained("6.2"), retained("6.3")];
-        assert_eq!(retention_victims(&kernels, 3, &None), ["6.1"]);
+        assert_eq!(victims_over(&kernels, 3, &None), ["6.1"]);
         let running = Some("6.1".to_string());
-        assert_eq!(retention_victims(&kernels, 3, &running), ["6.2"]);
-        assert_eq!(retention_victims(&kernels, 1, &running), ["6.2", "6.3"]);
+        assert_eq!(victims_over(&kernels, 3, &running), ["6.2"]);
+        assert_eq!(victims_over(&kernels, 1, &running), ["6.2", "6.3"]);
         assert_eq!(
-            retention_victims(&kernels, 4, &running),
+            victims_over(&kernels, 4, &running),
             [] as [std::string::String; 0]
         );
     }
@@ -3982,7 +4001,7 @@ mod tests {
         prune_kernel(root.path(), "6.11.0").expect("prune");
         assert_eq!(retained_kernels(root.path()).len(), 0);
         let names = entry_names(root.path());
-        assert_eq!(names, ["zoios-6.12.0+3.conf"]);
+        assert_eq!(names, ["zoios-6.12.0.conf"]);
     }
 
     /// The copies may be what still starts when the menu does not.
@@ -4027,6 +4046,7 @@ mod tests {
                 .expect("entries")
                 .flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name != "zoios-stop.conf")
                 .collect();
         names.sort();
         names
@@ -4148,7 +4168,7 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(report.boot_entries, ["6.11.0"]);
-        assert_eq!(entry_names(root.path()), ["zoios-6.11.0+3.conf"]);
+        assert_eq!(entry_names(root.path()), ["zoios-6.11.0.conf"]);
         // Neither file changed, and nothing half-written stays.
         for file in ["vmlinuz-linux", "initramfs-linux.img"] {
             assert_eq!(
@@ -4207,7 +4227,7 @@ mod tests {
         assert_eq!(entry_names(root.path()), Vec::<String>::new());
         // Without, the kernel gets a usual entry.
         assert!(write(None));
-        assert_eq!(entry_names(root.path()), ["zoios-6.11.0+3.conf"]);
+        assert_eq!(entry_names(root.path()), ["zoios-6.11.0.conf"]);
     }
 
     #[test]
@@ -4235,49 +4255,6 @@ mod tests {
             assert_eq!(fs::read_to_string(&image).expect("kept"), "signed");
             assert_eq!(entry_names(root.path()), Vec::<String>::new());
         }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_menu_shown_for_a_kernel_is_hidden_once_it_started() {
-        use crate::limine::{Trial, menu_shown_for, show_menu_until};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        let config = root.join("boot/limine/limine.conf");
-        fs::create_dir_all(root.join("boot/limine")).expect("mkdir");
-        fs::create_dir_all(root.join("etc/zoi")).expect("mkdir");
-        fs::write(
-            root.join("etc/zoi/system.lua"),
-            "bootloader({ type = \"limine\", menu = \"hidden\" })\n"
-        )
-        .expect("system.lua");
-        fs::write(&config, "").expect("limine.conf");
-        let read = || fs::read_to_string(&config).expect("limine.conf");
-        let settings = menu_settings(root).expect("settings");
-        let refresh = || {
-            crate::boot::detect_bootloader_in(
-                root,
-                settings.bootloader.as_ref()
-            )
-            .and_then(|b| b.refresh())
-            .expect("refresh");
-        };
-        show_menu_until(root, "6.12.0-1", "earlier").expect("shown");
-        refresh();
-        assert!(read().contains("timeout: 5\nquiet: no\n"), "{}", read());
-
-        let (trial, _) = confirm_shown_menu(root, "6.11.0-1").expect("judged");
-        assert_eq!(trial, Trial::Failed("6.12.0-1".to_string()));
-        refresh();
-        assert!(read().contains("timeout: 5\n"), "{}", read());
-
-        let (trial, notes) =
-            confirm_shown_menu(root, "6.12.0-1").expect("judged");
-        assert_eq!(trial, Trial::Booted("6.12.0-1".to_string()));
-        assert_eq!(notes, Vec::<String>::new());
-        assert!(read().contains("timeout: 1\nquiet: yes\n"), "{}", read());
-        assert_eq!(menu_shown_for(root), None);
     }
 
     #[test]
@@ -4634,7 +4611,7 @@ mod tests {
         };
         let systemd = SystemdBoot::new(&dir).with_root(root.path());
         systemd.install_entries(&entries).expect("entries");
-        assert_eq!(keys(), ["zoios", "zoios-other", "zoios-other"]);
+        assert_eq!(keys(), ["zoios", "zoios-1", "zoios-5"]);
         // GRUB's script lists them in that order too.
         let out = Command::new("sh")
             .arg("-c")
@@ -4661,7 +4638,7 @@ mod tests {
         systemd.install_entries(&usual).expect("entries");
         let entry = dir.join("zoios-7.3.9-parlex.1.conf");
         let text = fs::read_to_string(entry).expect("entry");
-        assert!(text.contains("sort-key zoios\n"), "{text}");
+        assert!(text.contains("sort-key zoios-1\n"), "{text}");
     }
 
     /// No package owns `depmod`'s files, so they outlive the upgrade, and a
@@ -4801,6 +4778,55 @@ mod tests {
             retain_current_kernels_in(root.path(), 0).expect("retain");
         assert_eq!(retained.len(), 0, "retained: {retained:?}");
         assert_eq!(retained_kernels(root.path()).len(), 0);
+    }
+
+    #[test]
+    fn the_fallbacks_last_good_version_stays_until_a_good_start() {
+        let root = root_with_kernel("7.3.0");
+        let root = root.path();
+        let install = |version: &str, pkgbase: &str| {
+            let tree = root.join(MODULES_DIR).join(version);
+            fs::create_dir_all(&tree).expect("tree");
+            fs::write(tree.join("pkgbase"), pkgbase).expect("pkgbase");
+            for file in [
+                format!("vmlinuz-{version}"),
+                format!("initramfs-{version}.img")
+            ] {
+                fs::write(root.join(BOOT_DIR).join(file), "k").expect("file");
+            }
+        };
+        install("7.3.0", "linux");
+        install("6.18.1", "linux-lts");
+        fs::create_dir_all(root.join("boot/loader/entries")).expect("menu");
+        let config = crate::config::BootloaderConfig {
+            fallback: Some("@core/linux/lts".to_string()),
+            ..Default::default()
+        };
+        crate::steps::record_settings(root, Some(&config)).expect("settings");
+        let kept = || -> Vec<String> {
+            retained_kernels(root)
+                .into_iter()
+                .map(|k| k.version)
+                .collect()
+        };
+        // Two updates of both kernels, without a good start in between.
+        for (old, new) in [("1", "2"), ("2", "3")] {
+            retain_current_kernels_in(root, 2).expect("retain");
+            let (lts, linux) = (format!("6.18.{new}"), format!("7.3.{new}"));
+            upgrade(root, &format!("6.18.{old}"), &lts);
+            install(&lts, "linux-lts");
+            let old = if old == "1" { "0" } else { old };
+            upgrade(root, &format!("7.3.{old}"), &linux);
+            install(&linux, "linux");
+            settle_retained_kernels(root).expect("settle");
+        }
+        assert_eq!(kept(), ["6.18.1", "7.3.2"]);
+
+        // A kernel from before says nothing about the new ones.
+        settle_fallback(root, "7.3.2").expect("old");
+        assert_eq!(kept(), ["6.18.1", "7.3.2"]);
+        settle_fallback(root, "7.3.3").expect("new");
+        assert_eq!(kept(), ["7.3.2"]);
     }
 
     #[test]

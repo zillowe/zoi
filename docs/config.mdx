@@ -314,8 +314,8 @@ Defines how many previously installed kernels Zoi keeps bootable. Zoi removes a 
 
 - **Type:** `integer`
 - **Default:** `3`
-- **Value of 0:** Keeps only the installed kernel. A kernel update then has no fallback, so a kernel that fails to boot leaves no way in but the recovery media.
-- **Note:** The count includes the kernel currently installed, so the default of `3` leaves two previous kernels selectable. This matches what Fedora keeps in practice. The running kernel is always kept, even when that is one more.
+- **Value of 0:** Keeps only the installed kernel. Without a [fallback kernel](/docs/zds/zoi/guides/system-lua#a-fallback-kernel), a new kernel that does not start then leaves only the snapshots or the recovery media.
+- **Note:** The count includes the kernel currently installed, so the default of `3` leaves two previous kernels selectable. This matches what Fedora keeps in practice. The running kernel is always kept, even when that is one more. The fallback kernel is not counted.
 - **Space:** Each kept kernel needs room on `/boot` for its image and initramfs, often 50 to 200 MiB. `zoi system kernel list` shows the sizes.
 - **Note:** Redundant copies are reclaimed automatically. If a version is installed again, its preserved copy is deleted rather than left to duplicate several hundred megabytes.
 - **Note:** A kernel update also needs an initramfs, which is regenerated with `dracut`, `mkinitcpio` or `booster` depending on what is installed.

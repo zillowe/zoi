@@ -245,22 +245,122 @@ fn notice_lines(
     ]
 }
 
+/// What a notice says after something did not start: what, what runs instead
+/// and what to do, a sentence or two each. `failure` is of the system under
+/// `root`.
+#[must_use]
+pub fn failure_lines(
+    root: &std::path::Path,
+    failure: &zoi_system::steps::Failure
+) -> Vec<String> {
+    use zoi_system::steps::describe;
+
+    let mut wanted = describe(root, &failure.wanted);
+    if let Some(first) = wanted.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    let failed: Vec<String> = failure
+        .failed
+        .iter()
+        .map(|(id, starts)| {
+            format!("{} ({starts} time(s))", describe(root, id))
+        })
+        .collect();
+    let when = i64::try_from(failure.time)
+        .ok()
+        .and_then(|time| jiff::Timestamp::from_second(time).ok())
+        .map_or_else(String::new, |time| {
+            format!(" Noticed on {}.", time.strftime("%Y-%m-%d %H:%M UTC"))
+        });
+    let snapshot = failure.runs.starts_with("zoios-snapshot-");
+    let what = if failure.unseen {
+        // It may be sound: Windows was started, or the power went.
+        "is new and was not seen starting"
+    } else {
+        "did not start"
+    };
+    let mut lines = vec![
+        format!(
+            "{wanted} {what}, so {} runs now.",
+            describe(root, &failure.runs)
+        ),
+        format!(
+            "Tried without success: {}.{when} Switching the computer off \
+             while it starts counts too.",
+            failed.join(", ")
+        ),
+    ];
+    if let Some(error) = &failure.error {
+        lines.push(format!(
+            "The last error of the start before: {}",
+            error.replace(char::is_control, " ")
+        ));
+    }
+    if snapshot {
+        lines.push(
+            "Changes to the system are lost at the next start. Files in /home \
+             are kept. This snapshot starts each time until you decide:"
+                .to_string()
+        );
+        lines.push(
+            "To keep this system, run 'sudo zoi system snapshot rollback' and \
+             restart."
+                .to_string()
+        );
+    } else if failure.unseen {
+        lines.push(
+            "It is tried again at the next restart. There is nothing to do."
+                .to_string()
+        );
+        return lines;
+    } else {
+        lines.push(
+            "Your system and files are the same, only the kernel is another \
+             one. It starts each time until you decide:"
+                .to_string()
+        );
+    }
+    lines.push(
+        "To try the newest system again, run 'sudo zoi system boot again' and \
+         restart."
+            .to_string()
+    );
+    lines
+}
+
 /// `zoi system snapshot notice`: tells that the system runs from a snapshot,
-/// in `file` (which `pam_motd` shows at login) or in a notification on the
-/// `desktop`. Does nothing when it does not.
+/// or that something else did not start, in `file` (which `pam_motd` shows at
+/// login) or in a notification on the `desktop`. Does nothing otherwise.
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be written, or no desktop shows the
 /// notification.
 pub fn notice(file: Option<&std::path::Path>, desktop: bool) -> Result<()> {
-    let Some(number) = snapshot::running_from() else {
+    let root = std::path::Path::new("/");
+    // Only root can read what failed. The desktop's notice comes later, and
+    // takes what was recorded.
+    let failure = if file.is_some() {
+        zoi_system::steps::note_failure(root).unwrap_or_else(|e| {
+            eprintln!(
+                "{} cannot tell whether a start failed: {e:#}",
+                "Warning:".yellow()
+            );
+            None
+        })
+    } else {
+        zoi_system::steps::recorded_failure(root)
+    };
+    let lines = if let Some(failure) = failure {
+        failure_lines(root, &failure)
+    } else if let Some(number) = snapshot::running_from() {
+        let info = snapshot::SnapshotManager::detect(&SystemRunner)
+            .ok()
+            .and_then(|manager| manager.read(number).ok());
+        notice_lines(number, info.as_ref()).to_vec()
+    } else {
         return Ok(());
     };
-    let info = snapshot::SnapshotManager::detect(&SystemRunner)
-        .ok()
-        .and_then(|manager| manager.read(number).ok());
-    let lines = notice_lines(number, info.as_ref());
     if let Some(file) = file {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
@@ -275,10 +375,13 @@ pub fn notice(file: Option<&std::path::Path>, desktop: bool) -> Result<()> {
 
 /// Shows `lines` in a notification of the desktop, the first as its title. It
 /// stays until it is closed.
-fn notify(lines: &[String; 3]) -> Result<()> {
-    let [title, lost, keep] = lines;
+fn notify(lines: &[String]) -> Result<()> {
+    let Some((title, body)) = lines.split_first() else {
+        return Ok(());
+    };
     // The body can hold markup.
-    let body = format!("{lost}\n{keep}")
+    let body = body
+        .join("\n")
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
@@ -490,6 +593,42 @@ mod tests {
         assert!(keep.contains("sudo zoi system snapshot rollback"), "{keep}");
         let [first, ..] = notice_lines(12, None);
         assert_eq!(first, "This is snapshot 12.");
+    }
+
+    #[test]
+    fn the_notice_says_what_failed_and_what_to_do() {
+        let root = tempfile::tempdir().expect("root");
+        let mut failure = zoi_system::steps::Failure {
+            wanted: "zoios-7.3.1-1".into(),
+            failed: vec![("zoios-7.3.1-1".into(), 2)],
+            runs: "zoios-6.18.2-1".into(),
+            time: 1_798_740_000,
+            error: Some("no \u{1b}[31mroot".into()),
+            unseen: false
+        };
+        let text = failure_lines(root.path(), &failure).join("\n");
+        for expected in [
+            "Kernel 7.3.1-1 did not start, so kernel 6.18.2-1 runs now.",
+            "kernel 7.3.1-1 (2 time(s))",
+            "The last error of the start before: no  [31mroot",
+            "sudo zoi system boot again"
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("rollback"), "{text}");
+
+        failure.unseen = true;
+        let text = failure_lines(root.path(), &failure).join("\n");
+        assert!(text.contains("7.3.1-1 is new and was not seen"), "{text}");
+        assert!(text.contains("tried again at the next restart"), "{text}");
+        assert!(!text.contains("boot again"), "{text}");
+        failure.unseen = false;
+
+        failure.runs = "zoios-snapshot-4".into();
+        let text = failure_lines(root.path(), &failure).join("\n");
+        assert!(text.contains("snapshot 4 runs now"), "{text}");
+        assert!(text.contains("/home"), "{text}");
+        assert!(text.contains("snapshot rollback"), "{text}");
     }
 
     #[test]

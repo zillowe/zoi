@@ -19,7 +19,8 @@ use crate::secure_boot::{Loader, Policy, SigningKey};
 
 /// What the names of the snapshots' unified kernel images start with. Not as
 /// those of the kernels do (`zoios-`): the kernel pipeline deletes the images
-/// of versions it does not know, and systemd-boot's default is `zoios-[0-9]*`.
+/// of versions it does not know, and systemd-boot starts the first entry that
+/// is called `zoios-*`.
 const IMAGE_PREFIX: &str = "zoi-snapshot-";
 
 /// Where a system's GRUB menu can be, inside its root.
@@ -217,6 +218,7 @@ impl SavedMenu {
         for path in GRUB_MENUS
             .iter()
             .map(|menu| root.join(menu))
+            .chain([root.join("boot/loader/zoi-steps")])
             .chain(entry_files(&entries))
         {
             match fs::read(&path) {

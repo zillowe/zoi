@@ -76,6 +76,7 @@ pub mod snapshot;
 #[cfg(target_os = "linux")]
 pub mod snapshot_files;
 mod snapshot_menu;
+pub mod steps;
 /// Unified kernel images.
 pub mod uki;
 mod unchanged;

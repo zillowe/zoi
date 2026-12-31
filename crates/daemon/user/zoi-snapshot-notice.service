@@ -1,7 +1,8 @@
 [Unit]
-Description=Notification that the system runs from a snapshot
+Description=Notification of failed starts and of a system that runs from a snapshot
 Documentation=man:zoi(1)
-ConditionKernelCommandLine=systemd.volatile=overlay
+ConditionPathExists=|/var/lib/zoi/boot-failed.json
+ConditionKernelCommandLine=|systemd.volatile=overlay
 PartOf=graphical-session.target
 After=graphical-session.target
 StartLimitIntervalSec=2min

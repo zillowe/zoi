@@ -207,11 +207,14 @@ Works on the boot entries of the running system (or of `--root`).
 
 - **`zoi system boot regenerate`**: runs the kernel pipeline again (module index, [DKMS modules](#modules-built-with-dkms), initramfs, one boot entry per kernel, signatures) for every installed kernel, with the bootloader `system.lua` configures. It builds every initramfs and unified kernel image again, also those that are up to date. Use it after a transaction whose boot step failed (see [When the boot step fails](#updates)). Needs root.
 - **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`; with GRUB and systemd-boot also a snapshot, `zoios-snapshot-3`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`, and with Limine on UEFI it sets the EFI variable `LoaderEntryOneShot`. Limine on BIOS has no one-shot entry.
-- **`zoi system boot confirm`**: makes the running kernel the default if it was on trial with Limine (see [Bootloaders and Kernels](#bootloaders-and-kernels)). On BIOS it hides the menu again that is shown for a changed kernel, and it deletes the previous initramfs once a new one has started. `zoi-limine-boot-success.service` runs it at boot.
+- **`zoi system boot status`**: shows which kernels and snapshots start by themselves, how often each was started without success, and what starts at the next restart (see [When the system does not start](#when-the-system-does-not-start)). It also says what failed last. The counts need root.
+- **`zoi system boot again`**: forgets the failed starts, so the newest system is tried again at the next restart. Needs root. Works in a booted snapshot, too.
 
 ```sh
 sudo zoi system boot regenerate
 sudo zoi system boot once 6.12.1-1 && sudo reboot
+sudo zoi system boot status
+sudo zoi system boot again && sudo reboot
 ```
 
 ### `zoi system kernel`
@@ -843,13 +846,13 @@ SELinux labels are part of a snapshot, and Zoi never changes them. The installer
 
 Nothing is snapshotted on another filesystem, without `/.snapshots`, or while Zoi works on another root (`--root`, `zoi system distro build`).
 
-**Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default: `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a directory named after the system ("Parlex Linux snapshots") in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was.
+**Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default (the newest ones also start by themselves when [no kernel does](#when-the-system-does-not-start)): `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a directory named after the system ("Parlex Linux snapshots") in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was.
 
 The snapshot starts below a throw-away layer in memory (`systemd.volatile=overlay`): programs can write to `/`, so desktops and services start as usual, and what they write is gone at the next start. The snapshot itself never changes. The layer holds up to a quarter of the RAM. `/home`, `/boot`, `/var/log` and the other [subvolumes](#btrfs-subvolumes) are the real ones, so what changes there stays.
 
 - **Packages and the system cannot be changed there.** `zoi install`, `update` and `uninstall` in system scope, `zoi system apply`, `boot`, `kernel prune`, `secure-boot sign` and `snapshot create` are refused, as are changes through a software center. They would be lost at the next start, while the kernels they write to `/boot` would stay. Packages in user scope are in `/home`, and can be changed.
 - **To keep the snapshot**, run `sudo zoi system snapshot rollback` there and restart. **To go back**, only restart.
-- A message at login on a console, and a notification on the desktop, say which snapshot runs. They come from `zoi-snapshot-notice.service`, one for the system and one for the user.
+- A message at login on a console or over SSH, and a notification on the desktop, say which snapshot runs. They come from `zoi-snapshot-notice.service`, one for the system and one for the user.
 
 An entry has the layer when its initramfs has `systemd-volatile-root` and overlayfs, as those of dracut 108 and later do. Zoi looks into the initramfs for that. Any other snapshot starts read-only, where most desktops do not start: log in on a console and roll back to it, or do that from the running system.
 
@@ -957,7 +960,7 @@ itself is not on the ESP, as both use `/boot/loader/entries`):
 
 | Type           | Notes                                                                                                                                                                                                                                                                                                                                                               |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`, with a boot counter (see below). The ESP location is probed (`/boot`, `/boot/efi`, `/efi`). `loader.conf` gets `auto-firmware yes`, the menu's entry rebooting into the firmware's setup.                                                                                                                         |
+| `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`, with a boot counter ([see below](#when-the-system-does-not-start)). The ESP location is probed (`/boot`, `/boot/efi`, `/efi`). `loader.conf` gets `auto-firmware yes`, the menu's entry rebooting into the firmware's setup, and `default zoios-*`, unless it has a `default` or `preferred` of yours.            |
 | `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (the default first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig` inside the system. In a root that has no `grub.cfg` yet (GRUB not installed into it yet), `grub-mkconfig` is left for after `grub-install`. |
 | `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them, the default kernel first (the one Limine starts). Limine only reads FAT, so `/boot` is a FAT partition, the configuration's own or another.                                                                      |
 
@@ -973,40 +976,9 @@ the kernel as GRUB sees it there: on btrfs, inside the root subvolume
 (`/@/boot/vmlinuz-linux`), so no default subvolume is needed. GRUB's own
 `30_uefi-firmware` (the firmware setup entry) stays enabled.
 
-**A failed boot falls back.** With systemd-boot, each new or changed entry (or
-unified kernel image) is named with a boot counter, `zoios-<version>+3.conf`
-(the Boot Loader Specification's boot counting, `tries` in `bootloader({...})`,
-0 turning it off). systemd-boot counts down each boot that does not reach
-`boot-complete.target`; when `systemd-bless-boot` marks a good boot the counter
-goes (`zoios-<version>.conf`), and an entry that used up its tries is sorted
-last, so the `zoios-[0-9]*` default boots the previous kernel, or the newest one
-when none has tries left; a snapshot is never started by itself. Zoi keeps an
-entry's name, counter included, while its content is unchanged. With GRUB, as
-Fedora does it, the boot state is a GRUB environment file (`boot_success`,
-`boot_indeterminate`, `menu_auto_hide`): its own `grubenv` where GRUB can write
-(ext4, XFS, FAT), else `EFI/zoi/grubenv` on the EFI system partition (a `/boot`
-on btrfs, LVM or RAID), named by `/etc/zoi/grub-boot-state` (`ZOI_GRUBENV`; read
-it with `grub-editenv "$ZOI_GRUBENV" list`). GRUB sets `boot_success=0` for each
-boot it starts, and `zoi-grub-boot-success.service` sets it to 1 once the system
-reached its default target. After a boot that did not, the menu shows (with its
-timeout) and the previous kernel can be picked. Without a file GRUB can write
-(BIOS with `/boot` on btrfs, LVM or RAID) the menu always shows. With Limine on
-UEFI a new kernel is tried once: Zoi sets the EFI variables `LoaderEntryOneShot`
-to its entry and `LoaderEntryDefault` to the running kernel's, and records the
-trial in `/var/lib/zoi/limine-trial`. When the system reaches its default
-target, `zoi-limine-boot-success.service` runs `zoi system boot confirm`, which
-removes `LoaderEntryDefault`, so the new kernel (the first entry) is the
-default. If it does not get there, every later boot starts the previous kernel.
-`tries = 0` turns this off, and so does a `default_entry` or
-`remember_last_entry` of your own in `limine.conf`. On BIOS Limine has no such
-variables, so no other kernel starts by itself: the previous ones are entries in
-its menu. When Zoi hides that menu and the kernel it starts, or that kernel's
-initramfs, changed, the menu is shown for 5 seconds at each start until that
-kernel has started: `limine.conf` gets `timeout: 5` and `quiet: no`, and `zoi
-system boot confirm` hides the menu again once the system reached its default
-target. A menu you show yourself keeps its timeout, and `tries = 0`, a
-`default_entry` or a `remember_last_entry` turn this off too, as does a signed
-boot chain.
+**What starts by itself.** The first entry is the normal kernel: the newest one
+that is installed and is not the fallback kernel. When it does not start, the
+next one does: see [When the system does not start](#when-the-system-does-not-start).
 
 **A new initramfs has a way back.** With Limine, when the initramfs of an
 installed kernel is generated again (a driver built with DKMS, an update of
@@ -1016,9 +988,10 @@ present initramfs to `/boot/zoi-retained/<version>/` and lists it as `<system>
 <version> (previous initramfs)`, right after the kernel itself. This also works
 with a single kernel, signed or not, and whatever `kernel_retention` is. One
 previous initramfs is kept: the running kernel's when that one gets a new one.
-When the system has started with a new initramfs and reached its default target,
-`zoi system boot confirm` deletes the copy and its entry. Started with the
-previous one (`zoi.initramfs=previous` on the kernel's command line), it stays.
+It is tried right after the kernel itself when that [does not
+start](#when-the-system-does-not-start). After a good start with the new
+initramfs the copy and its entry are deleted. Started with the previous one
+(`zoi.initramfs=previous` on the kernel's command line), it stays.
 If `/boot` does not have the room for the copy and the new initramfs, Zoi says
 so and generates the new one all the same, without a way back but the other
 kernels in the menu; with a signed boot chain it leaves the boot files as they
@@ -1026,12 +999,11 @@ are instead, as the menu could stop working. `sudo zoi system kernel prune
 <version>` deletes the copy at once.
 
 **A hidden menu.** `bootloader({ menu = "hidden" })` (the installer's desktop
-profiles) hides the menu: systemd-boot gets `timeout menu-hidden` (a key held or
-pressed at start shows it; a failed entry falls back by itself), GRUB gets
-`menu_auto_hide=1` (hidden for a second while the previous boot succeeded, Esc
-or Shift showing it, and shown after a failed one), and Limine gets `quiet: yes`
-and `timeout: 1` (any key pressed in that second shows it; on BIOS shown for 5
-seconds until a changed kernel has started).
+profiles) hides the menu while nothing has failed. A key held or pressed at start
+shows it: any key with systemd-boot (`timeout menu-hidden`) and Limine
+(`quiet: yes` and `timeout: 1`), Esc or Shift with GRUB. After a failed start
+GRUB shows it with its timeout, and every bootloader does when nothing is left
+to start.
 
 **Limine's settings and theme.** Zoi writes a block of its own at the top of
 `limine.conf`, between `# --- Zoi settings (managed) ---` and `# --- end of Zoi
@@ -1075,6 +1047,7 @@ system: `limine bios-install`, and the new `limine-bios.sys` beside
 kernel at the next boot only (see [`zoi system boot`](#zoi-system-boot)). GRUB's
 entries have ids (`zoios-<version>`), and its one-shot entry is `next_entry` in
 the same environment file as the boot state, cleared by the boot that uses it.
+That start is not counted.
 Do not use `grub-reboot` when `/boot` is on btrfs (or LVM, RAID): it writes
 `/boot/grub/grubenv`, which GRUB can read but not clear there, so every later
 boot would start that entry. Scripts (a CI booting a kernel under test, say) can
@@ -1110,6 +1083,126 @@ The boot menu starts these copies from before the upgrade removes anything, so a
 All of this happens inside the system being changed: building into another root
 (`zoi system distro build`, or `--root`) finds, writes and runs the bootloader
 of that root, never the host's.
+
+### When the system does not start
+
+ZoiOS counts the starts of what the computer starts by itself. A start that ends
+with a working system sets the count back to nothing. What was started twice without success is left out, and the next
+one in this order starts by itself:
+
+1. The normal kernel.
+2. The [fallback kernel](/docs/zds/zoi/guides/system-lua#a-fallback-kernel), with
+   the same system. Without one: the previous kernel, if one is
+   [kept](/docs/zds/zoi/config).
+3. The three newest [snapshots](#snapshots), the newest first, on btrfs.
+4. The boot menu. It stays open, with the entry "Parlex Linux did not start?
+   Choose another entry" (with your system's name). Nothing restarts by itself
+   any more.
+
+**With nothing to go back to, nothing is counted.** A system with a single kernel
+and no snapshots always starts that kernel, after the menu's usual time, and no
+menu waits for somebody. Nothing restarts it either when it hangs. Name a
+[fallback kernel](/docs/zds/zoi/guides/system-lua#a-fallback-kernel) to change that.
+
+**What you choose starts**, whatever its count is: an entry in the menu,
+`zoi system boot once`, `grub-reboot`, `GRUB_DEFAULT=saved` with `grub-set-default`,
+and `bootctl set-default` (or `d` in systemd-boot's menu). It is not counted, and
+not restarted when it hangs. Two bootloaders differ: systemd-boot counts such a
+start of a kernel or snapshot in the list above too, until one starts well; and
+with Limine, a new kernel loses one try when you start another system right after
+the update, and is then tried once more.
+
+**A good start** is one where the login is there: D-Bus, `systemd-logind` and
+`systemd-user-sessions` run, and the display manager in a graphical system, else a
+console or SSH. An emergency or rescue shell is none. `zoi-boot-check.service`
+waits for this, up to half an hour, and looks again ten seconds later. Other
+services do not matter: one that is slow or fails, such as a backup in
+`multi-user.target`, never makes a start fail. Only when you ask for it, one of your
+own is needed as well: `RequiredBy=boot-complete.target` and
+`Before=boot-complete.target` in its unit. `zoi-boot-good.service` then sets the
+count back.
+
+**A failed start** is any other: a kernel panic, a restart or switching the
+computer off before the login is there, a power cut, or a start that hangs.
+
+**The computer restarts by itself** when a start that was counted
+
+- hangs: nothing happens for 3 minutes. No service starts that did not before,
+  nobody types, and the disks read and write next to nothing. This also works in
+  the initramfs (`dracut` only). A start that is slow but goes on is left alone, for
+  up to ten times as long;
+- stops with a kernel panic, which is shown for 30 seconds;
+- freezes with the kernel itself: after a minute, when the hardware has a watchdog
+  that can be stopped again.
+
+Each of these uses up a try, and only a good start, `zoi system boot again` or a
+new kernel gives tries back, so a computer never restarts for ever. When it is not
+certain that this start used a try, nothing restarts it: the count could not be
+written, a file is missing or damaged, or no try was left. After a good start all
+three are off. A panic then stays on the screen; `panic=60` in your `kernel_params`
+restarts the computer a minute after one, always.
+
+Never restarted, and not counted, are offline updates (packages and firmware),
+the labelling of files for SELinux, and `rescue.target`. Other shells you ask for
+(`rd.break`, `emergency.target`, `init=`) are never restarted either, but
+systemd-boot and GRUB have counted that start, until the next good one. The time
+stops while a disk's password is asked for, a file system is checked, or somebody
+uses an emergency shell. Shutting down has no limit but systemd's own.
+
+**Hibernation.** Waking up is not a start, so before the computer hibernates Zoi has
+the bootloader count nothing and write nothing to the boot partition, which the
+sleeping system still uses (`/usr/lib/systemd/system-sleep/zoi`). When it wakes up,
+or after the next good start if it could not, counting goes on.
+
+**A start with something older is temporary.** Files in `/home` are kept. In a
+snapshot, what changes in the system is lost at the next start. The same kernel
+or snapshot starts each time until you decide:
+
+- `sudo zoi system boot again`, then a restart: tries the newest system again. A
+  new version of what failed is tried by itself.
+- `sudo zoi system snapshot rollback`, then a restart: keeps the snapshot that
+  runs as your system.
+
+A message at the login on a console or over SSH, and a notification on the
+desktop, say what did not start, how often it was tried, the last error in the
+journal, what runs now, and these two commands. `zoi system boot status` shows
+the same.
+
+| Bootloader       | Where the count is                                                   | What it cannot do                                                                                                     |
+| ---------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| systemd-boot     | in the names of the entries (`zoios-<version>+2.conf`)               |                                                                                                                       |
+| GRUB             | `zoi_t_...` in the environment file `/etc/zoi/grub-boot-state` names | Where GRUB can write no file (BIOS with `/boot` on btrfs, LVM or RAID), nothing is counted and the menu always shows. |
+| Limine with UEFI | `zoi-boot/` on the boot partition, written in the initramfs          | A kernel that stops before its initramfs is only noticed when it is new.                                              |
+| Limine with BIOS | the same                                                             | Nothing older starts by itself: the menu opens with the right entry first, and you confirm it.                        |
+
+- GRUB's environment file is its own `grubenv` where GRUB can write (ext4, XFS,
+  FAT), else `EFI/zoi/grubenv` on the EFI system partition. Read it with
+  `grub-editenv "$ZOI_GRUBENV" list`.
+- With systemd-boot and Limine, a panic before the initramfs has looked at the count
+  (one without a usable initramfs, for example) waits for you to switch the computer
+  off and on. The next start is counted all the same with systemd-boot.
+- When GRUB cannot load a kernel at all, it goes on with the next kernel at once.
+- With systemd-boot and GRUB under [Secure Boot](#secure-boot), only signed images
+  start, and snapshots have none. The menu follows the kernels there.
+- With `mkinitcpio` or `booster`, a start that hangs in the initramfs is not
+  restarted, and Limine counts a start only once the system's services start.
+- A start from a [copy of the EFI partition](/docs/zds/zoi/guides/system-lua) is not
+  counted.
+- With settings of your own that say what starts, nothing is counted:
+  `GRUB_DEFAULT` other than `0` in `/etc/default/grub` (`saved`: once something is
+  saved), `default_entry` or `remember_last_entry` in `limine.conf`, and `default` or
+  `preferred` in systemd-boot's `loader.conf`. With Limine this is also so after
+  `bootctl set-default`.
+- Only snapshots start by themselves whose system has this check too
+  (`zoi-boot-good.service`). Others can be chosen in the menu.
+- To have an unattended computer with several kernels never stop at the menu, turn
+  the counting off (`tries = 0`): it then always starts the first entry.
+
+`tries`, `fallback_snapshots`, `start_timeout` and `fallback` in
+[`bootloader({...})`](/docs/zds/zoi/guides/system-lua#bootloadertable) change or
+turn off each of these. A `panic=` or `systemd.watchdog_sec=` in your
+`kernel_params`, and a `RuntimeWatchdogSec=` in `/etc/systemd/system.conf`, are used
+instead of Zoi's.
 
 ### Modules built with DKMS
 

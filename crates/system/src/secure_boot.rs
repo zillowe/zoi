@@ -1203,11 +1203,11 @@ fn enroll_config(
 }
 
 /// The modules in GRUB's signed image: finding the ESP and chainloading
-/// from it, the menu and measured boot. No `linux`: under Secure Boot
-/// GRUB boots nothing the firmware does not verify.
+/// from it, the menu, counting starts and measured boot. No `linux`: under
+/// Secure Boot GRUB boots nothing the firmware does not verify.
 pub const GRUB_MODULES: &str = "part_gpt part_msdos fat search search_fs_file \
-                                chain normal echo test sleep tpm all_video \
-                                font gfxterm efifwsetup";
+                                search_fs_uuid loadenv chain normal echo test \
+                                sleep tpm all_video font gfxterm efifwsetup";
 
 /// Where the configuration built into GRUB's image is kept, inside the
 /// system.
@@ -1233,6 +1233,8 @@ const GRUB_CONFIG_TITLE: &str =
 /// `/EFI/Linux/zoios-6.12.1.efi`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrubImageEntry {
+    /// The id ([`crate::boot::entry_id`]).
+    pub id: String,
     /// The menu title.
     pub title: String,
     /// The image, from the root of the ESP.
@@ -1240,26 +1242,57 @@ pub struct GrubImageEntry {
 }
 
 /// The configuration built into GRUB's signed image: one entry per image
-/// in `entries` (first is the default), waiting `timeout` seconds. Every
+/// in `entries` (first is the default), waiting `timeout` seconds. The commands
+/// `selection` decide what starts ([`crate::steps::grub::selection`]). Every
 /// user is a superuser-to-be without a password, so nobody can edit an
 /// entry or reach the shell, while the entries stay bootable.
 #[must_use]
-pub fn grub_config(entries: &[GrubImageEntry], timeout: u32) -> String {
+pub fn grub_config(
+    entries: &[GrubImageEntry],
+    timeout: u32,
+    selection: &str
+) -> String {
     use std::fmt::Write as _;
 
     let mut config = format!(
         "{GRUB_CONFIG_TITLE}\nset timeout={timeout}\nset default=0\n# No \
          password is set: the editor and the shell are locked.\nset \
-         superusers=\"zoi\"\n"
+         superusers=\"zoi\"\n{selection}"
     );
     for entry in entries {
         let quote = |text: &str| text.replace('\'', "");
+        let count = crate::steps::grub::try_function(&entry.id);
+        let path = quote(&entry.path);
+        let (count, start) =
+            if selection.contains(&format!("function {count} {{")) {
+                // Its second command line is that of a start that was counted.
+                (
+                    format!("    {count}\n"),
+                    format!(
+                    "    if [ \"${{zoi_counted}}\" = \"1\" ]; then\n        \
+                     chainloader '{path}' @1\n    else\n        chainloader \
+                     '{path}'\n    fi\n"
+                )
+                )
+            } else {
+                (String::new(), format!("    chainloader '{path}'\n"))
+            };
         let _ = write!(
             config,
-            "menuentry '{}' --unrestricted {{\n    search --no-floppy \
-             --set=root --file '{1}'\n    chainloader '{1}'\n}}\n",
+            "menuentry '{}' --unrestricted --id '{}' {{\n{count}    search \
+             --no-floppy --set=root --file '{path}'\n{start}}}\n",
             quote(&entry.title),
-            quote(&entry.path)
+            quote(&entry.id)
+        );
+    }
+    if selection.contains("function ") {
+        // It goes back to the menu.
+        let _ = write!(
+            config,
+            "menuentry '{}' --unrestricted --id '{}' {{\n    set \
+             zoi_stopped=1\n}}\n",
+            crate::steps::stop_title("The system"),
+            crate::steps::STOP_ID
         );
     }
     config.push_str(
@@ -1889,7 +1922,7 @@ mod tests {
         fs::remove_dir_all(esp.join("EFI/parlex")).expect("remove");
         fs::write(&removable, b"MZ GNU GRUB").expect("write");
         assert_eq!(grub_images(root.path(), &esp), Vec::<PathBuf>::new());
-        fs::write(&removable, grub_config(&[], 3)).expect("write");
+        fs::write(&removable, grub_config(&[], 3, "")).expect("write");
         assert_eq!(grub_images(root.path(), &esp), [removable]);
     }
 
@@ -1965,16 +1998,18 @@ mod tests {
     fn grubs_image_only_chainloads() {
         let config = grub_config(
             &[GrubImageEntry {
+                id: "zoios-6.12.1".to_string(),
                 title: "Parlex Linux 6.12.1".to_string(),
                 path: "/EFI/Linux/zoios-6.12.1.efi".to_string()
             }],
-            3
+            3,
+            ""
         );
         assert!(config.contains("set superusers=\"zoi\""), "{config}");
         assert!(
             config.contains(
-                "menuentry 'Parlex Linux 6.12.1' --unrestricted {\n    search \
-                 --no-floppy --set=root --file \
+                "menuentry 'Parlex Linux 6.12.1' --unrestricted --id \
+                 'zoios-6.12.1' {\n    search --no-floppy --set=root --file \
                  '/EFI/Linux/zoios-6.12.1.efi'\n    chainloader \
                  '/EFI/Linux/zoios-6.12.1.efi'\n}"
             ),
