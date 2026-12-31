@@ -2921,9 +2921,11 @@ impl<'a> Orchestrator<'a> {
         zoi_install::space::check(&space)?;
 
         // --- Phase 4: Transactional Execution ---
-        let install_path =
-            local::get_store_base_dir(scope_override.unwrap_or_default())?;
-        std::fs::create_dir_all(&install_path)?;
+        let scope = scope_override.unwrap_or_default();
+        // Root creates it with the first system package.
+        if !zoi_core::utils::system_scope_needs_escalation(scope) {
+            std::fs::create_dir_all(local::get_store_base_dir(scope)?)?;
+        }
 
         listing.print();
 
