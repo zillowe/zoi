@@ -125,6 +125,13 @@ fn installed(node: &InstallNode, version: &str) -> Result<Installed> {
     {
         return Err(anyhow!("{version} is not installed from its archive"));
     }
+    if manifest
+        .attributes
+        .as_ref()
+        .is_some_and(|given| !given.regenerated.is_empty())
+    {
+        return Err(anyhow!("the system writes files of {version} anew"));
+    }
     Installed::open(record, files_by_digest(&manifest, &dir))
 }
 

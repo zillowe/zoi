@@ -903,7 +903,7 @@ Build, create, and manage Zoi packages.
   - `--platform <PLATFORM>`: Resolve metadata for a specific platform.
   - `--version-override <VERSION>`: Override package version while inspecting.
 - `init-lsp`: Initialize LSP support with EmmyLua type definitions and `.luarc.json`.
-- `verify [installed|archive] [PACKAGES]...`: Verify package integrity. Without arguments, checks the files of every installed package against what was recorded at install time; `verify installed <PACKAGES>...` checks only those. With `archive --file <PATH>`, checks a `.zpa` archive against its internal pooled manifest.
+- `verify [installed|archive] [PACKAGES]...`: Verify package integrity. Without arguments, checks the files of every installed package against what was recorded at install time; `verify installed <PACKAGES>...` checks only those. With `archive --file <PATH>`, checks a `.zpa` archive against its internal pooled manifest. Files that the package says the system writes anew (`regenerated` in its recipe) only have to be there.
   - Each file, link and directory that differs has a line with what is wrong: `modified` (other content), `replaced` (a link or a directory where a file was, a file where a directory was, a link that leads elsewhere), `attributes` (another mode, owner, group or capabilities) or `missing`. Links, directories and attributes are checked when the installed package has them on record.
   - A changed [configuration file](/docs/zds/zoi/creating-packages) is shown as `(configuration file)` and is no failure, a missing one is.
   - A file that you may not read is counted as one that could not be checked. Run it with `sudo` to check all files of system packages.

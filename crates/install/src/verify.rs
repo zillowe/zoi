@@ -5,7 +5,8 @@
 //!   content-addressed pool manifest (size + SHA-256).
 //! - Installed mode: compares what is on disk with what the install manifest
 //!   recorded: the digest, mode, owner, group and capabilities of files, where
-//!   links lead, and the directories.
+//!   links lead, and the directories. Files that the system writes anew only
+//!   have to be there.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -489,6 +490,14 @@ impl<'a> Installed<'a> {
         };
         if !meta.is_file() {
             return replaced("a file");
+        }
+        // The system writes it anew, unless the install could not even give
+        // it what it should have.
+        if given.is_some_and(|given| {
+            given.regenerated.contains(tracked)
+                && !given.unset.iter().any(|unset| unset == tracked)
+        }) {
+            return (VerifyStatus::Ok, Vec::new());
         }
         let mut details = differences();
         if !contents {

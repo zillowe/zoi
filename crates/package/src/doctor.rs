@@ -151,6 +151,7 @@ pub fn run(
     }
 
     validate_sub_package_keys(&package, &mut report);
+    validate_regenerated(&package, &mut report);
 
     if let Err(e) = super::autodeps::filters(&package) {
         report.errors.push(format!("{e}."));
@@ -420,6 +421,33 @@ fn validate_dependency_string(
             }
         }
         Ok(_) => {}
+    }
+}
+
+/// Reports entries of `regenerated` that cannot match a file, and those that
+/// are configuration files at the same time: an update keeps what is in
+/// these, and replaces the others.
+fn validate_regenerated(package: &types::Package, report: &mut DoctorReport) {
+    let configs: HashSet<&String> = package
+        .backup
+        .iter()
+        .chain(package.sub_backup.iter().flat_map(HashMap::values))
+        .flatten()
+        .collect();
+    for entry in &package.regenerated {
+        if let Err(e) = glob::Pattern::new(entry) {
+            report.errors.push(format!(
+                "metadata.regenerated: '{entry}' is no valid pattern: {e}."
+            ));
+        }
+        if configs.contains(entry) {
+            report.warnings.push(format!(
+                "'{entry}' is in both metadata.backup and \
+                 metadata.regenerated. An update keeps what is in a \
+                 configuration file, so only list files there that the user \
+                 changes."
+            ));
+        }
     }
 }
 

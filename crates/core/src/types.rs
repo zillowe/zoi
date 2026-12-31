@@ -742,6 +742,13 @@ pub struct Package {
     /// Files or directories that should be backed up during upgrades.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<Vec<String>>,
+    /// Files that the system writes anew after the install, such as a
+    /// database made from what other packages bring: paths as in `backup`,
+    /// with `*` and `?`. They are installed and replaced like all others, but
+    /// what is in them is not checked (see
+    /// [`InstalledAttributes::regenerated`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regenerated: Vec<String>,
     /// `zoi package lint` checks this package waives, by keyword
     /// (`elf-no-fortify`, ...), with the reason in a comment next to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2113,7 +2120,11 @@ pub struct InstalledAttributes {
     /// The files and directories that did not get what they should have, as
     /// their owner is not there or the file system cannot keep it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unset: Vec<String>
+    pub unset: Vec<String>,
+    /// The files that the system writes anew ([`Package::regenerated`]): they
+    /// have to be there, but may have other content, another mode or owner.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub regenerated: BTreeSet<String>
 }
 
 /// The archive a package was installed from.

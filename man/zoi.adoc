@@ -958,7 +958,8 @@ _PACKAGES_... (default: all), *--scope*=_user|system_, *--json*. For
 `archive`: *--file*=_ZPA_ (required) and *--json*.
 +
 Content, links, directories, modes, owners, groups and capabilities are
-checked. A changed configuration file is shown, but is no failure.
+checked. A changed configuration file is shown, but is no failure. Files that
+the recipe says the system writes anew (*regenerated*) only have to be there.
 
 *restore* _PACKAGES_... | *--all* [*--scope*=_SCOPE_]::
   Give the files of installed packages the modes, owners, capabilities and

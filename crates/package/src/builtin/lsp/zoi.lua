@@ -142,6 +142,7 @@ LOCATION = {}
 ---@field provides string[]? List of virtual packages provided.
 ---@field replaces string[]? Packages this one replaces (moved, renamed or merged): IDs with an optional version range, such as `"@core/perl-error<=0.17031"`. `zoi update` moves installed ones to this package, and their old IDs resolve to it.
 ---@field backup string[]? List of config files to preserve during upgrades.
+---@field regenerated string[]? Files that the system writes anew after the install: replaced by updates, but not checked by `zoi package verify`. Paths as in `backup`, with `*` and `?`.
 ---@field zoios boolean? Whether the package is ZoiOS-only (true), non-ZoiOS-only (false), or universal (nil).
 ---@field zsa boolean? Whether source archive bundling (.zsa) is enabled (defaults to true). Set to false to disable.
 ---@field no_zsa boolean? Explicitly disable source archive bundling (.zsa).

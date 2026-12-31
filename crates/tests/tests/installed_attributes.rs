@@ -709,6 +709,58 @@ fn restore_leaves_configuration_files_as_they_are() {
     }
 }
 
+/// Files that the system writes anew may have anything in them, but have to be
+/// there. An update replaces them.
+#[test]
+fn files_that_are_written_anew_are_not_checked() {
+    let fixture = Fixture::new();
+    let content = |version: &str| {
+        let mut content = Content::default();
+        for name in ["policy.35", "contexts", "gone", "other"] {
+            let text = format!("{name} {version}");
+            content =
+                content.file(&format!("/etc/se/{name}"), &text, 0o644, "root");
+        }
+        content.file("/etc/se/sub/policy.35", version, 0o644, "root")
+    };
+    let fields = "regenerated = { \"${usrroot}/etc/se/policy.*\", \
+                  \"${usrroot}/etc/se/contexts\", \"${usrroot}/etc/se/gone\" \
+                  },";
+    fixture.publish("policy", "1.0.0", fields, content("1.0.0"));
+    install(&["policy"]).expect("install");
+    assert!(found("policy").is_empty(), "{:?}", found("policy"));
+
+    let path = |name: &str| fixture.path("/etc/se").join(name);
+    for name in ["policy.35", "contexts", "other", "sub/policy.35"] {
+        fs::write(path(name), "written anew").expect("write");
+    }
+    fs::set_permissions(path("contexts"), fs::Permissions::from_mode(0o600))
+        .expect("chmod");
+    fs::remove_file(path("gone")).expect("remove");
+    let expected = [
+        ("/etc/se/gone", VerifyStatus::Missing),
+        ("/etc/se/other", VerifyStatus::Modified),
+        ("/etc/se/sub/policy.35", VerifyStatus::Modified)
+    ]
+    .map(|(path, status)| (path.to_string(), status, true));
+    assert_eq!(found("policy"), expected);
+
+    let done = restore(&installed("policy")).expect("restore");
+    assert!(done.restored.is_empty(), "{done:?}");
+    let damaged: Vec<_> = done.damaged.iter().map(|(path, _)| path).collect();
+    assert_eq!(
+        damaged,
+        ["/etc/se/gone", "/etc/se/other", "/etc/se/sub/policy.35"]
+    );
+    assert_eq!(fixture.mode_and_group("/etc/se/contexts").0, 0o600);
+
+    fixture.publish("policy", "2.0.0", fields, content("2.0.0"));
+    update_all();
+    let text = fs::read_to_string(path("policy.35")).expect("read");
+    assert_eq!(text, "policy.35 2.0.0");
+    assert!(found("policy").is_empty(), "{:?}", found("policy"));
+}
+
 /// With nothing but changed configuration files, the package is whole.
 #[test]
 fn restore_has_nothing_to_do_for_a_replaced_configuration_file() {

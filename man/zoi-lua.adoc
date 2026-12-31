@@ -182,7 +182,10 @@ needs none of them when its MetaInfo file has the same: they come before
 what the registry's AppStream catalog says.
 +
 Further optional keys: *readme* (URL or path),
-*backup* (config paths preserved across upgrades), *installed_size* and
+*backup* (config paths preserved across upgrades), *regenerated* (files that
+the system writes anew after the install: updates replace them, but *zoi
+package verify* only checks that they are there; `*` and `?` match within a
+name), *installed_size* and
 *archive_size* (bytes), *ci* (a table with *tags*, mapping OS to CI runner
 tag), *alternatives* (a list of `{name, path, link, priority}` entries;
 *priority* defaults to 100), *sandbox* (a table with booleans *enabled*,
@@ -199,8 +202,8 @@ files staged with *zshell*, which Zoi records by itself), *build_network*
 (`true` when `build()`, `package()` or `test()` download something, so that
 *zoi package build --offline-build* leaves them the network), *build_flags*,
 *debug* and *sources* (see below).
-*backup* accepts the placeholders `${pkgstore}`, `${usrroot}` and
-`${usrhome}`.
+*backup* and *regenerated* accept the placeholders `${pkgstore}`,
+`${usrroot}` and `${usrhome}`.
 +
 *debug* is a table controlling how ELF files are stripped when the package
 is built for Linux. Every ELF file staged by *package*() is found by its

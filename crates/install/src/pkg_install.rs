@@ -2392,6 +2392,7 @@ fn extract_pooled_zpa(
         &mut changes
     )?;
     release_retained_trees(&retained);
+    given.regenerated = regenerated_files(metadata, file_digests.keys());
 
     Ok(Placed {
         files: installed_files,
@@ -2400,6 +2401,33 @@ fn extract_pooled_zpa(
         attributes: given,
         journal: changes
     })
+}
+
+/// Those of the installed `files` that the recipe says the system writes anew
+/// (`regenerated`). A pattern that is none matches nothing.
+fn regenerated_files<'a>(
+    metadata: &types::Package,
+    files: impl Iterator<Item = &'a String>
+) -> BTreeSet<String> {
+    let patterns: Vec<glob::Pattern> = metadata
+        .regenerated
+        .iter()
+        .filter_map(|entry| {
+            glob::Pattern::new(&normalize_backup_entry(entry)).ok()
+        })
+        .collect();
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+    files
+        .filter(|file| {
+            patterns
+                .iter()
+                .any(|pattern| pattern.matches_with(file, options))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Moves the file or link `file` of the shared `version_dir` to `previous`, if
