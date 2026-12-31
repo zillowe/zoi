@@ -977,10 +977,13 @@ pub fn place(
     // The package definition is parsed (and so executed) before anything is
     // installed. It must match the digest the manifest records.
     crate::archive_trust::check_pkg_lua_binding(manifest, Some(definition))?;
-    let metadata =
+    let mut metadata =
         parse_definition(name, definition, version_override, scope, &own_subs)?;
     if let Some(wanted) = wanted {
         crate::archive_trust::check_package(&metadata, wanted)?;
+        // Its manifest goes under the repository it is installed from. One
+        // from a git repository can name another in its definition.
+        metadata.repo.clone_from(&wanted.repo);
     }
     extract_pooled_zpa(
         package_file,
