@@ -311,8 +311,10 @@ fn ssh_ports(tools: &dyn Tools) -> Vec<u16> {
         .ask("sshd", &["-T"])
         .unwrap_or_default()
         .lines()
-        .filter_map(|line| line.strip_prefix("port "))
-        .filter_map(|port| port.trim().parse().ok())
+        .filter_map(|line| line.split_once(' '))
+        // Not every version writes the names in small letters.
+        .filter(|(name, _)| name.eq_ignore_ascii_case("port"))
+        .filter_map(|(_, port)| port.trim().parse().ok())
         .collect();
     if ports.is_empty() { vec![22] } else { ports }
 }
