@@ -2631,6 +2631,7 @@ fn run_command_line() -> anyhow::Result<()> {
                         }),
                         db,
                         check,
+                        yes: cli.yes,
                         verbose: false
                     })
                 } else {

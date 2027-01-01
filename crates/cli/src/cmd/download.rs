@@ -335,6 +335,8 @@ pub struct DepsRequest {
     pub db: Option<PathBuf>,
     /// Only check that every archive can be downloaded.
     pub check: bool,
+    /// Download without asking first.
+    pub yes: bool,
     /// Show more.
     pub verbose: bool
 }
@@ -463,6 +465,39 @@ fn check_archives(
     Ok(())
 }
 
+/// Shows what `plan` downloads into `output` and asks whether to go on. Nobody
+/// is asked when all of it is here, with `yes`, or without a terminal.
+#[must_use]
+pub fn may_download<S: std::hash::BuildHasher>(
+    plan: &HashMap<String, zoi_install::plan::InstallAction, S>,
+    output: &Path,
+    yes: bool
+) -> bool {
+    let size = zoi_install::plan::DownloadSize::of(plan.values(), false);
+    let missing = plan.values().any(|action| {
+        matches!(
+            action,
+            zoi_install::plan::InstallAction::DownloadAndInstall(details)
+                if !zoi_install::plan::reuses_archive(details, false)
+        )
+    });
+    println!(
+        "{} {} packages for {}",
+        "::".bold().blue(),
+        plan.len(),
+        output.display()
+    );
+    println!(
+        "{} Total download size: {}{}",
+        "::".bold().blue(),
+        zoi_core::utils::format_bytes(size.download),
+        size.note()
+    );
+    !missing
+        || !zoi_core::utils::can_ask()
+        || zoi_core::utils::ask_for_confirmation("Download them?", yes)
+}
+
 /// `zoi download --deps`: resolves `request.packages` (and its distro's)
 /// with their whole dependency closure as `zoi install` would (for this
 /// machine, or with `--for` for a fresh `ZoiOS` system), downloads and
@@ -583,12 +618,10 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
     if let Some(lookup) = &lookup {
         return check_archives(&graph, &plan, lookup);
     }
-    println!(
-        "{} {} packages to download into {}",
-        "::".bold().blue(),
-        plan.len(),
-        output.display()
-    );
+    if !may_download(&plan, &output, request.yes) {
+        println!("Nothing was downloaded.");
+        return Ok(());
+    }
 
     let mut files = Vec::new();
     let mut unavailable = Vec::new();

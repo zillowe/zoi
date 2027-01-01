@@ -397,3 +397,56 @@ fn archives_that_are_here_are_not_part_of_the_download() {
     fs::write(cache.join(new_name("three")), "three").expect("write");
     assert_eq!(size(false), (0, 300));
 }
+
+/// Set for this program when it runs as the one that asks.
+#[cfg(target_os = "linux")]
+const ASKS: &str = "ZOI_TEST_ASKS_BEFORE_DOWNLOAD";
+
+/// `zoi download --deps` asks with the size of it all, and only when there is
+/// somebody to ask and something to download.
+#[cfg(target_os = "linux")]
+#[allow(clippy::used_underscore_binding)]
+#[test]
+fn a_download_of_everything_is_asked_about() {
+    use std::process::{Command, Stdio};
+
+    use zoi::cmd::download::may_download;
+
+    let question = "Download them? [y/N]";
+    if std::env::var_os(ASKS).is_none() {
+        for (answer, goes_on) in [("y\n", true), ("n\n", false), ("\n", false)]
+        {
+            let pty = nix::pty::openpty(None, None).expect("a terminal");
+            fs::File::from(pty.master.try_clone().expect("terminal"))
+                .write_all(answer.as_bytes())
+                .expect("the answer");
+            let test = "a_download_of_everything_is_asked_about";
+            let output =
+                Command::new(std::env::current_exe().expect("the test binary"))
+                    .args(["--exact", test, "--nocapture"])
+                    .env(ASKS, "1")
+                    .stdin(Stdio::from(pty.slave))
+                    .output()
+                    .expect("the program runs");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{text}");
+            assert!(text.contains("2 packages for /out"), "{text}");
+            assert!(text.contains("Total download size: 200 B"), "{text}");
+            assert_eq!(text.matches(question).count(), 1, "{text}");
+            assert!(text.contains(&format!("goes on: {goes_on}")), "{text}");
+        }
+        return;
+    }
+
+    let mut fixture = Fixture::new(archives(&[]));
+    let names = ["one", "two"];
+    fixture.index(&names);
+    let plan = create_install_plan(&nodes(&names), None, false).expect("plan");
+    let out = Path::new("/out");
+    // Nobody is there to ask, as in the test suite.
+    assert!(may_download(&plan, out, false));
+
+    fixture._ctx.remove_env_var("ZOI_TEST");
+    assert!(may_download(&plan, out, true), "-y");
+    println!("goes on: {}", may_download(&plan, out, false));
+}

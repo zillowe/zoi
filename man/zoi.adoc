@@ -420,7 +420,9 @@ dependency closure, resolved as *zoi install* resolves it (sub-packages,
 version constraints, recommends unless *--no-recommends*), every archive
 downloaded and verified as an install verifies it, then copied with its
 signature into the output directory (default: the current directory).
-Packages with no pre-built archive are listed as an error.
+Packages with no pre-built archive are listed as an error. Zoi shows the size
+of the download and asks before it starts, unless *-y* is given, there is no
+terminal or nothing is left to download.
 *--check*:: With *--deps*, download nothing: only check that every archive is
 published (offline: is here), and fail with the names of those that are not. It also fails when no server
 gives a clear answer, after asking a few times and the mirrors.
