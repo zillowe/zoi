@@ -1370,6 +1370,8 @@ mod tests {
         Some(program.strip_prefix(esp).expect("on it").to_path_buf())
     }
 
+    // shim and GRUB are only known by their x86-64 names.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn systemd_boot_behind_shim_is_started_by_shim() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1422,6 +1424,8 @@ mod tests {
         );
     }
 
+    // shim and GRUB are only known by their x86-64 names.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_removable_grub_needs_no_entry() {
         let dir = tempfile::tempdir().expect("temp dir");

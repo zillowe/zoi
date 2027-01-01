@@ -123,7 +123,7 @@ impl State {
     }
 
     /// The path of the entry of the step `id`, as Limine is told it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn offers(&self, id: &str) -> Option<String> {
         let data = fs::read(self.dir.join(format!("{id}.efi"))).ok()?;
         LoaderVariables::text(&data)
