@@ -233,6 +233,7 @@ impl TestContextGuard {
             "XDG_CACHE_HOME",
             "XDG_STATE_HOME",
             "ZOI_DB_DIR",
+            "ZOI_TEST_SYSTEM_DB_DIR",
             "SUDO_USER",
             "DOAS_USER"
         ] {

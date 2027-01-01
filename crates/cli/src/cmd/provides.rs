@@ -163,10 +163,13 @@ pub fn run(term: &str, refresh: bool) -> Result<()> {
             "\n{} No packages found providing this item.",
             "::".bold().yellow()
         );
-        println!(
-            "   {} Run 'zoi sync' to refresh the registries' file lists.",
-            "Hint:".cyan()
-        );
+        let config = crate::pkg::config::read_config()?;
+        if !crate::cmd::search::hint_without_lists(&config, None) {
+            println!(
+                "   {} Run 'zoi sync' to refresh the registries' file lists.",
+                "Hint:".cyan()
+            );
+        }
         return Ok(());
     }
 

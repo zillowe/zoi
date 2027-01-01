@@ -19,6 +19,7 @@ use anyhow::{Result, anyhow};
 pub use rusqlite::Connection;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use zoi_core::types;
+use zoi_core::utils::system_lists;
 use zoi_resolver::resolve::{
     get_db_root, get_host_db_roots, global_db_root, installed_db_root
 };
@@ -40,6 +41,24 @@ pub use versions::{
     newest_deltas, set_deltas, set_version_list, version_list
 };
 
+/// Whether the lists of the registry `registry_handle` that are read are the
+/// system's, as this user has none (see
+/// [`zoi_core::utils::system_lists`]): they cannot be written.
+#[must_use]
+pub fn reads_system_lists(registry_handle: &str) -> bool {
+    registry_handle != "local"
+        && get_db_root()
+            .is_ok_and(|root| system_lists(&root, registry_handle).is_some())
+}
+
+/// Whether the registry `registry_handle` has an index with packages, this
+/// user's or the system's.
+#[must_use]
+pub fn has_lists(registry_handle: &str) -> bool {
+    get_db_path(registry_handle)
+        .is_ok_and(|path| condition(&path) != Condition::Empty)
+}
+
 /// Gets the path to the database for a specific registry. While this thread
 /// resolves with older builds, that is the one that has them (see
 /// [`zoi_resolver::older`]).
@@ -55,7 +74,12 @@ pub fn get_db_path(registry_handle: &str) -> Result<PathBuf> {
         return installed_db_path();
     }
     let target_root = get_db_root()?;
-    let target_path = target_root.join(format!("{registry_handle}.db"));
+    let file = format!("{registry_handle}.db");
+    // An index of the user's without the registry beside it was never synced.
+    if let Some(system) = system_lists(&target_root, registry_handle) {
+        return Ok(system.join(file));
+    }
+    let target_path = target_root.join(file);
 
     // Inside a project, only the registries its `zoi.lua` declares are
     // indexed in `.zoi/pkgs/db`; the others are the global index.
@@ -104,13 +128,16 @@ fn installed_db_path() -> Result<PathBuf> {
 }
 
 /// Opens a connection to the registry database and ensures the schema is set
-/// up.
+/// up. The system's, for a user without lists of their own, can only be read.
 ///
 /// # Errors
 ///
 /// Returns an error if the database cannot be opened or if the schema setup
 /// fails.
 pub fn open_connection(registry_handle: &str) -> Result<Connection> {
+    if reads_system_lists(registry_handle) {
+        return open_read_only(&get_db_path(registry_handle)?);
+    }
     let conn = open_connection_no_setup(registry_handle)?;
     setup_schema(&conn)?;
     Ok(conn)
@@ -242,6 +269,20 @@ struct PooledConnection {
 /// test's new temporary database) has a different one.
 type FileId = (u64, u64);
 
+/// Stands for the file of a database that is not there.
+const NO_FILE: FileId = (0, 0);
+
+/// A database in memory, without packages.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be set up.
+fn empty_database() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    setup_schema(&conn)?;
+    Ok(conn)
+}
+
 /// Idle read-only connections, by database path. A connection is taken out
 /// while in use, so it is never shared between threads.
 static READ_POOL: Mutex<Option<HashMap<PathBuf, Vec<PooledConnection>>>> =
@@ -369,16 +410,18 @@ impl Drop for ReadConnection {
 /// `registry_handle` (resolved as [`open_connection`] does).
 ///
 /// An idle pooled connection is reused while the file at the path is the
-/// one it was opened on; otherwise a read-only one is opened. A database
-/// that does not exist yet is created with its schema, as
-/// [`open_connection`] does.
+/// one it was opened on; otherwise a read-only one is opened. For a registry
+/// that has no database yet it is an empty one in memory: a file would look
+/// as if it was synced. That of the installed packages is created.
 ///
 /// # Errors
 ///
 /// Returns an error if the database cannot be opened.
 fn read_connection(registry_handle: &str) -> Result<ReadConnection> {
     let path = get_db_path(registry_handle)?;
-    if let Some(file) = file_id(&path) {
+    let is_missing = registry_handle != "local" && !path.exists();
+    if let Some(file) = file_id(&path).or_else(|| is_missing.then_some(NO_FILE))
+    {
         // How a connection is opened depends on whether the disk is full, so
         // one from before is not used then, nor is one kept.
         let is_low = zoi_core::space::is_low(&path);
@@ -404,7 +447,11 @@ fn read_connection(registry_handle: &str) -> Result<ReadConnection> {
         let pooled = match idle {
             Some(pooled) => pooled,
             None => PooledConnection {
-                conn: open_read_only(&path)?,
+                conn: if file == NO_FILE {
+                    empty_database()?
+                } else {
+                    open_read_only(&path)?
+                },
                 file,
                 generation
             }

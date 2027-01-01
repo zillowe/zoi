@@ -1115,6 +1115,63 @@ pub fn get_db_root() -> Result<std::path::PathBuf> {
     get_db_base_dir(default_db_scope())
 }
 
+/// Whether the registry `handle` was synced into the database root `root`.
+fn has_lists(root: &Path, handle: &str) -> bool {
+    let tree = root.join(handle);
+    ["repo.yaml", ".git", "packages.json"]
+        .iter()
+        .any(|name| tree.join(name).exists())
+}
+
+/// The system's database root. In Zoi's own tests it is the one that
+/// `ZOI_TEST_SYSTEM_DB_DIR` names, if any: never the computer's.
+fn system_lists_root() -> Option<PathBuf> {
+    if std::env::var_os("ZOI_TEST").is_some() {
+        return std::env::var_os("ZOI_TEST_SYSTEM_DB_DIR").map(PathBuf::from);
+    }
+    get_db_base_dir(crate::types::Scope::System).ok()
+}
+
+/// The system's database root, when the lists of the registry `handle` (its
+/// index, and its recipes and `repo.yaml` beside that) are to be read there
+/// instead of in `root`: a user who has not synced them, as on a new system,
+/// sees what the system offers. They can only be read.
+///
+/// `None` when they were synced into `root` (a project's database, say) or for
+/// the user, when the system does not have them either, and where only one
+/// database counts: with `ZOI_DB_DIR`, for root and in a sysroot. Not on
+/// Windows, where every user could make the system's directory.
+#[must_use]
+pub fn system_lists(root: &Path, handle: &str) -> Option<PathBuf> {
+    if cfg!(windows)
+        || has_lists(root, handle)
+        || db_dir_override().is_some()
+        || default_db_scope() != crate::types::Scope::User
+        || validate_registry_handle(handle).is_err()
+    {
+        return None;
+    }
+    let own = get_db_base_dir(crate::types::Scope::User).ok()?;
+    if has_lists(&own, handle) {
+        return None;
+    }
+    system_lists_root().filter(|system| {
+        has_lists(system, handle)
+            && system.join(format!("{handle}.db")).is_file()
+    })
+}
+
+/// The database root the lists of the registry `handle` are read from:
+/// [`get_db_root`], or the system's (see [`system_lists`]).
+///
+/// # Errors
+///
+/// Returns an error if the home directory cannot be determined.
+pub fn lists_root(handle: &str) -> Result<PathBuf> {
+    let root = get_db_root()?;
+    Ok(system_lists(&root, handle).unwrap_or(root))
+}
+
 /// Returns the root directory of the package store for a given scope.
 ///
 /// Store Locations:

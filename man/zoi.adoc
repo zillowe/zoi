@@ -705,7 +705,8 @@ Zoi uses that database only when you synced it or approved the project
 have updates (as *list --outdated* does), which it does by default.
 +
 A global sync syncs every registry the merged system and user
-configuration names, writes to the scope's database (or *ZOI_DB_DIR*),
+configuration names, writes to the scope's database (or *ZOI_DB_DIR*;
+until a user's first sync the system's lists are read instead),
 never to a project's ./.zoi/pkgs/db, and writes back to the user
 configuration only what it learned about the user's own registries
 (handle, pinned signing keys). Offline, registries already on disk are

@@ -501,12 +501,11 @@ pub fn check_external_tools() -> ToolCheckResult {
 /// a package source path cannot be determined.
 pub fn check_registry_drift() -> Result<Vec<String>> {
     let all_installed = local::get_installed_packages()?;
-    let db_root = zoi_resolver::resolve::get_db_root()?;
     let mut drifted = Vec::new();
 
     for manifest in all_installed {
         let pkg_lua_path = local::get_package_source_path(&manifest)?;
-        let registry_lua = db_root
+        let registry_lua = resolve::lists_root(&manifest.registry_handle)?
             .join(&manifest.registry_handle)
             .join(&manifest.repo)
             .join(&manifest.name)

@@ -1255,7 +1255,7 @@ If the package is installed more than once across scopes or registries, Zoi will
 
 (alias: `sy`)
 
-Downloads or updates the package database from the remote repository.
+Downloads or updates the package database from the remote repository. Until a user's first sync, Zoi reads the [system's lists](/docs/zds/zoi/repositories#automatic-scope-detection). When there are none either, `zoi search`, `zoi provides` and `zoi list --all` say so.
 
 It syncs every registry the merged configuration names (the system's and yours, plus the built-in default; a project's own are for `--local`), honouring system policy such as `default_registry_unoverridable`. Indexes go to the scope's database (or `ZOI_DB_DIR`), never to a project's `.zoi/pkgs/db` (that is `--local`'s), even when run inside a project. What a sync learns about a registry (its handle, its pinned signing keys) is written back only to registries in your user configuration, and the detected package managers are recorded in Zoi's cache, never in the configuration. Offline, registries already on disk are used as they are.
 

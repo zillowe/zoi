@@ -407,9 +407,8 @@ pub fn fetch_and_store_purl_package_with_db<S: ::std::hash::BuildHasher>(
     central_db: &HashMap<String, RegistryInfo, S>
 ) -> Result<String> {
     let resolved = resolve_purl_with_db(purl_str, central_db)?;
-    let db_root = zoi_core::utils::get_db_root()?;
-
     check_relative(&resolved.registry_handle)?;
+    let db_root = zoi_core::utils::lists_root(&resolved.registry_handle)?;
     let repo_path =
         format!("{}/{}", resolved.package_info.repo, resolved.package_path);
 

@@ -502,12 +502,16 @@ fn synced_registry_path(db_root: &Path, handle: &str) -> Result<PathBuf> {
 }
 
 /// The directory of the registry `handle` in the first database that has
-/// it; the one in `db_root` when none does.
+/// it; the one in `db_root` when none does. A user without lists of their own
+/// has the system's ([`zoi_core::utils::system_lists`]).
 ///
 /// # Errors
 ///
 /// Returns an error if a database directory cannot be determined.
 fn database_path_of(db_root: &Path, handle: &str) -> Result<PathBuf> {
+    if let Some(system) = zoi_core::utils::system_lists(db_root, handle) {
+        return Ok(system.join(handle));
+    }
     let path = db_root.join(handle);
     if path.exists() {
         return Ok(path);
@@ -530,6 +534,18 @@ fn database_path_of(db_root: &Path, handle: &str) -> Result<PathBuf> {
         .map(|root| root.join(handle))
         .find(|candidate| candidate.exists())
         .unwrap_or(path))
+}
+
+/// The database root the lists of the registry `handle` are read from:
+/// [`get_db_root`], or the system's for a user who has none (see
+/// [`zoi_core::utils::system_lists`]).
+///
+/// # Errors
+///
+/// Returns an error in the cases of [`get_db_root`].
+pub fn lists_root(handle: &str) -> Result<PathBuf> {
+    let root = get_db_root()?;
+    Ok(zoi_core::utils::system_lists(&root, handle).unwrap_or(root))
 }
 
 /// The directory registry `handle` is synced to, as package resolution finds

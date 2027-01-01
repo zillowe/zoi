@@ -791,6 +791,8 @@ fn run_list_all(
         } else {
             println!("No packages found in active repositories.");
         }
+        let config = config::read_config()?;
+        crate::cmd::search::hint_without_lists(&config, registry_filter);
         return Ok(());
     }
     // Repos are shown whole (`core/python`); recipes read from a registry's

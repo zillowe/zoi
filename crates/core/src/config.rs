@@ -12,7 +12,8 @@ use serde_yaml::{Mapping, Value};
 use crate::sysroot::apply_sysroot;
 use crate::types::{Config, Registry, RepoConfig};
 use crate::utils::{
-    FileCache, FileStamp, get_db_root, get_user_config_dir, get_user_data_dir
+    FileCache, FileStamp, get_db_root, get_user_config_dir, get_user_data_dir,
+    lists_root
 };
 
 /// Returns the default registry URL for Zoi.
@@ -558,9 +559,15 @@ pub fn read_config_versioned() -> Result<(Config, Option<u64>)> {
         .filter(|handle| !handle.is_empty())
         && let Some(db_root) = paths.last()
     {
-        let repo_yaml = db_root.join(handle).join("repo.yaml");
-        let stamp = FileStamp::of(&repo_yaml);
-        inputs.push((repo_yaml, stamp));
+        // Also the user's own, which comes first once it is there.
+        let mut roots = vec![db_root.clone()];
+        roots.extend(lists_root(handle).ok());
+        roots.dedup();
+        for root in roots {
+            let repo_yaml = root.join(handle).join("repo.yaml");
+            let stamp = FileStamp::of(&repo_yaml);
+            inputs.push((repo_yaml, stamp));
+        }
     }
     // Stamped before reading: a file changed meanwhile fails the check.
     let token = inputs_token(&inputs, loaded_at);
@@ -979,8 +986,7 @@ fn read_config_uncached() -> Result<Config> {
         && let Some(reg) = &merged_cfg.default_registry
         && !reg.handle.is_empty()
     {
-        let db_root = get_db_root()?;
-        let repo_path = db_root.join(&reg.handle);
+        let repo_path = lists_root(&reg.handle)?.join(&reg.handle);
         if repo_path.join("repo.yaml").exists()
             && let Ok(repo_config) = read_repo_config(&repo_path)
         {
@@ -1332,13 +1338,13 @@ pub fn interactive_add_repo() -> Result<()> {
 ///
 /// Returns an error if the repository configuration cannot be read.
 pub fn get_all_repos() -> Result<Vec<String>> {
-    let db_root = get_db_root()?;
     let config = read_config()?;
 
     if let Some(default_reg) = config.default_registry
         && !default_reg.handle.is_empty()
     {
-        let default_reg_path = db_root.join(default_reg.handle);
+        let default_reg_path =
+            lists_root(&default_reg.handle)?.join(default_reg.handle);
         if default_reg_path.join("repo.yaml").exists() {
             let repo_config = read_repo_config(&default_reg_path)?;
             return Ok(repo_config.repos.into_iter().map(|r| r.name).collect());

@@ -104,6 +104,7 @@ pub fn run(
                 "\n{} No packages found matching your query.",
                 "::".bold().yellow()
             );
+            hint_without_lists(&config, registry_filter);
         }
         return Ok(());
     }
@@ -443,6 +444,29 @@ pub fn find_packages(
     Ok(found)
 }
 
+/// Says so when nothing was found because there are no package lists, neither
+/// the user's nor the system's, of the registry `filter` or, without it, of
+/// any. Returns whether that is so.
+pub(crate) fn hint_without_lists(
+    config: &Config,
+    filter: Option<&str>
+) -> bool {
+    let has_lists = config
+        .default_registry
+        .iter()
+        .chain(&config.added_registries)
+        .filter(|registry| filter.is_none_or(|f| registry.handle == f))
+        .any(|registry| crate::pkg::db::has_lists(&registry.handle));
+    if !has_lists {
+        println!(
+            "   {} There are no package lists yet. Run 'zoi sync' to fetch \
+             them.",
+            "Hint:".cyan()
+        );
+    }
+    !has_lists
+}
+
 /// `pkgs` as packages of the registry `handle`.
 pub(crate) fn of_registry(pkgs: Vec<Package>, handle: &str) -> Vec<Package> {
     pkgs.into_iter()
@@ -619,7 +643,11 @@ fn run_file_search(
 
     if results.is_empty() {
         println!("\n{}", "No files found matching your query.".yellow());
-        println!("Hint: Run 'zoi sync' to refresh the registries' file lists.");
+        if !hint_without_lists(&config, registry_filter) {
+            println!(
+                "Hint: Run 'zoi sync' to refresh the registries' file lists."
+            );
+        }
         return Ok(());
     }
 

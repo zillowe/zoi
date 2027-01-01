@@ -502,9 +502,11 @@ fn pending_file_lists(conn: &db::Connection) -> Result<Option<PublishedFile>> {
 /// have yet: a search of its database alone may miss files.
 #[must_use]
 pub fn file_lists_pending(handle: &str) -> bool {
-    db::open_connection(handle)
-        .and_then(|conn| pending_file_lists(&conn))
-        .is_ok_and(|pending| pending.is_some())
+    // Opening a database that does not exist would create it.
+    db::has_lists(handle)
+        && db::open_connection(handle)
+            .and_then(|conn| pending_file_lists(&conn))
+            .is_ok_and(|pending| pending.is_some())
 }
 
 /// Loads the file lists the last sync of registry `handle` found in its
@@ -523,12 +525,23 @@ pub fn file_lists_pending(handle: &str) -> bool {
 /// # Errors
 ///
 /// Returns an error if the lists are not cached and cannot be fetched, do
-/// not match their digest, or cannot be written.
+/// not match their digest, or cannot be written, as those of the system for a
+/// user who has none.
 pub fn ensure_file_lists(handle: &str) -> Result<bool> {
+    // Opening a database that does not exist would create it.
+    if !db::get_db_path(handle)?.is_file() {
+        return Ok(false);
+    }
     let conn = db::open_connection(handle)?;
     let Some(location) = pending_file_lists(&conn)? else {
         return Ok(false);
     };
+    if db::reads_system_lists(handle) {
+        return Err(anyhow!(
+            "you have no package lists of your own, and the system's cannot \
+             be changed. Run 'zoi sync' first"
+        ));
+    }
     let lists = decode_file_lists(&FILELISTS.read(handle, &location)?)?;
     load_file_lists(conn, handle, &lists)?;
     let conn = db::open_connection(handle)?;

@@ -16,7 +16,7 @@ use zoi_core::types::{self, InstallManifest, Scope};
 use zoi_core::utils::FileStamp;
 use zoi_core::{config, utils};
 
-use crate::resolve::{PackageRequest, get_db_root};
+use crate::resolve::{PackageRequest, lists_root};
 
 /// Returns the base directory of the package store for a given scope.
 ///
@@ -950,16 +950,15 @@ pub fn installed_manifest_source(manifest: &InstallManifest) -> String {
 pub fn get_packages_from_repos(
     repos: &[String]
 ) -> Result<Vec<zoi_core::types::Package>> {
-    let db_root = get_db_root()?;
-    if !db_root.exists() {
-        return Err(anyhow::anyhow!(
-            "Package database not found. Please run 'zoi sync' first."
-        ));
-    }
+    let root_of = |repo: &str| {
+        // Each starts with the handle of its registry.
+        lists_root(repo.split('/').next().unwrap_or_default())
+    };
 
     let mut available = Vec::new();
 
     for repo_name in repos {
+        let db_root = root_of(repo_name)?;
         let repo_path = db_root.join(repo_name);
         if !repo_path.exists() {
             continue;

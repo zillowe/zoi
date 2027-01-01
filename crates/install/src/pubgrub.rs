@@ -2617,6 +2617,7 @@ impl ZoiDependencyProvider {
         }
 
         if all_versions.is_empty()
+            && db::has_lists(&package.registry)
             && let Ok(conn) = db::open_connection(&package.registry)
         {
             let mut stmt = conn

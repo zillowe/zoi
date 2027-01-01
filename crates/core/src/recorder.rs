@@ -572,7 +572,7 @@ fn resolve_registry_info(
                 .find(|r| r.handle == registry_handle)
         })?;
 
-    let db_root = crate::utils::get_db_root().ok()?;
+    let db_root = crate::utils::lists_root(registry_handle).ok()?;
     let reg_path = db_root.join(registry_handle);
     let revision =
         resolve_git_head(&reg_path).unwrap_or_else(|| "unknown".to_string());

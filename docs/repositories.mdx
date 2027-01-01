@@ -48,6 +48,8 @@ Zoi is intelligent about where it stores metadata:
 - **Using `--root`?** Zoi defaults to `--scope system` within the target.
 - **Normal User?** Zoi defaults to `--scope user` in the user data directory under `zoi/pkgs/db`.
 
+A user who has not synced a registry reads the system's lists of it (`/var/lib/zoi/pkgs/db` on Linux), so packages can be searched and installed on a new system at once. Nothing is written there. From the first `zoi sync` on, the user's own lists are used, also when the system's are newer. Two things need that sync: searching the published file lists (`zoi provides`, `zoi search --files`), and signature checks for a registry whose keys are not built into Zoi. With `ZOI_DB_DIR`, as root, with `--root` and on Windows, only the lists of that place are read.
+
 ```sh
 # Show the current configured registries, including unadded built-ins
 zoi sync list
