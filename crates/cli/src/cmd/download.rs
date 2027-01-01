@@ -2,15 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use zoi_core::cache;
 use zoi_core::progress::Code;
+use zoi_core::screen::Live;
+use zoi_install::plan::InstallAction;
 use zoi_install::resolver::{
     DependencyGraph, Inputs, InstallNode, resolve_with
 };
-use zoi_install::util;
+use zoi_install::{pipeline, util};
 
 /// Type of download to perform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,7 +441,7 @@ pub(crate) fn fresh_root() -> Result<tempfile::TempDir> {
 /// said whether an archive is there, it has [`Code::Download`] instead.
 fn check_archives(
     graph: &DependencyGraph,
-    plan: &HashMap<String, zoi_install::plan::InstallAction>,
+    plan: &HashMap<String, InstallAction>,
     lookup: &zoi_install::published::CarefulLookup
 ) -> Result<()> {
     let nodes = &graph.nodes;
@@ -469,7 +472,7 @@ fn check_archives(
 /// is asked when all of it is here, with `yes`, or without a terminal.
 #[must_use]
 pub fn may_download<S: std::hash::BuildHasher>(
-    plan: &HashMap<String, zoi_install::plan::InstallAction, S>,
+    plan: &HashMap<String, InstallAction, S>,
     output: &Path,
     yes: bool
 ) -> bool {
@@ -477,7 +480,7 @@ pub fn may_download<S: std::hash::BuildHasher>(
     let missing = plan.values().any(|action| {
         matches!(
             action,
-            zoi_install::plan::InstallAction::DownloadAndInstall(details)
+            InstallAction::DownloadAndInstall(details)
                 if !zoi_install::plan::reuses_archive(details, false)
         )
     });
@@ -496,6 +499,109 @@ pub fn may_download<S: std::hash::BuildHasher>(
     !missing
         || !zoi_core::utils::can_ask()
         || zoi_core::utils::ask_for_confirmation("Download them?", yes)
+}
+
+/// Gets the archives that `plan` (over `graph`) downloads, several at once.
+/// Those that are in the cache already are left as they are when `output` is
+/// the cache, as an install checks them, and are checked when they are for
+/// somewhere else. Returns them by the ID of their package, and how many were
+/// left as they are.
+///
+/// # Errors
+///
+/// Returns an error if one cannot be downloaded or verified.
+fn get_archives(
+    graph: &DependencyGraph,
+    plan: &HashMap<String, InstallAction>,
+    output: &Path,
+    verbose: bool
+) -> Result<(HashMap<String, PathBuf>, usize)> {
+    let root = cache::get_archive_cache_root()?;
+    let into_cache = std::fs::canonicalize(&root)
+        .ok()
+        .zip(std::fs::canonicalize(output).ok())
+        .is_some_and(|(cache, output)| cache == output);
+
+    let mut archives = HashMap::new();
+    let mut wanted = HashMap::new();
+    for (id, action) in plan {
+        let (InstallAction::DownloadAndInstall(details), Some(node)) =
+            (action, graph.nodes.get(id))
+        else {
+            continue;
+        };
+        let here = into_cache
+            .then(|| zoi_install::installer::published_in_cache(details))
+            .flatten();
+        if let Some(archive) = here {
+            archives.insert(id.clone(), archive);
+        } else {
+            wanted.insert(id.as_str(), (node, details));
+        }
+    }
+    let left = archives.len();
+
+    let mut tasks: Vec<pipeline::Task> = wanted
+        .keys()
+        .map(|id| pipeline::Task {
+            id: (*id).to_string(),
+            deps: Vec::new(),
+            lane: pipeline::Lane::Download,
+            size: 0
+        })
+        .collect();
+    tasks.sort_by(|a, b| a.id.cmp(&b.id));
+    let live = Live::new("Downloading", tasks.len());
+    let archives = Mutex::new(archives);
+    pipeline::run(
+        &tasks,
+        pipeline::Gate::PrepareOnly,
+        pipeline::Workers::from_config(),
+        |id| {
+            let (node, details) = wanted
+                .get(id)
+                .ok_or_else(|| anyhow!("'{id}' is not in the plan"))?;
+            let step = live.step(&node.progress_name());
+            zoi_install::installer::download_published_archive(
+                node,
+                details,
+                Some(&step),
+                verbose
+            )
+        },
+        |_| Ok(pipeline::Order::new()),
+        |id, archive| {
+            archives
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.to_string(), archive);
+            live.advance();
+            Ok(())
+        }
+    )
+    .map_err(|failures| could_not_download(&failures))?;
+    drop(live);
+    let archives = archives
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    Ok((archives, left))
+}
+
+/// One error that names every package of `failures`, with the code of the
+/// first.
+fn could_not_download(failures: &[pipeline::Failure]) -> anyhow::Error {
+    let lines: Vec<String> = failures
+        .iter()
+        .map(|failure| match &failure.id {
+            Some(id) => format!("{id}: {:#}", failure.error),
+            None => format!("{:#}", failure.error)
+        })
+        .collect();
+    let error = anyhow!("Could not download {}", lines.join("\n  "));
+    match failures.first().and_then(|first| Code::of(&first.error)) {
+        Some(code) => code.mark(error),
+        None => error
+    }
 }
 
 /// `zoi download --deps`: resolves `request.packages` (and its distro's)
@@ -623,6 +729,8 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
         return Ok(());
     }
 
+    let (archives, left) =
+        get_archives(&graph, &plan, &output, request.verbose)?;
     let mut files = Vec::new();
     let mut unavailable = Vec::new();
     let mut ids: Vec<&String> = plan.keys().collect();
@@ -633,13 +741,10 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
             continue;
         };
         match action {
-            zoi_install::plan::InstallAction::DownloadAndInstall(details) => {
-                let archive =
-                    zoi_install::installer::download_published_archive(
-                        node,
-                        details,
-                        request.verbose
-                    )?;
+            InstallAction::DownloadAndInstall(details) => {
+                let archive = archives.get(id).ok_or_else(|| {
+                    anyhow!("The archive of '{id}' was not downloaded")
+                })?;
                 let name = zoi_install::plan::archive_file_name(details)
                     .map_or_else(
                         || {
@@ -656,9 +761,9 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
                 );
                 let copy = output.join(&place);
                 make_parent(&copy)?;
-                copy_into(&archive, &copy)?;
+                copy_into(archive, &copy)?;
                 let signature =
-                    zoi_install::installer::sidecar_signature(&archive);
+                    zoi_install::installer::sidecar_signature(archive);
                 let cached_signature = cache::get_archive_cache_root()?
                     .join(folder)
                     .join(format!("{name}.sig"));
@@ -673,13 +778,13 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
                 }
                 files.push(place.to_string_lossy().into_owned());
             }
-            zoi_install::plan::InstallAction::InstallFromArchive(path) => {
+            InstallAction::InstallFromArchive(path) => {
                 if let Some(name) = path.file_name() {
                     copy_into(path, &output.join(name))?;
                     files.push(name.to_string_lossy().into_owned());
                 }
             }
-            zoi_install::plan::InstallAction::BuildAndInstall => {
+            InstallAction::BuildAndInstall => {
                 unavailable.push(format!("{} {}", node.pkg.name, node.version));
             }
         }
@@ -691,10 +796,15 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
         record_in_set(&set.root, &sources, &files)?;
     }
     println!(
-        "{} Downloaded {} archives into {}",
+        "{} {} archives are in {}{}",
         "::".bold().green(),
         files.len(),
-        output.display()
+        output.display(),
+        if left == 0 {
+            String::new()
+        } else {
+            format!(" ({left} were there already)")
+        }
     );
     if !unavailable.is_empty() {
         return Err(anyhow!(

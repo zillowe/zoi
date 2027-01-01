@@ -354,6 +354,46 @@ fn an_index_that_is_out_of_date_is_told_at_the_download() {
     assert_eq!(unpublished_downloads(&all, &plan), ["tool 1.0-2 (testreg)"]);
 }
 
+/// The checksums are synced: no request for each package, whether its archive
+/// is downloaded or here already. One that differs is asked about.
+#[test]
+fn a_synced_checksum_is_not_asked_for_again() {
+    let fixture = Fixture::new(archives(&[new_name("tool")]));
+    fixture.index(&["tool"]);
+    let conn = zoi_db::open_connection(REGISTRY).expect("index");
+    let set_hash = |hash: &str| {
+        conn.execute("UPDATE packages SET archive_hash = ?1", [hash])
+            .expect("hash");
+    };
+    let digest = zoi_core::hash::bytes_digest(new_name("tool").as_bytes());
+    set_hash(digest.trim_start_matches("sha512-"));
+    let plan =
+        create_install_plan(&nodes(&["tool"]), None, false).expect("plan");
+    fixture.asked();
+
+    let archive = format!("/{}", new_name("tool"));
+    assert_eq!(download(&plan, "tool").expect("new"), new_name("tool"));
+    assert_eq!(fixture.asked(), [archive.clone()]);
+    assert_eq!(download(&plan, "tool").expect("cached"), new_name("tool"));
+    assert_eq!(fixture.asked(), Vec::<String>::new());
+
+    // A damaged one is still noticed, and replaced.
+    let cached =
+        zoi_install::installer::published_in_cache(details(&plan, "tool"))
+            .expect("cached");
+    fs::write(&cached, "damaged").expect("write");
+    assert_eq!(download(&plan, "tool").expect("again"), new_name("tool"));
+    assert_eq!(
+        fixture.asked(),
+        [archive.clone(), format!("{archive}.hash")]
+    );
+
+    // The registry has another build than the index knows.
+    set_hash(&"ab".repeat(64));
+    assert_eq!(download(&plan, "tool").expect("cached"), new_name("tool"));
+    assert_eq!(fixture.asked(), [format!("{archive}.hash")]);
+}
+
 /// The total before the question is what is downloaded, not what the cache
 /// or a package directory has.
 #[test]
@@ -420,10 +460,10 @@ fn a_download_of_everything_is_asked_about() {
             fs::File::from(pty.master.try_clone().expect("terminal"))
                 .write_all(answer.as_bytes())
                 .expect("the answer");
-            let test = "a_download_of_everything_is_asked_about";
+            let name = "a_download_of_everything_is_asked_about";
             let output =
                 Command::new(std::env::current_exe().expect("the test binary"))
-                    .args(["--exact", test, "--nocapture"])
+                    .args(["--exact", name, "--nocapture"])
                     .env(ASKS, "1")
                     .stdin(Stdio::from(pty.slave))
                     .output()

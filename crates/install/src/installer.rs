@@ -146,6 +146,7 @@ pub fn download_and_cache_archive(
 pub fn download_published_archive(
     node: &InstallNode,
     details: &plan::PrebuiltDetails,
+    step: Option<&Step>,
     verbose: bool
 ) -> Result<PathBuf> {
     let whole = plan::PrebuiltDetails {
@@ -156,7 +157,7 @@ pub fn download_published_archive(
         .and_then(|file| cache::cached_archive(&details.info.folder, file));
     let is_made = cached.is_some_and(|archive| is_rebuild(&archive));
     let (archive, _) =
-        download_and_cache_archive(node, &whole, None, verbose, is_made)?;
+        download_and_cache_archive(node, &whole, step, verbose, is_made)?;
     if is_rebuild(&archive) {
         return Err(Code::Download.mark(anyhow!(
             "The published archive of {} {} cannot be downloaded now. The one \
@@ -167,6 +168,16 @@ pub fn download_published_archive(
         )));
     }
     Ok(archive)
+}
+
+/// The archive of `details` in the cache, if it is there as its registry
+/// published it (see [`download_published_archive`]). It is not checked: an
+/// install does that.
+#[must_use]
+pub fn published_in_cache(details: &plan::PrebuiltDetails) -> Option<PathBuf> {
+    util::get_filename_from_url(&details.info.final_url)
+        .and_then(|file| cache::cached_archive(&details.info.folder, file))
+        .filter(|archive| !is_rebuild(archive))
 }
 
 /// Does the work of [`download_and_cache_archive`].
@@ -409,13 +420,27 @@ fn fetch_archive(
     // verification inside `apply_zpa_delta`, and their tar+zstd byte
     // stream will differ from the original, so skip the whole-archive
     // checksum for them.
-    // The checksum known here for this build. Online the published one is
-    // fetched (it is current even if the archive was rebuilt since); offline
-    // this is all there is.
+    // The checksum known here for this build. When it is not that of the
+    // archive, the published one is fetched: the build can have been replaced
+    // since the last sync. Offline this is all there is.
     let noted = from_cache.then(|| noted_checksum(&archive_path)).flatten();
     let synced_hash = || indexed_hash(node).or_else(|| noted.clone());
+    let indexed = details
+        .info
+        .hash_url
+        .as_ref()
+        .filter(|_| !delta_applied)
+        .and_then(|_| indexed_hash(node));
+    let as_indexed = match &indexed {
+        Some(hash) => {
+            util::file_hash_matches(&archive_path, hash)?
+                || (from_cache && is_rebuild_of(&archive_path, hash))
+        }
+        None => false
+    };
     let expected_hash = match &details.info.hash_url {
         Some(_) if delta_applied => None,
+        Some(_) if as_indexed => indexed,
         Some(_) if zoi_core::offline::is_offline() => {
             match synced_hash() {
                 Some(hash) => Some(hash),
@@ -454,8 +479,9 @@ fn fetch_archive(
         // A cached archive is checked silently first: one that is stale
         // (see below) is expected after a revision bump and only gets a
         // one-line note, not the full mismatch report.
-        let matches = if from_cache {
-            let ok = util::file_hash_matches(&archive_path, &hash)?
+        let matches = if from_cache || as_indexed {
+            let ok = as_indexed
+                || util::file_hash_matches(&archive_path, &hash)?
                 || is_rebuild_of(&archive_path, &hash);
             if ok && !is_quiet() {
                 verified_line(format!(
