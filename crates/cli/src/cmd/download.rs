@@ -9,7 +9,8 @@ use colored::Colorize;
 use zoi_core::cache;
 use zoi_core::progress::Code;
 use zoi_core::screen::Live;
-use zoi_install::plan::InstallAction;
+use zoi_install::installer::is_here;
+use zoi_install::plan::{DownloadSize, InstallAction};
 use zoi_install::resolver::{
     DependencyGraph, Inputs, InstallNode, resolve_with
 };
@@ -468,6 +469,40 @@ fn check_archives(
     Ok(())
 }
 
+/// Whether `output` is the archive cache.
+fn is_the_cache(output: &Path) -> bool {
+    cache::get_archive_cache_root()
+        .ok()
+        .and_then(|root| std::fs::canonicalize(root).ok())
+        .zip(std::fs::canonicalize(output).ok())
+        .is_some_and(|(cache, output)| cache == output)
+}
+
+/// What `zoi download --deps` downloads of `plan` into `output`: whole
+/// archives, also of those made with deltas unless `output` is the cache.
+#[must_use]
+pub fn download_size<S: std::hash::BuildHasher>(
+    plan: &HashMap<String, InstallAction, S>,
+    output: &Path
+) -> DownloadSize {
+    let elsewhere = !is_the_cache(output);
+    let mut seen = HashSet::new();
+    let mut size = DownloadSize::default();
+    for action in plan.values() {
+        if let InstallAction::DownloadAndInstall(details) = action
+            && seen.insert(details.info.final_url.as_str())
+        {
+            let sum = if is_here(details, elsewhere) {
+                &mut size.here
+            } else {
+                &mut size.download
+            };
+            *sum = sum.saturating_add(details.download_size);
+        }
+    }
+    size
+}
+
 /// Shows what `plan` downloads into `output` and asks whether to go on. Nobody
 /// is asked when all of it is here, with `yes`, or without a terminal.
 #[must_use]
@@ -476,12 +511,13 @@ pub fn may_download<S: std::hash::BuildHasher>(
     output: &Path,
     yes: bool
 ) -> bool {
-    let size = zoi_install::plan::DownloadSize::of(plan.values(), false);
+    let size = download_size(plan, output);
+    let elsewhere = !is_the_cache(output);
     let missing = plan.values().any(|action| {
         matches!(
             action,
             InstallAction::DownloadAndInstall(details)
-                if !zoi_install::plan::reuses_archive(details, false)
+                if !is_here(details, elsewhere)
         )
     });
     println!(
@@ -516,12 +552,7 @@ fn get_archives(
     output: &Path,
     verbose: bool
 ) -> Result<(HashMap<String, PathBuf>, usize)> {
-    let root = cache::get_archive_cache_root()?;
-    let into_cache = std::fs::canonicalize(&root)
-        .ok()
-        .zip(std::fs::canonicalize(output).ok())
-        .is_some_and(|(cache, output)| cache == output);
-
+    let into_cache = is_the_cache(output);
     let mut archives = HashMap::new();
     let mut wanted = HashMap::new();
     for (id, action) in plan {
@@ -531,8 +562,9 @@ fn get_archives(
             continue;
         };
         let here = into_cache
-            .then(|| zoi_install::installer::published_in_cache(details))
-            .flatten();
+            .then(|| zoi_install::plan::archive_file_name(details))
+            .flatten()
+            .and_then(|file| cache::cached_archive(&details.info.folder, file));
         if let Some(archive) = here {
             archives.insert(id.clone(), archive);
         } else {

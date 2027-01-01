@@ -167,6 +167,18 @@ fn a_set_gets_the_published_archive() {
             ..Default::default()
         })
     };
+    // In the cache it is good as it is.
+    registry.take_asked();
+    zoi::cmd::download::run_deps(&zoi::cmd::download::DepsRequest {
+        packages: vec!["@main/abc".to_string()],
+        output_dir: zoi_core::cache::get_archive_cache_root().ok(),
+        scope: Some(zoi_core::types::Scope::User),
+        ..Default::default()
+    })
+    .expect("nothing to do");
+    assert_eq!(ending(&registry.take_asked(), ".zpa"), 0);
+    assert_eq!(fs::read(&made).ok().as_ref(), forged.first());
+
     TestContextGuard::set_offline(true);
     let error = download().expect_err("only the made one is here");
     assert!(format!("{error:#}").contains("with a delta"), "{error:#}");

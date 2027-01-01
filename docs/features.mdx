@@ -399,7 +399,7 @@ In the output directory, archives lie loose. When one of the same name is there 
 
 For a split package, the archive of every sub-package its `main_subs` lists is downloaded; name one (`foo:bin`) to get only that. A download that does not match the checksum the registry publishes is deleted and reported as an error.
 
-An archive already in the cache is not downloaded again. With `--deps`, those missing are downloaded several at once (`download_jobs`), and those that are there are checked before they are copied to another folder. When the output directory is the cache itself they are left as they are, as an install checks them.
+An archive already in the cache is not downloaded again. With `--deps`, those missing are downloaded several at once (`download_jobs`), and those that are there are checked before they are copied to another folder. When the output directory is the cache itself they are left as they are, as an install checks them. An archive that an update made with a delta is only of use in the cache: for another folder the published one is downloaded.
 
 ---
 

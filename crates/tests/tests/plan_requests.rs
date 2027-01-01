@@ -373,14 +373,15 @@ fn a_synced_checksum_is_not_asked_for_again() {
 
     let archive = format!("/{}", new_name("tool"));
     assert_eq!(download(&plan, "tool").expect("new"), new_name("tool"));
-    assert_eq!(fixture.asked(), [archive.clone()]);
+    assert_eq!(fixture.asked(), std::slice::from_ref(&archive));
     assert_eq!(download(&plan, "tool").expect("cached"), new_name("tool"));
     assert_eq!(fixture.asked(), Vec::<String>::new());
 
     // A damaged one is still noticed, and replaced.
-    let cached =
-        zoi_install::installer::published_in_cache(details(&plan, "tool"))
-            .expect("cached");
+    let cached = zoi_core::cache::get_archive_cache_root()
+        .expect("cache")
+        .join(&details(&plan, "tool").info.folder)
+        .join(new_name("tool"));
     fs::write(&cached, "damaged").expect("write");
     assert_eq!(download(&plan, "tool").expect("again"), new_name("tool"));
     assert_eq!(
@@ -436,6 +437,38 @@ fn archives_that_are_here_are_not_part_of_the_download() {
 
     fs::write(cache.join(new_name("three")), "three").expect("write");
     assert_eq!(size(false), (0, 300));
+}
+
+/// An archive that was made with a delta is of use in the cache only: for
+/// another folder it is downloaded, which the size says.
+#[test]
+fn the_size_counts_archives_made_with_deltas() {
+    use zoi::cmd::download::download_size;
+
+    let fixture = Fixture::new(archives(&[]));
+    fixture.index(&["one", "two", "three"]);
+    let plan =
+        create_install_plan(&nodes(&["one", "two", "three"]), None, false)
+            .expect("plan");
+    let cache = zoi_core::cache::get_archive_cache_root().expect("cache");
+    fs::create_dir_all(&cache).expect("mkdir");
+    for name in ["one", "two"] {
+        fs::write(cache.join(new_name(name)), name).expect("write");
+    }
+    let made = cache.join(new_name("two"));
+    let own = zoi_core::hash::file_digest(&made).expect("digest");
+    fs::write(
+        cache.join(format!("{}.rebuilt", new_name("two"))),
+        format!("{own}\n{}\n", "ab".repeat(64))
+    )
+    .expect("note");
+
+    let size = |output: &Path| {
+        let size = download_size(&plan, output);
+        (size.download, size.here)
+    };
+    assert_eq!(size(&cache), (100, 200));
+    assert_eq!(size(Path::new("/elsewhere")), (200, 100));
 }
 
 /// Set for this program when it runs as the one that asks.

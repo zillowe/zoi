@@ -170,14 +170,17 @@ pub fn download_published_archive(
     Ok(archive)
 }
 
-/// The archive of `details` in the cache, if it is there as its registry
-/// published it (see [`download_published_archive`]). It is not checked: an
-/// install does that.
+/// Whether the archive of `details` is here. One that was made with deltas is
+/// of no use on another computer or in another folder, `elsewhere` (see
+/// [`download_published_archive`]). It is not checked: an install does that.
 #[must_use]
-pub fn published_in_cache(details: &plan::PrebuiltDetails) -> Option<PathBuf> {
-    util::get_filename_from_url(&details.info.final_url)
-        .and_then(|file| cache::cached_archive(&details.info.folder, file))
-        .filter(|archive| !is_rebuild(archive))
+pub fn is_here(details: &plan::PrebuiltDetails, elsewhere: bool) -> bool {
+    let folder = &details.info.folder;
+    util::get_filename_from_url(&details.info.final_url).is_some_and(|file| {
+        pkgdir::find_in_pkg_dirs(folder, file).is_some()
+            || cache::cached_archive(folder, file)
+                .is_some_and(|archive| !elsewhere || !is_rebuild(&archive))
+    })
 }
 
 /// Does the work of [`download_and_cache_archive`].
