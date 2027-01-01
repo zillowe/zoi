@@ -1035,9 +1035,8 @@ next one does: see [When the system does not start](#when-the-system-does-not-st
 **A new initramfs has a way back.** With Limine, when the initramfs of an
 installed kernel is generated again (a driver built with DKMS, an update of
 dracut, `zoi system boot regenerate`), Zoi first copies that kernel with its
-present initramfs to `/boot/zoi-retained/<version>/` and lists it as `<system>
-
-<version> (previous initramfs)`, right after the kernel itself. This also works
+present initramfs to `/boot/zoi-retained/<version>/` and lists it as
+`<system> <version> (previous initramfs)`, right after the kernel itself. This also works
 with a single kernel, signed or not, and whatever `kernel_retention` is. One
 previous initramfs is kept: the running kernel's when that one gets a new one.
 It is tried right after the kernel itself when that [does not
