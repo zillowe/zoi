@@ -325,6 +325,52 @@ fn firmware_is_installed_after_reading_about_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_packages_tell_is_shown_at_the_end(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let tell = |package: &str, text: &str| {
+        Said::Progress(progress::Line {
+            event: progress::Event::Message {
+                package: package.to_string(),
+                text: text.to_string()
+            },
+            percent: None
+        })
+    };
+    let (other, known) = ("#made@up/tool", "#zoidberg@main/inkscape");
+    let title = opened.read(cx, |c| {
+        c.software(known)
+            .map_or("inkscape".to_string(), |s| s.title.clone())
+    });
+    opened.update(cx, |c, _, cx| {
+        c.start(Action::update_all(Scope::User), cx);
+        c.hear(tell(other, "Run this once:\n\n  tool \u{1b}[31minit"));
+        c.hear(tell(known, "Hello"));
+        c.hear(tell(other, "And this."));
+        assert!(c.dialog.is_none(), "not while it works");
+        // They are told of what was done, whatever else failed.
+        c.finish(Err(anyhow!("one of them failed")), cx);
+    });
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Failure(_))
+    ));
+    for (name, told) in [
+        ("tool", vec!["Run this once:", "  tool init", "And this."]),
+        (title.as_str(), vec!["Hello"])
+    ] {
+        opened.update(cx, |c, _, cx| c.close_dialog(cx));
+        let dialog = opened.read(cx, |c| c.dialog.clone());
+        let Some(Dialog::Told { title, lines }) = dialog else {
+            panic!("{dialog:?}");
+        };
+        assert_eq!(title, format!("A message from {name}"));
+        assert_eq!(lines, told);
+    }
+    opened.click(cx, "close");
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+}
+
+#[gpui_kit::test]
 fn firmware_waits_for_what_is_in_the_way(cx: &mut TestAppContext) {
     let opened = open(cx);
     let found = testing::firmware();

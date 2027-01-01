@@ -700,6 +700,7 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                 action,
                 choices: Choices::default(),
                 log: vec![":: Downloading inkscape 1.4.2-1".to_string()],
+                messages: Vec::new(),
                 progress: Progress {
                     phase: Some(Phase::Download),
                     percent: Some(42),

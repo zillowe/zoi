@@ -368,6 +368,9 @@ pub struct Job {
     pub title: String,
     /// What Zoi printed.
     pub log: Vec<String>,
+    /// What the packages it installed or updated tell the user: each by its
+    /// source, with the text.
+    pub messages: Vec<(String, String)>,
     /// How far it is.
     pub progress: Progress,
     /// Whether one button started it together with others: cancelled, those
@@ -418,6 +421,9 @@ impl Job {
                 progress.changed |= *phase == Phase::Change;
                 progress.can_cancel =
                     *cancel == Cancel::Now && zoi::can_cancel(&self.action);
+            }
+            Event::Message { package, text } => {
+                self.messages.push((package.clone(), text.clone()));
             }
             Event::End { .. } => {
                 progress.ended = true;
@@ -2451,6 +2457,7 @@ impl SoftwareCenter {
             choices,
             title,
             log: Vec::new(),
+            messages: Vec::new(),
             progress: Progress::default(),
             together: false
         });
@@ -2618,8 +2625,9 @@ impl SoftwareCenter {
     ) {
         self.working = false;
         let mut changed = true;
-        if let Some(job) = self.jobs.pop_front() {
+        if let Some(mut job) = self.jobs.pop_front() {
             changed = job.changes();
+            let messages = std::mem::take(&mut job.messages);
             if matches!(job.action, Action::Firmware(_)) {
                 self.renew_firmware();
             }
@@ -2633,8 +2641,36 @@ impl SoftwareCenter {
                     self.over(dialog);
                 }
             }
+            // Also when something else failed: these packages are there.
+            self.pass_on(messages);
         }
         self.go_on(changed, cx);
+    }
+
+    /// Shows what packages tell the user, each by its source: what is left to
+    /// do by hand, most of the time.
+    fn pass_on(&mut self, messages: Vec<(String, String)>) {
+        let mut all: Vec<(String, Vec<String>)> = Vec::new();
+        for (package, text) in messages {
+            let lines = text
+                .lines()
+                .map(plain)
+                .filter(|line| !line.trim().is_empty());
+            match all.iter_mut().find(|(source, _)| *source == package) {
+                Some((_, told)) => told.extend(lines),
+                None => all.push((package, lines.collect()))
+            }
+        }
+        for (package, lines) in all {
+            let name = self.software(&package).map_or_else(
+                || plain(package.rsplit('/').next().unwrap_or(&package)),
+                |software| software.title.clone()
+            );
+            self.over(Dialog::Told {
+                title: format!("A message from {name}"),
+                lines
+            });
+        }
     }
 
     /// What to show of the `error` that `job` ended with.
