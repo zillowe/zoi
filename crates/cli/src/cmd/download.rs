@@ -767,6 +767,8 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
     let mut unavailable = Vec::new();
     let mut ids: Vec<&String> = plan.keys().collect();
     ids.sort();
+    let into_cache = is_the_cache(&output);
+    let live = Live::new("Copying", ids.len());
     for id in ids {
         let (Some(action), Some(node)) = (plan.get(id), graph.nodes.get(id))
         else {
@@ -787,7 +789,13 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
                         },
                         ToString::to_string
                     );
+                live.advance();
                 let folder = &details.info.folder;
+                // Those in the cache have their place already.
+                if into_cache {
+                    files.push(folder.join(&name).to_string_lossy().into());
+                    continue;
+                }
                 let place = zoi_install::pkg_install::place_among(
                     &output, folder, &name, &node.pkg
                 );
@@ -821,6 +829,8 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
             }
         }
     }
+
+    drop(live);
 
     if let Some(set) = &opened
         && output == set.archives
