@@ -601,13 +601,11 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
         };
         match action {
             zoi_install::plan::InstallAction::DownloadAndInstall(details) => {
-                let (archive, _) =
-                    zoi_install::installer::download_and_cache_archive(
+                let archive =
+                    zoi_install::installer::download_published_archive(
                         node,
                         details,
-                        None,
-                        request.verbose,
-                        false
+                        request.verbose
                     )?;
                 let name = zoi_install::plan::archive_file_name(details)
                     .map_or_else(

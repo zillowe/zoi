@@ -132,6 +132,43 @@ pub fn download_and_cache_archive(
         .map_err(|e| Code::Verification.mark(e))
 }
 
+/// The archive of `node` as its registry published it, as
+/// [`download_and_cache_archive`] returns it: for one that goes to another
+/// computer or folder. One that was made with deltas has other bytes than the
+/// published checksum and a detached signature are of. Only the cache has a
+/// note of where it came from, which would be worth nothing where others can
+/// write one. So it is downloaded anew.
+///
+/// # Errors
+///
+/// Returns an error in the cases named there, and if only an archive that was
+/// made with deltas can be had.
+pub fn download_published_archive(
+    node: &InstallNode,
+    details: &plan::PrebuiltDetails,
+    verbose: bool
+) -> Result<PathBuf> {
+    let whole = plan::PrebuiltDetails {
+        delta: None,
+        ..details.clone()
+    };
+    let cached = util::get_filename_from_url(&details.info.final_url)
+        .and_then(|file| cache::cached_archive(&details.info.folder, file));
+    let is_made = cached.is_some_and(|archive| is_rebuild(&archive));
+    let (archive, _) =
+        download_and_cache_archive(node, &whole, None, verbose, is_made)?;
+    if is_rebuild(&archive) {
+        return Err(Code::Download.mark(anyhow!(
+            "The published archive of {} {} cannot be downloaded now. The one \
+             in the cache was made with a delta, and is only of use on this \
+             computer",
+            node.pkg.name,
+            node.store_version()
+        )));
+    }
+    Ok(archive)
+}
+
 /// Does the work of [`download_and_cache_archive`].
 ///
 /// # Errors
@@ -228,7 +265,7 @@ fn fetch_archive(
         fs::remove_file(&part_path).ok();
         if step.is_none() {
             println!(
-                "Re-downloading archive (--force): {}",
+                "Downloading the archive again: {}",
                 archive_filename.cyan()
             );
         }
@@ -291,6 +328,7 @@ fn fetch_archive(
 
         fs::remove_file(&cached_sig_path).ok();
         fs::remove_file(checksum_note(&cached_archive_path)).ok();
+        fs::remove_file(rebuild_note(&cached_archive_path)).ok();
         fs::rename(&part_path, &cached_archive_path)?;
         Ok(cached_archive_path.clone())
     };
@@ -1193,15 +1231,25 @@ fn record_rebuild(archive: &Path, published: &str) -> Result<()> {
 /// for the archive published with the hash `published` (see
 /// [`record_rebuild`]).
 fn is_rebuild_of(archive: &Path, published: &str) -> bool {
-    let Ok(note) = fs::read_to_string(rebuild_note(archive)) else {
-        return false;
-    };
+    rebuilt_for(archive)
+        .is_some_and(|of| of.eq_ignore_ascii_case(published.trim()))
+}
+
+/// Whether the cached `archive` was rebuilt from a delta.
+fn is_rebuild(archive: &Path) -> bool {
+    rebuilt_for(archive).is_some()
+}
+
+/// The hash of the published archive that the cached `archive` was rebuilt
+/// for from a delta, unless it was changed or replaced since (see
+/// [`record_rebuild`]).
+fn rebuilt_for(archive: &Path) -> Option<String> {
+    let note = fs::read_to_string(rebuild_note(archive)).ok()?;
     let mut lines = note.lines();
-    let (Some(own), Some(of)) = (lines.next(), lines.next()) else {
-        return false;
-    };
-    of.eq_ignore_ascii_case(published.trim())
-        && zoi_core::hash::file_digest(archive).is_ok_and(|now| now == own)
+    let (own, of) = (lines.next()?, lines.next()?);
+    zoi_core::hash::file_digest(archive)
+        .is_ok_and(|now| now == own)
+        .then(|| of.to_string())
 }
 
 /// Attempts to verify an embedded `manifest.sig` entry inside a downloaded
@@ -2427,7 +2475,7 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        is_rebuild_of, persist_rebuilt_archive, record_rebuild,
+        is_rebuild, is_rebuild_of, persist_rebuilt_archive, record_rebuild,
         sidecar_signature, validate_signature_requirements
     };
 
@@ -2442,8 +2490,10 @@ mod tests {
         record_rebuild(&archive, "ABC\n").expect("note");
         assert!(is_rebuild_of(&archive, "abc"));
         assert!(!is_rebuild_of(&archive, "def"));
+        assert!(is_rebuild(&archive));
         std::fs::write(&archive, "changed").expect("write");
         assert!(!is_rebuild_of(&archive, "abc"));
+        assert!(!is_rebuild(&archive));
     }
 
     #[test]

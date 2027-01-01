@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use common::TestContextGuard;
 use common::registry::{
     Build, Registry, empty_cache, install, installed, update, version_of
 };
@@ -139,6 +140,71 @@ fn an_update_without_a_cache_downloads_only_the_delta() {
     registry.delta("abc", "1.20", "1.21");
     registry.index();
     update_takes(&registry, "1.21", 1, 0);
+}
+
+/// A package set is for other computers, which only know the published
+/// checksum: it gets no archive that was made with a delta, and a note beside
+/// one does not help it.
+#[test]
+fn a_set_gets_the_published_archive() {
+    let registry = with_versions(&["1.19", "1.20"], Build::default());
+    update_takes(&registry, "1.20", 1, 0);
+    let made = registry.cached("abc", "1.20");
+    let name = made.file_name().expect("name").to_string_lossy();
+    let note = made.with_file_name(format!("{name}.rebuilt"));
+    let forged = [&made, &note].map(|file| fs::read(file).expect("read"));
+    let published =
+        fs::read(registry.archive("abc", "1.20")).expect("published");
+    assert_ne!(forged.first(), Some(&published));
+
+    let set = registry.published().with_file_name("set");
+    let archive = set.join(&*name);
+    let download = || {
+        zoi::cmd::download::run_deps(&zoi::cmd::download::DepsRequest {
+            packages: vec!["@main/abc".to_string()],
+            output_dir: Some(set.clone()),
+            scope: Some(zoi_core::types::Scope::User),
+            ..Default::default()
+        })
+    };
+    TestContextGuard::set_offline(true);
+    let error = download().expect_err("only the made one is here");
+    assert!(format!("{error:#}").contains("with a delta"), "{error:#}");
+    assert!(!archive.exists());
+    TestContextGuard::set_offline(false);
+    download().expect("download");
+    assert_eq!(fs::read(&archive).expect("archive"), published);
+
+    // Installed from the set, without a network.
+    let uninstall = || {
+        zoi_uninstall::run(
+            "@main/abc",
+            Some(zoi_core::types::Scope::User),
+            true,
+            false,
+            false
+        )
+        .expect("uninstall");
+        empty_cache();
+    };
+    TestContextGuard::set_offline(true);
+    TestContextGuard::set_pkg_dirs(vec![set.clone()]);
+    uninstall();
+    install(&["abc"]).expect("install from the set");
+    assert_eq!(version_of("abc").as_deref(), Some("1.20"));
+    uninstall();
+    for (file, bytes) in [name.to_string(), format!("{name}.rebuilt")]
+        .iter()
+        .zip(forged)
+    {
+        fs::write(set.join(file), bytes).expect("write");
+    }
+    let error = install(&["abc"]).expect_err("not the published one");
+    assert!(
+        format!("{error:#}").contains("Hash verification failed"),
+        "{error:#}"
+    );
+    assert_eq!(version_of("abc"), None);
 }
 
 #[test]
