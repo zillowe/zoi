@@ -1046,8 +1046,8 @@ initramfs the copy and its entry are deleted. Started with the previous one
 If `/boot` does not have the room for the copy and the new initramfs, Zoi says
 so and generates the new one all the same, without a way back but the other
 kernels in the menu; with a signed boot chain it leaves the boot files as they
-are instead, as the menu could stop working. `sudo zoi system kernel prune
-<version>` deletes the copy at once.
+are instead, as the menu could stop working.
+`sudo zoi system kernel prune <version>` deletes the copy at once.
 
 **A hidden menu.** `bootloader({ menu = "hidden" })` (the installer's desktop
 profiles) hides the menu while nothing has failed. A key held or pressed at start
