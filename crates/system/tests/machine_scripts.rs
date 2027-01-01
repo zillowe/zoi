@@ -215,3 +215,85 @@ fn settings_of_the_user_s_own_stay() {
         assert_eq!(computer.text(PANIC), panic, "{cmdline} {sysctl}");
     }
 }
+
+/// The note about a crash.
+const CRASH: &str = "run/motd.d/51-zoi-crash";
+
+/// The note about network cards.
+const NETWORK: &str = "run/motd.d/52-zoi-network";
+
+#[test]
+fn a_crash_is_told_at_login() {
+    let computer = Computer::new();
+    computer.program("udevadm", "");
+    computer.run("machine-notes", &[]);
+    assert!(!computer.at(CRASH).exists());
+
+    let dir = "var/lib/systemd/pstore";
+    computer.put(
+        &format!("{dir}/1700000000/001/dmesg.txt"),
+        "Oops#1 Part2\n<4>x\n"
+    );
+    computer.run("machine-notes", &[]);
+    assert!(
+        computer
+            .text(CRASH)
+            .starts_with("A part of Linux failed on 2023-")
+    );
+
+    computer.put(
+        &format!("{dir}/1700000000/002/dmesg.txt"),
+        "Panic#2 Part3\n<0>x\n"
+    );
+    computer.run("machine-notes", &[]);
+    let note = computer.text(CRASH);
+    assert!(note.starts_with("Linux crashed on 2023-11-1"), "{note}");
+    let file = format!("sudo less /{dir}/1700000000/002/dmesg.txt");
+    assert!(note.contains(&file), "{note}");
+
+    computer.put(
+        &format!("{dir}/1700009000/001/dmesg.txt"),
+        "Panic#1 Part3\n<0>x\n"
+    );
+    // A computer that shut down is no crash.
+    computer.put(
+        &format!("{dir}/1700009900/001/dmesg.txt"),
+        "Shutdown#1 Part3\n<0>x\n"
+    );
+    computer.run("machine-notes", &[]);
+    let note = computer.text(CRASH);
+    assert!(note.starts_with("Linux crashed 2 times"), "{note}");
+    assert!(note.contains("1700009000/001"), "{note}");
+
+    // It is no news for ever.
+    fs::remove_dir_all(computer.at(dir)).expect("remove");
+    computer.run("machine-notes", &[]);
+    assert!(!computer.at(CRASH).exists());
+}
+
+#[test]
+fn a_network_card_without_a_driver_is_told_at_login() {
+    let computer = Computer::new();
+    computer.program(
+        "udevadm",
+        "[ $1 != info ] || printf 'ID_VENDOR_FROM_DATABASE=Example \
+         Inc.\\nID_MODEL_FROM_DATABASE=Fast 1\\n'"
+    );
+    let pci = "sys/bus/pci/devices";
+    for (slot, class) in [("a", "0x020000"), ("b", "0x030000")] {
+        computer.put(&format!("{pci}/{slot}/class"), &format!("{class}\n"));
+        computer.put(&format!("{pci}/{slot}/vendor"), "0x10ec\n");
+        computer.put(&format!("{pci}/{slot}/device"), "0x8168\n");
+    }
+    computer.run("machine-notes", &[]);
+    let note = computer.text(NETWORK);
+    assert!(
+        note.contains("Example Inc. Fast 1 (PCI 10ec:8168)"),
+        "{note}"
+    );
+    assert_eq!(note.lines().count(), 1, "{note}");
+
+    computer.put(&format!("{pci}/a/driver/name"), "");
+    computer.run("machine-notes", &[]);
+    assert!(!computer.at(NETWORK).exists());
+}

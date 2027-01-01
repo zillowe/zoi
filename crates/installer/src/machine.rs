@@ -81,6 +81,12 @@ pub(crate) fn review(settings: &MachineConfig) -> Vec<String> {
     if settings.watchdog == Some(true) {
         lines.push("Watchdog: restarts a computer that froze".to_string());
     }
+    if settings.notes == Some(true) {
+        lines.push(
+            "Notes at login: a kernel crash, a network card without a driver"
+                .to_string()
+        );
+    }
     lines
 }
 

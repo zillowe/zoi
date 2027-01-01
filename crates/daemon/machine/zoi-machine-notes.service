@@ -1,0 +1,13 @@
+# Tells at login that the kernel crashed, or that a network card has no
+# driver. Turned on by machine({ notes = true }) in system.lua.
+[Unit]
+Description=Notes about this computer for the login
+Documentation=man:zoid(8)
+After=systemd-pstore.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/zoi/machine-notes
+
+[Install]
+WantedBy=multi-user.target

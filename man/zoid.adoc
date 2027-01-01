@@ -442,6 +442,12 @@ from orphaning the files in a home directory.
   system.lua. How often in a row the computer ended without a shutdown is in
   `/var/lib/zoi/watchdog-ends`. After the third time it stays off, until
   `/var/lib/zoi/watchdog-off` is deleted.
+`/usr/lib/systemd/system/zoi-machine-notes.service`, `/usr/lib/zoi/machine-notes`::
+  Tells at login that the kernel crashed (`/run/motd.d/51-zoi-crash`) and that a
+  network card has no driver (`/run/motd.d/52-zoi-network`). Enabled by
+  `machine({ notes = true })` in system.lua, with *systemd-pstore.service* and
+  *zoi-crash-log.service*, which has the kernel keep its messages in the UEFI
+  firmware when it crashes.
 
 `/usr/lib/systemd/system/zoi-boot-watch.service`::
   Restarts the computer when this start hangs. Also in the initramfs, with

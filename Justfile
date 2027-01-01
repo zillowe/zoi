@@ -170,7 +170,10 @@ install:
                 sudo install -Dm 755 "crates/daemon/boot/90zoi-boot/module-setup.sh" "/usr/lib/dracut/modules.d/90zoi-boot/module-setup.sh"; \
                 sudo install -Dm 755 "crates/daemon/boot/zoi-sleep" "/usr/lib/systemd/system-sleep/zoi"; \
                 sudo install -Dm 755 "crates/daemon/machine/watchdog" "/usr/lib/zoi/watchdog"; \
-                sudo install -m 644 "crates/daemon/machine/zoi-watchdog.service" "/usr/lib/systemd/system/zoi-watchdog.service"; \
+                sudo install -Dm 755 "crates/daemon/machine/machine-notes" "/usr/lib/zoi/machine-notes"; \
+                for unit in watchdog machine-notes crash-log; do \
+                    sudo install -m 644 "crates/daemon/machine/zoi-$unit.service" "/usr/lib/systemd/system/zoi-$unit.service"; \
+                done; \
                 for unit in count watch check good uncounted; do \
                     sudo install -Dm 644 "crates/daemon/boot/zoi-boot-$unit.service" "/usr/lib/systemd/system/zoi-boot-$unit.service"; \
                 done; \
@@ -250,10 +253,12 @@ uninstall:
         sudo systemctl disable --now zoid 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoid.service"; \
         sudo rm -f "/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf"; \
-        sudo systemctl disable --now zoi-tailscale zoi-watchdog 2>/dev/null || true; \
+        sudo systemctl disable --now zoi-tailscale zoi-watchdog zoi-machine-notes zoi-crash-log 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoi-offline-update.service" \
             "/usr/lib/systemd/system/zoi-tailscale.service" \
             "/usr/lib/systemd/system/zoi-watchdog.service" "/usr/lib/zoi/watchdog" \
+            "/usr/lib/systemd/system/zoi-machine-notes.service" "/usr/lib/zoi/machine-notes" \
+            "/usr/lib/systemd/system/zoi-crash-log.service" \
             "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service" \
             "/usr/lib/systemd/system/zoi-snapshot-notice.service" \
             "/usr/lib/systemd/system/multi-user.target.wants/zoi-snapshot-notice.service" \

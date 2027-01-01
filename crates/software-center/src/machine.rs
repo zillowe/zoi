@@ -443,6 +443,7 @@ pub fn system(now: &Value) -> Vec<Group> {
             make.field(&["machine", "ssh_passwords"], "Passwords over SSH", "Off, only keys work. Passwords stay on as long as no administrator can log in with one.", Takes::maybe()),
             make.field(&["machine", "sleep"], "Sleep", "Off, nothing suspends this computer, and closing its lid does nothing.", Takes::maybe()),
             make.field(&["machine", "watchdog"], "Restart when it freezes", "Through the hardware's watchdog. Only with Sleep off.", Takes::Switch),
+            make.field(&["machine", "notes"], "Notes at login", "That the kernel crashed, or a network card has no driver.", Takes::Switch),
         ]),
     ];
 

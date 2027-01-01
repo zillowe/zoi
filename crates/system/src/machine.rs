@@ -32,7 +32,11 @@ pub struct MachineConfig {
     /// Has the computer restart when it freezes, through the hardware's
     /// watchdog and after a kernel panic. Only with `sleep = false`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub watchdog: Option<bool>
+    pub watchdog: Option<bool>,
+    /// Tells at login that the kernel crashed, and that a network card has
+    /// no driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<bool>
 }
 
 impl MachineConfig {
@@ -42,7 +46,8 @@ impl MachineConfig {
         Self {
             ssh_passwords: self.ssh_passwords.or(base.ssh_passwords),
             sleep: self.sleep.or(base.sleep),
-            watchdog: self.watchdog.or(base.watchdog)
+            watchdog: self.watchdog.or(base.watchdog),
+            notes: self.notes.or(base.notes)
         }
     }
 }
@@ -50,6 +55,14 @@ impl MachineConfig {
 /// What turns the watchdog on once a start was good, and keeps a broken one
 /// from restarting the computer for ever: `crates/daemon/machine/watchdog`.
 const WATCHDOG: &str = "zoi-watchdog.service";
+
+/// What writes the notes for the login, and before that has the kernel keep
+/// its messages when it crashes and brings them to the disk.
+const NOTES: [&str; 3] = [
+    "zoi-crash-log.service",
+    "systemd-pstore.service",
+    "zoi-machine-notes.service"
+];
 
 /// What [`plan`] found out.
 #[derive(Debug, Default)]
@@ -99,6 +112,9 @@ pub(crate) fn plan(
             );
         }
         plan.services.push(WATCHDOG);
+    }
+    if settings.notes == Some(true) {
+        plan.services.extend(NOTES);
     }
     if settings.ssh_passwords == Some(false) {
         // In a dry run, the new keys are not there yet.

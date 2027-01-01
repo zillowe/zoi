@@ -1,0 +1,87 @@
+#!/bin/sh
+# Writes the notes that are shown at login: that the kernel crashed, and that
+# a network card has no driver. Part of Zoi: machine({ notes = true }) in
+# /etc/zoi/system.lua.
+
+# Another root, for the tests.
+R=${ZOI_MACHINE_ROOT:-}
+NOTES=$R/run/motd.d
+# Where systemd-pstore puts what the kernel wrote before it stopped.
+LOGS=$R/var/lib/systemd/pstore
+# For how many days a crash is told.
+DAYS=7
+
+# Writes its input into the note $1, or removes the note without any.
+note() {
+    text=$(cat)
+    if [ -z "$text" ]; then
+        rm -f "$NOTES/$1"
+        return 0
+    fi
+    echo "$text"
+    mkdir -p "$NOTES" && echo "$text" >"$NOTES/$1" && chmod 644 "$NOTES/$1"
+}
+
+# When what is in the file $1 happened.
+when() {
+    # The first folder is named after the time, with EFI.
+    id=${1#"$LOGS"/}
+    id=${id%%/*}
+    case "$id" in
+        *[!0-9]*) ;;
+        ??????????)
+            date -d "@$id" '+%F %R'
+            return
+            ;;
+    esac
+    date -r "$1" '+%F %R'
+}
+
+# What the kernel logged when it crashed, or failed and went on.
+crashes() {
+    crashes=0
+    crash=
+    failure=
+    for file in $(find "$LOGS" -name dmesg.txt -mtime "-$DAYS" 2>/dev/null | sort); do
+        read -r reason <"$file"
+        case "$reason" in
+            Panic*)
+                crashes=$((crashes + 1))
+                crash=$file
+                ;;
+            Oops*) failure=$file ;;
+        esac
+    done
+    if [ "$crashes" -gt 1 ]; then
+        echo "Linux crashed $crashes times in the last days, the last time on $(when "$crash")."
+    elif [ -n "$crash" ]; then
+        echo "Linux crashed on $(when "$crash")."
+    elif [ -n "$failure" ]; then
+        crash=$failure
+        echo "A part of Linux failed on $(when "$crash")."
+    else
+        return 0
+    fi
+    echo "What it logged: sudo less /${crash#"$R/"}"
+}
+
+# The network cards on the PCI bus that no driver took.
+cards() {
+    for device in "$R"/sys/bus/pci/devices/*; do
+        [ -r "$device/class" ] || continue
+        read -r class <"$device/class"
+        case "$class" in 0x02*) ;; *) continue ;; esac
+        # One that a virtual machine is to have (physfn) may have none.
+        [ ! -e "$device/driver" ] && [ ! -e "$device/physfn" ] || continue
+        read -r vendor <"$device/vendor"
+        read -r model <"$device/device"
+        name=$(udevadm info --query=property "$device" 2>/dev/null |
+            sed -n 's/^ID_\(VENDOR\|MODEL\)_FROM_DATABASE=//p' | tr '\n' ' ')
+        echo "This network card has no driver, so it does not work: ${name:-unknown }(PCI ${vendor#0x}:${model#0x})"
+    done
+}
+
+crashes | note 51-zoi-crash
+# Drivers are still being loaded.
+udevadm settle --timeout=60
+cards | note 52-zoi-network

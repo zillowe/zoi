@@ -1,0 +1,21 @@
+# Has the kernel keep its last messages in the firmware's memory when it
+# crashes, which kernels may have turned off. systemd-pstore moves them to
+# /var/lib/systemd/pstore at the next start. Turned on by
+# machine({ notes = true }) in system.lua.
+[Unit]
+Description=Keep what the kernel logs when it crashes
+Documentation=man:zoid(8)
+DefaultDependencies=no
+Wants=modprobe@efi_pstore.service
+After=modprobe@efi_pstore.service
+Before=systemd-pstore.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathIsReadWrite=/sys/module/efi_pstore/parameters/pstore_disable
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo N >/sys/module/efi_pstore/parameters/pstore_disable'
+
+[Install]
+WantedBy=sysinit.target
