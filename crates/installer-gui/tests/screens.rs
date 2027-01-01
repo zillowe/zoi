@@ -384,6 +384,13 @@ fn run(dir: PathBuf) {
         |i, window, cx| i.open_page(Page::Tailscale, window, cx)
     );
     shots.shot(
+        "03k-battery",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| i.open_page(Page::Battery, window, cx)
+    );
+    shots.shot(
         "05-review",
         options(distro.clone()),
         config.clone(),

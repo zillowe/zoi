@@ -341,6 +341,7 @@ chosen profile has.
 | `watchdog`               | `boolean` | `true` has a computer that froze restart, through the watchdog in its hardware and after a kernel panic. Needs `sleep = false`.               |
 | `notes`                  | `boolean` | `true` tells at login that the kernel crashed in the last days, and that a network card has no driver.                                        |
 | `strict_container_ports` | `boolean` | `true` keeps a port that a container publishes closed for other computers until firewalld opens it. Needs `@main/firewalld`.                  |
+| `charge_limit`           | `number`  | Stops charging a laptop's battery at this many percent, from 50 to 100.                                                                       |
 
 ```lua
 machine({
@@ -453,6 +454,24 @@ in its place. Without the field it goes back to `no` if Zoi had turned it on.
 A change reloads firewalld, which forgets rules that are not permanent: those added with
 `firewall-cmd` without `--permanent`. If SSH's port is open only by such a rule, nobody
 can log in over SSH again. `sudo firewall-cmd --runtime-to-permanent` keeps them.
+
+#### A charge limit
+
+A battery that stays plugged in lives longer when it is not full:
+
+```lua
+machine({
+    charge_limit = 80,
+})
+```
+
+The installer offers this for laptops. It needs a battery with
+`charge_control_end_threshold` in `/sys/class/power_supply/`, which many laptops of
+ASUS, Dell, Framework, Lenovo, LG and others have. Some only take certain values;
+80 is one of them. `/etc/udev/rules.d/90-zoi-battery.rules` sets it, also
+after a start, and sets it again when something else changes it, such as the battery
+settings of GNOME or Plasma. Without the field, the battery is charged all the way
+again.
 
 ---
 

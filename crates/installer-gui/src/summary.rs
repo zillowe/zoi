@@ -57,6 +57,8 @@ pub enum Page {
     Firewall,
     /// Reaching the system only through Tailscale.
     Tailscale,
+    /// When the battery stops charging.
+    Battery,
     /// The network and host name.
     Network,
     /// The root account.
@@ -92,6 +94,7 @@ impl Page {
             Self::BootScreen => "Boot screen",
             Self::Firewall => "Firewall",
             Self::Tailscale => "Tailscale",
+            Self::Battery => "Battery",
             Self::Network => "Network & hostname",
             Self::Root => "Root account",
             Self::Users => "User accounts",
@@ -123,6 +126,7 @@ impl Page {
             Self::BootScreen => "tile-boot-screen",
             Self::Firewall => "tile-firewall",
             Self::Tailscale => "tile-tailscale",
+            Self::Battery => "tile-battery",
             Self::Network => "tile-network",
             Self::Root => "tile-root",
             Self::Users => "tile-users",
@@ -176,6 +180,11 @@ pub fn groups(
     }
     if zoios_installer::tailscale::offered(config, distro) {
         system.push(Page::Tailscale);
+    }
+    if facts.charge_limit
+        && zoios_installer::machine::offers_charge_limit(config, distro)
+    {
+        system.push(Page::Battery);
     }
     if !distro.hardening.is_empty() {
         system.push(Page::Hardening);
@@ -406,6 +415,14 @@ pub fn value(
             .map(|s| s.title().to_string())
             .unwrap_or_default(),
         Page::Firewall => config.firewall.name().to_string(),
+        Page::Battery => config
+            .machine
+            .as_ref()
+            .and_then(|machine| machine.charge_limit)
+            .map_or_else(
+                || "Charged all the way".to_string(),
+                |percent| format!("Charged to {percent} %")
+            ),
         Page::Tailscale => match &config.tailscale {
             None => "SSH answers every network".to_string(),
             Some(_) if credentials.tailscale_key.is_some() => {

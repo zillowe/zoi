@@ -1019,6 +1019,8 @@ enum Item {
     /// Reaching the system only through Tailscale (when it runs an SSH
     /// server).
     Tailscale,
+    /// Stopping to charge the battery early (on a laptop that can).
+    ChargeLimit,
     /// VLANs, bonds and bridges.
     Links,
     /// The proxy.
@@ -1380,6 +1382,7 @@ impl Guided<'_> {
             Item::Dns,
             Item::Firewall,
             Item::Tailscale,
+            Item::ChargeLimit,
             Item::Packages,
             Item::PackageSource,
             Item::Timezone,
@@ -1422,6 +1425,11 @@ impl Guided<'_> {
         }
         if !crate::tailscale::offered(self.config, self.distro) {
             items.retain(|i| *i != Item::Tailscale);
+        }
+        if !crate::machine::offers_charge_limit(self.config, self.distro)
+            || !crate::machine::has_limited_battery()
+        {
+            items.retain(|i| *i != Item::ChargeLimit);
         }
         if self.advanced {
             if self.distro.features.contains_key("domain") {
@@ -1633,6 +1641,16 @@ impl Guided<'_> {
                     }
                     Some(_) => "yes, joining with a link".to_string()
                 }
+            ),
+            Item::ChargeLimit => (
+                "Battery charge limit",
+                c.machine
+                    .as_ref()
+                    .and_then(|machine| machine.charge_limit)
+                    .map_or_else(
+                        || "none".to_string(),
+                        |percent| format!("{percent} %")
+                    )
             ),
             Item::Users => (
                 "User accounts",
@@ -2470,6 +2488,25 @@ impl Guided<'_> {
             }
             Item::Domain => self.edit_domain(screen)?,
             Item::Tailscale => self.edit_tailscale(screen)?,
+            Item::ChargeLimit => {
+                use crate::machine::{
+                    CHARGE_LIMIT, CHARGE_LIMIT_HELP, limit_charge, limits_charge
+                };
+
+                let options = [
+                    "Charge the battery all the way".to_string(),
+                    format!("Stop charging at {CHARGE_LIMIT} %")
+                ];
+                if let Some(i) = select(
+                    screen,
+                    "Battery charge limit",
+                    CHARGE_LIMIT_HELP,
+                    &options,
+                    usize::from(limits_charge(self.config))
+                )? {
+                    limit_charge(self.config, i == 1);
+                }
+            }
             Item::NetworkDisks => self.edit_network_disks(screen)?,
             Item::Links => {
                 let mut text = crate::netlink::text(&self.config.links);

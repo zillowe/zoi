@@ -1604,6 +1604,9 @@ impl InstallConfig {
         self.app_groups.retain(|name| {
             distro.app_groups_for(profile).any(|g| g.name == *name)
         });
+        if !crate::machine::offers_charge_limit(self, distro) {
+            crate::machine::limit_charge(self, false);
+        }
         let mut hardening = std::mem::take(&mut self.hardening);
         hardening.retain(|name| {
             distro

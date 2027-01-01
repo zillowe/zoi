@@ -131,6 +131,7 @@ profiles:
       - systemd-oomd.service
       - zoi-update-notice.timer
 default_profile: minimal
+charge_limit_profiles: [server, plasma, gnome]
 
 app_groups:
   - name: graphics

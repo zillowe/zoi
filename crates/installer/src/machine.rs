@@ -2,6 +2,7 @@
 //! `system.lua`.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use zoi_system::machine::MachineConfig;
 
@@ -32,6 +33,47 @@ pub fn settings(
         profile.strict_container_ports = None;
     }
     own.or(&profile)
+}
+
+/// Where charging stops when somebody chooses to have it stopped, in percent.
+pub const CHARGE_LIMIT: u8 = 80;
+
+/// What a charge limit is for.
+pub const CHARGE_LIMIT_HELP: &str = "A battery that stays plugged in lives \
+                                     longer when it is not full. It lasts a \
+                                     fifth less time without power. You can \
+                                     change this later in system.lua.";
+
+/// Whether the chosen profile is one where the installers offer a charge
+/// limit, on a computer with a battery that can have one
+/// ([`has_limited_battery`]).
+#[must_use]
+pub fn offers_charge_limit(config: &InstallConfig, distro: &Distro) -> bool {
+    distro.charge_limit_profiles.contains(&config.profile)
+}
+
+/// Whether this computer has a battery whose charging can be limited.
+#[must_use]
+pub fn has_limited_battery() -> bool {
+    zoi_system::machine::can_limit(Path::new(zoi_system::machine::BATTERIES))
+}
+
+/// Whether charging stops early in the new system.
+#[must_use]
+pub fn limits_charge(config: &InstallConfig) -> bool {
+    config
+        .machine
+        .as_ref()
+        .is_some_and(|machine| machine.charge_limit.is_some())
+}
+
+/// Has charging stop early in the new system, or not.
+pub fn limit_charge(config: &mut InstallConfig, limit: bool) {
+    let mut machine = config.machine.take().unwrap_or_default();
+    // A limit from a configuration stays.
+    machine.charge_limit =
+        limit.then(|| machine.charge_limit.unwrap_or(CHARGE_LIMIT));
+    config.machine = (machine != MachineConfig::default()).then_some(machine);
 }
 
 /// Whether the new system can be administered over SSH with nothing but the
@@ -95,6 +137,9 @@ pub(crate) fn review(settings: &MachineConfig) -> Vec<String> {
             "Containers: their ports are closed until firewalld opens them"
                 .to_string()
         );
+    }
+    if let Some(percent) = settings.charge_limit {
+        lines.push(format!("Battery: charging stops at {percent} %"));
     }
     lines
 }
@@ -188,6 +233,25 @@ mod tests {
         assert_eq!(strict(&config), Some(true));
         config.firewall = Firewall::Ufw;
         assert_eq!(strict(&config), None);
+    }
+
+    #[test]
+    fn the_charge_limit_goes_with_the_profile() {
+        let distro = Distro::example();
+        let (mut config, credentials) = server(&distro, &[]);
+        assert!(offers_charge_limit(&config, &distro));
+        assert_eq!(settings(&config, &credentials, &distro).charge_limit, None);
+        limit_charge(&mut config, true);
+        assert!(limits_charge(&config));
+        let settings = settings(&config, &credentials, &distro);
+        assert_eq!(settings.charge_limit, Some(CHARGE_LIMIT));
+        assert_eq!(settings.sleep, Some(false), "the profile's stay");
+        config.choose_profile(&distro, "plasma");
+        assert!(limits_charge(&config));
+
+        config.choose_profile(&distro, "minimal");
+        assert!(!offers_charge_limit(&config, &distro));
+        assert_eq!(config.machine, None);
     }
 
     #[test]

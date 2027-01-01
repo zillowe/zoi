@@ -4,6 +4,7 @@
 //! Each setting is off unless it is there. Most are a file for the program
 //! that does the work, written and removed like those of `system({...})`.
 
+mod battery;
 mod containers;
 mod sleep;
 mod ssh;
@@ -15,6 +16,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub use self::battery::{BATTERIES, can_limit};
 use crate::config::SystemConfig;
 use crate::settings::SettingsReport;
 
@@ -41,7 +43,10 @@ pub struct MachineConfig {
     /// Opens a port that a container publishes only once firewalld forwards
     /// it too.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub strict_container_ports: Option<bool>
+    pub strict_container_ports: Option<bool>,
+    /// Stops charging the battery at this many percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charge_limit: Option<u8>
 }
 
 impl MachineConfig {
@@ -55,7 +60,8 @@ impl MachineConfig {
             notes: self.notes.or(base.notes),
             strict_container_ports: self
                 .strict_container_ports
-                .or(base.strict_container_ports)
+                .or(base.strict_container_ports),
+            charge_limit: self.charge_limit.or(base.charge_limit)
         }
     }
 }
@@ -94,6 +100,9 @@ pub(crate) fn managed_files(settings: &MachineConfig) -> Vec<&'static str> {
     if settings.sleep == Some(false) {
         files.extend([sleep::FILE, sleep::LOGIN_FILE]);
     }
+    if settings.charge_limit.is_some() {
+        files.push(battery::FILE);
+    }
     files
 }
 
@@ -110,6 +119,14 @@ pub(crate) fn plan(
     dry_run: bool
 ) -> Result<Plan> {
     let mut plan = Plan::default();
+    if let Some(percent) = settings.charge_limit
+        && !(50..=100).contains(&percent)
+    {
+        bail!(
+            "machine({{ charge_limit = {percent} }}) must be from 50 to 100 \
+             percent"
+        );
+    }
     if settings.watchdog == Some(true) {
         // It could restart a computer that is writing its memory to the disk
         // to hibernate.
@@ -147,6 +164,9 @@ pub(crate) fn plan(
             (sleep::FILE, sleep::TEXT.to_string()),
             (sleep::LOGIN_FILE, sleep::LOGIN_TEXT.to_string())
         ]);
+    }
+    if let Some(percent) = settings.charge_limit {
+        plan.files.push((battery::FILE, battery::rule(percent)));
     }
     Ok(plan)
 }
@@ -195,6 +215,9 @@ pub(crate) fn reload(report: &mut SettingsReport) {
     if changed.contains_key(containers::FILE) {
         warnings.extend(containers::reload());
     }
+    if let Some(there) = changed.get(battery::FILE) {
+        warnings.extend(battery::reload(*there));
+    }
     report.warnings.extend(warnings);
 }
 
@@ -222,5 +245,18 @@ mod tests {
         settings.sleep = Some(false);
         let plan = plan_of(&settings).expect("plan");
         assert_eq!(plan.services, [WATCHDOG]);
+    }
+
+    #[test]
+    fn a_charge_limit_is_one() {
+        for (percent, fine) in
+            [(0, false), (49, false), (80, true), (101, false)]
+        {
+            let settings = MachineConfig {
+                charge_limit: Some(percent),
+                ..MachineConfig::default()
+            };
+            assert_eq!(plan_of(&settings).is_ok(), fine, "{percent}");
+        }
     }
 }

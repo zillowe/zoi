@@ -36,6 +36,7 @@ fn page_icon(page: Page) -> IconName {
         Page::BootScreen => IconName::Monitor,
         Page::Firewall => IconName::BrickWallShield,
         Page::Tailscale => IconName::Globe,
+        Page::Battery => IconName::BatteryMedium,
         Page::Network => IconName::Network,
         Page::Root => IconName::KeyRound,
         Page::Users => IconName::UserPlus,

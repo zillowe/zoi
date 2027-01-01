@@ -56,6 +56,7 @@ impl Installer {
             | Page::BootScreen
             | Page::Firewall
             | Page::Tailscale
+            | Page::Battery
             | Page::Network => {
                 self.setup_system(page, window, cx);
             }
@@ -93,6 +94,7 @@ impl Installer {
             | Page::BootScreen
             | Page::Firewall
             | Page::Tailscale
+            | Page::Battery
             | Page::Network => self.render_system(page, cx),
             Page::Root | Page::Users | Page::Commands => {
                 self.render_users(page, cx)
@@ -134,6 +136,7 @@ impl Installer {
             | Page::BootScreen
             | Page::Firewall
             | Page::Tailscale
+            | Page::Battery
             | Page::Network => self.commit_system(page, cx).map(|()| None),
             Page::Root | Page::Users | Page::Commands => {
                 self.commit_users(page, window, cx).map(|()| None)

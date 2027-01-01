@@ -286,7 +286,7 @@ was erased does not come back. Commands of the configuration run again.
   deleted from the new system once it is used, and without one the computer's
   screen shows a link), *machine* (optional: the fields of `machine({...})` in
   _system.lua_ that are to differ from the profile's, such as
-  `{"ssh_passwords": true}`), *after* (optional: *reboot* or
+  `{"ssh_passwords": true}` or `{"charge_limit": 80}`), *after* (optional: *reboot* or
   *poweroff*, what the computer does after an installation with *--silent*; the
   guided installers ask instead; not with *recovery_key*, which nobody would
   see) and *autologin* (optional: the user a desktop logs in at every start;
@@ -592,6 +592,10 @@ a file, the installer says how to get one and exits with 1. Its keys:
   *screenshots* is a list of
   `{image, caption}`, pictures of what the profile installs (WebP, PNG or
   JPEG files on the live system), which the graphical installer shows.
+*charge_limit_profiles*::
+  The profiles with which the installers offer to stop charging a laptop's
+  battery at 80 % (`machine({ charge_limit = 80 })` in _system.lua_), when the
+  computer can.
 *default_profile*::
   The profile chosen unless another is picked (else the first).
 *app_groups*::

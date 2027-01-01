@@ -1323,6 +1323,22 @@ fn ssh_only_through_tailscale_can_be_chosen(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn charging_can_be_stopped_early(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Battery, window, cx));
+    opened.click(cx, card("battery", 1));
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        let machine = i.config.machine.as_ref().expect("chosen");
+        assert_eq!(machine.charge_limit, Some(80));
+    });
+    opened.update(cx, |i, window, cx| i.open_page(Page::Battery, window, cx));
+    opened.click(cx, card("battery", 0));
+    opened.click(cx, "done");
+    opened.read(cx, |i| assert_eq!(i.config.machine, None));
+}
+
+#[gpui_kit::test]
 fn ufw_can_be_chosen_as_the_firewall(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     opened.update(cx, |i, window, cx| i.open_page(Page::Firewall, window, cx));

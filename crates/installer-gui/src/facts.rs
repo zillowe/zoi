@@ -121,6 +121,8 @@ pub struct Facts {
     pub firmware: Vec<String>,
     /// RAM in KiB.
     pub memory_kib: u64,
+    /// It has a battery whose charging can be limited.
+    pub charge_limit: bool,
     /// The firmware's Secure Boot state.
     pub secure_boot: SecureBootState,
     /// The live system's release (`2026.12.19`), from `/etc/os-release`;
@@ -262,6 +264,7 @@ impl Facts {
             interfaces: zoios_installer::hardware::interfaces(),
             firmware: zoios_installer::hardware::detect_firmware(distro),
             memory_kib: zoios_installer::hardware::memory_kib(),
+            charge_limit: zoios_installer::machine::has_limited_battery(),
             secure_boot: zoi_system::secure_boot::firmware_state(),
             release: release(),
             product: zoios_installer::guess::product(Path::new(

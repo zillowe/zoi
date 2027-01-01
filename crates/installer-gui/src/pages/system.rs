@@ -105,6 +105,13 @@ impl Installer {
                     self.input(name, value, hint, secret, window, cx);
                 }
             }
+            Page::Battery => {
+                let limited =
+                    zoios_installer::machine::limits_charge(&self.config);
+                if let Some(draft) = &mut self.draft {
+                    draft.option = usize::from(limited);
+                }
+            }
             Page::Network => {
                 let hostname = self.config.hostname.clone();
                 self.input(
@@ -671,8 +678,46 @@ impl Installer {
                 let option = draft.option;
                 self.render_tailscale(option, cx)
             }
+            Page::Battery => Self::render_battery(draft.option, cx),
             _ => self.render_network(cx)
         }
+    }
+
+    /// The page of the battery, with the choice `option`: 1 is a limit.
+    fn render_battery(option: usize, cx: &mut Context<Self>) -> AnyElement {
+        use zoios_installer::machine::{CHARGE_LIMIT, CHARGE_LIMIT_HELP};
+
+        let limit = format!("Stop charging at {CHARGE_LIMIT} %");
+        let cards = vec![
+            (
+                0,
+                choice(
+                    "Charge it all the way",
+                    "It lasts longest away from a plug."
+                )
+            ),
+            (
+                1,
+                choice(
+                    limit,
+                    "For a computer that is plugged in most of the time."
+                )
+            ),
+        ];
+        column()
+            .child(Self::heading("Battery", CHARGE_LIMIT_HELP))
+            .child(
+                choices(
+                    "battery",
+                    "How far it is charged",
+                    cards,
+                    |i| *i == option,
+                    Self::pick_option,
+                    cx
+                )
+                .mt(px(18.))
+            )
+            .into_any_element()
     }
 
     /// The page of Tailscale, with the choice `option`: 1 is on.
@@ -1255,6 +1300,14 @@ impl Installer {
                         login_server: server
                     });
                 draft.credentials.tailscale_key = key;
+            }
+            Page::Battery => {
+                if let Some(draft) = &mut self.draft {
+                    zoios_installer::machine::limit_charge(
+                        &mut draft.config,
+                        draft.option == 1
+                    );
+                }
             }
             Page::Network => {
                 let hostname = self.value("hostname", cx).trim().to_string();

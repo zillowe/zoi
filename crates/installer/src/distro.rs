@@ -90,6 +90,10 @@ pub struct Distro {
     /// offer to ask. Without one they do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geoip_url: Option<String>,
+    /// The profiles with which the installers offer to stop charging a
+    /// laptop's battery early.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charge_limit_profiles: Vec<String>,
     /// The command, run inside the new system, that lets the users of a
     /// domain it has joined log in (through SSSD). The `domain` feature's
     /// packages bring it; without that feature domains are not offered.

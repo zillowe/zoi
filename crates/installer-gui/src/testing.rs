@@ -264,6 +264,7 @@ pub fn facts() -> Facts {
         interfaces: strings(&["enp5s0", "wlan0"]),
         firmware: strings(&["@core/intel-ucode", "@core/linux/firmware:intel"]),
         memory_kib: 16 << 20,
+        charge_limit: false,
         secure_boot: SecureBootState::SetupMode,
         release: "2026.12.19".to_string(),
         product: Some("ThinkPad X1 Carbon".to_string()),
