@@ -87,7 +87,7 @@ Zoi uses a Boolean Satisfiability (SAT) solver to resolve dependencies. This ens
 
 ### The Engine: PubGrub
 
-Zoi integrates the **PubGrub** algorithm (via the `pubgrub` crate), which is a next-generation version solver also used by `cargo` and `uv`. PubGrub provides:
+Zoi integrates the **PubGrub** algorithm (via the `pubgrub` crate), a version solver also used by `uv`, Poetry and Dart's `pub`. PubGrub provides:
 
 - **Conflict-Driven Clause Learning (CDCL):** Quickly narrows down the search space for valid solutions.
 - **Human-Readable Errors:** If a set of dependencies is impossible to satisfy, Zoi prints a clear explanation of exactly which constraints are clashing.

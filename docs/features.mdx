@@ -38,7 +38,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Dependency Tree Visualization (`zoi tree`):** View the exact Directed Acyclic Graph (DAG) resolved by the SAT solver, showing exactly why specific versions were chosen.
 
-- **SAT-Powered Dependency Resolution:** Uses the PubGrub algorithm (the same engine powering Cargo and uv) to mathematically solve complex version constraints, automatically handling backtracking and deep version clashing for 100% reliable system upgrades.
+- **SAT-Powered Dependency Resolution:** Uses the PubGrub algorithm (also used by uv, Poetry and Dart's pub) to mathematically solve complex version constraints, automatically handling backtracking and deep version clashing for 100% reliable system upgrades.
 
 - **Decentralized Security Advisories:** Automated vulnerability tracking via `.sec.yaml` files co-located with packages in the registry. Zoi proactively warns you during installation or upgrades if a package has known security issues, requiring explicit confirmation to proceed.
 
