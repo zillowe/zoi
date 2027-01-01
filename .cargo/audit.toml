@@ -1,4 +1,2 @@
 [advisories]
-# zbus 5, in the windows only. The reason, and when to remove it, is in
-# deny.toml, which also refuses zbus 6 before 6.9.
-ignore = ["RUSTSEC-2026-0724"]
+ignore = []
