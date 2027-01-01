@@ -334,13 +334,15 @@ A computer that looks after itself, such as a server nobody sits at. Every field
 is optional, and Zoi leaves alone what is not set. The installer sets those the
 chosen profile has.
 
-| Field           | Type      | Description                                                                                                                                |
-| :-------------- | :-------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
-| `ssh_passwords` | `boolean` | `false` lets people log in over SSH with a key only. Passwords stay on, with a warning, as long as no administrator can log in with a key. |
+| Field           | Type      | Description                                                                                                                                   |
+| :-------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ssh_passwords` | `boolean` | `false` lets people log in over SSH with a key only. Passwords stay on, with a warning, as long as no administrator can log in with a key.    |
+| `sleep`         | `boolean` | `false` keeps the computer from sleeping: nothing suspends it or has it hibernate, and the lid, the keys for sleep and being idle do nothing. |
 
 ```lua
 machine({
     ssh_passwords = false,
+    sleep = false,
 })
 ```
 
@@ -361,6 +363,12 @@ works:
 
 Otherwise passwords stay on, or are turned on again, and a warning says why. Keys
 removed between two runs are not noticed before the next one.
+
+#### No sleep
+
+`sleep = false` writes `/etc/systemd/sleep.conf.d/50-zoi.conf` and
+`/etc/systemd/logind.conf.d/50-zoi.conf`. A file there with a name that sorts later
+wins. The power button still turns the computer off.
 
 ---
 

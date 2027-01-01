@@ -24,6 +24,9 @@ pub fn settings(
     if !a_key_is_enough(config, credentials, distro) {
         profile.ssh_passwords = None;
     }
+    if config.hibernate {
+        profile.sleep = None;
+    }
     own.or(&profile)
 }
 
@@ -70,6 +73,9 @@ pub(crate) fn review(settings: &MachineConfig) -> Vec<String> {
     let mut lines = Vec::new();
     if settings.ssh_passwords == Some(false) {
         lines.push("SSH: with a key only, no passwords".to_string());
+    }
+    if settings.sleep == Some(false) {
+        lines.push("Sleep: never, and the lid does nothing".to_string());
     }
     lines
 }
@@ -138,6 +144,18 @@ mod tests {
             settings(&config, &credentials, &distro),
             MachineConfig::default()
         );
+    }
+
+    #[test]
+    fn who_wants_to_hibernate_can() {
+        let distro = Distro::example();
+        let (mut config, credentials) = server(&distro, &[]);
+        let sleep = |config: &InstallConfig| {
+            settings(config, &credentials, &distro).sleep
+        };
+        assert_eq!(sleep(&config), Some(false));
+        config.hibernate = true;
+        assert_eq!(sleep(&config), None);
     }
 
     #[test]

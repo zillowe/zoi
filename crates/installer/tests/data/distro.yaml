@@ -30,6 +30,7 @@ profiles:
     boot_screen: none
     machine:
       ssh_passwords: false
+      sleep: false
     packages:
       - "@main/firewalld"
       - "@main/chrony"

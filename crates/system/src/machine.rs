@@ -4,6 +4,7 @@
 //! Each setting is off unless it is there. Most are a file for the program
 //! that does the work, written and removed like those of `system({...})`.
 
+mod sleep;
 mod ssh;
 
 use std::collections::BTreeMap;
@@ -23,7 +24,11 @@ pub struct MachineConfig {
     /// `false` turns off logins over SSH with a password, as long as an
     /// administrator can log in with a key.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ssh_passwords: Option<bool>
+    pub ssh_passwords: Option<bool>,
+    /// `false` keeps the computer from sleeping: nothing suspends it or has
+    /// it hibernate, and closing the lid does nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep: Option<bool>
 }
 
 impl MachineConfig {
@@ -31,7 +36,8 @@ impl MachineConfig {
     #[must_use]
     pub fn or(&self, base: &Self) -> Self {
         Self {
-            ssh_passwords: self.ssh_passwords.or(base.ssh_passwords)
+            ssh_passwords: self.ssh_passwords.or(base.ssh_passwords),
+            sleep: self.sleep.or(base.sleep)
         }
     }
 }
@@ -54,6 +60,9 @@ pub(crate) fn managed_files(settings: &MachineConfig) -> Vec<&'static str> {
     let mut files = Vec::new();
     if settings.ssh_passwords == Some(false) {
         files.push(ssh::FILE);
+    }
+    if settings.sleep == Some(false) {
+        files.extend([sleep::FILE, sleep::LOGIN_FILE]);
     }
     files
 }
@@ -89,6 +98,12 @@ pub(crate) fn plan(
             _ => plan.files.push((ssh::FILE, ssh::TEXT.to_string()))
         }
     }
+    if settings.sleep == Some(false) {
+        plan.files.extend([
+            (sleep::FILE, sleep::TEXT.to_string()),
+            (sleep::LOGIN_FILE, sleep::LOGIN_TEXT.to_string())
+        ]);
+    }
     Ok(plan)
 }
 
@@ -115,6 +130,9 @@ pub(crate) fn reload(report: &mut SettingsReport) {
     let mut warnings = Vec::new();
     if changed.contains_key(ssh::FILE) {
         warnings.extend(ssh::reload());
+    }
+    if changed.contains_key(sleep::LOGIN_FILE) {
+        warnings.extend(sleep::reload());
     }
     report.warnings.extend(warnings);
 }

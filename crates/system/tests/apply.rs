@@ -107,6 +107,26 @@ fn ssh_passwords_go_only_when_a_key_works() {
     assert!(!r.join(FILE).exists());
 }
 
+#[test]
+fn a_computer_that_does_not_sleep_can_again() {
+    let root = TempDir::new().expect("root");
+    let r = root.path();
+    let mut with = config();
+    with.machine = Some(MachineConfig {
+        sleep: Some(false),
+        ..MachineConfig::default()
+    });
+    let files = [
+        "etc/systemd/sleep.conf.d/50-zoi.conf",
+        "etc/systemd/logind.conf.d/50-zoi.conf"
+    ];
+    let outcome = apply_configuration(r, &with, false);
+    assert!(outcome.problems().is_empty(), "{:?}", outcome.problems());
+    assert!(files.iter().all(|file| r.join(file).exists()));
+    apply_configuration(r, &config(), false);
+    assert!(!files.iter().any(|file| r.join(file).exists()));
+}
+
 /// Whoever applies it may be logged in through Tailscale.
 #[test]
 fn tailscale_stays_on_when_its_block_is_gone() {
