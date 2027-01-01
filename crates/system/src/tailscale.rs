@@ -314,7 +314,7 @@ fn ssh_ports(tools: &dyn Tools) -> Vec<u16> {
         .filter_map(|line| line.split_once(' '))
         // Not every version writes the names in small letters.
         .filter(|(name, _)| name.eq_ignore_ascii_case("port"))
-        .filter_map(|(_, port)| port.trim().parse().ok())
+        .filter_map(|(_, port)| port.trim().parse::<u16>().ok())
         .collect();
     if ports.is_empty() { vec![22] } else { ports }
 }

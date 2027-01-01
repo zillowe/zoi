@@ -181,7 +181,7 @@ fn ssh_ports(system: &System) -> Vec<u16> {
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let is_port = words.next()?.eq_ignore_ascii_case("port");
-            is_port.then(|| words.next()?.parse().ok()).flatten()
+            is_port.then(|| words.next()?.parse::<u16>().ok()).flatten()
         })
         .collect();
     if ports.is_empty() { vec![22] } else { ports }
