@@ -18,6 +18,7 @@ const TO_ROOT: &[&str] = &[
 /// What applying the configuration breaks about logging in.
 pub(super) fn check(system: &System) -> Vec<Finding> {
     let mut findings = administrators(system);
+    findings.extend(no_ssh_password(system));
     findings.extend(no_dbus(system));
     findings.extend(no_display_manager(system));
     findings.extend(two_display_managers(system));
@@ -129,6 +130,29 @@ fn administrators(system: &System) -> Vec<Finding> {
         ));
     }
     findings
+}
+
+/// Passwords no longer work over SSH, on a computer used over SSH by
+/// administrators who have no key.
+fn no_ssh_password(system: &System) -> Option<Finding> {
+    if !system.facts.over_ssh {
+        return None;
+    }
+    let names = crate::machine::locked_out_of_ssh(system.root, system.config);
+    (!names.is_empty()).then(|| {
+        Finding::new(
+            "machine.ssh_passwords",
+            Severity::Breaks,
+            &format!(
+                "This computer is used over SSH, where only keys work after \
+                 this. These administrators have no key that works, and can \
+                 then only log in at the computer itself: {}.",
+                names.join(", ")
+            ),
+            "Give them one first: with `ssh-copy-id` from their own computer, \
+             or as ssh_keys in users({...})."
+        )
+    })
 }
 
 /// Without D-Bus there is no login on a desktop, and the start is not
@@ -295,6 +319,32 @@ mod tests {
             breaks("users, services[\"sshd.service\"]")
         );
         assert_eq!(machine.check(off), NOTHING, "there is the password");
+    }
+
+    #[test]
+    fn who_has_only_a_password_is_not_shut_out_of_ssh() {
+        let mut machine = alices();
+        machine.put(
+            "etc/ssh/sshd_config",
+            "Include /etc/ssh/sshd_config.d/*.conf\nUsePAM yes\n"
+        );
+        machine.put("etc/sudoers", "%wheel ALL=(ALL) ALL\n");
+        let lua = "machine({ ssh_passwords = false })\n";
+        machine.facts.over_ssh = true;
+        // Nobody has a key: passwords stay on.
+        assert_eq!(machine.check(lua), NOTHING);
+
+        let with_bob = format!(
+            "{lua}users({{ bob = {{ password_hash = \"{HASH}\", groups = {{ \
+             \"wheel\" }}, ssh_keys = {{ \"{KEY}\" }} }} }})\n"
+        );
+        let setting = "machine.ssh_passwords";
+        assert_eq!(machine.check(&with_bob), breaks(setting));
+        machine.facts.over_ssh = false;
+        assert_eq!(machine.check(&with_bob), NOTHING);
+        machine.facts.over_ssh = true;
+        machine.put("etc/ssh/sshd_config.d/00-zoi-passwords.conf", "");
+        assert_eq!(machine.check(&with_bob), NOTHING, "they are off already");
     }
 
     #[test]

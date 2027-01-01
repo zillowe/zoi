@@ -1,8 +1,11 @@
 //! Whether the network stays, and a computer used over SSH can be reached.
 
+use std::fs;
+
 use super::{Finding, Severity, System, full_name};
 use crate::config::SystemConfig;
 use crate::settings::RESOLVED_SERVICE;
+use crate::tailscale::{DAEMON, Mode};
 
 /// The services that set up a network.
 const MANAGERS: &[&str] = &[
@@ -24,6 +27,12 @@ const NETWORKD: &str = "systemd-networkd.service";
 /// The Wi-Fi of systems without `NetworkManager`.
 const IWD: &str = "iwd.service";
 
+/// The firewall with zones.
+const FIREWALLD: &str = "firewalld.service";
+
+/// The one with rules for ports.
+const UFW: &str = "ufw.service";
+
 /// The units that let people log in over SSH.
 pub(super) const SSH: &[&str] = &[
     "sshd.service",
@@ -40,6 +49,10 @@ pub(super) fn check(system: &System) -> Vec<Finding> {
     findings.extend(no_wifi(system));
     findings.extend(two_managers(system));
     findings.extend(no_ssh(system));
+    findings.extend(firewall_without_ssh(system));
+    findings.extend(only_through_tailscale(system));
+    findings.extend(container_ports_without_firewall(system));
+    findings.extend(container_ports_of_podman(system));
     findings.extend(resolver_conflict(system.config));
     findings
 }
@@ -152,6 +165,227 @@ fn no_ssh(system: &System) -> Option<Finding> {
     })
 }
 
+/// The ports that the SSH server listens on.
+fn ssh_ports(system: &System) -> Vec<u16> {
+    let more = fs::read_dir(system.root.join("etc/ssh/sshd_config.d"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| fs::read_to_string(entry.path()).unwrap_or_default());
+    let text: Vec<String> = std::iter::once(system.text("etc/ssh/sshd_config"))
+        .chain(more)
+        .collect();
+    let ports: Vec<u16> = text
+        .iter()
+        .flat_map(|text| text.lines())
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let is_port = words.next()?.eq_ignore_ascii_case("port");
+            is_port.then(|| words.next()?.parse().ok()).flatten()
+        })
+        .collect();
+    if ports.is_empty() { vec![22] } else { ports }
+}
+
+/// Whether `listed`, such as `22,80` or `1000-2000` (with `:` for ufw), has
+/// one of `ports`.
+fn has_port(listed: &str, ports: &[u16]) -> bool {
+    listed.split(',').any(|part| {
+        let (first, last) = part.split_once(['-', ':']).unwrap_or((part, part));
+        matches!((first.parse::<u16>(), last.parse::<u16>()),
+            (Ok(first), Ok(last))
+                if ports.iter().any(|port| (first..=last).contains(port)))
+    })
+}
+
+/// Whether the zone of firewalld in the text `zone` lets SSH in.
+fn zone_allows(system: &System, zone: &str, ports: &[u16]) -> bool {
+    // The service can be given other ports.
+    let service = ports.contains(&22)
+        || system.root.join("etc/firewalld/services/ssh.xml").exists();
+    zone.split('<').any(|tag| {
+        let value = |name: &str| {
+            tag.split_once(&format!(" {name}=\""))
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map_or("", |(value, _)| value)
+        };
+        match tag.split_whitespace().next() {
+            Some("zone") => value("target") == "ACCEPT",
+            Some("service") => service && value("name") == "ssh",
+            Some("port") => has_port(value("port"), ports),
+            _ => false
+        }
+    })
+}
+
+/// Whether firewalld lets SSH in, when that can be told: by the zone for what
+/// is in no other, or by one that this system has of its own.
+fn firewalld_allows(system: &System, ports: &[u16]) -> Option<bool> {
+    let settings = system.text("etc/firewalld/firewalld.conf");
+    let default = settings
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("DefaultZone="))
+        .next_back()
+        .map_or("public", str::trim);
+    let own = "etc/firewalld/zones";
+    let text = [own, "usr/lib/firewalld/zones"]
+        .iter()
+        .map(|dir| system.text(&format!("{dir}/{default}.xml")))
+        .find(|text| !text.is_empty())?;
+    let others = fs::read_dir(system.root.join(own))
+        .into_iter()
+        .flatten()
+        .flatten()
+        // That of Tailscale is only for who comes through it.
+        .filter(|entry| entry.file_name() != "tailscale.xml")
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok());
+    Some(
+        std::iter::once(text)
+            .chain(others)
+            .any(|zone| zone_allows(system, &zone, ports))
+    )
+}
+
+/// Whether ufw lets SSH in, when it is turned on.
+fn ufw_allows(system: &System, ports: &[u16]) -> Option<bool> {
+    let has = |path: &str, wanted: &str| {
+        system
+            .text(path)
+            .lines()
+            .any(|line| line.trim().replace('"', "") == wanted)
+    };
+    if !has("etc/ufw/ufw.conf", "ENABLED=yes") {
+        return None;
+    }
+    let rules =
+        system.text("etc/ufw/user.rules") + &system.text("etc/ufw/user6.rules");
+    let allows = |rule: &str| {
+        let mut words = rule.split_whitespace();
+        let refuses = rule.contains("-j DROP") || rule.contains("-j REJECT");
+        let port = words
+            .find(|word| matches!(*word, "--dport" | "--dports"))
+            .and_then(|_| words.next());
+        !refuses
+            && !rule.contains("-p udp")
+            && port.is_none_or(|port| has_port(port, ports))
+    };
+    Some(
+        has("etc/default/ufw", "DEFAULT_INPUT_POLICY=ACCEPT")
+            || rules
+                .lines()
+                .filter(|line| line.starts_with("-A ufw-user-input "))
+                .any(allows)
+    )
+}
+
+/// A firewall starts that refuses SSH, on a computer used over SSH.
+fn firewall_without_ssh(system: &System) -> Option<Finding> {
+    if !system.facts.over_ssh {
+        return None;
+    }
+    let ports = ssh_ports(system);
+    let blocks = |unit: &str, allows: Option<bool>| {
+        !system.starts_now(unit)
+            && system.starts_after(unit)
+            && allows == Some(false)
+    };
+    let (unit, how) = if blocks(FIREWALLD, firewalld_allows(system, &ports)) {
+        (FIREWALLD, "`sudo firewall-offline-cmd --add-service=ssh`")
+    } else if blocks(UFW, ufw_allows(system, &ports)) {
+        (UFW, "`sudo ufw allow ssh`")
+    } else {
+        return None;
+    };
+    Some(Finding::new(
+        &format!("services[\"{unit}\"]"),
+        Severity::Breaks,
+        "This computer is used over SSH, and the firewall that is turned on \
+         does not let SSH in: once you log out, you cannot log in again.",
+        &format!(
+            "Let SSH in first, with {how} or the port your SSH server uses, \
+             or leave the firewall off."
+        )
+    ))
+}
+
+/// SSH is to be closed for every network but Tailscale's.
+fn only_through_tailscale(system: &System) -> Option<Finding> {
+    let wants = |config: &SystemConfig| {
+        config.tailscale.as_ref().is_some_and(|t| t.ssh_only)
+    };
+    if !wants(system.config) {
+        return None;
+    }
+    let mode = crate::tailscale::read_record(system.root)
+        .map_or(Mode::Closed, |record| record.mode);
+    if mode == Mode::Closed && !system.starts_after(DAEMON) {
+        return Some(Finding::new(
+            &format!("tailscale.ssh_only, {}", system.cause(DAEMON)),
+            system.unless_local(),
+            "SSH is closed for every network but Tailscale's, and Tailscale \
+             does not run after this: nobody can log in over SSH any more.",
+            "Keep the package tailscale and its service, or remove ssh_only \
+             from tailscale({...}), which opens SSH again."
+        ));
+    }
+    let is_new = !system.applied.config.as_ref().is_some_and(wants);
+    (is_new && system.facts.over_ssh && mode == Mode::Waiting).then(|| {
+        Finding::new(
+            "tailscale.ssh_only",
+            Severity::Warning,
+            "This computer is used over SSH. Once somebody has logged in \
+             through Tailscale, SSH is closed for every other network.",
+            "Be sure that you can reach it through Tailscale: `sudo zoi \
+             system tailscale status` shows its address there."
+        )
+    })
+}
+
+/// Ports of containers are to wait for a firewall that does not run.
+fn container_ports_without_firewall(system: &System) -> Option<Finding> {
+    let machine = system.config.machine.as_ref()?;
+    // Without the unit, that is said when it is applied.
+    (machine.strict_container_ports == Some(true)
+        && system.keeps_unit(FIREWALLD)
+        && !system.starts_after(FIREWALLD))
+    .then(|| {
+        Finding::new(
+            "machine.strict_container_ports",
+            Severity::Warning,
+            "The ports that containers publish stay open for every network, \
+             as only firewalld closes them and it does not run.",
+            "Enable [\"firewalld.service\"] in services({...}), or remove \
+             strict_container_ports."
+        )
+    })
+}
+
+/// Ports of containers are to wait for firewalld, with which root's Podman
+/// refuses to publish any. Said once: without root it is not affected.
+fn container_ports_of_podman(system: &System) -> Option<Finding> {
+    let wants = |config: &SystemConfig| {
+        config
+            .machine
+            .as_ref()
+            .is_some_and(|m| m.strict_container_ports == Some(true))
+    };
+    let is_new = !system.applied.config.as_ref().is_some_and(wants);
+    (wants(system.config)
+        && is_new
+        && system.keeps("usr/bin/podman")
+        && system.starts_after(FIREWALLD))
+    .then(|| {
+        Finding::new(
+            "machine.strict_container_ports",
+            Severity::Warning,
+            "Podman is installed. Run as root, it no longer starts a \
+             container that publishes a port, also one that exists already.",
+            "Run such containers without root, or publish no port and let \
+             firewalld forward it to the container's address."
+        )
+    })
+}
+
 /// Names are to be looked up by systemd-resolved, which is turned off.
 pub(super) fn resolver_conflict(config: &SystemConfig) -> Option<Finding> {
     let off = config.services.iter().any(|(name, service)| {
@@ -260,6 +494,119 @@ mod tests {
         assert_eq!(machine.check(&off), breaks("services[\"sshd.service\"]"));
         machine.unit("sshd.socket", true);
         assert_eq!(machine.check(&off), NOTHING);
+    }
+
+    #[test]
+    fn a_firewall_that_starts_lets_ssh_in() {
+        let mut machine = Machine::new("");
+        machine.unit("sshd.service", true);
+        machine.unit(FIREWALLD, false);
+        let on = service(FIREWALLD, true);
+        let setting = "services[\"firewalld.service\"]";
+        let zone = |rules: &str| format!("<zone>\n  {rules}\n</zone>");
+        let public = "usr/lib/firewalld/zones/public.xml";
+        machine.facts.over_ssh = true;
+        assert_eq!(machine.check(&on), NOTHING, "it is not known");
+        machine.put(public, &zone("<service name=\"mdns\"/>"));
+        assert_eq!(machine.check(&on), breaks(setting));
+        machine.facts.over_ssh = false;
+        assert_eq!(machine.check(&on), NOTHING);
+        machine.facts.over_ssh = true;
+        machine.put(public, &zone("<service name=\"ssh\"/>"));
+        assert_eq!(machine.check(&on), NOTHING);
+
+        // Another zone, and another port.
+        machine.put("etc/firewalld/firewalld.conf", "DefaultZone=drop\n");
+        machine.put(
+            "usr/lib/firewalld/zones/drop.xml",
+            "<zone target=\"DROP\">\n</zone>"
+        );
+        assert_eq!(machine.check(&on), breaks(setting));
+        machine.put("etc/ssh/sshd_config.d/port.conf", "Port 2222\n");
+        let own = "etc/firewalld/zones/home.xml";
+        machine.put(own, &zone("<service name=\"ssh\"/>"));
+        assert_eq!(machine.check(&on), breaks(setting));
+        machine.put(own, &zone("<port protocol=\"tcp\" port=\"2000-2300\"/>"));
+        assert_eq!(machine.check(&on), NOTHING);
+
+        // One that runs already lets this connection in.
+        fs::remove_file(machine.root().join(own)).expect("remove");
+        let wants = "etc/systemd/system/multi-user.target.wants";
+        machine.put(&format!("{wants}/{FIREWALLD}"), "");
+        assert_eq!(machine.check(&on), NOTHING);
+    }
+
+    #[test]
+    fn container_ports_need_firewalld() {
+        let machine = Machine::new("");
+        let lua = "machine({ strict_container_ports = true })\n";
+        assert_eq!(machine.check(lua), NOTHING);
+        machine.unit(FIREWALLD, false);
+        let setting = "machine.strict_container_ports";
+        assert_eq!(machine.check(lua), warns(setting));
+        let on = format!("{lua}{}", service(FIREWALLD, true));
+        assert_eq!(machine.check(&on), NOTHING);
+    }
+
+    #[test]
+    fn roots_podman_cannot_publish_ports_then() {
+        let machine = Machine::new("");
+        machine.unit(FIREWALLD, true);
+        machine.program("usr/bin/podman");
+        let lua = "machine({ strict_container_ports = true })\n";
+        assert_eq!(machine.check(""), NOTHING);
+        assert_eq!(machine.check(lua), warns("machine.strict_container_ports"));
+        machine.applied(lua, &[]);
+        assert_eq!(machine.check(lua), NOTHING, "it was said");
+    }
+
+    #[test]
+    fn ufw_lets_ssh_in_by_a_rule() {
+        let mut machine = Machine::new("");
+        machine.unit(UFW, false);
+        machine.facts.over_ssh = true;
+        let on = service(UFW, true);
+        assert_eq!(machine.check(&on), NOTHING);
+        machine.put("etc/ufw/ufw.conf", "ENABLED=yes\nLOGLEVEL=low\n");
+        let setting = "services[\"ufw.service\"]";
+        for (rule, lets_in) in [
+            ("-p tcp --dport 80 -j ACCEPT", false),
+            ("-p tcp --dport 22 -j DROP", false),
+            ("-p udp --dport 22 -j ACCEPT", false),
+            ("-p tcp --dport 22 -j ACCEPT", true),
+            ("-p tcp -m multiport --dports 80,20:30 -j ACCEPT", true),
+            ("-s 192.168.0.0/16 -j ACCEPT", true)
+        ] {
+            let rules = format!("*filter\n-A ufw-user-input {rule}\nCOMMIT\n");
+            machine.put("etc/ufw/user.rules", &rules);
+            let expected = if lets_in { NOTHING } else { breaks(setting) };
+            assert_eq!(machine.check(&on), expected, "{rule}");
+        }
+    }
+
+    #[test]
+    fn who_comes_only_through_tailscale_needs_it() {
+        let mut machine = Machine::new("");
+        for unit in [DAEMON, crate::tailscale::SERVICE, FIREWALLD] {
+            machine.unit(unit, false);
+        }
+        let lua = "tailscale({ ssh_only = true })\n";
+        let off = format!("{lua}{}", service(DAEMON, false));
+        assert_eq!(machine.check(lua), NOTHING);
+        // It stays open until somebody has logged in through it.
+        assert_eq!(machine.check(&off), NOTHING);
+        machine.facts.over_ssh = true;
+        assert_eq!(machine.check(lua), warns("tailscale.ssh_only"));
+        machine.applied(lua, &[(DAEMON, true)]);
+        assert_eq!(machine.check(lua), NOTHING);
+
+        machine.put("var/lib/zoi/tailscale.json", r#"{"mode": "closed"}"#);
+        assert_eq!(machine.check(lua), NOTHING);
+        let setting = "tailscale.ssh_only, services[\"tailscaled.service\"]";
+        assert_eq!(machine.check(&off), breaks(setting));
+        machine.facts.over_ssh = false;
+        assert_eq!(machine.check(&off), warns(setting));
+        assert_eq!(machine.check(&service(DAEMON, false)), NOTHING);
     }
 
     #[test]

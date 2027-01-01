@@ -171,6 +171,31 @@ pub(crate) fn plan(
     Ok(plan)
 }
 
+/// The administrators who can no longer log in over SSH once `config` is
+/// applied to the system under `root`, as it turns passwords off there and
+/// they have no key. None when passwords stay on (see [`plan`]), or are off
+/// already.
+pub(crate) fn locked_out_of_ssh(
+    root: &Path,
+    config: &SystemConfig
+) -> Vec<String> {
+    let off = config.machine.as_ref().and_then(|m| m.ssh_passwords);
+    let gets_key = |name: &String| {
+        config.users.get(name).is_some_and(|user| {
+            user.ssh_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+        })
+    };
+    if off != Some(false)
+        || root.join(ssh::FILE.trim_start_matches('/')).exists()
+        || (ssh::check(root).is_err() && !config.users.keys().any(gets_key))
+    {
+        return Vec::new();
+    }
+    let mut names = ssh::only_with_password(root).unwrap_or_default();
+    names.retain(|name| !gets_key(name));
+    names
+}
+
 /// Changes what is a line in the file of another program: for the block `new`
 /// in the system under `root`, where `old` was applied before.
 pub(crate) fn settle(

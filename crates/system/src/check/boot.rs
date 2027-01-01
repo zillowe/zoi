@@ -13,16 +13,17 @@ use crate::secure_boot::{
     KeySource, Loader, Policy, SecureBootState, fallback_loaders,
     limine_binaries
 };
+use crate::shim::{self, KeyState};
 
 /// Where the firmware's variables are.
 const EFI_VARIABLES: &str = "sys/firmware/efi/efivars";
 
-/// The variables that hold the certificates whose signatures the firmware and
-/// shim take.
-const TRUSTED: &[&str] = &[
-    "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f",
-    "MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23"
-];
+/// Where the kernel shows what the firmware and shim know.
+const EFI: &str = "sys/firmware/efi";
+
+/// The variable with the certificates whose signatures the firmware takes.
+const TRUSTED: &str =
+    "sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 
 /// The seconds systemd gives a service or a disk to be there by default.
 const SYSTEMD_TIMEOUT: u32 = 90;
@@ -51,6 +52,7 @@ pub(super) fn check(system: &System) -> Vec<Finding> {
     findings.extend(no_loader(system));
     findings.extend(no_partition(system));
     findings.extend(no_policy(system));
+    findings.extend(no_shim(system));
     findings.extend(short_timeout(system));
     findings.extend(password_keymap(system));
     let secure_boot = system.config.secure_boot.as_ref();
@@ -626,6 +628,38 @@ fn no_policy(system: &System) -> Option<Finding> {
     })
 }
 
+/// What was asked of shim cannot be done.
+fn no_shim(system: &System) -> Option<Finding> {
+    if system.config.secure_boot.as_ref()?.shim != Some(true) {
+        return None;
+    }
+    let config = system.config.bootloader.as_ref();
+    let manager = detect_bootloader_in(system.root, config).ok()?;
+    let file = format!("{}/{}", shim::SHARE_DIR, shim::SHIM);
+    let (why, fix) =
+        if let Some(why) = shim::why_not(Loader::from_name(manager.name())) {
+            (
+                format!("{why}. The computer starts without it, as before."),
+                "Remove shim = true, or use systemd-boot or GRUB."
+            )
+        } else if !system.facts.installs && !system.keeps(&file) {
+            (
+                "The bootloader is to start through shim, which is not \
+                 installed after this: it is not set up or kept current."
+                    .to_string(),
+                "Add @core/shim-signed to packages({...})."
+            )
+        } else {
+            return None;
+        };
+    Some(Finding::new(
+        "secure_boot.shim",
+        Severity::Warning,
+        &why,
+        fix
+    ))
+}
+
 /// A start counts as hung before systemd has given up waiting.
 fn short_timeout(system: &System) -> Option<Finding> {
     let seconds = system.config.bootloader.as_ref()?.start_timeout?;
@@ -741,39 +775,67 @@ fn not_enrolled(system: &System, policy: &Policy) -> Option<Finding> {
     let key = policy.key.as_ref().filter(|_| policy.sign)?;
     let cert = key.cert.to_str()?.trim_start_matches('/');
     let der = certificate(&system.root.join(cert))?;
-    let trusted: Vec<Vec<u8>> = TRUSTED
-        .iter()
-        .filter_map(|name| {
-            fs::read(system.root.join(EFI_VARIABLES).join(name)).ok()
-        })
-        .collect();
-    let known = trusted
-        .iter()
-        .any(|list| list.windows(der.len()).any(|part| part == der));
-    (!trusted.is_empty() && !known).then(|| {
-        // Another key's certificate can be signed by one that is enrolled.
-        let own = policy.source == KeySource::Sbctl;
-        Finding::new(
+    let state = shim::key_state_in(&system.root.join(EFI), &der);
+    if state == KeyState::Enrolled || !system.root.join(TRUSTED).is_file() {
+        return None;
+    }
+    if state == KeyState::Waiting {
+        return Some(Finding::new(
             "secure_boot.keys",
-            if own {
+            Severity::Warning,
+            "Secure Boot is on, and the key that signs the boot files still \
+             waits to be confirmed.",
+            "Confirm it at the next start, in front of the computer: choose \
+             \"Enroll MOK\" in MokManager and type the one-time password."
+        ));
+    }
+    let placed = system.root.join(shim::CERTIFICATE.trim_start_matches('/'));
+    let wanted = system.config.secure_boot.as_ref().and_then(|c| c.shim);
+    if wanted == Some(true) || placed.is_file() {
+        // The certificate to enroll is only there once shim is set up.
+        return Some(Finding::new(
+            "secure_boot.shim",
+            if placed.is_file() {
                 Severity::Breaks
             } else {
                 Severity::Warning
             },
+            "Secure Boot is on, and neither the firmware nor shim knows the \
+             key that signs the boot files: the computer does not start with \
+             them.",
             &format!(
-                "Secure Boot is on, and the firmware does not have the \
-                 certificate /{cert}: it does not start what Zoi signs with \
-                 this key{}.",
-                if own {
-                    ""
+                "{} {}.",
+                if placed.is_file() {
+                    "Before you apply this,"
                 } else {
-                    ", unless it has the one that issued it"
-                }
-            ),
-            "Enroll it with the firmware in setup mode (`sbctl enroll-keys \
-             --microsoft` for sbctl's), or name the key that is enrolled."
-        )
-    })
+                    "Once this is applied and before you restart,"
+                },
+                shim::enroll_advice()
+            )
+        ));
+    }
+    // Another key's certificate can be signed by one that is enrolled.
+    let own = policy.source == KeySource::Sbctl;
+    Some(Finding::new(
+        "secure_boot.keys",
+        if own {
+            Severity::Breaks
+        } else {
+            Severity::Warning
+        },
+        &format!(
+            "Secure Boot is on, and the firmware does not have the \
+             certificate /{cert}: it does not start what Zoi signs with this \
+             key{}.",
+            if own {
+                ""
+            } else {
+                ", unless it has the one that issued it"
+            }
+        ),
+        "Enroll it with the firmware in setup mode (`sbctl enroll-keys \
+         --microsoft` for sbctl's), or name the key that is enrolled."
+    ))
 }
 
 /// What makes the unified kernel images is not there.
@@ -956,6 +1018,21 @@ mod tests {
     }
 
     #[test]
+    fn shim_is_there_and_can_start_the_bootloader() {
+        let machine = with_kernel();
+        let lua = "secure_boot({ shim = true })\n";
+        assert_eq!(machine.check(lua), warns("secure_boot.shim"));
+        machine.put("usr/share/shim-signed/shimx64.efi", "");
+        assert_eq!(machine.check(lua), NOTHING);
+        machine.put("boot/EFI/limine/BOOTX64.EFI", "");
+        let limine = "bootloader({ type = \"limine\" })\n";
+        machine.applied(limine, &[]);
+        assert_eq!(machine.check(limine), NOTHING);
+        let both = format!("{lua}{limine}");
+        assert_eq!(machine.check(&both), warns("secure_boot.shim"));
+    }
+
+    #[test]
     fn the_boot_files_go_to_their_partition() {
         let machine = with_kernel();
         machine.put("sys/firmware/efi/fw_platform_size", "64\n");
@@ -1050,6 +1127,30 @@ mod tests {
             found("secure_boot.keys", Severity::Breaks)
         );
         machine.put(db, "another and zoi");
+        assert_eq!(signing(&machine, ""), None);
+
+        // Through shim the key can be in a list of its own.
+        machine.put(db, "another");
+        let through = "secure_boot({ shim = true })";
+        let warning = found("secure_boot.shim", Severity::Warning);
+        assert_eq!(signing(&machine, through), warning);
+        machine.put("var/lib/zoi/secure-boot/mok.cer", "zoi");
+        let breaks = found("secure_boot.shim", Severity::Breaks);
+        for lua in ["", through] {
+            assert_eq!(signing(&machine, lua), breaks, "{lua}");
+        }
+        let variable = |name: &str| {
+            format!(
+                "sys/firmware/efi/efivars/\
+                 {name}-605dab50-e046-4300-abb6-3dd810dd8b23"
+            )
+        };
+        machine.put(&variable("MokNew"), "zoi");
+        assert_eq!(
+            signing(&machine, ""),
+            found("secure_boot.keys", Severity::Warning)
+        );
+        machine.put(&variable("MokListRT1"), "a zoi");
         assert_eq!(signing(&machine, ""), None);
         fs::remove_file(machine.root().join("usr/bin/ukify")).expect("remove");
         assert_eq!(

@@ -281,6 +281,19 @@ pub(super) fn check(root: &Path) -> Result<()> {
     )
 }
 
+/// The administrators of the system under `root` who have a password, but no
+/// key that works. Root is left out: it can rarely use its password over SSH.
+pub(super) fn only_with_password(root: &Path) -> Result<Vec<String>> {
+    let settings = Settings::read(root)?;
+    let found = admin_accounts(root)?
+        .into_iter()
+        .filter(|account| !account.is_root && account.has_password)
+        .filter(|account| !has_key(root, &settings, account))
+        .map(|account| account.name)
+        .collect();
+    Ok(found)
+}
+
 /// What keeps `account` from logging in with a key and becoming root, for
 /// people.
 fn obstacle(
