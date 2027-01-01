@@ -4,6 +4,7 @@
 //! Each setting is off unless it is there. Most are a file for the program
 //! that does the work, written and removed like those of `system({...})`.
 
+mod containers;
 mod sleep;
 mod ssh;
 
@@ -36,7 +37,11 @@ pub struct MachineConfig {
     /// Tells at login that the kernel crashed, and that a network card has
     /// no driver.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub notes: Option<bool>
+    pub notes: Option<bool>,
+    /// Opens a port that a container publishes only once firewalld forwards
+    /// it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_container_ports: Option<bool>
 }
 
 impl MachineConfig {
@@ -47,7 +52,10 @@ impl MachineConfig {
             ssh_passwords: self.ssh_passwords.or(base.ssh_passwords),
             sleep: self.sleep.or(base.sleep),
             watchdog: self.watchdog.or(base.watchdog),
-            notes: self.notes.or(base.notes)
+            notes: self.notes.or(base.notes),
+            strict_container_ports: self
+                .strict_container_ports
+                .or(base.strict_container_ports)
         }
     }
 }
@@ -143,6 +151,20 @@ pub(crate) fn plan(
     Ok(plan)
 }
 
+/// Changes what is a line in the file of another program: for the block `new`
+/// in the system under `root`, where `old` was applied before.
+pub(crate) fn settle(
+    root: &Path,
+    old: Option<&MachineConfig>,
+    new: Option<&MachineConfig>,
+    dry_run: bool,
+    report: &mut SettingsReport
+) {
+    if let Err(e) = containers::settle(root, old, new, dry_run, report) {
+        report.errors.push(format!("{e:#}"));
+    }
+}
+
 /// Runs `program` with `args` quietly, and says whether it worked.
 fn works(program: &str, args: &[&str]) -> bool {
     Command::new(program)
@@ -169,6 +191,9 @@ pub(crate) fn reload(report: &mut SettingsReport) {
     }
     if changed.contains_key(sleep::LOGIN_FILE) {
         warnings.extend(sleep::reload());
+    }
+    if changed.contains_key(containers::FILE) {
+        warnings.extend(containers::reload());
     }
     report.warnings.extend(warnings);
 }

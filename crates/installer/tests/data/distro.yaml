@@ -33,6 +33,7 @@ profiles:
       sleep: false
       watchdog: true
       notes: true
+      strict_container_ports: true
     packages:
       - "@main/firewalld"
       - "@main/chrony"

@@ -444,6 +444,7 @@ pub fn system(now: &Value) -> Vec<Group> {
             make.field(&["machine", "sleep"], "Sleep", "Off, nothing suspends this computer, and closing its lid does nothing.", Takes::maybe()),
             make.field(&["machine", "watchdog"], "Restart when it freezes", "Through the hardware's watchdog. Only with Sleep off.", Takes::Switch),
             make.field(&["machine", "notes"], "Notes at login", "That the kernel crashed, or a network card has no driver.", Takes::Switch),
+            make.field(&["machine", "strict_container_ports"], "Close ports of containers", "A port that a container publishes opens once firewalld forwards it too. Podman as root cannot publish ports then.", Takes::maybe()),
         ]),
     ];
 

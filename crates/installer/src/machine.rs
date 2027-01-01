@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use zoi_system::machine::MachineConfig;
 
-use crate::config::{Credentials, InstallConfig};
+use crate::config::{Credentials, Firewall, InstallConfig};
 use crate::distro::Distro;
 
 /// The settings of the new system: those of `config`, and the profile's
@@ -27,6 +27,9 @@ pub fn settings(
     if config.hibernate {
         profile.sleep = None;
         profile.watchdog = None;
+    }
+    if config.firewall != Firewall::Firewalld {
+        profile.strict_container_ports = None;
     }
     own.or(&profile)
 }
@@ -84,6 +87,12 @@ pub(crate) fn review(settings: &MachineConfig) -> Vec<String> {
     if settings.notes == Some(true) {
         lines.push(
             "Notes at login: a kernel crash, a network card without a driver"
+                .to_string()
+        );
+    }
+    if settings.strict_container_ports == Some(true) {
+        lines.push(
+            "Containers: their ports are closed until firewalld opens them"
                 .to_string()
         );
     }
@@ -167,6 +176,18 @@ mod tests {
         assert_eq!(of(&config), (Some(false), Some(true)));
         config.hibernate = true;
         assert_eq!(of(&config), (None, None));
+    }
+
+    #[test]
+    fn container_ports_need_firewalld() {
+        let distro = Distro::example();
+        let (mut config, credentials) = server(&distro, &[]);
+        let strict = |config: &InstallConfig| {
+            settings(config, &credentials, &distro).strict_container_ports
+        };
+        assert_eq!(strict(&config), Some(true));
+        config.firewall = Firewall::Ufw;
+        assert_eq!(strict(&config), None);
     }
 
     #[test]

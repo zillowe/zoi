@@ -334,12 +334,13 @@ A computer that looks after itself, such as a server nobody sits at. Every field
 is optional, and Zoi leaves alone what is not set. The installer sets those the
 chosen profile has.
 
-| Field           | Type      | Description                                                                                                                                   |
-| :-------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ssh_passwords` | `boolean` | `false` lets people log in over SSH with a key only. Passwords stay on, with a warning, as long as no administrator can log in with a key.    |
-| `sleep`         | `boolean` | `false` keeps the computer from sleeping: nothing suspends it or has it hibernate, and the lid, the keys for sleep and being idle do nothing. |
-| `watchdog`      | `boolean` | `true` has a computer that froze restart, through the watchdog in its hardware and after a kernel panic. Needs `sleep = false`.               |
-| `notes`         | `boolean` | `true` tells at login that the kernel crashed in the last days, and that a network card has no driver.                                        |
+| Field                    | Type      | Description                                                                                                                                   |
+| :----------------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ssh_passwords`          | `boolean` | `false` lets people log in over SSH with a key only. Passwords stay on, with a warning, as long as no administrator can log in with a key.    |
+| `sleep`                  | `boolean` | `false` keeps the computer from sleeping: nothing suspends it or has it hibernate, and the lid, the keys for sleep and being idle do nothing. |
+| `watchdog`               | `boolean` | `true` has a computer that froze restart, through the watchdog in its hardware and after a kernel panic. Needs `sleep = false`.               |
+| `notes`                  | `boolean` | `true` tells at login that the kernel crashed in the last days, and that a network card has no driver.                                        |
+| `strict_container_ports` | `boolean` | `true` keeps a port that a container publishes closed for other computers until firewalld opens it. Needs `@main/firewalld`.                  |
 
 ```lua
 machine({
@@ -347,6 +348,7 @@ machine({
     sleep = false,
     watchdog = true,
     notes = true,
+    strict_container_ports = true,
 })
 ```
 
@@ -410,6 +412,47 @@ the console and over SSH:
   nothing behind.
 - **A network card has no driver**, with its name and PCI ID. USB adapters are not
   looked at.
+
+#### Ports of containers
+
+Docker opens every port a container publishes (`-p 8080:80`) for all networks, past
+firewalld. With `strict_container_ports = true`, such a port stays closed until
+firewalld forwards it too:
+
+```sh
+docker run -d --name web -p 8080:80 nginx
+address=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' web)
+sudo firewall-cmd --permanent --add-forward-port=port=8080:proto=tcp:toport=80:toaddr=$address
+sudo firewall-cmd --reload
+```
+
+`port` and `proto` have to be those the container publishes, and decide which port
+opens. Docker still sends the connection to the right container, also when its address
+has changed since. Take it back with `--remove-forward-port` and the same value.
+
+What stays as it is: containers reach the internet and each other through their
+networks, over IPv4 and IPv6, also after firewalld was reloaded, and the computer
+itself reaches every port at `127.0.0.1`. What changes:
+
+- The computer and its containers no longer reach a published port at the computer's
+  own address in the network (`192.168.1.10:8080`) before it is open. Containers use
+  the other's name in a shared network instead.
+- Podman run as root refuses to start a container that publishes a port, also one that
+  exists already or that systemd starts (a quadlet), and a rule in firewalld does not
+  change that. Run it without root, or publish no port, give the container a fixed
+  address (`--network <name> --ip <address>`) and forward the port to it with
+  firewalld as above.
+- Podman without root and a container with `--network host` listen on the computer
+  itself: open their ports with `--add-port`.
+- A connection over IPv6 to a container that only has an IPv4 address is taken by
+  Docker's own program on the computer: it also needs `--add-port=8080/tcp`.
+
+This is `StrictForwardPorts=yes` in `/etc/firewalld/firewalld.conf`, which Zoi changes
+in its place. Without the field it goes back to `no` if Zoi had turned it on.
+
+A change reloads firewalld, which forgets rules that are not permanent: those added with
+`firewall-cmd` without `--permanent`. If SSH's port is open only by such a rule, nobody
+can log in over SSH again. `sudo firewall-cmd --runtime-to-permanent` keeps them.
 
 ---
 

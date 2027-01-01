@@ -367,6 +367,13 @@ pub fn apply_configuration(
         .cloned()
         .collect();
     settings::unmanage(root, &gone_paths, dry_run, &mut settings_report);
+    crate::machine::settle(
+        root,
+        previous.config.as_ref().and_then(|c| c.machine.as_ref()),
+        config.machine.as_ref(),
+        dry_run,
+        &mut settings_report
+    );
 
     // --- Services ---
     // While the firewall still runs.
