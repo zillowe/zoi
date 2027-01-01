@@ -506,6 +506,17 @@ impl SoftwareCenter {
                 ))
             );
         }
+        if self.awaits_first_lists()
+            && matches!(
+                self.view,
+                View::Discover
+                    | View::Browse(_)
+                    | View::Category(_)
+                    | View::Search
+            )
+        {
+            return loading("Fetching the lists of software…");
+        }
         match self.view.clone() {
             View::Discover => self.render_discover(window, cx),
             View::Browse(_)

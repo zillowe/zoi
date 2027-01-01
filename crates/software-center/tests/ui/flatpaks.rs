@@ -1225,6 +1225,33 @@ fn an_empty_front_page_leads_on(cx: &mut TestAppContext) {
     assert_eq!(opened.actions(cx), [Action::Refresh { scope: Scope::User }]);
 }
 
+/// A user of a new system has no lists of software: they are fetched, once.
+#[gpui_kit::test]
+fn the_first_lists_are_fetched_by_themselves(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        for source in &mut c.sources {
+            source.count = 1;
+        }
+        c.fetch_first_lists(cx);
+    });
+    assert!(opened.actions(cx).is_empty(), "there are some");
+    opened.update(cx, |c, _, cx| {
+        for source in &mut c.sources {
+            source.count = 0;
+        }
+        c.fetch_first_lists(cx);
+    });
+    assert_eq!(opened.actions(cx), [Action::Refresh { scope: Scope::User }]);
+    assert!(opened.read(cx, SoftwareCenter::awaits_first_lists));
+    opened.update(cx, |c, _, cx| {
+        c.jobs.clear();
+        c.fetch_first_lists(cx);
+    });
+    assert!(opened.actions(cx).is_empty(), "not again and again");
+    assert!(!opened.read(cx, SoftwareCenter::awaits_first_lists));
+}
+
 /// What Flatpak calls the `branch` of Mail.
 fn mail_ref(branch: &str) -> Ref {
     let name = format!("app/org.example.Mail/x86_64/{branch}");

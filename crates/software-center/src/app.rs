@@ -531,6 +531,8 @@ pub struct SoftwareCenter {
     pub listing: bool,
     /// Whether those are fetched next time however new they are.
     pub fetch_lists: bool,
+    /// Whether the lists of software were fetched because there were none.
+    fetched_first: bool,
     /// How many bytes of settings and files the Flatpaks of the open page
     /// keep, if any, by ID.
     pub data: BTreeMap<String, Load<Option<u64>>>,
@@ -704,6 +706,7 @@ impl SoftwareCenter {
             add_ons_open: None,
             listing: false,
             fetch_lists: false,
+            fetched_first: false,
             data: BTreeMap::new(),
             builds: Load::Loading,
             facts: Load::Loading,
@@ -939,7 +942,10 @@ impl SoftwareCenter {
                 this.personal = personal;
                 this.reads = reads;
                 match read {
-                    Ok(knowledge) => this.learn(knowledge),
+                    Ok(knowledge) => {
+                        this.learn(knowledge);
+                        this.fetch_first_lists(cx);
+                    }
                     Err(e) => {
                         if this.catalogue.ready().is_none() {
                             this.catalogue = Load::Failed(format!("{e:#}"));
@@ -3196,6 +3202,30 @@ impl SoftwareCenter {
         self.zoi_checked = false;
         self.fetch_lists = true;
         self.start(Action::Refresh { scope: Scope::User }, cx);
+    }
+
+    /// Whether no registry offers anything, as before its lists of software
+    /// were fetched for the first time.
+    fn has_no_lists(&self) -> bool {
+        !self.sources.is_empty() && self.sources.iter().all(|s| s.count == 0)
+    }
+
+    /// Fetches the lists of software when there are none, as for a user of a
+    /// new system. Tries it once: an error is shown, with a way to try again.
+    pub fn fetch_first_lists(&mut self, cx: &mut Context<Self>) {
+        if !self.fetched_first && self.has_no_lists() {
+            self.fetched_first = true;
+            self.check_again(cx);
+        }
+    }
+
+    /// Whether the first lists of software are on their way.
+    pub fn awaits_first_lists(&self) -> bool {
+        self.has_no_lists()
+            && self
+                .jobs
+                .iter()
+                .any(|job| matches!(job.action, Action::Refresh { .. }))
     }
 
     /// The scopes there are updates in, the system first.
