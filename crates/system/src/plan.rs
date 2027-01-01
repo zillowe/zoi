@@ -681,6 +681,11 @@ fn declared_settings(old: &SystemConfig, new: &SystemConfig) -> Vec<Change> {
         &json(&old.tailscale),
         &json(&new.tailscale)
     ));
+    changes.extend(value_changes(
+        "machine",
+        &json(&old.machine),
+        &json(&new.machine)
+    ));
     changes
 }
 

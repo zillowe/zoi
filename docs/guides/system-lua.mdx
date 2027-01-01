@@ -328,6 +328,42 @@ in `services({...})`.
 
 ---
 
+### `machine(table)`
+
+A computer that looks after itself, such as a server nobody sits at. Every field
+is optional, and Zoi leaves alone what is not set. The installer sets those the
+chosen profile has.
+
+| Field           | Type      | Description                                                                                                                                |
+| :-------------- | :-------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
+| `ssh_passwords` | `boolean` | `false` lets people log in over SSH with a key only. Passwords stay on, with a warning, as long as no administrator can log in with a key. |
+
+```lua
+machine({
+    ssh_passwords = false,
+})
+```
+
+#### SSH without passwords
+
+`ssh_passwords = false` writes `/etc/ssh/sshd_config.d/00-zoi-passwords.conf`,
+which sshd reads before other files there, such as cloud-init's. Before that, every
+`zoi system apply` checks that root, or somebody who may use `sudo`, has a key that
+works:
+
+- The key is in a file sshd reads (`~/.ssh/authorized_keys`, or `ssh_keys` in
+  [`users({...})`](#userstable)) that nobody else can write to, and is not limited
+  to one command or some addresses.
+- The account is not disabled, root may log in over SSH, and who needs a password
+  for `sudo` has one.
+- No `AllowUsers`, `AuthenticationMethods` or a similar limit in sshd's
+  configuration makes this uncertain.
+
+Otherwise passwords stay on, or are turned on again, and a warning says why. Keys
+removed between two runs are not noticed before the next one.
+
+---
+
 ### `secure_boot(table)`
 
 UEFI Secure Boot with the machine owner's own keys.

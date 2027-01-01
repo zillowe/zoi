@@ -1,0 +1,120 @@
+//! A computer that looks after itself: the `machine({...})` block of
+//! `system.lua`.
+//!
+//! Each setting is off unless it is there. Most are a file for the program
+//! that does the work, written and removed like those of `system({...})`.
+
+mod ssh;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::config::SystemConfig;
+use crate::settings::SettingsReport;
+
+/// The `machine({...})` block.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MachineConfig {
+    /// `false` turns off logins over SSH with a password, as long as an
+    /// administrator can log in with a key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_passwords: Option<bool>
+}
+
+impl MachineConfig {
+    /// These settings, and those of `base` where they say nothing.
+    #[must_use]
+    pub fn or(&self, base: &Self) -> Self {
+        Self {
+            ssh_passwords: self.ssh_passwords.or(base.ssh_passwords)
+        }
+    }
+}
+
+/// What [`plan`] found out.
+#[derive(Debug, Default)]
+pub(crate) struct Plan {
+    /// The files to write, with their text.
+    pub(crate) files: Vec<(&'static str, String)>,
+    /// The services to turn on.
+    pub(crate) services: Vec<&'static str>,
+    /// Files of [`managed_files`] that are not to be there after all.
+    pub(crate) left_out: Vec<&'static str>,
+    /// What to tell.
+    pub(crate) warnings: Vec<String>
+}
+
+/// Every file [`plan`] may write for `settings`.
+pub(crate) fn managed_files(settings: &MachineConfig) -> Vec<&'static str> {
+    let mut files = Vec::new();
+    if settings.ssh_passwords == Some(false) {
+        files.push(ssh::FILE);
+    }
+    files
+}
+
+/// What `settings` need in the system under `root`, whose accounts are in
+/// place unless this is a `dry_run`.
+///
+/// # Errors
+///
+/// Returns an error if the settings cannot work, or not together.
+pub(crate) fn plan(
+    root: &Path,
+    config: &SystemConfig,
+    settings: &MachineConfig,
+    dry_run: bool
+) -> Result<Plan> {
+    let mut plan = Plan::default();
+    if settings.ssh_passwords == Some(false) {
+        // In a dry run, the new keys are not there yet.
+        let new_keys = dry_run
+            && config
+                .users
+                .values()
+                .any(|u| u.ssh_keys.as_ref().is_some_and(|k| !k.is_empty()));
+        match ssh::check(root) {
+            Err(reason) if !new_keys => {
+                plan.left_out.push(ssh::FILE);
+                plan.warnings.push(format!(
+                    "Passwords still work for logins over SSH, so that nobody \
+                     is locked out: {reason:#}"
+                ));
+            }
+            _ => plan.files.push((ssh::FILE, ssh::TEXT.to_string()))
+        }
+    }
+    Ok(plan)
+}
+
+/// Runs `program` with `args` quietly, and says whether it worked.
+fn works(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Has the programs of the running system read the files that `report` says
+/// have changed.
+pub(crate) fn reload(report: &mut SettingsReport) {
+    let changed: BTreeMap<&str, bool> = report
+        .removed
+        .iter()
+        .map(|path| (path.as_str(), false))
+        .chain(report.changed.iter().map(|path| (path.as_str(), true)))
+        .collect();
+    let mut warnings = Vec::new();
+    if changed.contains_key(ssh::FILE) {
+        warnings.extend(ssh::reload());
+    }
+    report.warnings.extend(warnings);
+}

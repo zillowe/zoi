@@ -13,6 +13,7 @@ use zoi_system::config::{
     KeyboardConfig, ServiceConfig, SystemConfig, TailscaleConfig, UserConfig
 };
 use zoi_system::distro::install_system_lua;
+use zoi_system::machine::MachineConfig;
 use zoi_system::plan::{ACCOUNTS, BOOT, Kind, SERVICES, SETTINGS};
 
 /// A configuration with a hostname, a keyboard layout and one user.
@@ -65,6 +66,45 @@ fn what_leaves_system_lua_is_undone() {
     let state = read_applied_state(r);
     assert_eq!(state.users, Vec::<String>::new());
     assert_eq!(state.groups, Vec::<String>::new());
+}
+
+/// Nobody is locked out over SSH.
+#[test]
+fn ssh_passwords_go_only_when_a_key_works() {
+    const FILE: &str = "etc/ssh/sshd_config.d/00-zoi-passwords.conf";
+    let root = TempDir::new().expect("root");
+    let r = root.path();
+    fs::create_dir_all(r.join("etc/ssh")).expect("dir");
+    fs::write(
+        r.join("etc/ssh/sshd_config"),
+        "Include /etc/ssh/sshd_config.d/*.conf\n"
+    )
+    .expect("sshd_config");
+    let mut with = config();
+    with.machine = Some(MachineConfig {
+        ssh_passwords: Some(false),
+        ..MachineConfig::default()
+    });
+    let outcome = apply_configuration(r, &with, false);
+    assert!(!r.join(FILE).exists());
+    assert!(
+        outcome
+            .settings
+            .warnings
+            .iter()
+            .any(|w| w.contains("Passwords still work")),
+        "{:?}",
+        outcome.settings.warnings
+    );
+
+    // One from a time when a key worked goes too.
+    fs::create_dir_all(r.join("etc/ssh/sshd_config.d")).expect("dir");
+    fs::write(r.join(FILE), "PasswordAuthentication no\n").expect("write");
+    let mut state = read_applied_state(r);
+    state.managed.push(format!("/{FILE}"));
+    write_applied_state(r, &state).expect("state");
+    apply_configuration(r, &with, false);
+    assert!(!r.join(FILE).exists());
 }
 
 /// Whoever applies it may be logged in through Tailscale.

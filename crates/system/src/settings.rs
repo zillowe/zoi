@@ -21,6 +21,7 @@ use crate::config::{
     AccessControl, KeyboardConfig, SystemConfig, TailscaleConfig
 };
 use crate::dns::{DNS_FILE, Dns, DnsSetting};
+use crate::machine::MachineConfig;
 use crate::plan::Change;
 
 /// First line of a block Zoi manages inside a shared file.
@@ -206,6 +207,13 @@ pub fn managed_paths(config: &SystemConfig) -> Vec<String> {
                 .map(|path| (*path).to_string())
         );
     }
+    if let Some(machine) = &config.machine {
+        paths.extend(
+            crate::machine::managed_files(machine)
+                .into_iter()
+                .map(str::to_string)
+        );
+    }
     paths
 }
 
@@ -284,6 +292,9 @@ pub fn apply_settings(
     if let Some(tailscale) = &config.tailscale {
         check(apply_tailscale(&mut w, config, tailscale, &mut services));
     }
+    if let Some(machine) = &config.machine {
+        check(apply_machine(&mut w, config, machine, &mut services));
+    }
     for (name, service) in &config.services {
         services.insert(name.clone(), service.enable);
     }
@@ -305,6 +316,30 @@ fn apply_tailscale(
     }
     for service in crate::tailscale::services(settings) {
         services.insert(service.to_string(), true);
+    }
+    Ok(())
+}
+
+/// Writes the files of `machine({...})`, and adds its services to `services`.
+fn apply_machine(
+    w: &mut Writer,
+    config: &SystemConfig,
+    settings: &MachineConfig,
+    services: &mut BTreeMap<String, bool>
+) -> Result<()> {
+    let plan = crate::machine::plan(w.root, config, settings, w.dry_run)?;
+    for (path, text) in plan.files {
+        w.write(path, &text)?;
+    }
+    // One that is there from before is removed.
+    w.report
+        .managed
+        .retain(|path| !plan.left_out.contains(&path.as_str()));
+    for service in plan.services {
+        services.insert(service.to_string(), true);
+    }
+    for warning in plan.warnings {
+        w.warn(warning);
     }
     Ok(())
 }

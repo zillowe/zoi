@@ -28,6 +28,8 @@ profiles:
     title: Server
     description: OpenSSH server running at boot, and console tools
     boot_screen: none
+    machine:
+      ssh_passwords: false
     packages:
       - "@main/firewalld"
       - "@main/chrony"

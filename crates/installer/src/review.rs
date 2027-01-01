@@ -1805,6 +1805,11 @@ pub fn review(
             }
         ));
     }
+    software.extend(crate::machine::review(&crate::machine::settings(
+        config,
+        credentials,
+        distro
+    )));
     software.push(format!(
         "Firmware: {}",
         match config.firmware {

@@ -1585,6 +1585,68 @@ fn administrators(
     found
 }
 
+/// An account that can log in and is meant to administer the system.
+#[derive(Debug)]
+pub(crate) struct AdminAccount {
+    /// The login name.
+    pub(crate) name: String,
+    /// The user ID.
+    pub(crate) uid: u32,
+    /// The home directory.
+    pub(crate) home: String,
+    /// The groups it is in, by name.
+    pub(crate) groups: Vec<String>,
+    /// Whether it is root itself.
+    pub(crate) is_root: bool,
+    /// Whether there is a password.
+    pub(crate) has_password: bool
+}
+
+/// The accounts of the system under `root` that are meant to administer it:
+/// root and the members of an [`ADMIN_GROUPS`] group, with a shell that
+/// starts. One that expires is left out. Whether they have an SSH key, and
+/// may use `sudo`, is not looked at.
+///
+/// # Errors
+///
+/// Returns an error if the account files cannot be read.
+pub(crate) fn admin_accounts(root: &Path) -> Result<Vec<AdminAccount>> {
+    let db = AccountDb::load(root)?;
+    let mut found = Vec::new();
+    for user in &db.passwd {
+        let groups: Vec<String> = db
+            .groups
+            .iter()
+            .filter(|group| {
+                group.gid == user.gid || group.members.contains(&user.name)
+            })
+            .map(|group| group.name.clone())
+            .collect();
+        let is_root = user.uid == 0;
+        let admin = is_root
+            || groups.iter().any(|g| ADMIN_GROUPS.contains(&g.as_str()));
+        let shell = user.shell.rsplit('/').next().unwrap_or_default();
+        let shadow = db.shadow.iter().find(|entry| entry.name == user.name);
+        if !admin
+            || matches!(shell, "nologin" | "false")
+            || !is_shell_there(root, &user.shell)
+            || shadow.is_some_and(|entry| !entry.expire.is_empty())
+        {
+            continue;
+        }
+        found.push(AdminAccount {
+            name: user.name.clone(),
+            uid: user.uid,
+            home: user.home.clone(),
+            groups,
+            is_root,
+            has_password: shadow
+                .is_some_and(|entry| matches_a_password(&entry.hash))
+        });
+    }
+    Ok(found)
+}
+
 /// Refuses a change after which nobody can log in and administer the system
 /// any more. A system where nobody could `before` is not held back: it may
 /// be one just being built.

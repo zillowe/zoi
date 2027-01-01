@@ -51,6 +51,7 @@ pub mod kernel;
 pub mod limine;
 #[cfg(target_os = "linux")]
 pub mod livepatch;
+pub mod machine;
 pub mod menu_check;
 /// Mount point.
 pub mod mount;

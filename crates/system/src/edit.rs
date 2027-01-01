@@ -72,6 +72,7 @@ impl File {
                 "security",
                 "secure_boot",
                 "tailscale",
+                "machine",
                 "packages",
                 "users",
                 "groups",
@@ -993,7 +994,12 @@ fn block_table(source: &str, block: &str, key: &str) -> Option<Table> {
     let tables = calls(source, block);
     let adds_up = !matches!(
         block,
-        "system" | "bootloader" | "security" | "secure_boot" | "tailscale"
+        "system"
+            | "bootloader"
+            | "security"
+            | "secure_boot"
+            | "tailscale"
+            | "machine"
     );
     tables
         .iter()

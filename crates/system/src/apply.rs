@@ -409,6 +409,7 @@ pub fn apply_configuration(
     }
     if !dry_run && root == Path::new("/") {
         settings::reload_resolver(&mut settings_report);
+        crate::machine::reload(&mut settings_report);
     }
 
     // --- SELinux labels, after everything was written ---

@@ -439,6 +439,9 @@ pub fn system(now: &Value) -> Vec<Group> {
             make.field(&["tailscale", "ssh_only"], "SSH only through Tailscale", "SSH closes for other networks after the first login through Tailscale.", Takes::Switch),
             text(&["tailscale", "login_server"], "Tailscale control server", "The address of your own one (Headscale). Empty is Tailscale's."),
         ]),
+        group("Looking after itself", "What keeps a computer going that nobody sits at, such as a server.", vec![
+            make.field(&["machine", "ssh_passwords"], "Passwords over SSH", "Off, only keys work. Passwords stay on as long as no administrator can log in with one.", Takes::maybe()),
+        ]),
     ];
 
     for name in make.names("users") {

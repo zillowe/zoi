@@ -7,6 +7,7 @@ use mlua::{Lua, LuaSerdeExt, Table, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::dns::DnsSetting;
+use crate::machine::MachineConfig;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 /// The X11/Wayland keyboard layout (`system({ keyboard = {...} })`), written
@@ -358,6 +359,9 @@ pub struct SystemConfig {
     /// The `tailscale({...})` block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<TailscaleConfig>,
+    /// The `machine({...})` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineConfig>,
     /// The Lua source the configuration was read from, kept with each
     /// system generation. `None` for a configuration built in code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -669,6 +673,26 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
         .set("tailscale", tailscale_fn)
         .map_err(|e| anyhow!(e.to_string()))?;
 
+    let machine_data = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let machine_state = machine_data.clone();
+    let machine_fn = lua
+        .create_function(move |lua, table: Table| {
+            let mut data = machine_state.lock().map_err(|_| {
+                mlua::Error::runtime(
+                    "system.lua configuration state is poisoned"
+                )
+            })?;
+            *data = Some(
+                lua.from_value::<MachineConfig>(Value::Table(table))
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+            );
+            Ok(())
+        })
+        .map_err(|e| anyhow!(e.to_string()))?;
+    lua.globals()
+        .set("machine", machine_fn)
+        .map_err(|e| anyhow!(e.to_string()))?;
+
     lua.load(content)
         .exec()
         .map_err(|e| anyhow!("Failed to execute system.lua: {e}"))?;
@@ -717,6 +741,10 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),
         tailscale: tailscale_data
+            .lock()
+            .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
+            .clone(),
+        machine: machine_data
             .lock()
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),

@@ -284,7 +284,9 @@ was erased does not come back. Commands of the configuration run again.
   *login_server* is another control server, such as Headscale; needs
   *firewalld*; an auth key is *tailscale_key* in the credentials, and is
   deleted from the new system once it is used, and without one the computer's
-  screen shows a link), *after* (optional: *reboot* or
+  screen shows a link), *machine* (optional: the fields of `machine({...})` in
+  _system.lua_ that are to differ from the profile's, such as
+  `{"ssh_passwords": true}`), *after* (optional: *reboot* or
   *poweroff*, what the computer does after an installation with *--silent*; the
   guided installers ask instead; not with *recovery_key*, which nobody would
   see) and *autologin* (optional: the user a desktop logs in at every start;
@@ -583,6 +585,9 @@ a file, the installer says how to get one and exits with 1. Its keys:
   disk gets systemd-boot (UEFI) or Limine (BIOS) instead of GRUB.
   *fallback_kernel* names one of *kernels*, started when the first kernel does
   not start: `bootloader({ fallback = ... })` in _system.lua_ (unset: none).
+  *machine* has the fields of `machine({...})` in _system.lua_ for its systems;
+  `ssh_passwords: false` is left out unless root, or a user with sudo and a
+  password, has an SSH key, and with a domain or a user made at the first start.
   *screenshots* is a list of
   `{image, caption}`, pictures of what the profile installs (WebP, PNG or
   JPEG files on the live system), which the graphical installer shows.

@@ -482,6 +482,9 @@ pub fn render(
         }
         lua.push_str("})\n\n");
     }
+    lua.push_str(&crate::machine::system_lua_block(
+        &crate::machine::settings(config, credentials, distro)
+    ));
 
     lua.push_str("packages({\n");
     // `fallback` installs that one, as long as it is set.

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use zoi_core::types::SnapshotPolicy;
 use zoi_system::config::{AccessControl, TailscaleConfig};
 use zoi_system::dns::Dns;
+use zoi_system::machine::MachineConfig;
 
 use crate::distro::Distro;
 
@@ -210,7 +211,11 @@ pub struct InstallConfig {
     /// Reach the new system through Tailscale, and over SSH only through it
     /// (see [`crate::tailscale`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tailscale: Option<TailscaleConfig>
+    pub tailscale: Option<TailscaleConfig>,
+    /// How the new system looks after itself, where it is not as the profile
+    /// says (see [`crate::machine`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineConfig>
 }
 
 /// What the computer does after an installation nobody watches
@@ -1579,6 +1584,7 @@ impl InstallConfig {
             secure_boot: None,
             firewall: Firewall::default(),
             tailscale: None,
+            machine: None,
             recovery_key: false,
             recovery_key_certificate: None,
             access_control: None

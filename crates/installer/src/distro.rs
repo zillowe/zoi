@@ -149,6 +149,10 @@ pub struct Profile {
     /// not start (unset: none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_kernel: Option<String>,
+    /// How its systems look after themselves, unless the user says otherwise:
+    /// `machine({...})` in `system.lua`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<zoi_system::machine::MachineConfig>,
     /// Pictures of the systems it installs (a desktop), which the graphical
     /// installer shows. Those missing on the live system are left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

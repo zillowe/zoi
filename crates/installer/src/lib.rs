@@ -51,6 +51,7 @@ pub mod hardware;
 pub mod install;
 /// Packages added to the live system for a choice.
 pub mod live_packages;
+pub mod machine;
 /// Partitioning by hand in cfdisk, and giving the partitions a use.
 pub mod manual;
 /// Disks on the network.
