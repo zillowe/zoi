@@ -1,0 +1,21 @@
+# Restarts a computer that froze. Turned on by machine({ watchdog = true }) in
+# system.lua. Only a start that was good gets here: see the script.
+[Unit]
+Description=Restart this computer when it freezes
+Documentation=man:zoid(8)
+DefaultDependencies=no
+Requires=boot-complete.target
+After=local-fs.target boot-complete.target zoi-boot-good.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionVirtualization=!container
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+ExecStart=/usr/lib/zoi/watchdog start
+ExecStopPost=/usr/lib/zoi/watchdog stop
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

@@ -436,6 +436,12 @@ from orphaning the files in a home directory.
   Joins the Tailscale network and, after the first login over SSH through it,
   closes SSH for other networks in firewalld. Enabled by `tailscale({...})` in
   system.lua. What it closed is in `/var/lib/zoi/tailscale.json`.
+`/usr/lib/systemd/system/zoi-watchdog.service`, `/usr/lib/zoi/watchdog`::
+  Has the hardware's watchdog, and a kernel panic, restart a computer that
+  froze, once its start was good. Enabled by `machine({ watchdog = true })` in
+  system.lua. How often in a row the computer ended without a shutdown is in
+  `/var/lib/zoi/watchdog-ends`. After the third time it stays off, until
+  `/var/lib/zoi/watchdog-off` is deleted.
 
 `/usr/lib/systemd/system/zoi-boot-watch.service`::
   Restarts the computer when this start hangs. Also in the initramfs, with

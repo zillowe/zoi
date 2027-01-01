@@ -338,11 +338,13 @@ chosen profile has.
 | :-------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ssh_passwords` | `boolean` | `false` lets people log in over SSH with a key only. Passwords stay on, with a warning, as long as no administrator can log in with a key.    |
 | `sleep`         | `boolean` | `false` keeps the computer from sleeping: nothing suspends it or has it hibernate, and the lid, the keys for sleep and being idle do nothing. |
+| `watchdog`      | `boolean` | `true` has a computer that froze restart, through the watchdog in its hardware and after a kernel panic. Needs `sleep = false`.               |
 
 ```lua
 machine({
     ssh_passwords = false,
     sleep = false,
+    watchdog = true,
 })
 ```
 
@@ -369,6 +371,29 @@ removed between two runs are not noticed before the next one.
 `sleep = false` writes `/etc/systemd/sleep.conf.d/50-zoi.conf` and
 `/etc/systemd/logind.conf.d/50-zoi.conf`. A file there with a name that sorts later
 wins. The power button still turns the computer off.
+
+#### A computer that froze
+
+With `watchdog = true`, `zoi-watchdog.service` has systemd reset the watchdog in the
+computer's hardware every 30 seconds. When Linux freezes and a minute passes without
+that, the hardware restarts the computer. After a kernel panic it restarts after a
+minute too. Your own `RuntimeWatchdogSec=`, `panic=` and `kernel.panic` stay as they
+are.
+
+It begins once a start was good (`boot-complete.target`). Until then the watchdog
+belongs to the start: it only runs when the start took one of its tries, so that a
+computer that does not start goes on to the next kernel instead of restarting for
+ever. When the start was good, it gives the watchdog back first.
+
+After that, a watchdog that is broken could restart the computer again and again. So
+it is counted how often in a row the computer stopped without a shutdown within a day
+of its start, which a power cut also does. After the third time the watchdog stays
+off, and a note at login says so. Delete `/var/lib/zoi/watchdog-off` to have it on
+again at the next start.
+
+It also stays off with a watchdog that cannot be stopped again (`nowayout`), and in a
+booted snapshot, where nothing can be counted. See what it does with
+`systemctl status zoi-watchdog`.
 
 ---
 

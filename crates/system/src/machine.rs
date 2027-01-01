@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::SystemConfig;
@@ -28,7 +28,11 @@ pub struct MachineConfig {
     /// `false` keeps the computer from sleeping: nothing suspends it or has
     /// it hibernate, and closing the lid does nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sleep: Option<bool>
+    pub sleep: Option<bool>,
+    /// Has the computer restart when it freezes, through the hardware's
+    /// watchdog and after a kernel panic. Only with `sleep = false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watchdog: Option<bool>
 }
 
 impl MachineConfig {
@@ -37,10 +41,15 @@ impl MachineConfig {
     pub fn or(&self, base: &Self) -> Self {
         Self {
             ssh_passwords: self.ssh_passwords.or(base.ssh_passwords),
-            sleep: self.sleep.or(base.sleep)
+            sleep: self.sleep.or(base.sleep),
+            watchdog: self.watchdog.or(base.watchdog)
         }
     }
 }
+
+/// What turns the watchdog on once a start was good, and keeps a broken one
+/// from restarting the computer for ever: `crates/daemon/machine/watchdog`.
+const WATCHDOG: &str = "zoi-watchdog.service";
 
 /// What [`plan`] found out.
 #[derive(Debug, Default)]
@@ -80,6 +89,17 @@ pub(crate) fn plan(
     dry_run: bool
 ) -> Result<Plan> {
     let mut plan = Plan::default();
+    if settings.watchdog == Some(true) {
+        // It could restart a computer that is writing its memory to the disk
+        // to hibernate.
+        if settings.sleep != Some(false) {
+            bail!(
+                "machine({{ watchdog = true }}) also needs `sleep = false`: a \
+                 watchdog must not end a computer that goes to sleep"
+            );
+        }
+        plan.services.push(WATCHDOG);
+    }
     if settings.ssh_passwords == Some(false) {
         // In a dry run, the new keys are not there yet.
         let new_keys = dry_run
@@ -135,4 +155,31 @@ pub(crate) fn reload(report: &mut SettingsReport) {
         warnings.extend(sleep::reload());
     }
     report.warnings.extend(warnings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `settings` need in an empty system.
+    fn plan_of(settings: &MachineConfig) -> Result<Plan> {
+        plan(
+            Path::new("/nonexistent"),
+            &SystemConfig::default(),
+            settings,
+            false
+        )
+    }
+
+    #[test]
+    fn a_watchdog_needs_a_computer_that_stays_on() {
+        let mut settings = MachineConfig {
+            watchdog: Some(true),
+            ..MachineConfig::default()
+        };
+        assert!(plan_of(&settings).is_err());
+        settings.sleep = Some(false);
+        let plan = plan_of(&settings).expect("plan");
+        assert_eq!(plan.services, [WATCHDOG]);
+    }
 }

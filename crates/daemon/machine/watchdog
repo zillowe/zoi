@@ -1,0 +1,171 @@
+#!/bin/sh
+# Has a computer that froze restart: through the hardware's watchdog, and
+# after a kernel panic. Part of Zoi: machine({ watchdog = true }) in
+# /etc/zoi/system.lua.
+#
+# The hardware's watchdog has two users, one after the other. During a start
+# it is /usr/lib/zoi/boot-watch, which only uses it for a start that took one
+# of its tries, and gives it back once the start was good. Then it is this
+# one, so a start is never restarted from here.
+#
+# It cannot go on for ever. Before anything here can restart the computer, it
+# is counted that this start may end without a stop. Only a stop, or a day
+# without a restart, takes that back. After three in a row it turns itself
+# off: the watchdog is broken, or the computer is. It stays off until somebody
+# deletes the file that says so.
+#
+# watchdog start   Turns it on, and ends after a day.
+# watchdog stop    Turns it off, but not while the computer stops: then the
+#                  watchdog also ends a stop that hangs.
+
+# Another root, for the tests.
+R=${ZOI_MACHINE_ROOT:-}
+DAY=${ZOI_MACHINE_DAY:-86400}
+LIMIT=3
+STATE=$R/var/lib/zoi
+# How many starts in a row may have ended without a stop, with this one.
+ENDS=$STATE/watchdog-ends
+OFF=$STATE/watchdog-off
+# systemd's setting for the hardware's watchdog. Only in /run: the next start
+# begins without it.
+CONFIG=$R/run/systemd/system.conf.d/50-zoi-watchdog.conf
+PANIC=$R/proc/sys/kernel/panic
+# Is there when the setting for a panic is from here.
+PANIC_SET=$R/run/zoi/watchdog-panic
+# What is shown at login.
+NOTE=$R/run/motd.d/50-zoi-watchdog
+
+# The number in the file $1, or 0.
+number() {
+    n=
+    [ ! -r "$1" ] || read -r n <"$1"
+    case "$n" in
+        '' | *[!0-9]*) echo 0 ;;
+        *) echo "$n" ;;
+    esac
+}
+
+# Writes the line $2 into the file $1, which is whole at every moment.
+put() {
+    echo "$2" >"$1.new" && sync && mv -f "$1.new" "$1" && sync
+}
+
+# Whether a kernel parameter begins with $1.
+has() {
+    for word in $(cat "$R/proc/cmdline"); do
+        case "$word" in "$1"*) return 0 ;; esac
+    done
+    return 1
+}
+
+# Whether the user has a setting of their own for the watchdog.
+own_watchdog() {
+    ! has systemd.watchdog_ || return 0
+    for dir in etc run usr/local/lib usr/lib; do
+        for file in "$R/$dir"/systemd/system.conf "$R/$dir"/systemd/system.conf.d/*.conf; do
+            [ "$file" != "$CONFIG" ] && [ -r "$file" ] || continue
+            ! grep -q '^[[:space:]]*RuntimeWatchdogSec[[:space:]]*=' "$file" || return 0
+        done
+    done
+    return 1
+}
+
+# Whether the user has one for a panic. boot-watch has its own panic= beside
+# zoi.boot.panic=.
+own_panic() {
+    has zoi.boot.panic= || ! has panic= || return 0
+    for file in "$R/etc/sysctl.conf" "$R"/etc/sysctl.d/*.conf "$R"/run/sysctl.d/*.conf \
+        "$R"/usr/local/lib/sysctl.d/*.conf "$R"/usr/lib/sysctl.d/*.conf; do
+        [ -r "$file" ] || continue
+        ! grep -q '^[[:space:]-]*kernel[./]panic[[:space:]]*=' "$file" || return 0
+    done
+    return 1
+}
+
+# Has a computer that froze restart. Fails when there is nothing to do.
+arm_watchdog() {
+    device=$R/sys/class/watchdog/watchdog0
+    if [ ! -e "$device" ]; then
+        echo "This computer has no hardware watchdog that Linux knows."
+        return 1
+    fi
+    if own_watchdog; then
+        echo "RuntimeWatchdogSec= is set elsewhere, so that is left as it is."
+        return 1
+    fi
+    # One that cannot be stopped again would also end a stop that takes long.
+    if [ ! -r "$device/nowayout" ] || [ "$(number "$device/nowayout")" != 0 ]; then
+        echo "The watchdog cannot be stopped once it runs, so it is not used."
+        return 1
+    fi
+    mkdir -p "${CONFIG%/*}" &&
+        printf '[Manager]\nRuntimeWatchdogSec=60\n' >"$CONFIG" &&
+        systemctl daemon-reload &&
+        echo "The hardware watchdog restarts this computer when it freezes."
+}
+
+# Has a kernel panic restart it. Fails when there is nothing to do.
+arm_panic() {
+    [ "$(number "$PANIC")" = 0 ] && ! own_panic || return 1
+    mkdir -p "${PANIC_SET%/*}" && : >"$PANIC_SET" && echo 60 >"$PANIC"
+}
+
+# Tells why it is off, at login too.
+tell_off() {
+    cat "$OFF"
+    mkdir -p "${NOTE%/*}" && cp "$OFF" "$NOTE" && chmod 644 "$NOTE"
+}
+
+start() {
+    if [ -e "$OFF" ]; then
+        tell_off
+        return 0
+    fi
+    mkdir -p "$STATE"
+    # What is counted there is gone at the next start, as in a snapshot.
+    case "$(stat -f -c %T "$STATE")" in
+        overlayfs | tmpfs | ramfs)
+            echo "Nothing can be kept in $STATE, so the watchdog stays off."
+            return 0
+            ;;
+    esac
+    ends=$(number "$ENDS")
+    if [ "$ends" -ge "$LIMIT" ]; then
+        put "$OFF" "Zoi turned the watchdog off: $ends times in a row, this computer stopped without a shutdown within a day. To have it on again at the next start, delete ${OFF#"$R"}." &&
+            rm -f "$ENDS" && tell_off
+        return 0
+    fi
+    if ! put "$ENDS" $((ends + 1)) || [ "$(number "$ENDS")" != $((ends + 1)) ]; then
+        echo "$ENDS cannot be written, so the watchdog stays off."
+        return 0
+    fi
+    armed=
+    ! arm_panic || armed=1
+    ! arm_watchdog || armed=1
+    [ -z "$armed" ] || sleep "$DAY"
+    rm -f "$ENDS"
+}
+
+stop() {
+    rm -f "$ENDS"
+    if [ "$(systemctl is-system-running)" = stopping ]; then
+        sync
+        return 0
+    fi
+    if [ -e "$PANIC_SET" ]; then
+        rm -f "$PANIC_SET"
+        [ "$(number "$PANIC")" != 60 ] || echo 0 >"$PANIC"
+    fi
+    if [ -e "$CONFIG" ]; then
+        rm -f "$CONFIG" && systemctl daemon-reload
+    fi
+}
+
+case "${1:-}" in
+    start) start ;;
+    stop) stop ;;
+    *)
+        echo "usage: watchdog start|stop" >&2
+        exit 2
+        ;;
+esac

@@ -588,7 +588,7 @@ a file, the installer says how to get one and exits with 1. Its keys:
   *machine* has the fields of `machine({...})` in _system.lua_ for its systems;
   `ssh_passwords: false` is left out unless root, or a user with sudo and a
   password, has an SSH key, and with a domain or a user made at the first start,
-  and `sleep: false` with *hibernate*.
+  and `sleep` and `watchdog` with *hibernate*.
   *screenshots* is a list of
   `{image, caption}`, pictures of what the profile installs (WebP, PNG or
   JPEG files on the live system), which the graphical installer shows.

@@ -31,6 +31,7 @@ profiles:
     machine:
       ssh_passwords: false
       sleep: false
+      watchdog: true
     packages:
       - "@main/firewalld"
       - "@main/chrony"

@@ -26,6 +26,7 @@ pub fn settings(
     }
     if config.hibernate {
         profile.sleep = None;
+        profile.watchdog = None;
     }
     own.or(&profile)
 }
@@ -76,6 +77,9 @@ pub(crate) fn review(settings: &MachineConfig) -> Vec<String> {
     }
     if settings.sleep == Some(false) {
         lines.push("Sleep: never, and the lid does nothing".to_string());
+    }
+    if settings.watchdog == Some(true) {
+        lines.push("Watchdog: restarts a computer that froze".to_string());
     }
     lines
 }
@@ -150,12 +154,13 @@ mod tests {
     fn who_wants_to_hibernate_can() {
         let distro = Distro::example();
         let (mut config, credentials) = server(&distro, &[]);
-        let sleep = |config: &InstallConfig| {
-            settings(config, &credentials, &distro).sleep
+        let of = |config: &InstallConfig| {
+            let settings = settings(config, &credentials, &distro);
+            (settings.sleep, settings.watchdog)
         };
-        assert_eq!(sleep(&config), Some(false));
+        assert_eq!(of(&config), (Some(false), Some(true)));
         config.hibernate = true;
-        assert_eq!(sleep(&config), None);
+        assert_eq!(of(&config), (None, None));
     }
 
     #[test]
