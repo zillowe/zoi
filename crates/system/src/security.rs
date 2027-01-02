@@ -290,8 +290,9 @@ pub fn label_every_file(root: &Path) -> Result<()> {
     label_below(root, "/")
 }
 
-/// Gives the records of the snapshots of the system under `root`, and the
-/// boot menu that lists them, their labels, as [`label_every_file`] does.
+/// Gives the records of the snapshots of the system under `root`, the boot
+/// menu that lists them, and GRUB's settings, which are written with it, their
+/// labels, as [`label_every_file`] does.
 ///
 /// # Errors
 ///
@@ -309,6 +310,11 @@ pub fn label_snapshot_records(root: &Path) -> Result<()> {
             .any(|dir| dir == boot);
     if has_labels {
         label_below(root, "/boot")?;
+    }
+    for settings in ["/etc/default/grub", "/etc/grub.d"] {
+        if below(root, Path::new(settings)).exists() {
+            label_below(root, settings)?;
+        }
     }
     Ok(())
 }
