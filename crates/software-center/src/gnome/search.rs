@@ -1,5 +1,6 @@
 //! The search in GNOME's overview (`org.gnome.Shell.SearchProvider2`), which
-//! finds here what is not installed yet; the Shell itself finds the rest.
+//! finds here applications that are not installed yet; the Shell itself finds
+//! the rest. Terminal tools are only found in the window.
 //!
 //! What is searched is on this computer already: Zoi's synced registries and
 //! the catalogues that Flatpak has. Nothing is fetched, and what is typed is
@@ -153,16 +154,17 @@ fn on_offer(cache: &Path) -> Catalogue {
     missing(software, &launch::entries())
 }
 
-/// Those of `software` that are not installed, by anything: `entries` are the
-/// desktop entries there are. Only what is searched or shown is kept of them.
-/// Long descriptions are not: words in them find too much here.
+/// The applications of `software` that are not installed, by anything:
+/// `entries` are the desktop entries there are. Only what is searched or shown
+/// is kept of them. Long descriptions are not: words in them find too much
+/// here.
 fn missing(software: Vec<Software>, entries: &HashSet<String>) -> Catalogue {
     let is_here = |one: &Software| {
         one.is_here() || one.ids().any(|id| entries.contains(&plain(id)))
     };
     let mut left: Vec<Software> = software
         .into_iter()
-        .filter(|one| one.kind != Kind::Library && !is_here(one))
+        .filter(|one| one.kind == Kind::App && !is_here(one))
         .collect();
     for one in &mut left {
         one.description = String::new();
@@ -232,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn only_what_is_not_installed_is_found() {
+    fn only_applications_that_are_not_installed_are_found() {
         let (search, told) = search(Path::new("/nowhere"));
         let find = |text: &str| search.get_initial_result_set(terms(text));
         assert_eq!(find("krita"), ["#zoidberg@main/krita"]);
@@ -240,8 +242,9 @@ mod tests {
         // In another language, and with words of its summary.
         assert_eq!(find("geräusche"), ["flatpak:org.example.Blanket"]);
         assert_eq!(find("vIDeo cUt"), ["#zoidberg@main/kdenlive"]);
-        // By Zoi, by Flatpak, and a library.
-        for name in ["kate", "gimp", "local", "openssl", "k", " ", ""] {
+        // By Zoi, by Flatpak, a library, and a terminal tool.
+        for name in ["kate", "gimp", "local", "openssl", "neovim", "k", " ", ""]
+        {
             assert_eq!(find(name), [] as [String; 0], "{name}");
         }
         let more =
